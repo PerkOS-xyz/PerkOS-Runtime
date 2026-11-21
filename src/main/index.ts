@@ -27,8 +27,9 @@ import { restartAfterUpdate } from './update-restart'
 import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyWork } from './notify'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork } from './notify'
 import { noteStopping, startCore } from './core/app'
+import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
@@ -80,6 +81,7 @@ async function main(): Promise<void> {
   let startLinks = (): void => undefined
   const linksReady = new Promise<void>(resolve => { startLinks = resolve })
   const { ctx, remote } = await startCore({
+    statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
     linksReady,
@@ -189,6 +191,7 @@ async function main(): Promise<void> {
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
+  const stopLinkRequests = notifyLinkRequests(ctx, window)
   ctx.nodes.confirmDiscardOutbox = async (name, count, ended) => {
     if (window.isDestroyed()) return false
     const messages = `${count} unsent ${count === 1 ? 'message' : 'messages'}`
@@ -210,6 +213,7 @@ async function main(): Promise<void> {
     stopApprovals()
     stopWork()
     stopClosed()
+    stopLinkRequests()
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']

@@ -1107,13 +1107,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return host.saveLogs(lines())
     },
-    'stats.get': range => {
+    'stats.get': async range => {
       const asked = typeof range === 'object' && range !== null ? range as Record<string, unknown> : {}
       const { from, to, projectId, todayFrom } = asked
       if (typeof from !== 'number' || typeof to !== 'number' || !Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('Give the range as from and to, in milliseconds.')
       if (to - from > STATS_MAX_RANGE_MS) throw new Error('Statistics cover at most 31 days.')
       try {
-        return ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
+        return await ctx.stats.facts({ from, to, ...(typeof todayFrom === 'number' && todayFrom >= from && todayFrom <= to ? { todayFrom } : {}), ...(typeof projectId === 'string' && projectId !== '' ? { projectId } : {}) })
       } catch (error) {
         // The computer that requested a linked read journals its failure.
         if (host.peer === undefined) ctx.get('log')?.error('stats.read', 'api.ts stats.get', error)
@@ -1290,6 +1290,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.link(text(address, 'address'), text(code, 'code'))
     },
+    'nodes.cancelLink': id => {
+      linksHere()
+      return ctx.nodes.cancelLink(text(id, 'request'))
+    },
     'nodes.finishLink': id => {
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
@@ -1357,7 +1361,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.pair': () => remoteOf(host).pair(),
     'remote.invite': (address, permission) => remoteOf(host).invite(text(address, 'address'), permission),
     'remote.linkRequests': () => remoteOf(host).linkRequests(),
-    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number')),
+    'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number'), true),
     'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, existsSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import { WebSocket } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
@@ -145,12 +146,14 @@ it('exchanges an invitation without sending its code, waits without access, then
   expect(pending.check).toMatch(/^\d{6}$/)
   expect(send.mock.calls.map(([address]) => address)).toEqual([url + '/pair/computer', url + '/pair/computer/finish'])
   for (const [, options] of send.mock.calls) expect(JSON.parse(String(options?.body))).not.toHaveProperty('code')
-  expect(remote.linkRequests()).toMatchObject([{ ...pending, expiresAt: expect.any(Number),
+  expect(remote.linkRequests()).toMatchObject([{ id: pending.id, expiresAt: expect.any(Number), network: 'Same network',
     address: expect.stringContaining('127.0.0.1'), requestedAt: expect.any(Number), version: 'test-version', system: process.platform,
-    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, key: laptop.ctx.nodes.key!.jwk }])
+    name: laptop.ctx.nodes.self().name, fingerprint: laptop.ctx.nodes.self().fingerprint, permissionSource: 'invitation' }])
   expect(journal.mock.calls.find(([, event]) => event === 'link.requested')?.[2]).toEqual({
     data: { id: pending.id, fingerprint: laptop.ctx.nodes.self().fingerprint },
   })
+  expect(pending).toMatchObject({ name: home.ctx.nodes.self().name, fingerprint: home.ctx.nodes.self().fingerprint })
+  expect(remote.linkRequests()[0]).not.toHaveProperty('check')
   expect(remote.status().devices).toEqual([])
   expect(laptop.ctx.nodes.list()).toEqual([])
   expect(await laptop.ctx.secrets.get('node/' + home.ctx.nodes.self().id)).toBeUndefined()
@@ -165,6 +168,101 @@ it('exchanges an invitation without sending its code, waits without access, then
   expect(records(laptop, 'nodes.json')[0]).toMatchObject({ key: home.ctx.nodes.key!.jwk, permission: invite.permission })
   expect(records(home, 'devices.json')[0]).toMatchObject({ key: laptop.ctx.nodes.key!.jwk, permission: invite.permission })
   await expect(laptop.ctx.nodes.call(linked.id, 'bots.create', [], AT_THE_WINDOW)).rejects.toThrow(/not allowed/)
+})
+
+it('accepts decisions only at the inviting window and tells computers linked in either direction', async () => {
+  const home = await computer({ serve: true })
+  const incoming = await computer()
+  const outgoing = await computer({ serve: true })
+  const joiner = await computer()
+  const remote = home.remote!
+  const homeId = await linkTo(incoming, home)
+  await linkTo(home, outgoing)
+  const url = 'http://127.0.0.1:' + home.port
+  const notices = [incoming, outgoing, joiner].map(machine => {
+    const heard = vi.fn()
+    machine.ctx.on('link/joined', heard)
+    return heard
+  })
+  const journal = vi.spyOn(home.ctx.log, 'write')
+  const ownWindow = createApi(home.ctx, {
+    local: true, remote, pickFolder: async () => undefined, openExternal: async () => {},
+  }).handlers
+  const pending = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  await outgoing.remote!.disable()
+  await until(() => home.ctx.nodes.list()[0]?.state !== 'online')
+  for (const scope of ['act', 'coordinate']) {
+    const { token } = await (await fetch(url + '/pair', { method: 'POST',
+      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device', scope }) })).json() as { token: string }
+    const socket = new WebSocket(url.replace('http:', 'ws:') + '/ws', { headers: { authorization: 'Bearer ' + token } })
+    try {
+      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
+      for (const [method, args] of [['remote.approveLink', [pending.id, pending.check]], ['remote.denyLink', [pending.id]]] as const) {
+        const answer = new Promise<{ error?: string }>(resolve => {
+          const receive = (raw: unknown): void => {
+            const message = JSON.parse(String(raw))
+            if (message.id === 1) { socket.off('message', receive); resolve(message) }
+          }
+          socket.on('message', receive)
+        })
+        socket.send(JSON.stringify({ id: 1, method, args }))
+        expect((await answer).error).toBeTruthy()
+      }
+    } finally {
+      socket.close()
+    }
+  }
+  await expect(incoming.ctx.nodes.call(homeId, 'remote.approveLink', [pending.id, pending.check], AT_THE_WINDOW)).rejects.toThrow()
+  await expect(incoming.ctx.nodes.call(homeId, 'remote.denyLink', [pending.id], AT_THE_WINDOW)).rejects.toThrow()
+  expect(remote.linkRequests()).toHaveLength(1)
+  expect(await joiner.ctx.nodes.finishLink(pending.id)).toBeUndefined()
+  expect(ownWindow['remote.approveLink']!(pending.id, pending.check)).toBe(true)
+  expect(await joiner.ctx.nodes.finishLink(pending.id)).toMatchObject({ id: homeId })
+  await until(() => notices[0]!.mock.calls.length > 0)
+  expect(notices[1]).not.toHaveBeenCalled()
+  await outgoing.remote!.enable()
+  await until(() => notices[1]!.mock.calls.length > 0)
+  await until(() => joiner.ctx.nodes.list()[0]?.state === 'online')
+  for (const heard of notices.slice(0, 2)) expect(heard).toHaveBeenCalledExactlyOnceWith({
+    type: 'link/joined', id: pending.id, name: joiner.ctx.nodes.self().name,
+  })
+  expect(notices[2]).not.toHaveBeenCalled()
+  expect(journal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+    id: pending.id, fingerprint: joiner.ctx.nodes.self().fingerprint, approvedBy: 'This computer’s person',
+  } })
+})
+
+it('cancels a request on the inviter and cannot approve it afterward', async () => {
+  const home = await computer({ serve: true })
+  const joiner = await computer()
+  const remote = home.remote!
+  const waiting = await joiner.ctx.nodes.link(remote.invite('http://127.0.0.1:' + home.port).text, '')
+  expect(await joiner.ctx.nodes.cancelLink(waiting.id)).toBe(true)
+  expect(remote.linkRequests()).toEqual([])
+  expect(remote.approveLink(waiting.id, waiting.check)).toBe(false)
+  expect(remote.status().devices).toEqual([])
+})
+
+it('reports a wrong check as denied and never links an expired request', async () => {
+  const home = await computer({ serve: true })
+  const joiner = await computer()
+  const remote = home.remote!
+  const url = 'http://127.0.0.1:' + home.port
+  const wrong = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  const api = createApi(home.ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+  expect(() => api.handlers['remote.approveLink']!(wrong.id, wrong.check === '000000' ? '000001' : '000000'))
+    .toThrow('The check number did not match. The request was denied.')
+  await expect(joiner.ctx.nodes.finishLink(wrong.id)).rejects.toThrow('That link request was denied.')
+
+  const expired = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(expired.expiresAt + 1000)
+  try {
+    expect(remote.approveLink(expired.id, expired.check)).toBe(false)
+    await expect(joiner.ctx.nodes.finishLink(expired.id)).rejects.toThrow('That link request expired.')
+    expect(remote.status().devices).toEqual([])
+  } finally {
+    clock.mockRestore()
+  }
 })
 
 it('refuses a fingerprint mismatch before revealing the code', async () => {
@@ -220,7 +318,7 @@ it('denies approval when the joiner reads the check from a substituted key excha
   const sharing = exchanged.finish(answer.body, { code: invite.code, nodeId: laptop.ctx.nodes.self().id })
   const request = await send('/pair/computer/finish', sharing.reveal)
   expect(request.status).toBe(202)
-  expect(remote.linkRequests()[0]?.check).toBe(sharing.channel.check)
+  expect(remote.linkRequests()[0]?.id).toBe(sharing.reveal.id)
 
   // The joiner saw a different responder key and ephemeral share. Its number comes from that separate channel.
   const joiner = startExchange(laptop.ctx.nodes.key!)

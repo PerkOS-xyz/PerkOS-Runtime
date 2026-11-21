@@ -843,7 +843,7 @@ it('recognizes a standing question saved with the old versioned signature', asyn
 })
 
 
-it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'unavailable'] as const)(
+it.each(['conflicts', 'retry', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'unavailable'] as const)(
   'repairs a person-approved conflict card: %s', async outcome => {
     const pr = 'https://github.com/a/b/pull/1'
     const view = vi.fn(async () => ({
@@ -880,14 +880,22 @@ it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'una
     vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
     const review = vi.spyOn(ctx.work, 'repairReview')
     const decide = vi.spyOn(ctx.work, 'mergeDecision')
-    const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue(outcome === 'conflicts'
+    const bring = vi.spyOn(ctx.work, 'bringUpToDate').mockResolvedValue(outcome === 'conflicts' || outcome === 'retry'
       ? { kind: 'conflicts', files: ['src/app.ts'], kept: true }
       : outcome === 'unavailable' ? { kind: 'unavailable' } : { kind: 'merged' })
+    if (outcome === 'retry') {
+      ctx.projects.record(task.id, { conflictCardRepair: repairSignature('card', 'head', String(now)) })
+      bring.mockResolvedValueOnce({ kind: 'conflicts', files: ['src/app.ts'] })
+    }
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 5 * 60_000 - 1)
     await ctx.repair.pass()
     expect(bring).not.toHaveBeenCalled()
     clock.mockReturnValue(now + 5 * 60_000)
     await ctx.repair.pass()
+    if (outcome === 'retry') {
+      expect(start).not.toHaveBeenCalled()
+      expect(reviewCardLine('reviewer', ctx.projects.task(task.id)!)).toBe('Its pull request conflicts with main. Sparky brings in main, then sends any conflicts to its builder.')
+    }
     await ctx.repair.pass()
     const current = ctx.projects.task(task.id)!
     expect(current.repair).toMatchObject({ count: repair.count, times: repair.times })
@@ -900,15 +908,17 @@ it.each(['conflicts', 'reviewer', 'person', 'MERGED', 'CLOSED', 'disabled', 'una
       if (outcome === 'MERGED') expect(current.status).toBe('Done')
       return
     }
-    expect(bring).toHaveBeenCalledExactlyOnceWith(task.id, true, expect.any(Function))
-    expect(events.filter(event => event.event === 'repair.merging_main')).toEqual([expect.objectContaining({ data: expect.objectContaining({ card: true }) })])
+    const attempts = outcome === 'retry' || outcome === 'unavailable' ? 2 : 1
+    expect(bring).toHaveBeenCalledTimes(attempts)
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      expect(bring).toHaveBeenNthCalledWith(attempt, task.id, true, expect.any(Function))
+    }
+    expect(events.filter(event => event.event === 'repair.merging_main')).toEqual(
+      Array.from({ length: attempts }, () => expect.objectContaining({ data: expect.objectContaining({ card: true }) })),
+    )
     if (outcome === 'unavailable') {
       expect(current.approvedHead).toBe('head')
-      // A fresh approval of the same head gets its own attempt without spending a repair.
-      ctx.projects.record(task.id, { mergeApproval: { at: Date.now() } })
-      clock.mockReturnValue(Date.now() + 5 * 60_000)
-      await ctx.repair.pass()
-      expect(bring).toHaveBeenCalledTimes(2)
+      expect(current.conflictCardRepair).toBeUndefined()
       return
     }
     expect(current.approvalBy).toBeUndefined()

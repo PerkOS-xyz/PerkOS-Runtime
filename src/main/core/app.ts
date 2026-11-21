@@ -45,7 +45,7 @@ import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { Health } from './health'
-import { Stats } from './stats'
+import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
@@ -56,6 +56,7 @@ import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
 export interface CoreOptions {
+  statsWorker?: StatsWorker
   /** Folder for bots, chats and settings. */
   dataDir: string
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
@@ -169,7 +170,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Repair)
   await ctx.plugin(Health, { dataDir: options.dataDir })
   await ctx.health.ready
-  await ctx.plugin(Stats, { dataDir: options.dataDir })
+  await ctx.plugin(Stats, { dataDir: options.dataDir, worker: options.statsWorker })
   await ctx.plugin(Plans)
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)

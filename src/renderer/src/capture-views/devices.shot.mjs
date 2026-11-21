@@ -11,4 +11,7 @@ async function prepare({ contents }) {
   })`)
 }
 
-export default [{ name: 'devices', component: 'ShotDevices', prepare }]
+export default [
+  { name: 'devices', component: 'ShotDevices', prepare },
+  { name: 'device-link-request', component: 'ShotDevices', query: { shot: 'devices', linkRequest: 'true' }, ready: '.link-request' },
+]

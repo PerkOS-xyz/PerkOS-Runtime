@@ -3,15 +3,17 @@ import { LINK_ACTIONS, type DeviceView, type LinkPermission, type LinkPermission
 
 type Choice = { id: string; name: string }
 
-function summary(permission: LinkPermission): string {
+export function permissionSummary(permission: LinkPermission, pending = false): string {
   const count = (ids: 'all' | string[], name: string) => ids === 'all' ? 'all ' + name + 's' : ids.length + ' ' + name + (ids.length === 1 ? '' : 's')
   const scope = count(permission.agents, 'agent') + ', ' + count(permission.projects, 'project')
-  const actions = permission.may.length === LINK_ACTIONS.length ? 'do everything' : permission.may.join(', ') || 'do nothing'
+  const actions = !pending && permission.may.length === LINK_ACTIONS.length ? 'do everything' : permission.may.join(', ') || 'do nothing'
   const end = [
     permission.until === undefined ? undefined : new Date(permission.until).toLocaleString(),
-    permission.taskLimit === undefined ? undefined : permission.taskLimit + ' tasks (' + permission.completed + ' done)',
+    permission.taskLimit === undefined ? undefined : permission.taskLimit + (permission.taskLimit === 1 ? ' task' : ' tasks')
+      + (pending ? '' : ' (' + permission.completed + ' done)'),
   ].filter(Boolean)
-  return scope[0]!.toUpperCase() + scope.slice(1) + ', may ' + actions + (end.length > 0 ? ', until ' + end.join(' or ') : '')
+  return scope[0]!.toUpperCase() + scope.slice(1) + ', may ' + actions
+    + (end.length > 0 ? ', until ' + end.join(' or ') : pending ? ', no expiry' : '')
 }
 
 function Selection({ label, choices, value, onChange }: {
@@ -91,7 +93,7 @@ export function LinkPermissionRow({ device, permission, setStatus }: {
     ? Math.min(permission.until, permission.endedAt ?? Infinity) : permission.endedAt
   return (
     <>
-      <span>{summary(permission)}</span>
+      <span>{permissionSummary(permission)}</span>
       {end !== undefined && <span role="status">This link’s permission ended on {new Date(end).toLocaleString()}.</span>}
       <div className="link-permission-actions">
         <button type="button" className="ghost" disabled={editing || ending} onClick={() => setEditing(true)}>Change</button>

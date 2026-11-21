@@ -8,7 +8,7 @@ import { WorkNotice } from '../src/renderer/src/work/WorkNotice'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
-import { REVIEW_AGAIN } from '../src/shared/review-exits'
+import { MERGE_CARD_CONFLICT, REVIEW_AGAIN } from '../src/shared/review-exits'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 const renderActivity = vi.hoisted(() => vi.fn())
@@ -27,6 +27,23 @@ vi.mock('../src/renderer/src/work/Dialogs', () => ({
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
+
+it('shows the person-approved conflict and builder handoff on full and compact cards', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const pr = 'https://github.com/a/b/pull/367'
+  const approved = {
+    ...task, status: 'Review', pr, dispatchState: 'awaiting_merge', approvalBy: 'person', reviewNotice: 'Person decided.',
+    mergeRequest: { id: 'card', pr, head: 'head', state: 'blocked', summary: '', reason: MERGE_CARD_CONFLICT },
+    repair: { count: 3, times: [], done: [], version: 'test', note: '' },
+  }
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[approved]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = 'Its pull request conflicts with main. Sparky brings in main, then sends any conflicts to its builder.'
+  expect(host.querySelector('.board-card-review').textContent).toBe(line)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-review').textContent).toBe(line)
+})
 
 it('shows the assigned model on queued and starting cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

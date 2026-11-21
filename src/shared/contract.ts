@@ -1239,9 +1239,14 @@ export interface LinkWaiting {
   id: string
   check: string
   expiresAt: number
+  name: string
+  fingerprint: string
 }
 
-export interface LinkRequest extends LinkWaiting {
+export interface LinkRequest {
+  id: string
+  expiresAt: number
+  network: 'Same network' | 'Private overlay network' | 'Outside your network'
   nodeId: string
   name: string
   system: string
@@ -1249,8 +1254,8 @@ export interface LinkRequest extends LinkWaiting {
   address: string
   requestedAt: number
   fingerprint: string
-  key: import('./key').PublicJwk
   permission: LinkPermission
+  permissionSource: 'invitation' | 'account link'
 }
 
 export interface LinkPermissionDraft {
@@ -1595,6 +1600,9 @@ export type CoreEvent =
   // An approval was asked or settled; the same id comes again when it settles.
   | { type: 'turn/approval'; botId: string; chatId: string; turnId: string; approval: ApprovalView }
   | { type: 'remote'; remote: RemoteStatus }
+  | { type: 'link/requests'; count: number }
+  | { type: 'link/open' }
+  | { type: 'link/joined'; id: string; name: string; recipients?: string[] }
   // Output from a terminal the window opened, and its end.
   | { type: 'terminal/data'; terminalId: string; data: string }
   | { type: 'terminal/exit'; terminalId: string; code: number }
@@ -1954,6 +1962,7 @@ export interface PerkosApi {
     /** Link a computer with the one-time code it shows in Settings, under Devices. */
     link(address: string, code: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
+    cancelLink(id: string): Promise<boolean>
     unlink(nodeId: string): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>

@@ -38,6 +38,8 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** Remote access was turned on or off, a code opened, or a device paired, connected or left. */
     'remote/changed'(status: RemoteStatus): void
+    'link/requests'(count: number, fresh: boolean): void
+    'link/joined'(event: Extract<CoreEvent, { type: 'link/joined' }>): void
   }
 }
 
@@ -72,7 +74,7 @@ type ReplayItem = { seq: number; event: CoreEvent; key?: string }
 type SavedReplay = { boot: string; seq: number; dropped: number; recent: ReplayItem[] }
 
 function keepAcrossRestart(event: CoreEvent): boolean {
-  return event.type === 'task/milestone' || event.type === 'node/reset'
+  return event.type === 'task/milestone' || event.type === 'node/reset' || event.type === 'link/joined'
     || (event.type === 'node/event' && event.event.type === 'task/milestone')
 }
 
@@ -153,13 +155,21 @@ export function fromJson(args: unknown): unknown[] {
 export function nearby(address: string | undefined): boolean {
   if (address === undefined) return false
   const ip = address.replace(/^::ffff:/, '')
+  if (overlay(ip)) return true
   if (ip === '::1' || ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true
-  const v4 = /^(172|100)\.(\d+)\./.exec(ip)
-  if (v4 !== null) {
-    const second = Number(v4[2])
-    return v4[1] === '172' ? second >= 16 && second <= 31 : second >= 64 && second <= 127
-  }
+  const second = Number(/^172\.(\d+)\./.exec(ip)?.[1])
+  if (second >= 16 && second <= 31) return true
   return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
+}
+
+function overlay(ip: string): boolean {
+  const second = Number(/^100\.(\d+)\./.exec(ip)?.[1])
+  return (second >= 64 && second <= 127) || /^fd7a:115c:a1e0:/i.test(ip)
+}
+
+export function linkNetwork(address: string): LinkRequest['network'] {
+  if (overlay(address.replace(/^::ffff:/i, ''))) return 'Private overlay network'
+  return nearby(address) ? 'Same network' : 'Outside your network'
 }
 
 function loopback(address: string | undefined): boolean {
@@ -219,8 +229,10 @@ export class RemoteAccess {
   private readonly online = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
   private pairing: { code: string; expiresAt: number; tries: number; agentId?: string } | undefined
-  private readonly invitations = new LinkRequests((step, id, fingerprint) => {
-    this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint } })
+  private readonly invitations = new LinkRequests((step, id, fingerprint, request) => {
+    const approvedBy = step === 'approved' ? this.permissionGiver() : undefined
+    this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint, ...(approvedBy === undefined ? {} : { approvedBy }) } })
+    if (request !== undefined) this.ctx.emit('link/requests', this.invitations.count, step === 'requested')
   })
   private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
@@ -728,21 +740,30 @@ export class RemoteAccess {
   }
 
   linkRequests(): LinkRequest[] {
-    return this.invitations.list()
+    return this.invitations.list().map(({ key: _key, ...request }) => ({ ...request, network: linkNetwork(request.address) }))
   }
 
-  approveLink(id: string, check: string): boolean {
-    const approved = this.invitations.decide(id, check, (request, accountId) => {
+  approveLink(id: string, check: string, reportWrongCheck = false): boolean {
+    const recipients = this.devices().filter(device => device.nodeId !== undefined).map(device => device.id)
+    let joined: string | undefined
+    const decision = this.invitations.decide(id, check, (request, accountId) => {
       if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) return undefined
       const admitted = this.letIn(request.name, { id: request.nodeId, key: request.key, permission: request.permission, accountId })
-      return 'error' in admitted ? undefined : admitted
+      if ('error' in admitted) return undefined
+      joined = request.name
+      return admitted
     })
-    if (approved) this.changed()
-    return approved
+    if (decision === 'wrong-check' && reportWrongCheck) throw new Error('The check number did not match. The request was denied.')
+    if (decision === 'approved' && joined !== undefined) {
+      this.changed()
+      this.publish({ type: 'link/joined', id, name: joined, recipients })
+      this.ctx.get('nodes')?.announceJoin(id, joined)
+    }
+    return decision === 'approved'
   }
 
   denyLink(id: string): boolean {
-    return this.invitations.decide(id)
+    return this.invitations.decide(id) === 'denied'
   }
 
   pairAgent(): AgentPairing {
@@ -1123,8 +1144,11 @@ export class RemoteAccess {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
     let grant = linked?.permission
-    const sharedEvent = (event: CoreEvent): CoreEvent | undefined =>
-      peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
+    const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
+      if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
+        ? { type: event.type, id: event.id, name: event.name } : undefined
+      return peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
+    }
     const sendEvent = (event: CoreEvent): void => {
       const visible = sharedEvent(event)
       if (visible !== undefined) send({ event: visible })
@@ -1209,6 +1233,12 @@ export class RemoteAccess {
       }
       send({ hello })
     } else send({ reset: true, ...hello })
+    // A previously linked computer may be connecting for the first time or may have lost its cursor.
+    if (peer !== undefined && (since === undefined || boot !== this.boot || since > this.seq || since < this.dropped)) {
+      for (const [seq, event] of this.recent) {
+        if (event.type === 'link/joined' && (since === undefined || boot !== this.boot || since > this.seq || seq > since)) sendEvent(event)
+      }
+    }
     const projects = this.ctx.get('projects')
     if (projects !== undefined && (grant === undefined || (permissionEnd(grant) === undefined && grant.may.includes('see state')))) {
       for (const project of projects.list()) {
@@ -1223,7 +1253,7 @@ export class RemoteAccess {
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
-      if (peer === undefined || (grant !== undefined && fullShare(grant))) {
+      if (event.type !== 'link/joined' && (peer === undefined || (grant !== undefined && fullShare(grant)))) {
         client.send(encode(deltas))
         return
       }
@@ -1260,6 +1290,11 @@ export class RemoteAccess {
       }
       if (typeof id !== 'number' || typeof method !== 'string') return
       const values = fromJson(args)
+      if (method === 'link.joined') {
+        const accepted = peer !== undefined && this.ctx.nodes.receiveJoin(values[0], values[1])
+        send({ id, result: accepted })
+        return
+      }
       const startedWith = grant
       let permission: ReturnType<RemoteAccess['authorizeLink']> | undefined
       try {
@@ -1417,7 +1452,7 @@ export class RemoteAccess {
       }
       const nodes = this.ctx.get('nodes')
       const [status, body] = this.invitations.exchange(path, objectOf(JSON.parse(raw)), nodes?.key,
-        nodes?.self().id, request.socket.remoteAddress ?? '', id => this.devices().some(device => device.id === id))
+        nodes?.self(), request.socket.remoteAddress ?? '', id => this.devices().some(device => device.id === id))
       json(status, body)
     } catch {
       json(400, { error: 'That computer could not accept the link exchange.' })
@@ -1585,7 +1620,7 @@ export class RemoteAccess {
         const info = { ...payload, nodeId: waiting.peer.nodeId, name: waiting.peer.name }
         const permission = this.grantTo(waiting.peer.nodeId ?? '') ?? this.fullPermission()
         const pending = this.invitations.queue(id, channel, waiting.peer.jwk, info, request.socket.remoteAddress ?? '',
-          permission, this.ctx.get('nodes')?.self().id, own.key, waiting.peer.deviceId)
+          permission, this.ctx.get('nodes')?.self(), own.key, waiting.peer.deviceId)
         if (pending === undefined) return json(429, { error: 'That computer has too many link requests.' })
         json(202, pending)
       } catch {

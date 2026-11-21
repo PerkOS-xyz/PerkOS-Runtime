@@ -270,6 +270,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       watchLoad: open => call('nodes.watchLoad', open),
       link: (address, code) => call('nodes.link', address, code),
       finishLink: id => call('nodes.finishLink', id),
+      cancelLink: id => call('nodes.cancelLink', id),
       unlink: nodeId => call('nodes.unlink', nodeId),
       call: (nodeId, method, args) => call('nodes.call', nodeId, method, args ?? []),
       send: (nodeId, botId, text) => call('nodes.send', nodeId, botId, text),

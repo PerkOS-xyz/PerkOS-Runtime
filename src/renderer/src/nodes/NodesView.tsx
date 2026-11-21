@@ -5,7 +5,7 @@ import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerUpdateAnswer, LinkWaiting, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -150,7 +150,13 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const statsFor = useActivityStats(nodes)
   const localUpdate = <LocalUpdate computer={computer} />
   const [adding, setAdding] = useState(false)
-  const finishAdding = useCallback(() => setAdding(false), [])
+  const [linkMode, setLinkMode] = useState<NodesMode>()
+  const linking = linkMode !== undefined
+  const [linkedNotice, setLinkedNotice] = useState<string>()
+  const finishAdding = useCallback((name: string) => {
+    setAdding(false)
+    setLinkedNotice(`Linked to ${name}.`)
+  }, [])
   const [addingLocalAgent, setAddingLocalAgent] = useState(false)
   const onDevice = useOnDevice()
   const [updatingAll, setUpdatingAll] = useState(false)
@@ -174,7 +180,9 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
   const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
-  const mode: NodesMode = chosen ?? (nodes.length > 0 ? 'map' : 'list')
+  // The first approval can update the roster before its poll returns. Keep the form mounted until it does.
+  const mode: NodesMode = linkMode ?? chosen ?? (nodes.length > 0 ? 'map' : 'list')
+  const setLinking = useCallback((busy: boolean) => setLinkMode(busy ? mode : undefined), [mode])
   const choose = (next: NodesMode): void => {
     setChosen(next)
     try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
@@ -244,7 +252,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </button>}
           <div className="segmented nodes-mode" role="radiogroup" aria-label="Show the nodes as">
             {(['list', 'map'] as const).map(item => (
-              <button key={item} type="button" role="radio" aria-checked={mode === item} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
+              <button key={item} type="button" role="radio" aria-checked={mode === item} disabled={linking} tabIndex={mode === item ? 0 : -1} onClick={() => choose(item)}
                 onKeyDown={event => {
                   if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
                   event.preventDefault()
@@ -256,7 +264,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
             ))}
           </div>
           {nodes.length > 0 && (
-            <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding}>
+            <button type="button" className={adding ? 'ghost' : 'primary'} onClick={() => setAdding(open => !open)} aria-expanded={adding} disabled={linking}>
               <Link2 size={14} aria-hidden="true" /> {adding ? 'Close' : 'Link a node'}
             </button>
           )}
@@ -266,7 +274,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         <div className="overview-scroll">
           {updateReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
-          {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
+          {(adding || linking || nodes.length === 0) && <LinkForm first={nodes.length === 0} busy={linking} setBusy={setLinking} onLinked={finishAdding} />}
           <div className="netmap-wrap">
             <NetworkMap nodes={nodes} model={model} selectedId={selectedComputer.id} updatedAt={updatedAt}
               onSelect={(id, botId) => setSelected({ id, ...(botId === undefined ? {} : { botId }) })}
@@ -319,7 +327,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
-        {(adding || nodes.length === 0) && <LinkForm first={nodes.length === 0} onLinked={finishAdding} />}
+        {(adding || linking || nodes.length === 0) && <LinkForm first={nodes.length === 0} busy={linking} setBusy={setLinking} onLinked={finishAdding} />}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
             <header className="computer-head">
@@ -352,6 +360,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         ))}
       </div>
       )}
+      {linkedNotice !== undefined && <p className="notice link-notices" role="status">{linkedNotice} <button type="button" className="ghost" onClick={() => setLinkedNotice(undefined)}>Dismiss</button></p>}
       {addingLocalAgent && <BotDialog runtimes={here.runtimes} onClose={() => setAddingLocalAgent(false)} onSaved={() => setAddingLocalAgent(false)} />}
       {dialog !== undefined && <BotDialog key={dialog.node.id} computer={dialog.node} {...(dialog.bot === undefined ? {} : { bot: dialog.bot })} runtimes={[]} onClose={() => setDialog(undefined)} onSaved={bot => {
         const nodeId = dialog.node.id
@@ -420,12 +429,14 @@ function UnlinkButton({ node }: { node: NodeView }) {
   return <button type="button" className="ghost computer-unlink" onClick={() => void window.perkos.nodes.unlink(node.id)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
 }
 
-function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void }) {
+function LinkForm({ first, busy, setBusy, onLinked }: {
+  first: boolean; busy: boolean; setBusy: (busy: boolean) => void; onLinked: (name: string) => void
+}) {
   const [address, setAddress] = useState('')
   const [code, setCode] = useState('')
-  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | undefined>()
-  const [waiting, setWaiting] = useState<{ id: string; check: string }>()
+  const [waiting, setWaiting] = useState<LinkWaiting>()
+  const [cancelling, setCancelling] = useState(false)
   useEffect(() => {
     if (waiting === undefined) return
     let active = true
@@ -441,7 +452,7 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
         setBusy(false)
         setAddress('')
         setCode('')
-        onLinked()
+        onLinked(waiting.name)
       }, (failure: unknown) => {
         if (!active) return
         setWaiting(undefined)
@@ -451,8 +462,9 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
     }
     timer = setTimeout(poll, 1500)
     return () => { active = false; clearTimeout(timer) }
-  }, [waiting, onLinked])
+  }, [waiting, onLinked, setBusy])
   const submit = (): void => {
+    if (busy) return
     setBusy(true)
     setError(undefined)
     window.perkos.nodes.link(address, code.replace(/\D/g, '')).then(setWaiting, (failure: unknown) => {
@@ -475,14 +487,31 @@ function LinkForm({ first, onLinked }: { first: boolean; onLinked: () => void })
       <form className="computer-link-form" onSubmit={event => { event.preventDefault(); submit() }}>
         <div className="field">
           <label htmlFor="link-address">Address or name</label>
-          <input id="link-address" value={address} placeholder="http://100.64.0.2:3170" autoComplete="off" spellCheck={false} onChange={event => setAddress(event.target.value)} />
+          <input id="link-address" value={address} disabled={busy} placeholder="http://100.64.0.2:3170" autoComplete="off" spellCheck={false} onChange={event => setAddress(event.target.value)} />
         </div>
         <div className="field">
           <label htmlFor="link-code">Code</label>
-          <input id="link-code" value={code} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
+          <input id="link-code" value={code} disabled={busy} placeholder="123 456, or empty with the same account" inputMode="numeric" autoComplete="one-time-code" maxLength={7} onChange={event => setCode(event.target.value)} />
         </div>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-        {waiting !== undefined && <p role="status">Waiting for approval. Read this check number at the sharing computer <strong>{waiting.check}</strong>.</p>}
+        {waiting !== undefined && <div className="link-waiting">
+          <p role="status">Waiting for approval on {waiting.name}. Give it this number: <strong>{waiting.check.slice(0, 3)} {waiting.check.slice(3)}</strong></p>
+          <p>Inviting computer’s fingerprint <code>{waiting.fingerprint}</code></p>
+          <button type="button" className="ghost" disabled={cancelling} onClick={async () => {
+            setCancelling(true)
+            try {
+              if (await window.perkos.nodes.cancelLink(waiting.id)) {
+                setWaiting(undefined)
+                setBusy(false)
+                setError(undefined)
+              }
+            } catch (failure) {
+              setError(reason(failure))
+            } finally {
+              setCancelling(false)
+            }
+          }}>Cancel</button>
+        </div>}
         <button type="submit" className="primary" disabled={busy || address.trim() === '' || ![0, 6].includes(code.replace(/\D/g, '').length)}>{busy ? 'Linking…' : 'Link'}</button>
       </form>
     </section>

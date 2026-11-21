@@ -10,10 +10,31 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
   on = onNotice
   show = show
 } }))
-import { notifyWork, showNotice } from '../src/main/notify'
+import { notifyLinkRequests, notifyWork, showNotice } from '../src/main/notify'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('opens Devices when a system notice for a new link request is clicked', () => {
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  let requests: (count: number, fresh: boolean) => void = () => {}
+  const ctx = { on: vi.fn((_, listener) => { requests = listener; return () => {} }) }
+  let focused = true
+  const send = vi.fn()
+  const window = { isDestroyed: () => false, isFocused: () => focused, isMinimized: () => false,
+    show: vi.fn(), focus: vi.fn(), webContents: { send } }
+  notifyLinkRequests(ctx as unknown as Context, window as unknown as BrowserWindow)
+  expect(ctx.on).toHaveBeenCalledWith('link/requests', expect.any(Function))
+  requests(1, true)
+  focused = false
+  requests(0, false)
+  expect(show).not.toHaveBeenCalled()
+  requests(1, true)
+  expect(show).toHaveBeenCalledOnce()
+  onNotice.mock.calls.find(([event]) => event === 'click')![1]()
+  expect(window.focus).toHaveBeenCalledOnce()
+  expect(send).toHaveBeenCalledWith('perkos:event', { type: 'link/open' })
+})
 
 it('keeps system notices working when their console writes fail', () => {
   const info = vi.spyOn(console, 'info').mockImplementation(() => {

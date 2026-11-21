@@ -76,6 +76,8 @@ if (shot.get('shot') === 'nodes') {
         name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
       }),
+      link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),
+      finishLink: async () => undefined,
       updateNow: async () => {},
       updateAll: async () => [
         { id: 'here', name: 'MacBook Pro', answer: 'updating' },
@@ -92,8 +94,9 @@ if (shot.get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={nodes.length} onlineNodeCount={nodes.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
-    <NodesView nodes={nodes}
+  const shown = shot.has('linkWaiting') ? [] : nodes
+  return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={shown.length} onlineNodeCount={shown.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
+    <NodesView nodes={shown}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
       onEditLocal={noop}
       onSignIn={noop}
