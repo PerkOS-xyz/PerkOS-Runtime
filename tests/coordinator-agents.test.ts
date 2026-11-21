@@ -290,8 +290,9 @@ describe('the coordinator self-repair score', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       projectId = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime', goal: '' }).id
-      await Promise.resolve()
-      vi.runOnlyPendingTimers()
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      await vi.runAllTimersAsync()
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
       vi.useRealTimers()
     }
