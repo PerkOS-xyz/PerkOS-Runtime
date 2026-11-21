@@ -94,18 +94,19 @@ it('names each kind of initiator in one word', () => {
 })
 
 it.each([
-  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default' },
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'expected' },
   { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-y', source: 'flag' },
   { catalog: 'gpt-x', configured: '', expected: 'gpt-z', source: 'reported', reported: true },
   { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-z', source: 'reported', reported: true },
-  { catalog: '', configured: '', expected: '' },
+  { catalog: '', configured: '', expected: undefined, source: 'default' },
+  { catalog: '', configured: '', expected: 'gpt-z', source: 'reported', reported: true, remember: true },
   { runtime: 'ollama', catalog: 'default-tag', configured: 'custom-tag', expected: 'custom-tag', source: 'flag', fail: true },
   { runtime: 'builtin', catalog: 'local-tag', configured: 'stale-tag', expected: 'local-tag', source: 'flag', fail: true },
-  { runtime: 'builtin', catalog: '', configured: 'stale-tag', expected: '', unavailable: true },
+  { runtime: 'builtin', catalog: '', configured: 'stale-tag', expected: undefined, source: 'default', unavailable: true },
   { catalog: 'gpt-x', configured: 'gpt-y', expected: 'gpt-y', source: 'flag', fail: true },
-  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', fail: true },
-  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'default', unavailable: true },
-])('journals the run identity ($runtime, $source, failure $fail, unavailable $unavailable)', async ({ runtime = 'codex', catalog, configured, expected, source, reported, fail, unavailable }) => {
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'expected', fail: true },
+  { catalog: 'gpt-x', configured: '', expected: 'gpt-x', source: 'expected', unavailable: true },
+])('journals the run identity ($runtime, $source, failure $fail, unavailable $unavailable)', async ({ runtime = 'codex', catalog, configured, expected, source, reported, fail, unavailable, remember }) => {
   const cliVersion = runtime === 'codex' ? '1.2.3' : undefined
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime, model: configured, instructions: '' })
   const sent = runtime === 'builtin' ? catalog : configured || (runtime === 'codex' ? '' : catalog)
@@ -120,7 +121,7 @@ it.each([
     async *chat(request) {
       expect(request.model).toBe(sent)
       expect(request.cliVersion).toBe(cliVersion)
-      ctx.bots.update(cook.id, { model: 'changed-mid-run' })
+      if (!remember) ctx.bots.update(cook.id, { model: 'changed-mid-run' })
       if (fail) throw new Error('Runtime exited before output.')
       if (reported) yield* CODEX.read({ type: 'session_config', model: 'gpt-z' }, { streamed: false })
       yield { type: 'text', delta: 'The menu is written.' }
@@ -133,14 +134,24 @@ it.each([
   const data = async (event: string) => (await ctx.log.query({ taskCode: task.code, eventPrefix: event })).entries.reverse()[0]?.data
   const reason = unavailable ? 'Runtime is unavailable.' : fail ? 'Runtime exited before output.' : null
   await expect.poll(async () => (await data('task.run_finished'))).toEqual({
-    runtime, model: expected, ...(source ? { modelSource: source } : {}), ...(cliVersion ? { cliVersion } : {}),
+    runtime, ...(expected ? { model: expected } : {}), modelSource: source, ...(cliVersion ? { cliVersion } : {}),
     durationMs: expect.any(Number), reason,
   })
   expect((await data('task.started'))).toEqual({
-    runtime, model: sent || (runtime === 'codex' ? 'unknown' : catalog || 'unknown'), ...(cliVersion ? { cliVersion } : {}),
-    ...(sent ? { modelSource: 'flag' } : catalog ? { modelSource: 'default' } : {}),
+    runtime, ...((sent || catalog) ? { model: sent || catalog } : {}), ...(cliVersion ? { cliVersion } : {}),
+    modelSource: sent && configured ? 'flag' : catalog ? 'expected' : 'default',
     queuedMs: expect.any(Number), readySince: expect.any(Number), heldBy: null,
   })
+  expect(await data('run.finished')).toMatchObject({ modelSource: source, ...(expected ? { model: expected } : {}) })
+  if (!expected) expect(await data('run.finished')).not.toHaveProperty('model')
+  if (remember) {
+    const next = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the specials', agentId: cook.id }) as Task
+    await call(windowHost, 'tasks.start', next.id)
+    await expect.poll(async () => (await ctx.log.query({ taskCode: next.code, eventPrefix: 'task.started' })).entries[0]?.data)
+      .toMatchObject({ model: 'gpt-z', modelSource: 'expected' })
+    await expect.poll(async () => (await ctx.log.query({ taskCode: next.code, eventPrefix: 'run.finished' })).entries[0]?.data)
+      .toMatchObject({ model: 'gpt-z', modelSource: 'reported' })
+  }
 })
 
 it('keeps who set each step of a task going: the window, a paired device, a linked computer, the agent', async () => {
