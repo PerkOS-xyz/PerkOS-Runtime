@@ -187,6 +187,22 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       host.append(stylesheet)
       expect(getComputedStyle(conflict).borderRadius).toBe('8px')
       expect(getComputedStyle(review).borderRadius).toBe('8px')
+      const label = review.closest('.board-card').querySelector('.board-card-review[title="Keep the title"]')
+      expect(label.textContent).toBe('Note queued for the next run')
+      expect(getComputedStyle(label).textTransform).toBe('uppercase')
+      for (const notice of [conflict, review]) {
+        const style = getComputedStyle(notice)
+        expect(style.textTransform).toBe('none')
+        expect(style.fontSize).toBe('10.5px')
+      }
+      expect(getComputedStyle(conflict).fontWeight).toBe(getComputedStyle(review).fontWeight)
+      await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+      for (const fullNotice of [review, label]) {
+        const compactNotice = [...host.querySelectorAll('.board-compact-task .board-card-review')]
+          .find(notice => notice.textContent === fullNotice.textContent)
+        expect(compactNotice, fullNotice.textContent).toBeTruthy()
+        expect(getComputedStyle(compactNotice).textTransform).toBe(fullNotice === label ? 'uppercase' : 'none')
+      }
       return
     }
     // Use the real Conversation: its fragment must leave these as direct siblings.
