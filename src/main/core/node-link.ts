@@ -6,15 +6,19 @@
  */
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
 import { randomBytes } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
+import { request } from 'node:https'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
+import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
+import { linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
-import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
+import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -37,6 +41,7 @@ export interface LinkEvents {
   reset(sharingChanged?: true): void
   /** The other computer no longer knows this one. The link stops. */
   unpaired(): void
+  ended?(proof: unknown, delivery: EndDelivery): boolean
   /** The other computer knows this one and did not take its proof that it holds its key. The link keeps trying. */
   refused?(reason: string): void
   /** The socket reported an error (a dropped network, a refused connection): the link retries by itself. */
@@ -61,6 +66,7 @@ export interface LinkOptions {
   silenceMs?: number
   positionFile?: string
   version?: () => string | undefined
+  computerName?: () => string | undefined
 }
 
 interface Message {
@@ -68,6 +74,7 @@ interface Message {
   event?: CoreEvent
   peerLink?: { version?: string; at?: number }
   permissionEnded?: number | null
+  linkEnded?: unknown
   hello?: { seq: number; boot?: string }
   reset?: boolean
   boot?: string
@@ -182,7 +189,7 @@ export class NodeLink {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(Object.assign(new Error('That computer took too long to answer.'), { name: 'TimeoutError' }))
+        reject(Object.assign(new Error(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
       }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
@@ -224,7 +231,7 @@ export class NodeLink {
    *   computer no longer knows this one; why, when it knows this one and did not take its proof; undefined when it
    *   did not answer.
    */
-  private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | 'unpaired' | undefined> {
+  private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
     const page = new URL('/ticket', base)
     const nonce = randomBytes(24).toString('base64url')
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
@@ -232,8 +239,11 @@ export class NodeLink {
     const headers = { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) }
     const answer = agent === undefined
       ? await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(15_000) })
-      : await pinnedPost(page, agent, headers)
-    if (answer.status === 401) return 'unpaired'
+      : await this.pinnedTicket(page, agent, headers)
+    if (answer.status === 401) {
+      const ended = answer.headers.get(LINK_ENDED)
+      return ended === null ? 'unpaired' : { ended }
+    }
     if (answer.status === 404 || answer.status === 405) return agent === undefined ? { token: this.token } : undefined
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
@@ -247,6 +257,26 @@ export class NodeLink {
       if (claims?.['nonce'] !== nonce || claims['ticket'] !== body.ticket) return { refused: KEY_CHANGED }
     }
     return { ticket: body.ticket, ...(key === undefined ? {} : { key }) }
+  }
+
+  /** Keep the signed end notice header on ticket replies, including over TLS. */
+  private async pinnedTicket(page: URL, agent: PinnedLinkAgent, headers: Record<string, string>): Promise<Response> {
+    const incoming = await new Promise<IncomingMessage>((resolve, reject) => {
+      const outgoing = request(page, { method: 'POST', agent, headers, signal: AbortSignal.timeout(15_000) }, resolve)
+      outgoing.on('error', reject)
+      outgoing.end()
+    })
+    const status = incoming.statusCode ?? 502
+    const chunks: Buffer[] = []
+    let length = 0
+    for await (const chunk of incoming as AsyncIterable<Buffer>) {
+      length += chunk.length
+      if (length > 256 * 1024) throw new Error('The encrypted link response was too large.')
+      chunks.push(chunk)
+    }
+    const ended = incoming.headers[LINK_ENDED]
+    const body = status === 204 || status === 205 || status === 304 ? null : new Uint8Array(Buffer.concat(chunks))
+    return new Response(body, { status, headers: typeof ended === 'string' ? { [LINK_ENDED]: ended } : undefined })
   }
 
   private connect(): void {
@@ -302,6 +332,8 @@ export class NodeLink {
       if (key === 'unpaired') {
         this.stop()
         this.on.unpaired()
+      } else if (key !== undefined && 'ended' in key) {
+        if (!this.on.ended?.(key.ended, 'told-at-next-contact')) this.schedule()
       } else if (key === undefined) this.schedule()
       else if ('refused' in key) {
         // Said only for the try that is still the link's: one that was stopped meanwhile has nothing to say.
@@ -421,6 +453,7 @@ export class NodeLink {
       return
     }
     if (typeof data !== 'object' || data === null) return
+    if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
       this.on.permissionEnded?.(data.permissionEnded)

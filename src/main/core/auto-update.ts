@@ -43,6 +43,7 @@ export const runUpdateCommand = async (cwd: string, command: string, args: strin
 }
 
 export const settleMs = 10 * 60_000
+const sparkyWaitLimitMs = 3 * 60_000
 const forcedGraceMs = 10 * 60_000
 const settleResetLimitMs = 15 * 60_000
 export const maxDelayMs = 45 * 60_000
@@ -125,6 +126,7 @@ export class AutoUpdate {
   private manual = false
   private oneShot = false
   private sparkyRestartAccepted = false
+  private sparkyWaitUntil?: number
 
   private get wantsUpdate(): boolean {
     return this.status.keepLatest === true || this.oneShot
@@ -137,8 +139,12 @@ export class AutoUpdate {
   private readonly waitSince = new Map<string, number>()
   private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
 
-  private get sparkyBlocksRestart(): boolean {
-    return !this.sparkyRestartAccepted && this.options.sparkyInUse?.() === true
+  private waitForSparky(): boolean {
+    if (this.sparkyRestartAccepted || this.options.sparkyInUse?.() !== true) return false
+    const now = Date.now()
+    // Keep the first deadline while following newer builds of the same pending update.
+    this.sparkyWaitUntil ??= now + sparkyWaitLimitMs
+    return now < this.sparkyWaitUntil
   }
 
   private settled(now: number): boolean {
@@ -156,7 +162,8 @@ export class AutoUpdate {
     } else {
       const now = Date.now()
       this.status.updatePendingSince = this.pendingSince
-      if (this.sparkyBlocksRestart) this.status.updateWaitReason = 'sparky'
+      const due = this.installing || this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
+      if (due && this.waitForSparky()) this.status.updateWaitReason = 'sparky'
       else if (this.installing) this.status.updateWaitReason = 'installing'
       else if (this.drainingAt === undefined && now < this.retryAt && this.options.busy()) this.status.updateWaitReason = 'retry'
       else if (this.drainingAt === undefined && !this.manual && !this.settled(now)) this.status.updateWaitReason = 'settling'
@@ -181,8 +188,8 @@ export class AutoUpdate {
     if (this.takingGap) return true
     const now = Date.now()
     if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
-      || this.forcedAt !== undefined || now < this.retryAt || this.sparkyBlocksRestart
-      || !(this.manual || this.settled(now)) || !this.options.canTakeGap?.()) return false
+      || this.forcedAt !== undefined || now < this.retryAt || !(this.manual || this.settled(now))
+      || !this.options.canTakeGap?.() || this.waitForSparky()) return false
     this.gapAt = now
     this.heldMergeChecks.clear()
     this.held.reviews.clear()
@@ -222,7 +229,7 @@ export class AutoUpdate {
 
   async updateNow(): Promise<void> {
     if (!this.status.keepLatest) return
-    if (this.sparkyBlocksRestart) {
+    if (!this.sparkyRestartAccepted && this.options.sparkyInUse?.() === true) {
       if (!await this.options.confirmSparkyRestart?.() || !this.status.keepLatest) return
       this.sparkyRestartAccepted = true
     }
@@ -253,7 +260,7 @@ export class AutoUpdate {
 
   /** Recheck after any in-flight look has finished reading the current work state. */
   async workFinished(mayCheck = () => true): Promise<void> {
-    const waiting = () => this.updating || (this.oneShot && !this.sparkyBlocksRestart)
+    const waiting = () => this.updating || (this.oneShot && !this.waitForSparky())
     if (!waiting() || this.applying) return
     await this.checking
     if (waiting() && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
@@ -261,6 +268,7 @@ export class AutoUpdate {
 
   private clearTarget(): void {
     this.target = ''
+    this.sparkyWaitUntil = undefined
     this.startsAllowedLogged = false
     this.held.starts.clear()
     this.held.reviews.clear()
@@ -306,7 +314,7 @@ export class AutoUpdate {
       return
     }
     this.holdForGap()
-    if (answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.sparkyBlocksRestart && this.options.busy()) {
+    if (answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -403,7 +411,7 @@ export class AutoUpdate {
       this.holdForGap()
       const due = this.manual || this.retryAt > 0 || this.settled(now)
       waiting = true
-      if (this.sparkyBlocksRestart) {
+      if (due && this.waitForSparky()) {
         this.status.updatePending = true
         answer?.('after-runs')
         return
@@ -461,7 +469,7 @@ export class AutoUpdate {
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
       if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before
-        || this.options.busy() || this.sparkyBlocksRestart) return
+        || this.options.busy() || this.waitForSparky()) return
       stage = 'back up database'
       const database = this.options.backupDatabase?.(before)
       stage = 'activate checkout'
@@ -523,7 +531,8 @@ export class AutoUpdate {
     if (ready) {
       try {
         // Activation and watchdog startup yield to new typing and chat requests.
-        while (this.sparkyBlocksRestart || this.options.busy()) {
+        while (this.waitForSparky() || this.options.busy()) {
+          if (this.syncWaitStatus()) this.options.changed()
           await new Promise<void>(resolve => setTimeout(resolve, 1_000))
         }
         if (this.gapAt !== undefined) this.options.log?.('update.took_gap', {

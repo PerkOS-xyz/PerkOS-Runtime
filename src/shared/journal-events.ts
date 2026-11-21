@@ -94,6 +94,7 @@ export const journalEvents = {
   'link.encrypted': ['nodeId', 'direction'],
   'link.denied': ['id', 'fingerprint'],
   'link.expired': ['id', 'fingerprint'],
+  'link.ended': ['endedBy', 'delivery'],
   'link.filtered': ['agentsSent', 'agentsWithheld', 'projectsSent', 'projectsWithheld'],
   'link.refused': ['peerNodeId', 'action'],
   'link.permission_migrated': ['peerNodeId'],

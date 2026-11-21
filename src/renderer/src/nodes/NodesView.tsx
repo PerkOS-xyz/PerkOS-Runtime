@@ -427,16 +427,7 @@ function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }
 }
 
 function UnlinkButton({ node }: { node: NodeView }) {
-  const [asking, setAsking] = useState(false)
-  const waiting = node.queued.length
-  if (!asking) return <button type="button" className="ghost computer-unlink" onClick={() => setAsking(true)} title={`Stop using ${node.name} from here`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
-  return (
-    <span className="computer-confirm" role="group" aria-label={`Unlink ${node.name}`}>
-      <span>{waiting === 0 ? 'Unlink?' : `Unlink and drop ${waiting} waiting ${waiting === 1 ? 'message' : 'messages'}?`}</span>
-      <button type="button" className="ghost danger" onClick={() => void window.perkos.nodes.unlink(node.id)}>Unlink</button>
-      <button type="button" className="ghost" onClick={() => setAsking(false)}>Keep</button>
-    </span>
-  )
+  return <button type="button" className="ghost computer-unlink" onClick={() => void window.perkos.nodes.unlink(node.id)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
 }
 
 function LinkForm({ first, busy, setBusy, onLinked }: {
