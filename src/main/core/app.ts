@@ -73,6 +73,7 @@ export interface CoreOptions {
   openUrl?: (url: string) => void
   /** The knowledge folder; `<dataDir>/knowledge` when absent, so each node keeps its own. */
   knowledgeDir?: string
+  linksReady?: Promise<void>
   remote: Omit<RemoteOptions, 'dataDir'>
   /** The build that runs, said in the start line. */
   build?: { version: string; commit: string; date?: string }
@@ -130,7 +131,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // PERKOS_ACCOUNT_ISSUER points the sign-in at another service, such as one running on this computer for a trial.
   const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
   await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
-  await ctx.plugin(Nodes, { dataDir: options.dataDir })
+  await ctx.plugin(Nodes, { dataDir: options.dataDir, linksReady: options.linksReady })
   if (options.build !== undefined) {
     const { version, commit, date } = options.build
     ctx.nodes.version = { version, versionCommit: commit, ...(date === undefined ? {} : { versionDate: date }) }

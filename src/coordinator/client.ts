@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../shared/contract'
+import { linkedTimeout } from '../shared/linked-timeout'
 
 type Milestone = Extract<CoreEvent, { type: 'task/milestone' }>
 const PAIR = 'Pair first: open a code in Settings, Devices.'
@@ -115,11 +116,20 @@ export class Coordinator {
   async call<T = unknown>(method: string, args: unknown[] = []): Promise<T> {
     this.unauthorized = false
     await this.connect()
+    let computer = method === 'nodes.call' && typeof args[0] === 'string' ? args[0] : undefined
     const id = ++this.id
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('PerkOS did not answer. Read the board before retrying.')) }, 30000)
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(computer === undefined ? 'PerkOS did not answer. Read the board before retrying.' : linkedTimeout(computer)))
+      }, 30000)
       this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value as T) }, reject: error => { clearTimeout(timer); reject(error) } })
       this.socket!.send(JSON.stringify({ id, method, args }))
+      if (computer !== undefined) {
+        void this.call<Array<{ id: string; name: string }>>('nodes.list').then(nodes => {
+          computer = nodes.find(node => node.id === args[0])?.name ?? computer
+        }).catch(() => undefined)
+      }
     })
   }
   async wait(codes: string[] = [], milestones: string[] = [], timeout = 60000): Promise<unknown> {
