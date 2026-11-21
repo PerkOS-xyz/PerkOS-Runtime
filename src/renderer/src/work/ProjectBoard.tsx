@@ -28,7 +28,7 @@ import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
 import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
-import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN } from '../../../shared/review-exits'
+import { APPROVE_AFTER_MAIN, BLOCKED_PROOF_NOTICE, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN, REVIEW_UPDATE_DRAINING } from '../../../shared/review-exits'
 import { mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
@@ -1056,7 +1056,7 @@ const TaskCard = memo(function TaskCard({
         {reuseStatus}
         {captureStatus}
         {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
-        {task.status === 'Review' && owner?.updatingTo && <span className="board-card-waits">Waits for {owner.short} to update to {owner.updatingTo}</span>}
+        {task.status === 'Review' && task.reviewNotice === REVIEW_UPDATE_DRAINING && owner?.updatingTo && <span className="board-card-waits">Waits for {owner.short} to update to {owner.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
         {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}

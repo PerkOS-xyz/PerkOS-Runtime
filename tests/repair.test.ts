@@ -27,7 +27,6 @@ import { decideNotice, MERGE_CARD_CONFLICT, noticeLine, reviewExit } from '../sr
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
-// Repair can hand work to the reviewer, whose reconciliation cooldown can last five seconds.
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
@@ -49,7 +48,7 @@ async function machine(view?: () => Promise<GitPullRequest | undefined>): Promis
   await ctx.plugin(Chats, { dataDir: dir })
   await sharedData(ctx, dir)
   await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(Work, { dataDir: dir, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
+  await ctx.plugin(Work, { dataDir: dir, reviewSpacingMs: 0, ...(view ? { pullRequests: { view, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } } } : {}), github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   await ctx.plugin(Repair, { everyMs: 0 })
