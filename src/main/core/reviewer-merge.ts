@@ -1,8 +1,8 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
-import type { MergeTurn } from './merge-turn'
+import { MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import { diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -268,6 +268,10 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         return 'Merge stopped by the person.'
       }
       const reason = error instanceof Error ? error.message : String(error)
+      if (error instanceof MergeTurnWaitExpired) {
+        finished('stopped', reason, MERGE_TURN_RETRY_MS)
+        return reason
+      }
       if (error instanceof MergeBaseMoved) {
         consecutiveBaseMoves += 1
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}

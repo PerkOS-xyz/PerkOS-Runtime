@@ -183,7 +183,8 @@ it('merges through the local path when the server persistently rejects turn tag 
   expect(merged).toBe(true)
   expect(take).toHaveBeenCalledTimes(3)
   expect(storeError.mock.calls).toEqual(Array.from({ length: 3 }, () => ['take', expect.any(Error)]))
-  expect(notice.mock.calls).toEqual([[MERGE_TURN_WAITING], [MERGE_TURN_LOCAL]])
+  expect(notice).toHaveBeenCalledWith(expect.stringContaining(MERGE_TURN_WAITING + ' for '))
+  expect(notice).toHaveBeenLastCalledWith(MERGE_TURN_LOCAL)
   expect(journal).not.toHaveBeenCalled()
 })
 

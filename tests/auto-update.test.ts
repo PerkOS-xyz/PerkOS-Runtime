@@ -1120,3 +1120,23 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
   await work.checkMerges()
   expect(order).toEqual(['first', 'relaunch', 'second', 'third'])
 })
+
+it('installs a pending update while the merge scan is waiting on a project turn', async () => {
+  const merge = new AbortController()
+  const waitingForMergeTurn = new Set<AbortController>()
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { nodes: {} }, runs: new Map(), reviewing: new Set(), merging: new Set(), mergeBusy: new Set(['task']),
+    checking: new Promise(() => {}), checkingMergeTask: 'task',
+    mergeCheckStops: new Map([['task', new Set([merge])]]), waitingForMergeTurn,
+    baseChecking: new Set(), shipping: new Map(), editOperations: new Set(), retryingPullRequests: new Set(),
+  })
+  const { updater, relaunch } = await setup(false, () => work.computerBusy(), { settleMs: 0 })
+  await updater.check(true)
+  expect(updater.status.updatingTo).toBeDefined()
+  expect(relaunch).not.toHaveBeenCalled()
+
+  waitingForMergeTurn.add(merge)
+  expect(work.checkingMerges()).toBe(false)
+  await updater.workFinished()
+  expect(relaunch).toHaveBeenCalledOnce()
+})
