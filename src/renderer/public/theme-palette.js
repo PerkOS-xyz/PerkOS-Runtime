@@ -1,9 +1,10 @@
 function networkTheme(name, {
-  bg, surface, surface2, text, muted, muted2, border, primary, secondary, success, warning, danger, ink = bg, fillOnly = false,
+  bg, surface, surface2, text, muted, muted2, border, primary, secondary, success, warning, danger, ink = bg, fillOnly = false, mark,
 }) {
   return {
     label: name,
     scheme: 'dark',
+    ...(mark && { mark }),
     caption: `Official colors of ${name}. Not affiliated with or endorsed by it.`,
     palette: {
       name, scheme: 'dark', version: 1,
@@ -71,6 +72,7 @@ export const builtInThemes = {
     border: '#404040', primary: '#CCFF00', secondary: '#E6E6E6', success: '#BFBFBF', warning: '#D9D9D9', danger: '#F2F2F2',
   }),
   stellar: networkTheme('Stellar', {
+    mark: 'stellar-logo-white.png',
     // Derived from #0F0F0F and #F6F7F8: surface 2 #262627, border #454546, danger #CCCDCE.
     bg: '#0F0F0F', surface: '#002E5D', surface2: '#262627', text: '#F6F7F8', muted: '#D6D2C4',
     muted2: '#F6F7F8', // Use main text for the lighter muted role on surface 2.

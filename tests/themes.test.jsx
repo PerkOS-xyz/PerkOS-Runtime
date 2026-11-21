@@ -6,6 +6,8 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
+import { ThemePreview } from '../src/renderer/src/ThemePreview'
+import stellarLogo from '../src/renderer/src/assets/theme-marks/stellar-logo-white.png'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 
 const html = readFileSync('src/renderer/index.html', 'utf8')
@@ -153,6 +155,62 @@ it('applies a theme from its card and saves it on this computer', () => {
   expect(native.setSource).toHaveBeenLastCalledWith('light')
   media.dispatchEvent(new Event('change'))
   expect(document.documentElement.dataset.theme).toBe('retro-pop')
+})
+
+it('shows only the original Stellar mark, inside the Stellar tile on its dark swatch', () => {
+  openThemes()
+  expect(Object.entries(window.perkosTheme.themes)
+    .filter(([, theme]) => Object.hasOwn(theme, 'mark'))
+    .map(([id, { mark }]) => [id, mark])).toEqual([['stellar', 'stellar-logo-white.png']])
+  const card = document.querySelector('button[aria-label="Stellar theme"]')
+  const image = card.querySelector('.theme-preview[data-theme="stellar"] > img')
+  expect([...document.querySelectorAll('img')]).toEqual([image])
+  expect(image.getAttribute('src')).toBe(stellarLogo)
+  expect(image.getAttribute('alt')).toBe('')
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    const rendered = getComputedStyle(image)
+    expect(rendered.height).toBe('16px')
+    expect(rendered.width).toBe('auto')
+    expect(getComputedStyle(image.parentElement).getPropertyValue('--bg-rgb')).toBe('15, 15, 15')
+    expect(parseFloat(getComputedStyle(image.parentElement).padding)).toBeGreaterThanOrEqual(4)
+    for (const property of ['filter', 'mask', 'mask-image', 'transform', 'rotate', 'clip-path']) {
+      expect(['', 'none'], property).toContain(rendered.getPropertyValue(property))
+    }
+    expect(['', 'none', 'currentcolor none']).toContain(rendered.boxShadow)
+  } finally {
+    style.remove()
+  }
+
+  act(() => card.click())
+  act(() => root.render(<ThemePreview id="stellar" />))
+  expect(document.documentElement.dataset.theme).toBe('stellar')
+  expect(document.querySelector('.theme-preview[data-theme="stellar"]')).not.toBeNull()
+  expect(document.querySelector('img')).toBeNull()
+})
+
+it('shows the verbatim notices under the focused or selected tile and keeps the fallback credits visible', () => {
+  openThemes()
+  const notices = [
+    '"Stellar" is a trademark of the Stellar Development Foundation. All rights reserved.',
+    'This is independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.',
+  ]
+  const card = document.querySelector('button[aria-label="Stellar theme"]')
+  const tileNotices = () => [...card.parentElement.querySelectorAll('.theme-notices p')].map(p => p.textContent)
+  const credits = document.querySelector('section[aria-labelledby="theme-trademarks-title"]')
+  expect(credits.querySelector('h4').textContent).toBe('Trademarks')
+  expect([...credits.querySelectorAll('p')].map(p => p.textContent)).toEqual(notices)
+  expect(tileNotices()).toEqual([])
+  act(() => card.focus())
+  expect(tileNotices()).toEqual(notices)
+  act(() => card.blur())
+  expect(tileNotices()).toEqual([])
+  act(() => card.click())
+  expect(card.getAttribute('aria-pressed')).toBe('true')
+  expect(tileNotices()).toEqual(notices)
+  act(() => document.querySelector('.theme-card').click())
+  expect(tileNotices()).toEqual([])
 })
 
 it.each([

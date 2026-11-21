@@ -268,15 +268,26 @@ it.each(['In progress', 'Review'])('shows the agent note controls and queued his
   expect(node.textContent).toContain('Note to the agent')
   expect(node.textContent).toContain('Queued for the next run')
   expect(node.textContent).toContain('Keep the title')
-  const label = [...node.querySelectorAll('label')].find(label => label.textContent.includes('Note to the agent'))
-  const textarea = label.querySelector('textarea')
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Use blue')
-    textarea.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  const send = [...node.querySelectorAll('button')].find(button => button.textContent === 'Send note')
-  await act(async () => send.click())
-  expect(window.perkos.tasks.note).toHaveBeenCalledWith('t1', 'Use blue', false)
+  const textarea = node.querySelector('.task-dialog-main .field textarea#task-agent-note')
+  const label = textarea.labels[0]
+  expect(label.textContent).toBe('Note to the agent')
+  expect(label.nextElementSibling).toBe(textarea)
+  expect(textarea.rows).toBe(3)
+  expect(css).toMatch(/\.task-agent-note textarea \{[^}]*width: 100%;[^}]*min-height: 0;/)
+  const actions = textarea.nextElementSibling
+  expect(actions.className).toBe('task-agent-note-actions')
+  expect(css).toMatch(/\.task-agent-note-actions \{[^}]*flex-wrap: wrap;[^}]*justify-content: flex-end;/)
+  const buttons = [...actions.querySelectorAll('button')]
+  expect(buttons.map(button => button.textContent)).toEqual(['Send note', 'Stop and restart with this note'])
+  for (const [index, button] of buttons.entries()) {
+    expect(button.disabled).toBe(true)
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(textarea, 'Use blue')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button.click())
+    expect(window.perkos.tasks.note).toHaveBeenNthCalledWith(index + 1, 't1', 'Use blue', index === 1)
+  }
 })
 
 it('scrolls the wide Actions column independently and reserves 120px for the side column', () => {

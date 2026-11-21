@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
@@ -17,12 +18,18 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
   ['closed', undefined, 'sparky-chat-dark'], ['closed', undefined, 'sparky-chat-light'],
   ['closed', 'full', 'board', false, 'closed'],
+  ['closed', undefined, 'task-agent-note', true, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}`)
+  if (view === 'task-agent-note') {
+    const params = new URLSearchParams(location.search)
+    for (const [name, value] of Object.entries(taskAgentNoteViews[0].query)) params.set(name, value)
+    history.replaceState({}, '', `/?${params}`)
+  }
   const previousApi = window.perkos
   const previousSpeech = window.runtimeSpeech
   const previousActEnvironment = globalThis.IS_REACT_ACT_ENVIRONMENT
@@ -61,6 +68,11 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'task-agent-note') {
+      expect(host.querySelector(taskAgentNoteViews[0].ready)?.rows).toBe(3)
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
     const idleNotice = host.querySelector('.project-head .builder-idle-notice')
     if (idleBuilders) {
