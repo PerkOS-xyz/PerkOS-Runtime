@@ -1,4 +1,4 @@
-import { computerUpdateLine } from '../../../shared/build-version'
+import { computerUpdateLine, forcedStartLine } from '../../../shared/build-version'
 import type { Bot, NodeView, RuntimeStatus } from '../../../shared/contract'
 
 /** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
@@ -29,10 +29,4 @@ export function nodeLine(node: NodeView): string {
   if (node.updateError) return node.updateError.split('\n')[0] ?? node.updateError
   if (node.problem !== undefined) return node.problem
   return node.state === 'online' ? `Connected now${queue}` : `Offline, last seen ${ago(node.lastSeenAt)}. It reconnects by itself${queue}.`
-}
-
-export function forcedStartLine(until: number | undefined, now = Date.now()): string | undefined {
-  if (until === undefined) return undefined
-  const minutes = Math.max(1, Math.ceil((until - now) / 60_000))
-  return `Starts after this computer updates (forced, about ${minutes} min)`
 }

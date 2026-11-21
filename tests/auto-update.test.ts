@@ -746,7 +746,30 @@ describe('settling and bounded draining', () => {
     const f = await setup(false, undefined, { settleMs: 100 })
     expect(await f.updater.beforeWork()).toBe(false)
     advanceClock(100)
-    expect(await f.updater.beforeWork()).toBe(true)
+    const run = f.run.getMockImplementation()!
+    let buildStarted!: () => void
+    let finishBuild!: () => void
+    const started = new Promise<void>(resolve => { buildStarted = resolve })
+    const building = new Promise<void>(resolve => { finishBuild = resolve })
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'npm' && args[0] === 'run') {
+        buildStarted()
+        await building
+      }
+      return run(cwd, command, args)
+    })
+    const installing = f.updater.beforeWork()
+    try {
+      await Promise.race([started, installing])
+      expect(f.updater.applying).toBe(true)
+      expect(f.updater.holdingStarts).toBe(true)
+      expect(await f.updater.beforeWork()).toBe(true)
+      expect(f.relaunch).not.toHaveBeenCalled()
+    } finally {
+      finishBuild()
+      await installing
+    }
+    expect(await installing).toBe(true)
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
 

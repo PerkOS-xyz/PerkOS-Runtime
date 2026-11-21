@@ -1563,6 +1563,8 @@ describe('agents working their tasks', () => {
       expect(existsSync(a.worktree!)).toBe(true)
       const firstAttempt = ctx.projects.task(a.id)!.attempt!
       expect(firstAttempt).toMatchObject({ attemptId: `${a.id}:1`, runNumber: 1, agentId: a.agentId })
+      // Close the original journal before the reloaded service writes to the same file.
+      await ctx.fiber.dispose()
       const reloaded = await core()
       await reloaded.plugin(Log, { dataDir })
       try {
@@ -1597,11 +1599,15 @@ describe('agents working their tasks', () => {
         expect(secondAttempt.runId).not.toBe(firstAttempt.runId)
         for (const attempt of [firstAttempt, secondAttempt]) {
           const { entries } = await reloaded.log.query({ attemptId: attempt.attemptId })
-          expect(entries.map(line => line.event)).toEqual(expect.arrayContaining([
+          const lifecycle = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
             ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
-          ]))
+          ]
+          const events = entries.map(line => line.event).reverse()
+          expect(events).toEqual(expect.arrayContaining(lifecycle))
+          expect(events.filter(event => event === 'task.started')).toEqual(['task.started'])
+          expect(events.indexOf('task.started')).toBeLessThan(events.indexOf('task.finished'))
           for (const line of entries) {
             const reviewEvent = ['review.queued', 'review.started', 'review.verdict'].includes(line.event)
             expect(line).toMatchObject({
