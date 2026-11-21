@@ -936,8 +936,11 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     for (const parts of [configured, unlimited]) {
       expect(parts.find(part => part.name === 'Task scope')).toMatchObject({
         required: true,
-        text: 'Change only the files the task names and their tests. If the task needs another file or grows beyond what it asks for, stop and report what is missing in your result instead of widening the change.',
+        text: expect.stringContaining('editing only the named files and their tests when the task names files'),
       })
+      expect(parts.find(part => part.name === 'Task scope')?.text).toContain(
+        'If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+      )
     }
     expect(size(configured)?.text).toContain('If you find that out while working')
     expect(size(configured)?.text).toContain('Never leave out tests or required work to fit')
@@ -960,6 +963,25 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     expect(workContext({ ...folder, checkLabels: ['Typecheck'] })).toEqual(original)
     expect(workContext({ ...input, checkLabels: ['Tests'] })).toEqual(workContext(input))
     expect(workContext({ ...folder, checkLabels: ['Lint', 'Tests'] }).at(-1)!.text).toContain('the app runs Lint and Tests on this folder')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('lets a builder choose the files when the task names none', async () => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Fix the release')
+    const parts = workContext({
+      project: ctx.projects.project(item.projectId)!,
+      business: 'Test',
+      task: { ...item, prompt: 'Fix the release checks.' },
+      agent: ctx.bots.list().find(bot => bot.id === scout)!,
+    })
+    expect(parts.find(part => part.name === 'Task scope')?.text.split('. ')[0]).toContain(
+      'choosing the smallest set of files that completes the task when it names none',
+    )
   } finally {
     await ctx.fiber.dispose()
   }

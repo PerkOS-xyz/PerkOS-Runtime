@@ -215,7 +215,7 @@ export function workContext(input: { project: Project; business: string; task: T
   })
   return notes.concat({
     name: 'Task scope', priority: 1, required: true,
-    text: 'Change only the files the task names and their tests. If the task needs another file or grows beyond what it asks for, stop and report what is missing in your result instead of widening the change.',
+    text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
   }, buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
