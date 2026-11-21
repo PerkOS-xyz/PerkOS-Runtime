@@ -524,9 +524,10 @@ describe("a project's own chat with Sparky", () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      // Fresh computers use a 43-character key hash. Across the 70 active
-      // rows alone, that takes 490 more characters than legacy UUIDs.
-      // Keep those rows and the named record in scope while trimming the goal.
+      // A 9,000-token window clips the named record with fresh computer IDs:
+      // the 43-character key hash adds 490 characters across the 70 active
+      // rows alone compared with UUIDs. Leave room for those rows and the
+      // full named record while the oversized goal still forces trimming.
       contextWindow = 10_000
       ctx.projects.update(project.id, { goal: 'Optional goal detail. '.repeat(1_200) })
       const agent = sparkyOf(ctx.bots.list())!.id
