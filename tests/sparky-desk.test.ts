@@ -1609,6 +1609,93 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('does not report names that exist on the main branch as missing, even when the folder is on another branch', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Merger', orgId: ctx.orgs.active() })
+      const folder = join(dataDir, 'repo')
+      mkdirSync(join(folder, 'src'), { recursive: true })
+      const run = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-C', folder, ...args], { stdio: 'pipe' })
+      run('init', '-q', '-b', 'main')
+      writeFileSync(join(folder, 'src', 'reviewer-merge.ts'), 'export async function recheckBase() {\n  return true\n}\n')
+      writeFileSync(join(folder, 'README.md'), '# Merger\n')
+      run('add', '.')
+      run('commit', '-q', '-m', 'Main')
+      run('checkout', '-q', '-b', 'older')
+      run('rm', '-q', 'src/reviewer-merge.ts')
+      run('commit', '-q', '-m', 'Older')
+      ctx.projects.setFolder(project.id, folder)
+      const prompt = 'Fix `recheckBase()` in reviewer-merge.ts and call `vanishedHelper()`.'
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Fix recheck', prompt }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+      expect(reply?.content).toContain('Not found in the local project folder: function vanishedHelper.')
+      expect(reply?.content).not.toMatch(/recheckBase|reviewer-merge/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('says nothing about missing names when the folder cannot be checked', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ name: 'Desks', orgId: ctx.orgs.active() })
+      // The project has no local folder, so nothing can be checked.
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Fix', prompt: 'Update `parseDownloadedDesk()` in desks.ts.' }])
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+      expect(reply?.content).not.toMatch(/Not found|Could not verify/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  describe('after a restart, while another computer has not reported yet', () => {
+    const bots = [{ id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['full' as const], free: true }]
+    const link = (ctx: Context, project: { id: string }, ageMs: () => number) => {
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: bots }])
+      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'bots.list') return bots
+        if (method === 'tasks.work') return []
+        if (method === 'nodes.load') return { memoryPressure: false }
+        if (method === 'router.status') return {
+          version: ROUTING_VERSION, at: Date.now() - ageMs(), nodeId, name: nodeId,
+          stopped: false, updating: false, updatePending: false, takes: true, limit: 8, working: 0, queued: 0, builders: bots,
+          projects: { [project.id]: { folder: true, held: false, builders: ['codex'] } },
+        } satisfies RouterStatus
+        throw new Error('Unavailable in test')
+      })
+    }
+
+    it('assigns the task as soon as the computer’s status arrives, without another request', async () => {
+      const ctx = await core(true)
+      try {
+        const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
+        const before = requests.length
+        // The status read for the brief is old; the model answers later, and the next read is current.
+        link(ctx, project, () => requests.length > before ? 0 : 120_000)
+        const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: peer.id, agent: 'codex' }])
+        const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+        expect(reply?.content).not.toMatch(/old status|reserved for merges/)
+        expect(reply?.card).toMatchObject({ rows: [{ details: expect.arrayContaining(['Assignment: Codex on Omarchy']) }] })
+        await proposal.decide(true)
+        expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({ name: 'Menu', ownerNode: peer.id, agentId: 'codex' }))
+      } finally { await ctx.fiber.dispose() }
+    })
+
+    it('says plainly that it cannot see the builders and that the task will be unassigned', async () => {
+      const ctx = await core(true)
+      try {
+        const project = ctx.projects.setAccess(ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() }).id, 'full')
+        link(ctx, project, () => 120_000)
+        const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: peer.id, agent: 'codex' }])
+        const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)
+        expect(reply?.content).toContain('I cannot see yet which builders are free on Omarchy. Ask me again when its status arrives, or pick an agent.')
+        expect(reply?.content).toContain('This task will be created unassigned.')
+        expect(reply?.content).not.toMatch(/old status|No free fitting builder|reserved for merges/)
+        await proposal.decide(true)
+        const [task] = ctx.projects.board(project.id)
+        expect(task).toMatchObject({ name: 'Menu' })
+        expect(task?.agentId).toBeUndefined()
+      } finally { await ctx.fiber.dispose() }
+    })
+  })
+
   it('checks Home updates in the action’s project folder', async () => {
     const ctx = await core()
     try {

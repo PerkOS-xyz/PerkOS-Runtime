@@ -306,7 +306,10 @@ export function checkActions(
   }
   const freeOnMerger = computers.find(node => isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
   const freeElsewhere = computers.some(node => !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
-  const onlyMerger = freeOnMerger === undefined || freeElsewhere ? undefined
+  const unseen = computers.filter(node => node.reason === 'old status' && !isMergingComputer(project, node.id))
+  const cannotSee = (names: string[]) => 'I cannot see yet which builders are free on ' + names.join(' and ')
+    + '. Ask me again when its status arrives, or pick an agent.'
+  const onlyMerger = freeOnMerger === undefined || freeElsewhere || unseen.length > 0 ? undefined
     : 'The only free fitting builders are on ' + freeOnMerger.name + ', which is reserved for merges and merge checks.'
   let closed = false
   return actions.map((action, index) => {
@@ -401,6 +404,7 @@ export function checkActions(
             }
             const reason = merging ? chosen.name + ' is reserved for merges and merge checks'
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
+              : chosen.reason === 'old status' ? 'I cannot see yet which builders are free on ' + chosen.name
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
               : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? `${chosen.name} is ${pressureReason(chosen)}`
@@ -411,9 +415,11 @@ export function checkActions(
             if (reason !== undefined) {
               const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
               const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
-              assignmentReason = reason + (choice === undefined
-                ? '. No free fitting builder is available' + unavailable + '.'
-                : ', so Sparky chose ' + choice + '.')
+              assignmentReason = choice === undefined && chosen.reason === 'old status'
+                ? cannotSee([chosen.name])
+                : reason + (choice === undefined
+                  ? '. No free fitting builder is available' + unavailable + '.'
+                  : ', so Sparky chose ' + choice + '.')
               if (replacement === undefined && onlyMerger !== undefined) assignmentReason += ' ' + onlyMerger
             }
           } else if (action.kind === 'create') {
@@ -422,9 +428,10 @@ export function checkActions(
               group = 'with the router'
               details.push('Assignment: router (' + project.router.name + ')')
             }
-            assignmentReason = onlyMerger
+            assignmentReason = onlyMerger ?? (unseen.length === 0 ? undefined : cannotSee(unseen.map(node => node.name)))
           }
-          if (home && action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined) {
+          if (action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined
+            && (home || (assignmentReason !== undefined && (agent !== undefined || computer !== undefined || unseen.length > 0)))) {
             assignmentReason = [assignmentReason, 'This task will be created unassigned.'].filter(Boolean).join(' ')
           }
           if (assignmentReason !== undefined) details.push(assignmentReason)
