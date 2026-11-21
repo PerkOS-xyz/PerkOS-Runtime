@@ -30,6 +30,13 @@ export type ProposedAction =
   | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
   | SettingAction
 
+export type ProposalOutcome = 'done' | 'failed' | 'skipped' | 'cancelled'
+export type RememberedAction = {
+  label: string
+  action: ProposedAction | { kind: 'retry-pull-request'; task: string }
+  assignment?: { agent: string | null; computer: string | null }
+}
+
 const exactAcceptance = 'When the person supplies acceptance criteria for a task, copy them verbatim into "acceptance", including the final sentence.'
 
 export const proposalBrief = [

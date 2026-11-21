@@ -419,7 +419,44 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   a.nodes.unlink(b.nodes.self().id)
   expect(a.roster.reviewReachable().has(c.nodes.self().id)).toBe(false)
 })
-it.each(['configured check', 'denied command', 'failed launch'])('routes blocked proof from a %s', async kind => {
+it.each(['command report', 'sandbox tool result', 'retry limit'])('handles a refused edit from a %s', async kind => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  await ctx.plugin(Coordinator)
+  const command = "cd worktree && git diff origin/main -- src/main/core/sparky-desk.ts | head\npython3 - <<'PY'\nfrom pathlib import Path\nPath('src/main/core/sparky-desk.ts').write_text('changed')\nPY"
+  const refusal: RuntimeChunk = kind === 'sandbox tool result'
+    ? { type: 'tool', tool: { id: 'edit', name: 'bash', title: '$ cd worktree', command, state: 'failed', output: '[sandbox: command denied]' } }
+    : { type: 'command', outcome: 'denied', input: { command } }
+  const questions = () => ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')
+  const refused = 'The builder could not run ' + command
+  buildReports = [refusal]
+  buildResult = refused
+  const cards: unknown[] = []
+  ctx.on('tasks/changed', (_projectId, tasks) => {
+    const card = tasks.find(task => task.id === t.id)
+    if (card) cards.push([card.result, card.error, card.reviewNotice, card.blockedProof])
+    if (kind !== 'retry limit' && card?.attempt?.runNumber === 2) {
+      buildReports = []
+      buildResult = 'Made the change with the editing tool.'
+    }
+  })
+
+  ctx.work.start(t.id, { kind: 'person' })
+  if (kind === 'retry limit') {
+    const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
+    await expect.poll(questions).toEqual([expect.objectContaining({ taskId: t.id, text: question })])
+    expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: question })
+    expect(asked.map(request => request.bot.id)).toEqual([author.id, author.id, author.id])
+  } else {
+    await expect.poll(() => ctx.projects.task(t.id)?.result).toBe('Made the change with the editing tool.')
+    expect(asked.map(request => request.bot.id)).toEqual([author.id, author.id])
+    expect(questions()).toEqual([])
+  }
+  expect(asked[1]?.messages[0]?.content).toContain('use your editing tool to make the change')
+  expect(JSON.stringify([asked[1]?.messages[0]?.content, cards, questions()])).not.toContain('git diff origin/main')
+})
+
+it.each(['configured check', 'denied check', 'failed launch'])('routes blocked proof from a %s', async kind => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
   reviewer(ctx)
@@ -429,7 +466,7 @@ it.each(['configured check', 'denied command', 'failed launch'])('routes blocked
   mkdirSync(folder)
   ctx.projects.setFolder(project.id, folder)
   const configured = kind === 'configured check'
-  const command = configured ? 'npm run verify' : kind === 'denied command' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
+  const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : 'npm run desktop-proof'
   writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { verify: 'echo repeated-proof-output' } }))
   writeFileSync(join(folder, 'perkos.json'), JSON.stringify({ checks: kind === 'failed launch' ? [] : [{ command, label: 'Repeat test' }] }))
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
@@ -466,7 +503,7 @@ it.each(['configured check', 'denied command', 'failed launch'])('routes blocked
   } else {
     expect(current.reviewAttempt).toBeUndefined()
     expect(current.reviewRounds).toBe(1)
-    if (kind === 'denied command') expect(current.proof).toEqual([expect.objectContaining({ command, status: 'skipped' })])
+    if (kind === 'denied check') expect(current.proof).toEqual([expect.objectContaining({ command, status: 'skipped' })])
     expect(current.status).toBe('Review')
     expect(current.reviewNotice).toContain('Run it here, approve without it, or change the task.')
     expect(review).toContain('The person will decide about the blocked proof.')

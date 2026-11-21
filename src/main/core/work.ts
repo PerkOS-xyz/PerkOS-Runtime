@@ -45,7 +45,7 @@ import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, Build
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
-import { allowList, matchesAllow, supportsReview } from '../plugins/runtime-subscriptions/vendors'
+import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { leftover } from '../../shared/leftover'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
@@ -99,6 +99,7 @@ const TIDY_MS = 10 * 60_000
 const TIDY_FIRST_MS = 90_000
 /** Failed runs in a row before a board that runs on its own stops trying a task. */
 export const RETRIES = 2
+const EDIT_RETRIES = 2
 /** The most tasks one plan proposes. */
 const PLAN_LIMIT = 8
 const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -133,7 +134,7 @@ interface Run {
   resumedAfterUpdate?: boolean
   manual?: boolean
   moved?: boolean
-  retrySize?: true
+  retryBuild?: true
   connectionFailure?: string
   wait?: ReadyWait
 }
@@ -188,6 +189,12 @@ export function workContext(input: { project: Project; business: string; task: T
     required: true,
     text: 'The model connection dropped during this attempt. Inspect the existing changes and continue the work in this folder.',
   })
+  if (task.editRetries !== undefined) notes.push({
+    name: 'Refused shell edit',
+    priority: 1,
+    required: true,
+    text: 'The session refused a shell command that tried to edit files. Inspect the existing changes and use your editing tool to make the change.',
+  })
   if (task.editedFiles?.length) notes.push({
     name: 'Files edited by the person',
     priority: 1,
@@ -226,7 +233,7 @@ export function workContext(input: { project: Project; business: string; task: T
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.rules ?? '',
     input.knowledge ?? '',
-    input.shots ? 'For layout proof, write .perkos/proof/shots.json as a JSON array. Put up to 8 shots for this task first, followed by any inherited entries you keep. The app captures only the first 8 entries, and a merged manifest may contain more. Put each complete object on its own line, with the array brackets on separate lines:\n[\n  {"size":"1280x800","view":"board","chat":"open"}\n]\nThe app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
+    input.shots ? 'For layout proof, add .perkos/proof/shots/01-<task-code>.json with up to 8 shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The app reads files in name order and captures only the first 8 entries. Use a unique task code and the 90-inherited- prefix for retained proof groups. The app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
     APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
@@ -1377,7 +1384,7 @@ export class Work extends Service {
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK ? PERSON_SENT_BACK : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    this.ctx.projects.record(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK ? PERSON_SENT_BACK : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
     if (defer) {
       this.noteReady(task, 'updating')
       this.note()
@@ -4254,7 +4261,7 @@ export class Work extends Service {
       this.removeRun(run.state.taskId)
       this.slotWaits.delete(run.state.taskId)
       if (this.gone()) return
-      if (run.retrySize) {
+      if (run.retryBuild) {
         const task = this.ctx.projects.task(run.state.taskId)
         if (task?.status === 'In progress' && task.dispatchState === 'queued' && this.ctx.projects.owns(task)) {
           try { this.startTask(task.id, undefined, true) } catch (error) {
@@ -4329,7 +4336,7 @@ export class Work extends Service {
         await gitExclude(folder, '/.perkos/.perkos-*-tmp-*/')
         await gitExclude(folder, 'proof/')
         if (this.gone()) return
-        if (task.connectionRetry === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
+        if (task.connectionRetry === undefined && task.editRetries === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized') {
           try {
             let current: MergeBaseResult | undefined
             try {
@@ -4381,10 +4388,11 @@ export class Work extends Service {
       let ran = false
       let denied = false
       const proofIssues = new Map<string, ProofIssue>()
+      let refusedEdit = false
       let answer: string
       try {
         answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
-          run.state.text += delta
+          if (!refusedEdit) run.state.text += delta
           this.movement(run, run.state.activity ?? THINKING)
           this.push(false)
         }, workspace, activity => {
@@ -4397,14 +4405,21 @@ export class Work extends Service {
         }, context, taskId, picked, journalRun, undefined, outcome => {
           if (outcome === 'ran') ran = true
           else denied = true
-        }, (command, reason) => {
+        }, (command, reason, refused) => {
+          if (refused && editsFiles(command)) {
+            refusedEdit = true
+            run.state.text = ''
+            proofIssues.delete(command)
+            return true
+          }
           if (reason === undefined) proofIssues.delete(command)
           else proofIssues.set(command, { command, reason })
+          return false
         })
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         const drop = denied || run.controller.signal.aborted ? undefined : connectionDrop(reason)
-        if (!denied || ran) {
+        if (!refusedEdit && (!denied || ran)) {
           if (drop !== undefined) this.retryDroppedConnection(run, attempt, agent, picked, drop, reason)
           throw error
         }
@@ -4415,13 +4430,30 @@ export class Work extends Service {
           if ((denied || ran || current?.commandAttempt?.denied) && current?.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
             this.ctx.projects.record(taskId, { commandAttempt: { id: attempt.runId, denied, ran } })
           }
-          if (!ran) this.ctx.bots.observeCommand(agent.id, denied ? 'denied' : undefined, project.id, agent.runtime)
-          if (denied && !ran) {
+          if (!ran && !refusedEdit) this.ctx.bots.observeCommand(agent.id, denied ? 'denied' : undefined, project.id, agent.runtime)
+          if (denied && !ran && !refusedEdit) {
             this.ctx.get('log')?.write('warn', 'build.no_commands', { ...taskJournal(task), attemptId: attempt.attemptId, runId: attempt.runId, agentId: agent.id })
           }
         }
       }
       if (this.gone()) return
+      if (refusedEdit) {
+        run.controller.signal.throwIfAborted()
+        const current = this.ctx.projects.task(taskId)
+        if (current?.status !== 'In progress' || current.attempt?.runId !== attempt.runId || current.agentId !== agent.id || !this.ctx.projects.owns(current)) return
+        const retries = current.editRetries ?? 0
+        if (retries < EDIT_RETRIES) {
+          this.ctx.projects.record(taskId, { dispatchState: 'queued', editRetries: retries + 1, connectionRetry: null })
+          run.retryBuild = true
+        } else {
+          const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
+          const stopped = this.ctx.projects.record(taskId, { status: 'Backlog', dispatchState: 'held', error: question })
+          const coordinator = this.ctx.get('coordinator')
+          if (coordinator) coordinator.ask(stopped, question)
+          else postReviewEscalation(this.ctx, stopped, question, question)
+        }
+        return
+      }
       const neededProof = [...proofIssues.values()].filter(({ command, reason }) => {
         const oneLine = command.replace(/\s*\n\s*/g, ' ')
         return answer.includes(command) || answer.includes(oneLine) ||
@@ -4479,7 +4511,7 @@ export class Work extends Service {
             dispatchState: 'queued', feedbackBy: 'sparky', error: null, failures: null,
             feedback: split ?? 'Build it as one change. If it comes out over the limit, the app reviews it and the person merges it.',
           })
-          run.retrySize = true
+          run.retryBuild = true
           return
         }
       } else if (proposal?.action === 'split' && empty && !canSplit) {
@@ -4519,7 +4551,7 @@ export class Work extends Service {
       const personNotice = project.review !== 'reviewer' ? blockedProofNotice(blockedProof) : undefined
       const notice = sizeNotice ?? personNotice
       const reviewed = this.ctx.projects.record(taskId, {
-        status: 'Review', result: answer.trim(), blockedProof: blockedProof.length ? blockedProof : null, error: null, dispatchState: null, failures: null,
+        status: 'Review', result: answer.trim(), editRetries: null, blockedProof: blockedProof.length ? blockedProof : null, error: null, dispatchState: null, failures: null,
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
         ...(notice === undefined ? (ready.reviewNotice === PERSON_SENT_BACK ? { reviewNotice: null } : {}) : { reviewNotice: notice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
@@ -4705,7 +4737,7 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string) => void): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean): Promise<string> {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
@@ -4720,7 +4752,7 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string) => void): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent)
     if (this.gone()) throw new Error('Stopped.')
@@ -4740,11 +4772,17 @@ export class Work extends Service {
     const showTool = (tool: ToolView): void => {
       if (this.gone()) return
       journalRun.tool(tool)
-      if (onProofIssue && tool.name.toLowerCase() === 'bash' && tool.state !== 'running') {
+      if (onProofIssue && tool.name.toLowerCase() === 'bash') {
         const command = tool.command ?? tool.title.match(/^\$ (.{1,159})$/)?.[1]
         if (command) {
-          const reason = launchFailure(tool.output) ?? tool.output?.split('\n').find(line => /\[sandbox: [^\]]*denied/i.test(line))
-          if (tool.state === 'done' || reason !== undefined) onProofIssue(command, reason)
+          if (tool.state === 'running' && editsFiles(command)) {
+            afterTool = true
+            onActivity?.('Editing files')
+            return
+          }
+          const refusal = tool.output?.split('\n').find(line => /\[sandbox: [^\]]*denied/i.test(line))
+          const reason = refusal ?? launchFailure(tool.output)
+          if (tool.state === 'done' || reason !== undefined) onProofIssue(command.trim(), reason, refusal !== undefined)
         }
       }
       afterTool = true
@@ -4822,7 +4860,7 @@ export class Work extends Service {
         if (chunk.outcome === 'denied' && picked.runtime.reportsCommandDenials) {
           const command = field(chunk.input, 'command')
           if (typeof command === 'string' && command.trim()) {
-            onProofIssue?.(command.trim(), 'The builder session denied the command.')
+            if (onProofIssue?.(command.trim(), 'The builder session denied the command.', true)) continue
           }
         }
         if (chunk.outcome === 'ran' || (picked.runtime.reportsCommandDenials && (working === undefined
@@ -5125,6 +5163,16 @@ const SEND_BACK_REASON_RULE = `For send back, put one line just above the verdic
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
 
 type ProofIssue = Pick<BlockedProof, 'command' | 'reason'>
+
+function editsFiles(command: string): boolean {
+  command = unwrapShell(command)
+  // Include writes after a read-only prelude, while ignoring quoted shell arguments.
+  const shell = command.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, 'quoted')
+  return /(?:^|[;&|\n])\s*(?:(?:apply_patch|patch|tee|cp|mv|rm|mkdir|touch)\b|(?:sed|perl)(?:[ \t]+[^ \t;&|\n]+)*[ \t]+-[\w-]*i\b)/.test(shell)
+    || /(?:^|[^>&])>>?\s*(?![>&\s]|\/dev\/null\b)\S/.test(shell)
+    || (/(?:^|[;&|\n])\s*(?:python[23]?|node)\s/.test(shell)
+      && /\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?)\s*\(|\bopen\([^)\n]*,\s*['"][wax]/.test(command))
+}
 
 function launchFailure(output: string | undefined): string | undefined {
   return output?.split('\n').find(line => /Electron terminated by SIG\w+|abort trap|trace\/BPT trap|\bSIGABRT\b|\bspawn .+ (?:ENOENT|EACCES|EPERM)\b|(?:command not found|: (?:not found|permission denied|operation not permitted)\s*$)|failed to (?:launch|start)|could not (?:launch|start)/i.test(line))?.trim()

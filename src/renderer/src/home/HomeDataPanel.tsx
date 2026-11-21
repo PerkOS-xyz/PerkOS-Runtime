@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useId, useState } from 'react'
+import { type CSSProperties, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
 import { builderAllowance } from '../builder-allowance'
@@ -76,7 +76,9 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes }: {
+export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, now }: {
+  computers: Computer[] | 'failed' | undefined
+  now: number
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
   onOpenProject: (id: string, orgId: string) => void
@@ -86,21 +88,6 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
   const [selected, setSelected] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [showAllProjects, setShowAllProjects] = useState(false)
-  const [now, setNow] = useState(Date.now)
-  const [computers, setComputers] = useState<Computer[] | 'failed'>()
-  useEffect(() => {
-    let active = true
-    const refresh = () => {
-      setNow(Date.now())
-      void window.perkos.home?.workload?.().then(result => {
-        if (active) setComputers(result.computers)
-      }, () => { if (active) setComputers('failed') })
-    }
-    refresh()
-    const timer = window.setInterval(refresh, 60_000)
-    return () => { active = false; window.clearInterval(timer) }
-  }, [])
-
   const active = projects.filter(project => project.total > 0)
   const empty = projects.length - active.length
   const focus = projects.find(project => project.projectId === selected) ?? active[0] ?? projects[0]
