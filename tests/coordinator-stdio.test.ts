@@ -61,7 +61,11 @@ beforeEach(async () => {
         'projects.list': [{ id: 'other-project', router }, { id: 'project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
           merged: [{ taskId: 'merged', code: 'TASK-3', name: 'Shipped', at: 900 }],
-          running: [{ taskId: 'live', code: 'TASK-4', name: 'Building', agent: 'Builder', computer: 'Other computer', state: 'working' }],
+          running: [
+            { taskId: 'live', code: 'TASK-4', name: 'Building', agent: 'Builder', computer: 'Other computer', state: 'working' },
+            { taskId: 'queued', code: 'TASK-5', name: 'Waiting for a builder', agent: 'Builder', computer: 'This computer', state: 'queued' },
+            { taskId: 'idle', code: 'TASK-6', name: 'Moved by hand', agent: 'Builder', computer: 'This computer', state: 'idle' },
+          ],
           groups: [
             { decision: 'checks', items: [{ taskId: 'task-id', code: 'TASK-1', name: 'Build', reason: 'Checks failed.', causeCode: 'checks-failed', since: 500, repairing: false, personAction: 'Send back from the task card.' }] },
             { decision: 'running', items: [{ taskId: 'retry', reason: 'The merge runs again by itself.', causeCode: 'merge-check-timeout', since: 600, repairing: true }] },
@@ -279,10 +283,15 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   send(5, 'tools/call', { name: 'overview', arguments: {} })
   const overview = JSON.parse((await response(5)).result.content[0].text)
   expect(overview.summary).toContain('TASK-1 (Send back from the task card)')
+  expect(overview.summary).toContain('1 tasks are running on Other computer and 1 are queued. 1 task is idle in In progress.')
   expect(overview.summary).not.toContain('\n')
   expect(overview).toMatchObject({
     needsPerson: [{ code: 'TASK-1', action: 'Send back from the task card.' }],
-    running: [{ code: 'TASK-4', agent: 'Builder', computer: 'Other computer', phase: 'build' }],
+    running: [
+      { code: 'TASK-4', agent: 'Builder', computer: 'Other computer', state: 'working', phase: 'build' },
+      { code: 'TASK-5', state: 'queued', phase: 'build' },
+      { code: 'TASK-6', state: 'idle' },
+    ],
     stuck: [{ causeCode: 'checks-failed', since: 500, repairing: false }, { causeCode: 'merge-check-timeout', since: 600, repairing: true }],
     lastMerges: [{ code: 'TASK-3', at: 900 }],
     computers: [
@@ -291,6 +300,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
     ],
     failures: expect.arrayContaining([{ project: { id: 'project' }, summary: 'Merge blocks: checks failed (1 occurrence)' }]),
   })
+  expect(overview.running[2]).not.toHaveProperty('phase')
   expect(calls.map(call => call.method)).not.toContain('logs.query')
   send(6, 'tools/call', { name: 'task_capture', arguments: { project: 'project', task: 'TASK-1', image: image.id } })
   expect((await response(6)).result).toEqual({ content: [{ type: 'image', mimeType: 'image/png', data: pngData }] })

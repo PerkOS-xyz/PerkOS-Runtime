@@ -10,6 +10,7 @@ import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
@@ -524,6 +525,42 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
   } finally { await ctx.fiber.dispose() }
 })
 
+it('waits for an eligible builder before starting a health fix', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Health, { dataDir, everyMs: 0 })
+    await ctx.health.ready
+    const excluded = ctx.bots.create({ ...agent, name: 'Personal builder' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const repo = 'PerkOS-xyz/PerkOS-Runtime'
+    ctx.nodes.updateOrigin = `https://github.com/${repo}.git`
+    const ownerNode = ctx.nodes.self().id
+    ctx.projects.update(project.id, { excludedBuildAgents: [ownerNode + ':' + excluded.id] })
+    const failures = ['First failure', 'Second failure', 'Third failure'].map(name => ctx.projects.createTask({ projectId: project.id, name, ownerNode }))
+    for (const task of failures) {
+      ctx.projects.record(task.id, { pushRepo: repo })
+      ctx.log.write('warn', 'review.failed', { projectId: project.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict.' })
+    }
+    for (const task of failures) ctx.projects.record(task.id, { status: 'Done' })
+
+    const fixes = ctx.projects.board(project.id).filter(task => task.healthCause !== undefined)
+    expect(fixes).toHaveLength(1)
+    const [fix] = fixes
+    expect(fix).toMatchObject({ ownerNode, status: 'Backlog', waitNotice: 'Kept out of building in Project settings' })
+    expect(fix!.agentId).toBeUndefined()
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(fix!.id)?.agentId).toBeUndefined()
+    expect(ctx.work.states()).toEqual([])
+
+    const eligible = ctx.bots.create({ ...agent, name: 'Project builder' })
+    expect(await ctx.scheduler.look()).toEqual([fix!.id])
+    await expect.poll(() => took).toEqual([fix!.name])
+    expect(ctx.projects.task(fix!.id)?.agentId).toBe(eligible.id)
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('waiting task rebalancing', () => {
   it('holds new local builds while the computer is excluded, then resumes them when included', async () => {
     const ctx = await core()
@@ -566,6 +603,27 @@ describe('waiting task rebalancing', () => {
       vi.restoreAllMocks()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('skips a free excluded local builder when rebalancing a waiting task', async () => {
+    const ctx = await core()
+    try {
+      const busy = ctx.bots.create({ ...agent, name: 'Busy' })
+      const free = ctx.bots.create({ ...agent, name: 'Free' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: busy.id })
+      ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + free.id] })
+      vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
+      ctx.projects.setAutoRun(project.id, true)
+
+      expect(await ctx.scheduler.look()).toEqual([])
+      expect(ctx.projects.task(task.id)).toMatchObject({ agentId: busy.id, status: 'Backlog' })
+      expect(ctx.work.states()).toEqual([])
+
+      ctx.projects.update(project.id, { excludedBuildAgents: [] })
+      expect(await ctx.scheduler.look()).toEqual([task.id])
+      expect(ctx.projects.task(task.id)?.agentId).toBe(free.id)
+    } finally { await ctx.fiber.dispose() }
   })
 
   it.each([

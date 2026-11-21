@@ -48,6 +48,20 @@ it('gives recent suites a margin inside the project cap', async () => {
   expect(checkBudget(3_600_000, 60)).toBeLessThan(3_600_000)
 })
 
+it('excludes a whole suite when any of its checks was reused', async () => {
+  const entry = (taskId: string, tree: string, durationMs: number, reused = false) => ({
+    taskId, data: { tree, kind: 'merge', status: 'passed', durationMs, reused },
+  })
+  const query = vi.fn(async () => ({ entries: [
+    entry('recent', 'mixed-tree', 2_000),
+    entry('recent', 'mixed-tree', 0, true),
+    entry('recent', 'mixed-tree', 3_000),
+    entry('recent', 'fresh-tree', 90_000),
+    entry('previous', 'mixed-tree', 70_000),
+  ] }))
+  expect(await typicalCheckTime({ query } as unknown as Log, 'project')).toBe(90_000)
+})
+
 it('keeps the turn in whole milliseconds when past check times carry a fraction', async () => {
   // A check time read from the journal, such as 243633 ms, gives a limit of 365449.5 ms.
   expect(checkBudget(243_633, 60)).toBe(365_450)
