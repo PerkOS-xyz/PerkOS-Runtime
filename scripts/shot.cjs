@@ -19,7 +19,7 @@ const settingsLimits = view === 'project-settings-limits'
 const projectSettings = view === 'project-settings' || settingsBottom || settingsLimits
 const homeComposer = /^home-composer-(420|560|900)-(empty|draft|knowledge)$/.exec(view)
 const composer = /^desk-composer-(sparky|project)-(300|360|480)-(empty|draft)$/.exec(view)
-const views = 'board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
+const views = 'board|board-merge-turn|board-ethereum|board-base|board-solana|board-robinhood-chain|board-stellar|board-stacks|board-maximized|board-cycle-closed|board-cycle-open|board-notifications-closed|board-notifications-open|desk-sparky|desk-project-chat|sparky-workload|sparky-workload-light|sparky-task-stop|sparky-search|sparky-pinned-proposal|sparky-chat-dark|sparky-chat-light|home-sparky-recovery|project-sparky-recovery|project-settings|project-settings-bottom|project-settings-limits|nodes|nodes-map|agents|settings|settings-updates-waiting|settings-updates-current|voice|themes|account|usage|health|theme-proposal|logs|devices|settings-computer|settings-computer-held|settings-models|settings-voice|settings-voice-listening|settings-voice-silent|settings-profile|editor|knowledge|home|home-knowledge|home-knowledge-maximized|welcome|desk-wizard|desk-picker'
 if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|').includes(view)) || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(`Usage: npm run shot -- --size 1024x700 --view ${views} [--chat open|closed] [--density full|compact] --out file.png`); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
@@ -51,6 +51,8 @@ if (!size || !option('--out') || (!composer && !homeComposer && !views.split('|'
         : view === 'editor' ? '[data-shot-ready] .cm-scroller'
         : view === 'settings-updates-waiting' || view === 'settings-updates-current' ? '[data-shot-ready] .settings-update-status'
         : view === 'settings-models' ? '[data-shot-ready] .models li'
+        : view === 'settings-voice-listening' ? '[data-shot-ready] .voice-listening meter'
+        : view === 'settings-voice-silent' ? '[data-shot-ready] .voice-silence'
         : view === 'voice' || view === 'settings-voice' ? '[data-shot-ready] .speech-models [aria-checked="true"]'
         : view === 'settings-computer-held' ? '[data-shot-ready] .computer-pressure-notice'
         : view === 'settings-computer' ? '[data-shot-ready] .computer-load-card[data-measured="true"]'

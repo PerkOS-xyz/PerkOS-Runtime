@@ -1,4 +1,7 @@
 [
+  {"size":"1440x960","view":"settings-voice"},
+  {"size":"1440x960","view":"settings-voice-listening"},
+  {"size":"1440x960","view":"settings-voice-silent"},
   {"size":"1280x800","view":"devices"},
   {"size":"1280x800","view":"nodes"},
   {"size":"1024x700","team":"minimized","view":"desk-composer-project-300-empty"},
@@ -45,7 +48,6 @@
   {"chat":"open","size":"1440x960","view":"nodes-map"},
   {"chat":"closed","size":"1440x960","view":"nodes-map"},
   {"chat":"open","size":"1440x1000","view":"home"},
-  {"size":"1440x960","view":"settings-voice"},
   {"size":"1440x960","view":"settings-profile"},
   {"chat":"open","size":"1440x960","view":"knowledge"},
   {"chat":"closed","density":"full","size":"1280x800","view":"board-merge-turn"},

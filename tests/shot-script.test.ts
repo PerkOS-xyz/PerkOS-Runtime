@@ -67,6 +67,8 @@ it.each<ShotCase>([
   { view: 'settings-computer-held', density: undefined, chat: 'closed', readySelector: '.computer-pressure-notice' },
   { view: 'settings-models', density: undefined, chat: 'closed', readySelector: '.models li' },
   { view: 'settings-voice', density: undefined, chat: 'closed', readySelector: '.speech-models' },
+  { view: 'settings-voice-listening', chat: 'closed', readySelector: '.voice-listening meter' },
+  { view: 'settings-voice-silent', chat: 'closed', readySelector: '.voice-silence' },
   { view: 'settings-profile', density: undefined, chat: 'closed', readySelector: '#profile-name' },
   { view: 'themes', density: undefined, chat: 'closed' },
   { view: 'usage', density: undefined, chat: 'closed', readySelector: '.usage-days' },
