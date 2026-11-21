@@ -14,6 +14,7 @@ async function search({ contents }) {
 const reply = '[data-shot-ready] .sparky-conversation .msg-reply'
 
 export default [
+  { name: 'sparky-update-wait', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-update button' },
   { name: 'sparky-search', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-conversation .msg.user', prepare: search },
   { name: 'sparky-pinned-proposal', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-pinned-proposal .sparky-proposal-buttons' },
   { name: 'sparky-chat-dark', component: 'ShotBoard', ready: reply },

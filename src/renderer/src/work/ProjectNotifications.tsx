@@ -1,12 +1,13 @@
 import { type ComponentProps, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Bell } from 'lucide-react'
 import { isTaskStopProposal, sparkyChatId } from '../../../shared/chats'
-import type { ChatMessage } from '../../../shared/contract'
+import type { ChatMessage, MergeStall } from '../../../shared/contract'
 import { ProposalCard } from '../chat/ProposalCard'
 import { atTheWindow } from './SparkyCards'
 import { SparkyNotes } from './SparkyNotes'
 
-export function ProjectNotifications({ count, open, onToggle, onOpen, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+  mergeStall?: MergeStall | undefined
   count: number
   open: boolean
   onToggle: (open: boolean) => void
@@ -120,7 +121,11 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, ...notes }
             onDecision={accept => void decide([id], accept)} />)}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
       </section>}
-      <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0} onOpen={task => { onToggle(false); onOpen(task) }} />
+      {open && mergeStall !== undefined && <section className="sparky-notes" aria-label="Merge turn stalled">
+        <header><strong>Merge turn stalled</strong></header>
+        <p>{mergeStall.text}</p>
+      </section>}
+      <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
     </section>
   </>
 }
