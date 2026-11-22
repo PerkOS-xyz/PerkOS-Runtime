@@ -12,6 +12,7 @@ import * as runtimeBuiltin from '../plugins/runtime-builtin'
 import * as runtimeFree from '../plugins/runtime-free'
 import * as runtimeSubscriptions from '../plugins/runtime-subscriptions'
 import * as runtimeOllama from '../plugins/runtime-ollama'
+import * as runtimeSession from '../plugins/runtime-session'
 import { Desks } from '../plugins/desks'
 import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
@@ -181,6 +182,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeOllama)
   await ctx.plugin(runtimeFree, {})
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
+  await ctx.plugin(runtimeSession, { devices: () => remote.status().devices })
   await ctx.plugin(Desks, { dataDir: options.dataDir })
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
