@@ -73,6 +73,12 @@ it('requires a grant to delete projects and tasks and clears it when the device 
   const project = makeProject()
   const task = ctx.projects.createTask({ projectId: project, name: 'Test task' }).id
   expect(device.removeProjects).toBeUndefined()
+  expect(device.buildTasks).toBeUndefined()
+  expect((await ask('remote.setBuildTasks', device.id, true)).error).toBe(NOT_FROM_A_DEVICE)
+  expect(window['remote.setBuildTasks']!(device.id, true)).toMatchObject({ devices: [{ buildTasks: true }] })
+  window['remote.setBuildTasks']!(device.id, false)
+  expect(access.status().devices[0]?.buildTasks).toBeUndefined()
+  window['remote.setBuildTasks']!(device.id, true)
   expect((await ask('projects.remove', project)).error).toBe(denial)
   expect(ctx.projects.project(project)).toBeDefined()
   expect((await ask('tasks.remove', task)).error).toBe('To let this coordinator delete tasks, turn on May delete projects under Devices in Settings.')
@@ -89,7 +95,10 @@ it('requires a grant to delete projects and tasks and clears it when the device 
   access.setScope(device.id, 'view')
   expect(access.status().devices[0]?.removeProjects).toBeUndefined()
   expect(() => window['remote.setRemoveProjects']!(device.id, true)).toThrow('Only a device that coordinates')
+  expect(access.status().devices[0]?.buildTasks).toBeUndefined()
+  expect(() => window['remote.setBuildTasks']!(device.id, true)).toThrow('Only a device that coordinates')
   access.setScope(device.id, 'coordinate')
+  expect(access.status().devices[0]?.buildTasks).toBeUndefined()
   expect((await ask('projects.remove', makeProject())).error).toBe(denial)
 })
 

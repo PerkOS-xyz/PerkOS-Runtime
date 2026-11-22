@@ -82,6 +82,8 @@ export interface ApiHost {
   manageAgents?: boolean
   /** With `scope` coordinate: the person let this paired device delete projects here. */
   removeProjects?: boolean
+  /** For a device that coordinates: the person let it build tasks. */
+  buildTasks?: boolean
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -1411,6 +1413,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.setRemoveProjects': (deviceId, on) => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setRemoveProjects(text(deviceId, 'device'), on === true)
+    },
+    'remote.setBuildTasks': (deviceId, on) => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setBuildTasks(text(deviceId, 'device'), on === true)
     },
     'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
     'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),

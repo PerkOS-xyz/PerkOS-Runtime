@@ -126,6 +126,8 @@ interface Device {
   manageAgents?: boolean
   /** For a device that coordinates: the person let it delete projects on this computer. */
   removeProjects?: boolean
+  /** For a device that coordinates: the person let it build tasks. */
+  buildTasks?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   proofRequired?: true
@@ -465,6 +467,7 @@ export class RemoteAccess {
           ...(paired === undefined ? {} : { device: paired.name }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
+          ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
         } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
@@ -692,6 +695,7 @@ export class RemoteAccess {
         }),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.removeProjects === true ? { removeProjects: true } : {}),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.buildTasks === true ? { buildTasks: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -867,7 +871,7 @@ export class RemoteAccess {
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
       if (scope === 'coordinate') return { ...each, scope }
-      const { manageAgents: _manageAgents, removeProjects: _removeProjects, ...rest } = each
+      const { manageAgents: _manageAgents, removeProjects: _removeProjects, buildTasks: _buildTasks, ...rest } = each
       return { ...rest, scope }
     }))
     return this.restart(deviceId)
@@ -902,6 +906,20 @@ export class RemoteAccess {
       if (each.id !== deviceId) return each
       const { removeProjects: _removeProjects, ...rest } = each
       return on ? { ...rest, removeProjects: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /** Change whether a coordinating device may build tasks on this computer. */
+  setBuildTasks(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let build tasks.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { buildTasks: _buildTasks, ...rest } = each
+      return on ? { ...rest, buildTasks: true } : rest
     }))
     return this.restart(deviceId)
   }
