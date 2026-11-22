@@ -63,6 +63,7 @@ export interface ApiHost {
   local: boolean
   /** Send a system notice on the desktop host. */
   testNotice?(): void
+  openWindow?(projectId: string): void
   /** Remote access, for the computer's own window. */
   remote?: RemoteAccess
   /**
@@ -555,6 +556,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
       console.info('[notice] Test requested')
       host.testNotice()
+    },
+    'windows.open': projectId => {
+      if (!host.local || host.openWindow === undefined) throw new Error('Open a project window from the desktop app on this computer.')
+      host.openWindow(projectForAction(projectId).id)
     },
     'reports.digest': (projectId, sinceMs) => {
       const until = Date.now()

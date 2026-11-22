@@ -21,6 +21,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       dailyHour: () => call('reports.dailyHour'),
       setDailyHour: hour => call('reports.setDailyHour', hour),
     },
+    windows: { open: projectId => call('windows.open', projectId) },
     notices: {
       test: () => {
         console.info('[notice] Sending test notice')
