@@ -329,12 +329,35 @@ it('opens the project in the startup address once', async () => {
     window.history.replaceState(null, '', '?project=p')
     await start()
     expect(container.querySelector('[data-board="p"]')).not.toBeNull()
-    expect(setActive).toHaveBeenCalledWith('perkos')
+    expect(setActive).not.toHaveBeenCalled()
 
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true })))
     await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [...ownProjects] })))
     expect(container.querySelector('[data-home-agent]')).not.toBeNull()
     expect(container.querySelector('[data-board]')).toBeNull()
+  } finally {
+    window.history.replaceState(null, '', address)
+  }
+})
+it.each([true, false])('uses a window-local business only with a startup project (%s)', async local => {
+  const address = location.href
+  ownProjects.push({ id: 'other', orgId: 'default', name: 'Other' })
+  const go = key => act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key, metaKey: true })))
+  const business = () => container.querySelector('[data-projects-page]').dataset.org
+  try {
+    window.history.replaceState(null, '', local ? '?project=other' : location.pathname)
+    await start()
+    if (local) expect(container.querySelector('[data-board="other"]')).not.toBeNull()
+    await go('1')
+    await act(async () => container.querySelector('[data-home-open="perkos"]').click())
+    if (local) expect(setActive).not.toHaveBeenCalled()
+    else expect(setActive).toHaveBeenCalledWith('perkos')
+    expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+    await go('2')
+    expect(business()).toBe('perkos')
+
+    await publish({ type: 'orgs', orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' })
+    expect(business()).toBe(local ? 'perkos' : 'default')
   } finally {
     window.history.replaceState(null, '', address)
   }

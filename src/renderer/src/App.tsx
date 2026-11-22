@@ -112,6 +112,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [homeVisit, setHomeVisit] = useState(0)
   // A desk asks for a folder on this computer and makes agents, so it starts at the computer itself; a paired phone or browser starts a blank project.
   const onDevice = useOnDevice()
+  const localBusiness = startupProjectId !== null && !onDevice
   useEffect(() => {
     if (onDevice) return
     let active = true
@@ -340,7 +341,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           return
         case 'orgs':
           setOrgs(event.orgs)
-          setActiveOrgId(event.activeOrgId)
+          if (!localBusiness) setActiveOrgId(event.activeOrgId)
           return
         case 'projects':
           setProjects(event.projects)
@@ -411,7 +412,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [liveStore, startupProjectId])
+  }, [liveStore, startupProjectId, localBusiness])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.
@@ -572,7 +573,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         return
       }
       setActiveOrgId(orgId)
-      void window.perkos.orgs.setActive(orgId).catch(() => undefined)
+      if (!localBusiness) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
     }
     setView('chat')
   })
@@ -580,7 +581,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const selectProjectBusiness = (id: string, fallbackOrgId: string): void => {
     const orgId = projects.find(item => item.id === id)?.orgId ?? fallbackOrgId
     setActiveOrgId(orgId)
-    if (orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
+    if (!localBusiness && orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
   }
   /** Open a project's board (or its knowledge), switching to its business first. */
   const openProject = (id: string, orgId: string, knowledge = false): void => navigate(() => {
@@ -635,7 +636,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       const project = summary?.graph.links.find(link => link.source === node.id && link.kind === 'on')?.target.replace('project:', '')
       if (project !== undefined) openProject(project, node.orgId ?? activeOrgId)
     } else if (kind === 'org') {
-      if (id !== activeOrgId) void window.perkos.orgs.setActive(id)
+      if (localBusiness) setActiveOrgId(id)
+      else if (id !== activeOrgId) void window.perkos.orgs.setActive(id)
       setView('projects')
     } else if (kind === 'model') openSettings('models')
   }
@@ -735,7 +737,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const switchBusiness = (orgId: string): void => {
     if (orgId === activeOrgId) return
     navigate(() => {
-      void window.perkos.orgs.setActive(orgId)
+      if (localBusiness) setActiveOrgId(orgId)
+      else void window.perkos.orgs.setActive(orgId)
       if (view === 'project') setView('projects')
       else if (view === 'chat' && bot?.orgId !== undefined) setView('agents')
     })
