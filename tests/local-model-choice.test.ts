@@ -391,6 +391,50 @@ describe('what the screen is told about this computer and its models', () => {
     await ctx.fiber.dispose()
   })
 
+  it('keeps section acceptance local and preserves a selected model when its section is hidden', async () => {
+    const heretic = known('qwen3.8-27b-abliterated', false)
+    putEngine()
+    put(SMALL, heretic)
+    const first = await runtimeOn(mac(96), LOCAL_MODELS)
+    const hidden = [
+      { id: 'heretic', accepted: false, models: 1 },
+      { id: 'uncensored', accepted: false, models: 2 },
+    ]
+    expect((await first.status()).builtin?.sections).toEqual(hidden)
+    expect((await first.status()).builtin?.models.every(each => each.section === 'regular')).toBe(true)
+    await expect(first.act(`use:${heretic.id}`)).rejects.toThrow()
+    const before = Date.now()
+    await first.act('section:accept:heretic')
+    const acceptedAt = (await first.status()).builtin?.sections[0]?.acceptedAt
+    expect(acceptedAt).toBeGreaterThanOrEqual(before)
+    expect(acceptedAt).toBeLessThanOrEqual(Date.now())
+    await first.ctx.fiber.dispose()
+
+    const { ctx, status, act } = await runtimeOn(mac(96), LOCAL_MODELS)
+    try {
+      const accepted = await status()
+      expect(accepted.builtin?.sections).toEqual([{ ...hidden[0], accepted: true, acceptedAt }, hidden[1]])
+      expect(accepted.builtin?.models.filter(each => each.section !== 'regular').map(each => each.id)).toEqual([heretic.id])
+      await act(`use:${heretic.id}`)
+      expect(await status()).toMatchObject({ defaultModel: heretic.id })
+      expect(model(await status(), heretic.id).inUse).toBe(true)
+      await act('section:hide:heretic')
+      const after = await status()
+      expect(after.builtin?.sections).toEqual(hidden)
+      expect(after.builtin?.models.every(each => each.section === 'regular')).toBe(true)
+      expect(after).toMatchObject({ state: 'ready', models: [], defaultModel: heretic.id })
+      expect(existsSync(modelFile(heretic))).toBe(true)
+      await act(`use:${SMALL.id}`)
+      expect(await status()).toMatchObject({ defaultModel: SMALL.id })
+      await expect(act(`use:${heretic.id}`)).rejects.toThrow()
+      await act('section:accept:uncensored')
+      const uncensored = (await status()).builtin?.models.filter(each => each.section !== 'regular')
+      expect(uncensored?.map(each => each.section)).toEqual(['uncensored', 'uncensored'])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('says which models this computer cannot run, and why', async () => {
     const small = await runtimeOn(mac(24))
     const onSmall = await small.status()

@@ -26,6 +26,7 @@ const runtimes: RuntimeStatus[] = [
     builtin: {
       computer: { chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 32, budgetGb: 19.2, freeDiskGb: 120 },
       busy: true,
+      sections: [],
       models: [
         {
           id: 'gpt-oss-20b', label: 'GPT-OSS 20B', sizeGb: 11.6, haveGb: 4.9, needMemoryGb: 14,
