@@ -160,7 +160,9 @@ it('raises one high-priority fix with the evidence from three tasks in a day, in
   const fixes = ctx.projects.board(made.id).filter(task => task.healthCause === TEST_FILE)
   expect(fixes).toHaveLength(1)
   expect(fixes[0]).toMatchObject({ priority: 'High', name: `Fix a test that fails in tasks that did not change it: ${TEST_FILE}` })
-  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, '20 passing runs', 'could not run on another available computer', ...tasks.map(task => task.code!)]) {
+  expect(fixes[0]?.prompt).toContain("First decide whether the test failed by mistake: read the output of the Tests check of each of those tasks. If each failure was the test doing its job on that task's own change, say so in the result with the file and line of each case, change nothing and hand the task in. Otherwise find why the test depends on timing, on load or on other tests, and fix the test or the code.")
+  expect(fixes[0]?.acceptance).toBe('The result names why the test failed in each of those tasks, with file and line. If the test failed by mistake, the change fixes it and the Tests check passes. If the test did its job each time, the task ends with no change.')
+  for (const fact of [TEST_FILE, 'waits for the worker', '4 failed checks', 'load average 8, 6, 4', 'processors 10', ctx.nodes.self().name, 'could not run on another available computer', ...tasks.map(task => task.code!)]) {
     expect(fixes[0]?.prompt).toContain(fact)
   }
   expect(questions(ctx, made.id)).toHaveLength(0)

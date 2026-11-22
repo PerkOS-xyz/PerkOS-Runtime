@@ -118,7 +118,7 @@ interface Failure {
 
 const MANY_TESTS = 'many test files failed at once'
 const MAIN_CHECK_UNAVAILABLE = 'The check on main could not run on another available computer.'
-const FIX_FLAKY = 'Find why the test depends on timing, on load or on other tests. Fix the test or the code and show 20 passing runs in a row while other checks run.'
+const FIX_FLAKY = "First decide whether the test failed by mistake: read the output of the Tests check of each of those tasks. If each failure was the test doing its job on that task's own change, say so in the result with the file and line of each case, change nothing and hand the task in. Otherwise find why the test depends on timing, on load or on other tests, and fix the test or the code."
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : []
@@ -778,7 +778,7 @@ export class Health extends Service {
             healthCause: cause,
             name: followUpName ?? (cause === MANY_TESTS ? 'Investigate why many test files failed at once' : `Fix a test that fails in tasks that did not change it: ${cause}`),
             prompt: `${recurrence}${rule.text(self.name, cause, count)}\n\n${rule.fix(cause)}\n${evidence}`,
-            acceptance: cause === MANY_TESTS ? 'The check folder runs successfully while other checks run.' : '20 passing runs in a row while other checks run.',
+            acceptance: cause === MANY_TESTS ? 'The check folder runs successfully while other checks run.' : 'The result names why the test failed in each of those tasks, with file and line. If the test failed by mistake, the change fixes it and the Tests check passes. If the test did its job each time, the task ends with no change.',
           }, undefined, id)
           this.noteFixWaiting(task, project)
           continue
