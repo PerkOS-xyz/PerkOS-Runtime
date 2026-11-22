@@ -34,7 +34,7 @@ import { mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } fro
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { Check, LoaderCircle, BookOpen, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
+import { Check, LoaderCircle, BookOpen, CalendarClock, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -42,6 +42,7 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { ProjectSettings, type ProjectSettingsHandle } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
+import { ProjectRoutines } from './ProjectRoutines'
 import { checksOf, missingCaptureSummary, pullNumber } from '../../../shared/proof'
 import { waitingFor, waitingLabel } from '../../../shared/tasks'
 import { forcedStartLine } from '../../../shared/build-version'
@@ -384,10 +385,18 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const sparky = sparkyOf(agents)
   const [git, setGit] = useState<GitStatus | undefined>()
   const [gitOpen, setGitOpen] = useState(false)
+  const [routinesProject, setRoutinesProject] = useState<string>()
+  const routinesOpen = routinesProject === project.id && !knowledge && !gitOpen
+  const showBoard = () => {
+    if (knowledge) onToggleKnowledge?.()
+    setRoutinesProject(undefined)
+    setGitOpen(false)
+    setLayout({ center: 'board' })
+  }
   // A terminal and the project's files are the computer's own: a paired phone or browser is not offered them.
   const onDevice = useOnDevice()
   // A maximized board is the board: the editor waits until it is restored. A device has no editor.
-  const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && !maximized && !onDevice
+  const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && !routinesOpen && !maximized && !onDevice
   const [terminal, setTerminal] = useState(false)
   // Another project's board starts without a terminal.
   useEffect(() => setTerminal(false), [project.id])
@@ -441,7 +450,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
       setDialog(undefined)
       setMarked(new Set(open.taskIds))
       // The marked cards show: the desk's middle goes back to the board, from the editor or the changes.
-      if (hasDesk) { setLayout({ center: 'board' }); setGitOpen(false) }
+      if (hasDesk) { setLayout({ center: 'board' }); setGitOpen(false); setRoutinesProject(undefined) }
     }
   }, [open, tasks, project.id, onOpened, hasDesk, setLayout])
   const previousStatuses = useRef<{ projectId: string; statuses: Map<string, TaskStatus> }>(undefined)
@@ -651,14 +660,17 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
         <div className="board-area">
           {desk !== undefined && (
             <div className="desk-center-tabs" role="tablist" aria-label="What the middle shows">
-              <button type="button" role="tab" aria-selected={!knowledge && !editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'board' }) }}><SquareKanban aria-hidden="true" />Board</button>
-              {!maximized && !onDevice && <button type="button" role="tab" aria-selected={editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(false); setLayout({ center: 'editor' }) }}><FileCode aria-hidden="true" />Editor</button>}
-              {onToggleKnowledge !== undefined && <button type="button" role="tab" aria-selected={knowledge} onClick={() => { if (!knowledge) onToggleKnowledge(); setGitOpen(false) }}><BookOpen aria-hidden="true" />Knowledge</button>}
+              <button type="button" role="tab" aria-selected={!knowledge && !editing && !routinesOpen} onClick={showBoard}><SquareKanban aria-hidden="true" />Board</button>
+              {!maximized && !onDevice && <button type="button" role="tab" aria-selected={editing} onClick={() => { if (knowledge) onToggleKnowledge?.(); setRoutinesProject(undefined); setGitOpen(false); setLayout({ center: 'editor' }) }}><FileCode aria-hidden="true" />Editor</button>}
+              {onToggleKnowledge !== undefined && <button type="button" role="tab" aria-selected={knowledge} onClick={() => { if (!knowledge) onToggleKnowledge(); setRoutinesProject(undefined); setGitOpen(false) }}><BookOpen aria-hidden="true" />Knowledge</button>}
+              <button type="button" role="tab" aria-selected={routinesOpen} onClick={() => { showBoard(); setRoutinesProject(project.id) }}><CalendarClock aria-hidden="true" />Routines</button>
             </div>
           )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
-          {!editing && !gitOpen && (!knowledge || maximized) && workload?.idleReason !== undefined && waitingGroups !== undefined &&
+          {routinesOpen && <ProjectRoutines key={project.id} projectId={project.id} crews={crews} tasks={tasks}
+            onOpenTask={task => { showBoard(); openTask(task) }} />}
+          {!routinesOpen && !editing && !gitOpen && (!knowledge || maximized) && workload?.idleReason !== undefined && waitingGroups !== undefined &&
             <p className="board-builder-idle">
               {workload.idleReason}{waitingGroups.map((group, index) => <span key={group.taskIds[0]}>
                 {index === 0 ? ' ' : ', '}<button type="button" className="link-button" aria-pressed={selectedGroup === group}
@@ -668,7 +680,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
               </span>)}{waitingGroups.length > 0 && '.'}
               {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>Show all cards</button></>}
             </p>}
-          {editing ? null : gitOpen && project.folder !== undefined
+          {editing || routinesOpen ? null : gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />
             : (!knowledge || maximized) && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>

@@ -12,18 +12,19 @@ vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ childre
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => <div>Knowledge content</div> }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/work/CodeView', () => ({ CodeView: ({ text, path }) => <pre aria-label={`Contents of ${path}`}>{text}</pre> }))
-vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: () => null }))
+vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: ({ task }) => <div role="dialog">{task?.name}</div> }))
 
 const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
 const sparky = { id: 'sparky', name: 'Sparky', role: 'assistant', avatar: 'sparky' }
 const agent = { id: 'codex', name: 'Codex', role: 'builder' }
+const crews = [{ nodeId: 'studio', name: 'Studio', short: 'Studio', local: true, agents: [agent] }]
 let host, root, api
 
 function Desk({ shown = project, ask, unread = 0, chatUnread = 0, realChats = false, tasks = [], open, onOpened, maximized = false, onDevice = false }) {
   const [knowledge, setKnowledge] = useState(false)
   const [speaker, setSpeaker] = useState()
-  return <OnDevice.Provider value={onDevice}><ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={[]} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
+  return <OnDevice.Provider value={onDevice}><ProjectBoard project={shown} tasks={tasks} open={open} onOpened={onOpened} agents={[]} crews={crews} work={[]} onEdit={noop} maximized={maximized} onMaximized={noop}
     knowledge={knowledge} onToggleKnowledge={() => setKnowledge(open => !open)}
     chat={realChats ? <ProjectChat project={shown} sparky={sparky} team={[agent]} tasks={[]} work={[]} speaker={speaker}
       answering={() => false} history={[]} onSpeaker={setSpeaker} onSend={noop} onCleared={noop} /> : <div className="room">Team chat here</div>}
@@ -67,7 +68,7 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it('renders Files only on Editor and keeps chat open across all three tabs', async () => {
+it('renders Files only on Editor and keeps chat open across project tabs', async () => {
   await render()
   const chat = right()
   expect(chat.textContent).toContain('Sparky here')
@@ -102,6 +103,75 @@ it('renders Files only on Editor and keeps chat open across all three tabs', asy
   expect(host.querySelector('.board-columns')).not.toBeNull()
   expect(left()).toBeNull()
   expect(right()).toBe(chat)
+})
+
+const lastTask = { id: 'run', code: 'SHOP-7', projectId: 'shop', name: 'Count beans', status: 'Done', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+const routine = { id: 'stock', projectId: 'shop', name: 'Stock check', prompt: 'Count beans', agentId: 'codex',
+  ownerNode: 'studio', enabled: true, every: { kind: 'hours', hours: 6 }, createdAt: 0, lastRunAt: 60_000, lastTaskId: lastTask.id }
+
+function mockRoutines(initial = []) {
+  let rows = initial
+  api.routines = {
+    list: vi.fn(async () => rows),
+    save: vi.fn(async (projectId, draft) => {
+      const saved = { ...rows.find(row => row.id === draft.id), createdAt: 0, ...draft, projectId, id: draft.id ?? 'new' }
+      rows = [...rows.filter(row => row.id !== saved.id), saved]
+      return saved
+    }),
+    remove: vi.fn(async (_projectId, id) => { rows = rows.filter(row => row.id !== id) }),
+  }
+}
+
+it('shows Routines after Knowledge and opens the last run on the board', async () => {
+  mockRoutines([routine])
+  await render({ tasks: [lastTask] })
+  const tabs = host.querySelectorAll('.desk-center-tabs [role="tab"]')
+  expect([...tabs].map(node => node.textContent)).toEqual(['Board', 'Editor', 'Knowledge', 'Routines'])
+  await click(tab('Knowledge'))
+  await click(tab('Routines'))
+  const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
+  expect(panel.textContent).toContain('Stock check')
+  expect(panel.textContent).toContain('Codex · Studio · Every 6 hours')
+  expect(panel.textContent).toContain(`Last run: ${new Date(60_000).toLocaleString()} · Next run: ${new Date(21_660_000).toLocaleString()}`)
+  await click(button('SHOP-7'))
+  expect(tab('Board').getAttribute('aria-selected')).toBe('true')
+  expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
+})
+
+it('saves the switch on a paired device and deletes only after confirmation', async () => {
+  mockRoutines([routine])
+  await render({ onDevice: true })
+  await click(tab('Routines'))
+  await click(host.querySelector('[role="switch"]'))
+  expect(api.routines.save).toHaveBeenCalledWith('shop', expect.objectContaining({ id: 'stock', enabled: false }))
+  expect(host.querySelector('[role="switch"]').getAttribute('aria-checked')).toBe('false')
+  await click(button('Delete'))
+  expect(host.textContent).toContain('Delete Stock check?')
+  expect(api.routines.remove).not.toHaveBeenCalled()
+  await click(button('Confirm delete'))
+  expect(api.routines.remove).toHaveBeenCalledWith('shop', 'stock')
+  expect(host.textContent).toContain('A routine creates a task for an agent on a repeating schedule.')
+})
+
+it.each([{ kind: 'hours', hours: 6 }, { kind: 'daily', hour: 8, minute: 0 }])('creates a routine with a $kind schedule', async every => {
+  mockRoutines()
+  await render()
+  await click(tab('Routines'))
+  await click(button('New routine'))
+  const form = host.querySelector('form[aria-label="New routine"]')
+  form.elements.name.value = 'Stock check'
+  form.elements.prompt.value = 'Count beans'
+  if (every.kind === 'daily') {
+    await click(button('How often'))
+    await click(button('Every day'))
+    api.routines.save.mockRejectedValueOnce(new Error('Agent unavailable'))
+    await click(button('Save'))
+    expect(form.querySelector('[role="alert"]').textContent).toBe('Agent unavailable')
+  }
+  await click(button('Save'))
+  expect(api.routines.save).toHaveBeenLastCalledWith('shop', { name: 'Stock check', prompt: 'Count beans',
+    agentId: 'codex', ownerNode: 'studio', enabled: true, every })
+  expect(host.querySelector('[role="tabpanel"]').textContent).toContain(every.kind === 'daily' ? 'Every day at 08:00' : 'Every 6 hours')
 })
 
 it('folds each side away and remembers it per project; Sparky folded shows what is new', async () => {
