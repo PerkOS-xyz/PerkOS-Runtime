@@ -6,6 +6,7 @@ import { useComputer } from './nodes/useComputer'
 import { SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
+import { Toasts } from './Toasts'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
@@ -102,6 +103,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     else action()
   }, [])
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
+  const openNotice = useCallback((id: string, taskIds: string[]): void => navigate(() => {
+    setOpenRequest({ projectId: id, taskIds, version: ++openRequestVersion.current })
+    openCurrentProject.current(id)
+  }), [navigate])
   const [{ startupProjectId, startupHome }] = useState(() => {
     const query = new URLSearchParams(location.search)
     return { startupProjectId: query.get('project'), startupHome: query.get('home') === '1' }
@@ -311,10 +316,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           setJoinedNotice(`A computer joined: ${event.name}`)
           break
         case 'work/open':
-          navigate(() => {
-            setOpenRequest({ projectId: event.projectId, taskIds: event.taskIds, version: ++openRequestVersion.current })
-            openCurrentProject.current(event.projectId)
-          })
+          openNotice(event.projectId, event.taskIds)
           break
         case 'merge/stall':
           setMergeStalls(previous => {
@@ -415,7 +417,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [liveStore, startupProjectId, startupHome, localBusiness])
+  }, [liveStore, startupProjectId, startupHome, localBusiness, openNotice])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.
@@ -1187,6 +1189,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
       </ViewBoundary>
+      <Toasts onScreen={view === 'project' ? projectId : undefined} onOpen={(id, taskId) => openNotice(id, [taskId])} />
     </AppShell>
   )
 }
