@@ -30,6 +30,7 @@ import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
+import * as session from '../src/main/plugins/runtime-session'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 vi.mock(import('node:fs/promises'), { spy: true })
@@ -92,6 +93,44 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it.each(['hand in', 'stop after taking', 'stop before taking'] as const)('clears outside session notices on %s', async finish => {
+  const ctx = await core()
+  try {
+    const device = { id: 'device', name: 'Paired device', pairedAt: 0, online: true, mcp: true, buildTasks: true }
+    await ctx.plugin(session, { devices: () => [device] })
+    const agent = ctx.bots.create({ name: 'Outside builder', role: 'builder', runtime: 'session', model: device.id, instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Session project', goal: 'Finish the task.' })
+    const folder = join(dataDir, 'project')
+    mkdirSync(folder)
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
+    ctx.projects.setFolder(project.id, folder)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Build from outside', agentId: agent.id })
+    const current = () => ctx.projects.task(task.id)
+    const cardText = () => cardActivity({
+      run: ctx.work.states().find(run => run.taskId === task.id),
+      online: true, now: Date.now(), agent: agent.name, computer: 'this computer',
+    }).text
+
+    ctx.work.start(task.id)
+    await until(() => current()?.dispatchState === 'working')
+    expect(current()).toMatchObject({ dispatchState: 'working', waitNotice: 'Waiting for Outside builder to take it.' })
+    expect(cardText()).toBe('Waiting for Outside builder to take it.')
+    await until(() => ctx.workOrders.open(agent.id) !== undefined)
+    if (finish !== 'stop before taking') {
+      expect(ctx.workOrders.take(agent.id)?.takenAt).toEqual(expect.any(Number))
+      await until(() => current()?.waitNotice === 'Outside builder is working on it.')
+      expect(cardText()).toBe('Outside builder is working on it.')
+    }
+
+    if (finish === 'hand in') expect(ctx.workOrders.handIn(agent.id, 'Finished the task.')).toBe(true)
+    else ctx.work.stop(task.id)
+    await until(() => current()?.status === (finish === 'hand in' ? 'Review' : 'Backlog') && ctx.work.states().length === 0)
+    expect(current()?.waitNotice).toBeUndefined()
+    expect(ctx.workOrders.open(agent.id)).toBeUndefined()
+  } finally { await ctx.fiber.dispose() }
+})
 
 it('continues the same build after two drops without sending it to Backlog', async () => {
   const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [50, 100] }, true)
