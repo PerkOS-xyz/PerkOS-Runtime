@@ -15,20 +15,27 @@ export function watchLessons(ctx: Context, dataDir: string, everyMs = 60_000): (
   let running: Promise<void> | undefined
   const pass = () => running ??= look().finally(() => { running = undefined })
   if (everyMs > 0) {
-    const timer = setInterval(() => void pass().catch(error => ctx.log.error('io.step', 'lessons.ts pass', error)), everyMs)
+    const tick = () => void pass().catch(error => ctx.log.error('io.step', 'lessons.ts pass', error))
+    const timer = setInterval(tick, everyMs)
     timer.unref()
     ctx.effect(() => () => clearInterval(timer))
+    tick()
   }
   async function look(): Promise<void> {
     const self = ctx.nodes.self().id
     for (const project of ctx.projects.list()) {
       const board = ctx.projects.board(project.id)
       if (project.router?.nodeId !== self && !board.some(task => (task.ownerNode ?? task.createdOn) === self)) continue
-      const previous = progress[project.id] ?? { reviewed: {}, count: 0, lookedAt: 0 }
+      const previous = progress[project.id]
       const finished = board.flatMap(task => task.status === 'Done' && task.statusAt !== undefined
-        && task.statusAt > (previous.reviewed[task.id] ?? 0)
+        && task.statusAt > (previous?.reviewed[task.id] ?? -Infinity)
         ? [{ task, at: task.statusAt }] : [])
         .sort((a, b) => a.at - b.at || a.task.id.localeCompare(b.task.id))
+      if (!previous) {
+        const reviewed = Object.fromEntries(finished.map(({ task, at }) => [task.id, at]))
+        save(project.id, { reviewed, count: 0, lookedAt: Date.now() })
+        continue
+      }
       for (let offset = 0; offset + BATCH <= finished.length; offset += BATCH) {
         const batch = finished.slice(offset, offset + BATCH)
         const tasks = await Promise.all(batch.map(({ task }) => evidence(ctx, task)))

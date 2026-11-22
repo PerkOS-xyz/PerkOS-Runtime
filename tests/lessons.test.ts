@@ -11,17 +11,17 @@ afterEach(() => dirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, for
 function fixture(answer: string) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lessons-'))
   dirs.push(dataDir)
-  const board = Array.from({ length: 20 }, (_, i) => ({
+  const board = Array.from({ length: 35 }, (_, i) => ({
     id: String(i), code: 'P-' + i, name: 'Task ' + i, createdOn: 'local', status: 'Done',
     statusAt: i < 10 ? 100 + i : i, // The second batch arrives late from sync.
   }))
-  let count = 9
+  let count = 0
   const consult = vi.fn(async (_prompt: string) => answer)
   const addLesson = vi.fn()
   const write = vi.fn()
   const ctx = {
     nodes: { self: () => ({ id: 'local' }) },
-    projects: { list: () => [{ id: 'p' }], board: () => board.slice(0, count) },
+    projects: { list: () => [{ id: 'p', router: { nodeId: 'local' } }], board: () => board.slice(0, count) },
     work: { consult }, knowledge: { addLesson, lessons: () => 'Known lesson', rules: () => 'Known rule' },
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
       { event: 'task.sent_back', data: { note: 'x'.repeat(400) } },
@@ -34,6 +34,8 @@ function fixture(answer: string) {
 it('consults once for ten Done tasks with their evidence and stores grounded lessons', async () => {
   const f = fixture('[{"text":"Name the test.","tasks":["P-0"]},{"text":"Invented evidence.","tasks":["P-99"]}]')
   const pass = f.start()
+  await pass()
+  f.finish(9)
   await pass()
   expect(f.consult).not.toHaveBeenCalled()
   f.finish(10)
@@ -50,8 +52,10 @@ it('consults once for ten Done tasks with their evidence and stores grounded les
 
 it('consumes a bad answer across restarts and waits for ten more Done tasks', async () => {
   const f = fixture('bad JSON')
+  const firstPass = f.start()
+  await firstPass()
   f.finish(10)
-  await f.start()()
+  await firstPass()
   f.finish(19)
   const pass = f.start()
   await pass()
@@ -61,4 +65,23 @@ it('consumes a bad answer across restarts and waits for ten more Done tasks', as
   expect(f.consult).toHaveBeenCalledTimes(2)
   expect(f.addLesson).not.toHaveBeenCalled()
   expect(f.write).toHaveBeenLastCalledWith('info', 'sparky.lessons', { projectId: 'p', data: { stored: 0 } })
+})
+
+it('baselines existing Done tasks and consults only after ten new completions', async () => {
+  const f = fixture('[]')
+  f.finish(25)
+  await f.start()()
+  expect(f.consult).not.toHaveBeenCalled()
+
+  const pass = f.start()
+  f.finish(34)
+  await pass()
+  expect(f.consult).not.toHaveBeenCalled()
+  f.finish(35)
+  await pass()
+  expect(f.consult).toHaveBeenCalledTimes(1)
+  const prompt = JSON.parse(f.consult.mock.calls[0]![0].split('\n').at(-1)!)
+  expect(prompt.tasks.map((task: { code: string }) => task.code)).toEqual(
+    Array.from({ length: 10 }, (_, i) => 'P-' + (25 + i)),
+  )
 })
