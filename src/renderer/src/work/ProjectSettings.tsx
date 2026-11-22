@@ -69,13 +69,13 @@ function equal(a: Values[Field], b: Values[Field]): boolean {
 }
 
 function Setting({ label, hint, changed, error, children }: {
-  label: string; hint: string; changed?: boolean; error?: string | undefined; children: (id: string) => ReactNode
+  label: string; hint?: string; changed?: boolean; error?: string | undefined; children: (id: string) => ReactNode
 }) {
   const id = useId()
   return <div className="project-setting">
     <div className="project-setting-label"><label htmlFor={id}>{label}</label>{changed && <small>Changed</small>}</div>
     <div className="project-setting-control">{children(id)}
-      <small id={id + '-hint'}>{hint}</small>
+      {hint && <small id={id + '-hint'}>{hint}</small>}
       {error && <p className="error-line" role="alert">{error}</p>}
     </div>
   </div>
@@ -100,6 +100,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const content = useRef<HTMLDivElement>(null)
   const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
+  const [deskMessage, setDeskMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
   const [picking, setPicking] = useState(false)
@@ -347,15 +348,26 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     themeOptions.set(values.theme, typeof selected === 'object' && selected ? selected.name : selected ?? 'None')
   }
 
+  async function exportFile(saveFile: () => Promise<boolean>, success: string, setMessage: (message: string) => void) {
+    setExporting(true)
+    setMessage('')
+    try { if (await saveFile()) setMessage(success) }
+    catch (error) { setMessage(error instanceof Error ? error.message : String(error)) }
+    finally { setExporting(false) }
+  }
+
   const panels = <>
     {!onDevice && <section hidden={section !== 'Audit'} className="project-settings-section"><h2>Audit</h2>
-      <button type="button" className="ghost" disabled={exporting} onClick={async () => {
-        setExporting(true); setAuditMessage('')
-        try { if (await window.perkos.projects.exportAudit(project.id)) setAuditMessage('Audit trail saved.') }
-        catch (error) { setAuditMessage(error instanceof Error ? error.message : String(error)) }
-        finally { setExporting(false) }
-      }}>Export audit trail</button>
-      {auditMessage && <p role="status">{auditMessage}</p>}
+      <Setting label="Export audit trail">{id => <div>
+        <button id={id} type="button" className="ghost" disabled={exporting}
+          onClick={() => void exportFile(() => window.perkos.projects.exportAudit(project.id), 'Audit trail saved.', setAuditMessage)}>Export audit trail</button>
+        {auditMessage && <p role="status">{auditMessage}</p>}
+      </div>}</Setting>
+      <Setting label="Export as desk" hint="Save this project's team, questions and look as a desk file, to publish it or share it. It carries no folders, keys, knowledge, chats or tasks.">{id => <div>
+        <button id={id} type="button" className="ghost" disabled={exporting} aria-describedby={id + '-hint'}
+          onClick={() => void exportFile(() => window.perkos.projects.exportDesk(project.id), 'Desk file saved.', setDeskMessage)}>Export as desk</button>
+        {deskMessage && <p role="status">{deskMessage}</p>}
+      </div>}</Setting>
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
       <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>
