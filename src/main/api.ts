@@ -49,6 +49,8 @@ import { windowErrors } from './core/window-errors'
 import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
+import type { WorkOrders } from './core/work-orders'
+import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 
@@ -84,6 +86,7 @@ export interface ApiHost {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  deviceId?: string
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
   /** With `peer`: who that computer says is behind this call there. Without it, nothing is known of them. */
@@ -282,6 +285,48 @@ function projectSettings(project: Project) {
     checkMinutes: project.checkMinutes ?? DEFAULT_CHECK_MINUTES,
     selfRepair: project.selfRepair !== false,
     rebalanceWaiting: project.rebalanceWaiting !== false,
+  }
+}
+
+export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handIn', 'work.release'])
+export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
+const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
+
+function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
+  const available = () => {
+    const { deviceId } = host
+    if (host.local || host.peer !== undefined || host.scope !== 'coordinate' || host.buildTasks !== true || deviceId === undefined) {
+      throw new Error(WORK_PERMISSION)
+    }
+    const orders = ctx.get('workOrders')
+    const bots = ctx.bots.list().filter(bot => bot.runtime === 'session' && bot.model === deviceId)
+    const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
+    if (orders !== undefined) workClaims.set(orders, claims)
+    const taken = bots.find(bot => claims.get(bot.id) === deviceId && orders?.open(bot.id)?.takenAt !== undefined)
+    return { deviceId, orders, bots, claims, taken }
+  }
+  const settle = (value: unknown, label: string, finish: (orders: WorkOrders, id: string, message: string) => boolean) => {
+    const { orders, taken, claims } = available()
+    if (orders === undefined || taken === undefined) throw new Error('Take a work order first.')
+    const message = text(value, label)
+    if (!message.trim()) throw new Error(`Enter a ${label}.`)
+    if (!finish(orders, taken.id, message)) throw new Error('Take a work order first.')
+    claims.delete(taken.id)
+  }
+  return {
+    'work.next': () => {
+      const { deviceId, orders, bots, claims, taken } = available()
+      const bot = taken ?? bots.find(each => {
+        const order = orders?.open(each.id)
+        return order !== undefined && order.takenAt === undefined
+      })
+      const order = bot === undefined ? undefined : orders?.take(bot.id)
+      if (bot === undefined || order === undefined) return null
+      claims.set(bot.id, deviceId)
+      return { agent: { id: bot.id, name: bot.name }, folder: order.folder, instructions: order.prompt }
+    },
+    'work.handIn': summary => settle(summary, 'summary', (orders, id, message) => orders.handIn(id, message)),
+    'work.release': reason => settle(reason, 'reason', (orders, id, message) => orders.release(id, message)),
   }
 }
 
@@ -1336,6 +1381,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
@@ -1452,7 +1498,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }
   }
   return {
-    handlers,
+    handlers: { ...handlers, ...sessionWork(ctx, host) },
     dispose: () => {
       for (const id of opened) ctx.terminals.close(id)
       opened.clear()

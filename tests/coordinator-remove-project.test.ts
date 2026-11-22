@@ -11,6 +11,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { WorkOrders } from '../src/main/core/work-orders'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
@@ -20,6 +21,7 @@ let ctx: Context
 let access: RemoteAccess | undefined
 const transport = { pickFolder: async () => undefined, openExternal: async () => undefined }
 const denial = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
+const workPermission = 'Turn on May work on tasks for this device under Devices in Settings.'
 const makeProject = () => ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Test project' }).id
 
 beforeEach(async () => {
@@ -41,7 +43,7 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-it('requires a grant to delete projects and tasks and clears it when the device stops coordinating', async () => {
+it('requires grants to build or delete and clears them when the device stops coordinating', async () => {
   const port = await freePort()
   const base = `http://127.0.0.1:${port}`
   access = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
@@ -74,11 +76,30 @@ it('requires a grant to delete projects and tasks and clears it when the device 
   const task = ctx.projects.createTask({ projectId: project, name: 'Test task' }).id
   expect(device.removeProjects).toBeUndefined()
   expect(device.buildTasks).toBeUndefined()
+  expect((await ask('work.next')).error).toBe(workPermission)
+  expect(() => window['work.next']!()).toThrow(workPermission)
   expect((await ask('remote.setBuildTasks', device.id, true)).error).toBe(NOT_FROM_A_DEVICE)
   expect(window['remote.setBuildTasks']!(device.id, true)).toMatchObject({ devices: [{ buildTasks: true }] })
   window['remote.setBuildTasks']!(device.id, false)
   expect(access.status().devices[0]?.buildTasks).toBeUndefined()
   window['remote.setBuildTasks']!(device.id, true)
+  const orders = new WorkOrders()
+  ctx.provide('workOrders', orders)
+  const { id, name } = ctx.bots.create({ name: 'Builder', role: '', runtime: 'session', model: device.id, instructions: '' })
+  expect(await ask('work.next')).toMatchObject({ result: null })
+  const order = { agentId: id, folder: join(dataDir, 'task'), prompt: 'Build the task.' }
+  const offered = orders.offer(order)
+  expect((await ask('work.handIn', 'Too soon.')).error).toBe('Take a work order first.')
+  expect(await ask('work.next')).toMatchObject({ result: { agent: { id, name }, folder: order.folder, instructions: order.prompt } })
+  expect((await ask('work.handIn', '  ')).error).toBe('Enter a summary.')
+  expect((await ask('work.handIn', 'Finished.')).error).toBeUndefined()
+  await expect(offered).resolves.toBe('Finished.')
+  expect(await ask('work.next')).toMatchObject({ result: null })
+
+  const released = expect(orders.offer(order)).rejects.toThrow('Unable to finish.')
+  await ask('work.next')
+  expect((await ask('work.release', 'Unable to finish.')).error).toBeUndefined()
+  await released
   expect((await ask('projects.remove', project)).error).toBe(denial)
   expect(ctx.projects.project(project)).toBeDefined()
   expect((await ask('tasks.remove', task)).error).toBe('To let this coordinator delete tasks, turn on May delete projects under Devices in Settings.')
@@ -93,6 +114,7 @@ it('requires a grant to delete projects and tasks and clears it when the device 
   expect(ctx.projects.project(project)).toBeUndefined()
 
   access.setScope(device.id, 'view')
+  expect((await ask('work.next')).error).toBe(workPermission)
   expect(access.status().devices[0]?.removeProjects).toBeUndefined()
   expect(() => window['remote.setRemoveProjects']!(device.id, true)).toThrow('Only a device that coordinates')
   expect(access.status().devices[0]?.buildTasks).toBeUndefined()
@@ -100,6 +122,27 @@ it('requires a grant to delete projects and tasks and clears it when the device 
   access.setScope(device.id, 'coordinate')
   expect(access.status().devices[0]?.buildTasks).toBeUndefined()
   expect((await ask('projects.remove', makeProject())).error).toBe(denial)
+})
+
+it('keeps a claimed order tied to its device, even when the agent is rebound', async () => {
+  const orders = new WorkOrders()
+  ctx.provide('workOrders', orders)
+  const api = (deviceId: string) => createApi(ctx, { ...transport, local: false, scope: 'coordinate', buildTasks: true, deviceId }).handlers
+  const owner = api('owner')
+  const other = api('other')
+  const agent = ctx.bots.create({ name: 'Builder', role: '', runtime: 'session', model: 'owner', instructions: '' })
+  const offered = orders.offer({ agentId: agent.id, folder: dataDir, prompt: 'Build the task.' })
+  expect(other['work.next']!()).toBeNull()
+  expect(owner['work.next']!()).toMatchObject({ agent: { id: agent.id } })
+  expect(() => other['work.handIn']!('Finished.')).toThrow('Take a work order first.')
+  expect(() => other['work.release']!('Unable to finish.')).toThrow('Take a work order first.')
+  ctx.bots.update(agent.id, { model: 'other' })
+  expect(other['work.next']!()).toBeNull()
+  expect(() => other['work.handIn']!('Finished.')).toThrow('Take a work order first.')
+  expect(() => owner['work.release']!('Unable to finish.')).toThrow('Take a work order first.')
+  ctx.bots.update(agent.id, { model: 'owner' })
+  api('owner')['work.handIn']!('Finished.')
+  await expect(offered).resolves.toBe('Finished.')
 })
 
 it('refuses a coordinator deleting a task through a linked computer', async () => {

@@ -1834,6 +1834,11 @@ export interface PerkosApi {
     /** The person pressed the message's action button. */
     act(projectId: string, messageId: string): Promise<void>
   }
+  work: {
+    next(): Promise<{ agent: Pick<Bot, 'id' | 'name'>; folder: string; instructions: string } | null>
+    handIn(summary: string): Promise<void>
+    release(reason: string): Promise<void>
+  }
   proof: { image(taskId: string, id: string): Promise<string> }
   tasks: {
     buildWaits(projectId: string): Promise<Record<string, BuildWait>>
