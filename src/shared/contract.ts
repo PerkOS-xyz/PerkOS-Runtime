@@ -624,6 +624,8 @@ export interface KnowledgeNoteView {
   /** Where it came from: `person`, `task:<id>`, `agent:<id>`… */
   source?: string
   excerpt: string
+  links?: { scopeId: string; id: string }[]
+  backlinks?: { scopeId: string; id: string }[]
 }
 
 /** One note with its text. */
