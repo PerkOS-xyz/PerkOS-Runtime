@@ -2364,6 +2364,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   pointer-events: none;
 }
 .toast {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
@@ -2379,10 +2380,29 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .toast > button:first-child { border: 0; border-radius: inherit; background: var(--transparent); color: inherit; font: inherit; }
 .toast > .ghost { margin: 6px; }
 .toast span { color: var(--text-muted); }
+.toast-countdown {
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  border-radius: 0 0 11px 11px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.toast-countdown-bar {
+  height: 100%;
+  background: var(--ember);
+  animation: toast-countdown linear both;
+}
+@keyframes toast-countdown {
+  from { width: var(--toast-countdown-width, 100%); }
+  to { width: 0; }
+}
 @keyframes toast-in { from { opacity: 0; } }
 @keyframes toast-out { to { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .toast, .toast[data-leaving='true'] { animation: none; }
+  .toast-countdown { display: none; }
+  .toast-countdown-bar { animation: none; }
 }
 
 .topbar { flex: none; display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 20px 0 18px; border-bottom: var(--outline-weight, 1px) solid var(--line); background: var(--bar-fill, var(--bg-72)); backdrop-filter: blur(8px); position: relative; z-index: 20; }

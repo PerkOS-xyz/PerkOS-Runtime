@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { X } from 'lucide-react'
 import { addToast, toastOf, type Toast } from '../../shared/toasts'
 import { readToastPref, subscribeToastPref } from './toast-pref'
@@ -6,6 +6,8 @@ import { readToastPref, subscribeToastPref } from './toast-pref'
 type OpenTask = (projectId: string, taskId: string) => void
 
 type ToastProps = { onScreen: string | undefined; onOpen: OpenTask }
+const NOTICE_DURATION_MS = 5000
+const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
 
 export function Toasts(props: ToastProps) {
   const enabled = useSyncExternalStore(subscribeToastPref, readToastPref)
@@ -39,24 +41,31 @@ function ActiveToasts({ onScreen, onOpen }: ToastProps) {
 function Notice({ toast, paused, onOpen, remove }: {
   toast: Toast; paused: boolean; onOpen: OpenTask; remove: (toast: Toast) => void
 }) {
-  const remaining = useRef(5000)
+  const remaining = useRef(NOTICE_DURATION_MS)
+  const [countdown, setCountdown] = useState({ duration: NOTICE_DURATION_MS, revision: 0 })
   const [closing, setClosing] = useState<Toast>()
   const leaving = closing === toast
+  const reducedMotion = window.matchMedia?.(REDUCED_MOTION).matches
 
-  useEffect(() => { remaining.current = 5000 }, [toast])
-  useEffect(() => {
+  useLayoutEffect(() => {
+    remaining.current = NOTICE_DURATION_MS
+    setCountdown(current => ({ duration: NOTICE_DURATION_MS, revision: current.revision + 1 }))
+  }, [toast])
+  useLayoutEffect(() => {
     if (paused || toast.sticky || leaving) return
+    const duration = remaining.current
+    setCountdown(current => current.duration === duration ? current : { ...current, duration })
     const started = performance.now()
-    const timer = window.setTimeout(() => setClosing(toast), remaining.current)
+    const timer = window.setTimeout(() => setClosing(toast), duration)
     return () => {
       window.clearTimeout(timer)
-      remaining.current -= performance.now() - started
+      remaining.current = Math.max(0, duration - (performance.now() - started))
     }
   }, [toast, paused, leaving])
 
   useEffect(() => {
     if (!leaving) return
-    const timer = window.setTimeout(() => remove(toast), window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 300)
+    const timer = window.setTimeout(() => remove(toast), window.matchMedia?.(REDUCED_MOTION).matches ? 0 : 300)
     return () => window.clearTimeout(timer)
   }, [leaving, remove, toast])
 
@@ -68,5 +77,12 @@ function Notice({ toast, paused, onOpen, remove }: {
       onOpen(projectId, taskId)
     }}>{content}</button>}
     <button type="button" className="ghost" aria-label="Dismiss notice" onClick={() => setClosing(toast)}><X size={16} /></button>
+    {!toast.sticky && !reducedMotion && !leaving && <div className="toast-countdown" aria-hidden="true">
+      <div key={`${countdown.revision}:${countdown.duration}`} className="toast-countdown-bar" style={{
+        '--toast-countdown-width': `${100 * countdown.duration / NOTICE_DURATION_MS}%`,
+        animationDuration: `${countdown.duration}ms`,
+        animationPlayState: paused ? 'paused' : 'running',
+      } as CSSProperties} />
+    </div>}
   </div>
 }
