@@ -1,5 +1,6 @@
 import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
-import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
+import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion, KnowledgeNote, KnowledgeNoteView } from '../shared/contract'
+import { learningEffect } from '../shared/learning-effect'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
@@ -37,6 +38,7 @@ export const tools = [
     value: { type: ['string', 'integer', 'boolean', 'object', 'null', 'array'], items: string },
   }, ['project', 'field', 'value']),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
+  tool('learning', 'Compare completed tasks and send-backs in the seven days before and after each project rule or lesson.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
@@ -180,6 +182,19 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     }
   }
   const tasks = await client.call<Task[]>('tasks.list', [input.project])
+  if (name === 'learning') {
+    const scope = `project:${s('project')}`
+    const listed = await client.call<KnowledgeNoteView[]>('knowledge.notes', [scope])
+    const notes = await Promise.all(listed.filter(note => note.category === 'Rules' || note.category === 'Lessons')
+      .map(note => client.call<KnowledgeNote>('knowledge.read', [scope, note.id])))
+    return learningEffect(notes.map(note => ({ text: note.body.replace(/\nSeen in:[^\n]*\s*$/, '').trim(), at: note.updatedAt })), tasks, Date.now())
+      .map(effect => ({
+        ...effect,
+        sentence: effect.enough
+          ? `After this note ${effect.after.sentBack} of ${effect.after.finished} tasks were sent back; before it ${effect.before.sentBack} of ${effect.before.finished}.`
+          : 'Not enough tasks yet to tell.',
+      }))
+  }
   const find = (id: string): Task => {
     const task = tasks.find(t => t.id === id) ?? tasks.find(t => t.code === id)
     if (!task) throw new Error(`Task ${id} was not found. Read the board and use its ID or code.`)
