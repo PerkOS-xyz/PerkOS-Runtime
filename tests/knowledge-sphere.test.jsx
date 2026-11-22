@@ -12,8 +12,7 @@ vi.mock('d3-force-3d', { spy: true })
 const scope = { id: 'project:p', kind: 'project', label: 'Launch' }
 const globalScope = { id: 'global', kind: 'global', label: 'Global' }
 const note = { id: 'plan', scopeId: scope.id, title: 'Launch plan for the next release', category: 'Decisions', excerpt: 'Pick a date', body: 'Launch on Monday.', path: 'plan.md', updatedAt: 0 }
-const noteLabel = 'Launch plan for the next …'
-let root, container, context, circles, read
+let root, container, context, circles, labels, read
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -22,15 +21,21 @@ beforeEach(() => {
   context = Object.fromEntries(methods.map(name => [name, vi.fn()]))
   context.createLinearGradient = () => ({ addColorStop: vi.fn() })
   circles = []
-  context.clearRect.mockImplementation(() => { circles = [] })
+  labels = []
+  context.clearRect.mockImplementation(() => { circles = []; labels = [] })
   context.arc = (x, y, radius) => { circles.push({ x, y, radius }) }
   context.fill = vi.fn(() => [context.fillStyle, context.shadowBlur, context.globalAlpha])
   context.stroke = vi.fn(() => [context.strokeStyle, context.lineWidth])
-  context.fillText = vi.fn((text) => [text, context.font, context.fillStyle])
+  context.measureText = vi.fn(text => ({ width: text.length * 6 }))
+  context.fillText = vi.fn((text, x, y) => {
+    if (context.font.includes('IBM Plex Mono')) labels.push({ text, x, y, font: context.font })
+    return [text, context.font, context.fillStyle]
+  })
   context.strokeText = vi.fn((text) => [text, context.strokeStyle])
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context)
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(460)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(320)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 460, height: 320 })
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
   for (const [name, value] of Object.entries({
     '--sparky': '#ff69b4', '--ember': '#ff9900', '--ember-soft': '#ffbbaa',
@@ -69,10 +74,20 @@ async function show(props) {
   return canvas
 }
 
-function pointer(canvas, type, { x, y }) {
-  const event = new MouseEvent(type, { bubbles: true, clientX: 230 + x, clientY: 160 + y })
+function pointer(canvas, type, { x, y }, shiftKey = false) {
+  const event = new MouseEvent(type, { bubbles: true, clientX: 230 + x, clientY: 160 + y, shiftKey })
   Object.defineProperty(event, 'pointerId', { value: 1 })
   canvas.dispatchEvent(event)
+}
+
+function wheel(canvas, factor, { x = 0, y = 0 } = {}) {
+  canvas.dispatchEvent(new WheelEvent('wheel', { clientX: 230 + x, clientY: 160 + y, deltaY: -Math.log(factor) / 0.002 }))
+}
+
+function screenPosition({ x, y }) {
+  const [scale] = context.scale.mock.lastCall
+  const [originX, originY] = context.translate.mock.lastCall
+  return { x: originX - 230 + x * scale, y: originY - 160 + y * scale }
 }
 
 const notePosition = () => circles.find(circle => circle.radius < 3)
@@ -150,16 +165,91 @@ it('draws the System map shapes, glow and labels with a legend and counts', asyn
   expect(context.fillText.mock.calls.some(([text]) => text.startsWith('Launch plan'))).toBe(false)
   act(() => pointer(canvas, 'pointermove', notePosition()))
   expect(context.fillText.mock.results.map(result => result.value)).toContainEqual(
-    [noteLabel, expect.stringContaining("'IBM Plex Mono', monospace"), '#eee'],
+    [note.title, expect.stringContaining("'IBM Plex Mono', monospace"), '#eee'],
   )
-  expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual([noteLabel, '#000'])
+  expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual([note.title, '#000'])
   expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#334455', 0.7])
-  context.fillText.mockClear()
+})
+
+it('anchors wheel zoom at the pointer, pans with Shift and resets the view on an empty double click', async () => {
+  const canvas = await show({ scope: globalScope, onBrowse: () => {} })
+  const start = notePosition()
+  act(() => wheel(canvas, 3, start))
+  expect(screenPosition(notePosition()).x).toBeCloseTo(start.x)
+  expect(screenPosition(notePosition()).y).toBeCloseTo(start.y)
+  act(() => wheel(canvas, 10, start))
+  expect(context.scale).toHaveBeenLastCalledWith(12, 12)
+  expect(screenPosition(notePosition()).x).toBeCloseTo(start.x)
+  expect(screenPosition(notePosition()).y).toBeCloseTo(start.y)
+  const end = { x: start.x + 34, y: start.y - 21 }
   act(() => {
-    pointer(canvas, 'pointermove', { x: 220, y: 150 })
-    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1000 }))
+    pointer(canvas, 'pointerdown', start, true)
+    pointer(canvas, 'pointermove', end, true)
+    pointer(canvas, 'pointerup', end, true)
   })
-  expect(context.fillText.mock.calls.some(([text]) => text.startsWith('Launch plan'))).toBe(false)
+  expect(notePosition()).toEqual(start)
+  expect(screenPosition(notePosition()).x).toBeCloseTo(end.x)
+  expect(screenPosition(notePosition()).y).toBeCloseTo(end.y)
+  expect(read).not.toHaveBeenCalled()
+  act(() => pointer(canvas, 'dblclick', end))
+  expect(context.scale).toHaveBeenLastCalledWith(12, 12)
+  act(() => {
+    pointer(canvas, 'pointerdown', { x: 0, y: 0 })
+    pointer(canvas, 'pointermove', { x: 50, y: 25 })
+    pointer(canvas, 'pointerup', { x: 50, y: 25 })
+  })
+  expect(notePosition()).not.toEqual(start)
+  act(() => pointer(canvas, 'dblclick', { x: -220, y: -150 }))
+  expect(context.scale).toHaveBeenLastCalledWith(1, 1)
+  expect(context.translate).toHaveBeenLastCalledWith(230, 160)
+  expect(notePosition()).toEqual(start)
+})
+
+it('prioritizes crowded labels and reveals note names at a constant screen size', () => {
+  const notes = [...categoryNotes('Small', 1), ...categoryNotes('Larger', 2), ...categoryNotes('Rear', 1)]
+    .map((item, index) => ({ ...item, title: `Note ${index}` }))
+  // Put the category names and the first two note names close enough to collide.
+  vi.mocked(forces.forceSimulation).mockImplementationOnce(positions => {
+    const coordinates = {
+      'cat:global:Small': [0.25, -0.2, 0],
+      'cat:global:Larger': [0.27, -0.2, 0],
+      'cat:global:Rear': [0, 0, -1],
+      'note:global:Small-0': [-0.3, 0, 0],
+      'note:global:Larger-0': [-0.25, 0, 0],
+      'note:global:Larger-1': [0.3, 0.19, 0],
+      'note:global:Rear-0': [0.1, 0.2, -0.4],
+    }
+    const simulation = { stop: () => simulation, force: () => simulation, tick: () => {
+      for (const position of positions.slice(1)) [position.x, position.y, position.z] = coordinates[position.id]
+    } }
+    return simulation
+  })
+  act(() => root.render(<BrainGraph center={{ scope: globalScope, notes }} onCategory={() => {}} onNote={() => {}} />))
+  const canvas = container.querySelector('canvas')
+  const names = () => labels.map(({ text }) => text)
+  expect(names()).toEqual(['Global', 'Larger'])
+  const centerFont = labels[0].font
+  const frontNote = circles.find(({ x, y }) => x < 0 && y === 0)
+  act(() => pointer(canvas, 'pointermove', frontNote))
+  expect(names().at(-1)).toBe('Note 0')
+  const noteFont = labels.at(-1).font
+  act(() => {
+    pointer(canvas, 'pointermove', { x: -220, y: -150 })
+    wheel(canvas, 3)
+  })
+  expect(names()).toEqual(['Global', 'Larger', 'Note 0', 'Note 2'])
+  expect(labels[0].font).toBe(centerFont)
+  expect(labels.find(({ text }) => text === 'Note 0').font).toBe(noteFont)
+  const rearNote = circles.find(({ x, y }) => x > 0 && y > 0)
+  act(() => pointer(canvas, 'pointermove', screenPosition(rearNote)))
+  expect(names().at(-1)).toBe('Note 3')
+  const centerLabel = labels.find(({ text }) => text === 'Global')
+  expect(labels.at(-1).y).toBeGreaterThanOrEqual(centerLabel.y + 11 + 3.2)
+  act(() => wheel(canvas, 1.01, screenPosition(rearNote)))
+  expect(names().at(-1)).toBe('Note 3')
+  act(() => pointer(canvas, 'pointermove', screenPosition({ x: 0.25 * 112, y: -0.2 * 112 })))
+  expect(names().at(-1)).toBe('Small')
+  expect(names()).not.toContain('Larger')
 })
 
 it('draws Sparky’s head at the center once the image loads', async () => {
@@ -195,8 +285,8 @@ it('rotates on drag, zooms on wheel and opens a project note at its new position
   expect(noteOpacity()).not.toBeCloseTo(startOpacity)
   act(() => pointer(canvas, 'pointerup', end))
   expect(read).not.toHaveBeenCalled()
-  act(() => canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 })))
-  const zoomed = { x: turned.x * Math.exp(0.2), y: turned.y * Math.exp(0.2) }
+  act(() => wheel(canvas, Math.exp(0.2), { x: 30, y: 20 }))
+  const zoomed = screenPosition(turned)
   await act(async () => {
     pointer(canvas, 'pointerdown', zoomed)
     pointer(canvas, 'pointerup', zoomed)
