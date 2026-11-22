@@ -55,6 +55,23 @@ const SKIPPED = new Set(['.obsidian', '.trash', '.git', 'node_modules'])
 const PLAIN = 'Notes'
 /** Work the person approved lands here. */
 export const LEARNED = 'Learned'
+const LESSONS = 'Lessons'
+const LESSON_LIMIT = 30
+const sentenceSegments = new Intl.Segmenter('en', { granularity: 'sentence' })
+
+function lessonKey(text: string): string {
+  return text.trim().toLowerCase().replace(/[\p{P}\s]+$/u, '')
+}
+
+function isSeparateKnowledge(note: KnowledgeNote): boolean {
+  return note.category === 'Rules' || note.category === LESSONS
+}
+
+function requireSafeText(text: string): void {
+  if (looksSecret(text)) {
+    throw new Error('This note looks like it has a key, a token or a password in it. Keep those in Settings, under Models, where they stay encrypted: notes are plain files that can travel to your other computers.')
+  }
+}
 /** The most notes one scope lists. */
 const MOST_NOTES = 2000
 /** How much of a scope's notes an agent reads with every turn. */
@@ -319,12 +336,13 @@ export class Knowledge extends Service {
     const { fields, body } = parseNote(readFileSync(absolute, 'utf8'))
     const updated = Date.parse(fields.get('updated') ?? '')
     const source = fields.get('source')
-    const category = fields.get('category')
+    const writtenCategory = fields.get('category')
+    const category = writtenCategory ? categoryOf(writtenCategory) : file.category
     return {
       id: fields.get('perkos-id') ?? `p-${createHash('sha1').update(file.path).digest('hex').slice(0, 16)}`,
       scopeId,
-      title: basename(file.path).replace(/\.md$/i, ''),
-      category: category === undefined || category === '' ? file.category : categoryOf(category),
+      title: (category === LESSONS && source === 'sparky' && body.split('\n', 1)[0]?.trim()) || basename(file.path).replace(/\.md$/i, ''),
+      category,
       path: file.path,
       updatedAt: Number.isFinite(updated) ? updated : statSync(absolute).mtimeMs,
       ...(source === undefined || source === '' ? {} : { source }),
@@ -380,15 +398,14 @@ export class Knowledge extends Service {
    * file, and a new category moves it to that category's folder.
    * @param scopeId - the scope.
    * @param draft - the note.
-   * @param source - who wrote it: `person`, `task:<id>`, `agent:<id>`.
+   * @param source - who wrote it: `person`, `task:<id>`, `agent:<id>`, or `sparky`.
+   * @param updatedAt - the note's update time.
    * @returns the note as a list shows it.
    */
-  write(scopeId: string, draft: KnowledgeDraft, source = 'person'): KnowledgeNoteView {
+  write(scopeId: string, draft: KnowledgeDraft, source = 'person', updatedAt = Date.now()): KnowledgeNoteView {
     const title = fileTitle(draft.title)
     if (draft.title.trim() === '') throw new Error('Give the note a title.')
-    if (looksSecret(`${draft.title}\n${draft.body}`)) {
-      throw new Error('This note looks like it has a key, a token or a password in it. Keep those in Settings, under Models, where they stay encrypted: notes are plain files that can travel to your other computers.')
-    }
+    requireSafeText(`${draft.title}\n${draft.body}`)
     if (draft.id !== undefined && !/^[\w-]{1,80}$/.test(draft.id)) throw new Error('Invalid note id.')
     const folder = this.ensure(scopeId)
     const existing = draft.id === undefined ? undefined : this.all(scopeId).find(each => each.id === draft.id)
@@ -397,9 +414,11 @@ export class Knowledge extends Service {
     fields.set('perkos-id', existing?.id ?? draft.id ?? randomUUID())
     fields.set('category', category)
     fields.set('source', existing?.source ?? source)
-    fields.set('updated', new Date().toISOString())
+    fields.set('updated', new Date(updatedAt).toISOString())
     const place = category === PLAIN ? folder : join(folder, category)
-    let path = existing !== undefined && dirname(existing.path) === place && existing.title === title ? existing.path : join(place, `${title}.md`)
+    let path = existing !== undefined && dirname(existing.path) === place && (existing.title === draft.title || existing.title === title)
+      ? existing.path
+      : join(place, `${title}.md`)
     for (let n = 2; path !== existing?.path && existsSync(join(this.dir, path)); n++) path = join(place, `${title} ${n}.md`)
     const body = draft.body.endsWith('\n') ? draft.body : `${draft.body}\n`
     writeText(join(this.dir, path), formatNote({ fields, body }))
@@ -620,14 +639,14 @@ export class Knowledge extends Service {
       const db = this.ctx.get('db')!.database
       db.prepare('DELETE FROM temp.knowledge_search WHERE scope = ?').run(scope)
       const insert = db.prepare('INSERT INTO temp.knowledge_search(scope, path, title, body) VALUES (?, ?, ?, ?)')
-      for (const note of notes) insert.run(scope, note.path, note.title, note.body)
+      for (const note of notes) if (!isSeparateKnowledge(note)) insert.run(scope, note.path, note.title, note.body)
     }
     return notes
   }
 
   /** Rank safe notes by their text; refresh also supports computers without file watching. */
   search(scope: string, request: string): KnowledgeNote[] {
-    const notes = this.refresh(scope).filter(note => note.category !== 'Rules')
+    const notes = this.refresh(scope).filter(note => !isSeparateKnowledge(note))
     const stop = new Set(['a', 'an', 'to', 'of', 'in', 'is', 'it', 'on', 'as', 'at', 'be', 'by', 'or', 'we', 'do', 'the', 'and', 'for', 'with', 'this', 'that', 'what', 'how', 'can', 'you', 'our', 'are', 'from'])
     const words = [...new Set(request.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(word => !stop.has(word)).slice(0, 64)
     if (!words.length) return []
@@ -646,6 +665,46 @@ export class Knowledge extends Service {
 
   ruleNotes(projectId: string): KnowledgeNote[] {
     return this.all(`project:${projectId}`).filter(note => note.category === 'Rules' && this.safe(note))
+  }
+
+  addLesson(projectId: string, lesson: { text: string; evidence: string[] }): KnowledgeNoteView {
+    const text = lesson.text.trim()
+    requireSafeText(text)
+    const key = lessonKey(text)
+    if (!key || text.length > 240 || /[\r\n]/.test(text) || [...sentenceSegments.segment(text)].length !== 1) {
+      throw new Error('Give the lesson one sentence of at most 240 characters.')
+    }
+    const scope = `project:${projectId}`
+    const notes = this.all(scope).filter(isSeparateKnowledge)
+    const existing = notes.find(note => lessonKey(note.title) === key
+      || (note.category === 'Rules' && lessonKey(note.body.replace(/\nSeen in:[^\n]*\n?$/, '')) === key))
+    const body = existing?.body.trimEnd() ?? text
+    const evidenceLine = /\nSeen in: ?([^\n]*)$/.exec(body)
+    const evidence = [...new Set([...(evidenceLine?.[1]?.split(', ') ?? []), ...lesson.evidence].filter(Boolean))]
+    const updatedAt = Math.max(Date.now(), ...notes.map(note => Math.ceil(note.updatedAt) + 1))
+    const saved = this.write(scope, {
+      id: existing?.id,
+      title: existing?.title ?? text,
+      category: existing?.category ?? LESSONS,
+      body: `${evidenceLine ? body.slice(0, evidenceLine.index) : body}\nSeen in: ${evidence.join(', ')}`,
+    }, existing?.category === 'Rules' ? 'person' : 'sparky', updatedAt)
+    const older = notes.filter(note => note.category === LESSONS && note.id !== saved.id)
+    for (const note of older.slice(saved.category === LESSONS ? LESSON_LIMIT - 1 : LESSON_LIMIT)) this.remove(scope, note.id)
+    return saved
+  }
+
+  lessons(projectId: string): string {
+    const heading = 'Project lessons'
+    const lines: string[] = []
+    let size = heading.length
+    for (const note of this.all(`project:${projectId}`)) {
+      if (note.category !== LESSONS || !this.safe(note)) continue
+      const line = note.body.trim()
+      if (size + 2 + line.length > 2000) continue
+      lines.push(line)
+      size += 2 + line.length
+    }
+    return lines.length ? [heading, ...lines].join('\n\n') : ''
   }
 
   /** Accepted rules have their own fixed context budget. */
@@ -688,7 +747,7 @@ export class Knowledge extends Service {
   brief(scopeId: string, heading: string, excluded = new Set<string>()): string {
     let notes: KnowledgeNoteView[]
     try {
-      notes = this.all(scopeId).filter(note => note.category !== 'Rules' && !excluded.has(note.id) && this.safe(note))
+      notes = this.all(scopeId).filter(note => !isSeparateKnowledge(note) && !excluded.has(note.id) && this.safe(note))
     } catch {
       return ''
     }
