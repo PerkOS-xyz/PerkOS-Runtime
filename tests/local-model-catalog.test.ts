@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { LEAST_MEMORY, LOCAL_MODELS, SMALLEST_MODEL, fitsDisk, fitsMemory, offerFor, sizeLabel, type Computer } from '../src/main/plugins/runtime-builtin/catalog'
+import { LEAST_MEMORY, LOCAL_MODELS, SMALLEST_MODEL, fitsDisk, fitsMemory, offerFor, runsOn, sizeLabel, type Computer } from '../src/main/plugins/runtime-builtin/catalog'
 
 const GIB = 1024 ** 3
 const GB = 1e9
@@ -29,27 +29,28 @@ describe('the pinned models', () => {
     expect(LOCAL_MODELS.filter(model => model.section === 'regular')).toHaveLength(9)
     expect(LOCAL_MODELS.filter(model => model.section !== 'regular')).toMatchObject([
       {
-        id: 'qwen3.8-27b-abliterated', label: 'Qwen3.8 27B abliterated', section: 'heretic', base: 'Qwen3.8 27B', proven: false,
+        id: 'qwen3.8-27b-abliterated', label: 'Qwen3.8 27B abliterated', section: 'heretic', base: 'Qwen3.8 27B', proven: true, thinks: true, usesGb: 17.5,
         source: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
         file: 'Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf',
         url: 'https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF/resolve/c4b90228246aef7ecc6cb2be9d80575a911a0f3a/Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf',
         bytes: 16551316384, sha256: '0c7cfe3060493485bb9a6a51195897b0c1d347a49929206adb9a52170183ea03',
       },
       {
-        id: 'qwen3.8-27b-uncensored', label: 'Qwen3.8 27B Uncensored', section: 'uncensored', base: 'Qwen3.8 27B', proven: false,
+        id: 'qwen3.8-27b-uncensored', label: 'Qwen3.8 27B Uncensored', section: 'uncensored', base: 'Qwen3.8 27B', proven: true, thinks: true, usesGb: 22.8,
         source: 'JonathanColetti/Qwen3.8-27B-Uncensored-GGUF',
         file: 'Qwen3.8-27B-Uncensored-Q4_K_M.gguf',
         url: 'https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/resolve/45d0fc0ad6cfcf9eeee6008ddaea925536409b18/Qwen3.8-27B-Uncensored-Q4_K_M.gguf',
         bytes: 16810714528, sha256: '4c5e2db039e9325ac7724c8846c71356a24ad1cdfa28002d73ecb6be645f9675',
       },
       {
-        id: 'qwen3.6-35b-a3b-uncensored', label: 'Qwen3.6 35B A3B Uncensored', section: 'uncensored', base: 'Qwen3.6 35B A3B', proven: false,
+        id: 'qwen3.6-35b-a3b-uncensored', label: 'Qwen3.6 35B A3B Uncensored', section: 'uncensored', base: 'Qwen3.6 35B A3B', proven: true, thinks: true,
         source: 'HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive',
         file: 'Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
         url: 'https://huggingface.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/resolve/f12a584fecbeb5f20001130d8ecd66c9327ae685/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
         bytes: 21166758016, sha256: 'bbef58c37ce88820be9d98b6437f1cf4bac890c947bd55fc7b68e22098574231',
       },
     ])
+    expect(LOCAL_MODELS.find(model => model.id === 'qwen3.6-35b-a3b-uncensored')).not.toHaveProperty('usesGb')
   })
 
   it('filters explicit candidates by both section and proof before making an offer', () => {
@@ -68,9 +69,14 @@ describe('the pinned models', () => {
     expect(SMALLEST_MODEL.proven).toBe(true)
   })
 
-  it('leave out anything not seen to work: people are only offered proven models', () => {
-    expect(LOCAL_MODELS.filter(model => model.proven).map(model => model.id)).toEqual(['qwen3.5-4b', 'gpt-oss-20b', 'qwen3-coder-30b-a3b'])
-    // A computer with room for much more is still offered only what was proven.
+  it('marks all six models tested on the pinned engine', () => {
+    expect(LOCAL_MODELS.filter(model => model.proven).map(model => model.id)).toEqual([
+      'qwen3.5-4b', 'gpt-oss-20b', 'qwen3.8-27b-abliterated', 'qwen3.8-27b-uncensored',
+      'qwen3-coder-30b-a3b', 'qwen3.6-35b-a3b-uncensored',
+    ])
+  })
+
+  it('offers only tested Regular models even when all models fit', () => {
     expect(offered(mac(96), false)).toBe('Qwen3-Coder 30B A3B')
     expect(offerFor(mac(96)).smaller.map(model => model.label)).toEqual(['GPT-OSS 20B', 'Qwen3.5 4B'])
     expect(offered(mac(36), false)).toBe('Qwen3-Coder 30B A3B')
@@ -80,8 +86,14 @@ describe('the pinned models', () => {
     expect(offered(mac(8), false)).toBe('Qwen3.5 4B')
   })
 
+  it('defaults to tested Regular models when checking what runs', () => {
+    expect(runsOn(mac(96)).map(model => model.id)).toEqual(['qwen3-coder-30b-a3b', 'gpt-oss-20b', 'qwen3.5-4b'])
+  })
+
   it('say which ones always reason before answering, so the app can say so', () => {
-    expect(LOCAL_MODELS.filter(model => model.thinks).map(model => model.id)).toEqual(['gpt-oss-20b'])
+    expect(LOCAL_MODELS.filter(model => model.thinks).map(model => model.id)).toEqual([
+      'gpt-oss-20b', 'qwen3.8-27b-abliterated', 'qwen3.8-27b-uncensored', 'qwen3.6-35b-a3b-uncensored',
+    ])
   })
 })
 
