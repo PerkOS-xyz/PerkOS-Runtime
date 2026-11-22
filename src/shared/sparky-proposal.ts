@@ -1,4 +1,4 @@
-import type { TaskPriority } from './contract'
+import type { Routine, RoutineDraft, TaskPriority } from './contract'
 import { sayable } from './initiator'
 import { hasUnseen } from './unseen'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
@@ -45,6 +45,9 @@ export type ProposedAction =
   | { kind: 'close-cycle'; cycle: number }
   | { kind: 'goal'; goal: string }
   | { kind: 'copy-agent'; computer: string; source: string; copies: string[] | number; addToTeam?: true }
+  | ({ kind: 'routine' } & Omit<RoutineDraft, 'id' | 'enabled'>)
+  | { kind: 'routine-set'; routine: string; enabled: boolean }
+  | { kind: 'routine-remove'; routine: string }
   | SettingAction
 
 export type ProposalOutcome = 'done' | 'failed' | 'skipped' | 'cancelled'
@@ -71,6 +74,10 @@ export const proposalBrief = [
   '- {"kind":"drop-wait","task":"TASK-2","parent":"TASK-1"}',
   '- {"kind":"close-cycle","cycle":2}. Closing the current cycle starts the next one.',
   '- {"kind":"goal","goal":"..."}',
+  '- {"kind":"routine","name":"...","prompt":"...","acceptance":"...","agent":"agent-id","computer":"computer-id","hours":6}. Use "daily":"08:00" instead of "hours" for a daily routine.',
+  '- {"kind":"routine-set","routine":"routine-id","enabled":false}. Use true to resume it.',
+  '- {"kind":"routine-remove","routine":"routine-id"}',
+  'Propose a routine when the person asks for something to happen on a schedule.',
   '- {"kind":"copy-agent","computer":"computer-id","source":"agent-id","names":["Codex 5","Codex 6"],"addToTeam":true}. Use "count":4 instead of "names" for the next free numbers. Include addToTeam only if requested. Copies keep the source settings and access on that computer.',
   settingsBrief,
   'To reference a task created earlier in this proposal, give its create action a unique "key":"charts" and refer to it as "@charts" in a later task, parent or waits field. For example, update TASK-2 with "waits":["@charts"] to make it wait for the new task.',
@@ -184,6 +191,26 @@ function fields(value: Record<string, unknown>): Fields {
   return result
 }
 
+export function routineSchedule(every: Routine['every']): string {
+  if (every.kind === 'hours') return `every ${every.hours} hour${every.hours === 1 ? '' : 's'}`
+  return 'daily at ' + [every.hour, every.minute].map(part => String(part).padStart(2, '0')).join(':')
+}
+
+function parseSchedule(value: Record<string, unknown>): Routine['every'] {
+  const { hours, daily } = value
+  if (Object.hasOwn(value, 'hours') === Object.hasOwn(value, 'daily')) throw new Error('Choose either hours or a daily time.')
+  if (Object.hasOwn(value, 'hours')) {
+    if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > 168) {
+      throw new Error('Routine hours must be a whole number from 1 to 168.')
+    }
+    return { kind: 'hours', hours }
+  }
+  if (typeof daily !== 'string' || daily.length !== 5 || !/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(daily)) {
+    throw new Error('Use HH:MM from 00:00 to 23:59 for a daily routine.')
+  }
+  return { kind: 'daily', hour: Number(daily.slice(0, 2)), minute: Number(daily.slice(3)) }
+}
+
 function parseAction(raw: unknown, index: number): ProposedAction {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
   const value = raw as Record<string, unknown>
@@ -238,6 +265,20 @@ function parseAction(raw: unknown, index: number): ProposedAction {
       return { kind, computer: string(value.computer, 'computer', 200), source: string(value.source, 'source agent', 200),
         copies, ...(value.addToTeam === true ? { addToTeam: true } : {}) }
     }
+    case 'routine':
+      only(value, ['name', 'prompt', 'acceptance', 'agent', 'computer', 'hours', 'daily'])
+      return {
+        kind, name: taskName(value.name, index), prompt: string(value.prompt, 'prompt', 8000),
+        ...(Object.hasOwn(value, 'acceptance') ? { acceptance: string(value.acceptance, 'acceptance', 4000, true) } : {}),
+        agentId: string(value.agent, 'agent', 200), ownerNode: string(value.computer, 'computer', 200), every: parseSchedule(value),
+      }
+    case 'routine-set':
+      only(value, ['routine', 'enabled'])
+      if (typeof value.enabled !== 'boolean') throw new Error('Routine enabled must be true or false.')
+      return { kind, routine: string(value.routine, 'routine', 200), enabled: value.enabled }
+    case 'routine-remove':
+      only(value, ['routine'])
+      return { kind, routine: string(value.routine, 'routine', 200) }
     case 'setting':
       only(value, ['field', 'value'])
       return parseSetting(value.field, value.value)

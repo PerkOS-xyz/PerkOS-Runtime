@@ -67,6 +67,28 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
+it('forwards valid combined peer checks and drops malformed heads', async () => {
+  const peerMergeCheck = vi.fn(() => 'running')
+  ctx.provide('work')
+  ctx.set('work', { peerMergeCheck } as never)
+  const { handlers } = createApi(ctx, { ...linkedComputer, asking: { for: { kind: 'sparky' } } })
+  const token = 'a'.repeat(36)
+  const expiresAt = Date.now() + 60_000
+  const first = 'a'.repeat(40)
+  const head = 'b'.repeat(64)
+  const input = { base: 'c'.repeat(40), head, tree: 'd'.repeat(64), full: true }
+  for (const heads of [undefined, [first, head], [...Array(9).fill(first), head]]) {
+    const request = { ...input, ...(heads === undefined ? {} : { heads }) }
+    await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, request)).resolves.toBe('running')
+    expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, request)
+  }
+  peerMergeCheck.mockClear()
+  for (const heads of [null, head, [], [head], [...Array(10).fill(first), head], [first, 'g'.repeat(40), head], [head, first], [1, head]]) {
+    await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, heads })).resolves.toBeUndefined()
+  }
+  expect(peerMergeCheck).not.toHaveBeenCalled()
+})
+
 it('opens a known project in a desktop window and refuses unknown projects and paired devices', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   const openWindow = vi.fn()

@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
+import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, routineSchedule, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -51,6 +51,8 @@ type WindowCall =
   | [typeof PR_RETRY, string, string, string]
   | [typeof FINISH_REVIEW, string, string]
   | ['tasks.create', TaskDraft]
+  | ['routines.save', string, RoutineDraft | { id: string; enabled: boolean }]
+  | ['routines.remove', string, string]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
   | ['tasks.note' | 'tasks.sendBack', string, string]
@@ -323,6 +325,7 @@ function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId:
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
   created: ReadonlyMap<string, string> = new Map(), home = false, shown?: readonly CheckedAction[],
+  routines: readonly Routine[] = [],
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -351,6 +354,30 @@ export function checkActions(
       const task = 'task' in action ? get(action.task) : undefined
       const label = task === undefined ? '' : taskLabel(task)
       switch (action.kind) {
+        case 'routine': {
+          const { kind: _kind, ...draft } = action
+          const computer = computers.find(each => each.id === draft.ownerNode)
+          if (computer === undefined) throw new Error('Choose a known computer for the routine.')
+          const agent = computer.agents.find(each => each.id === draft.agentId)
+          if (agent === undefined) throw new Error('The routine agent is unavailable on ' + computer.name + '.')
+          return {
+            label: `Create routine ${draft.name}, ${routineSchedule(draft.every)}, for ${agent.name}`,
+            details: ['Computer: ' + computer.name, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : [])],
+            call: ['routines.save', project.id, { ...draft, enabled: true }],
+          }
+        }
+        case 'routine-set':
+        case 'routine-remove': {
+          const routine = routines.find(each => each.id === action.routine && each.projectId === project.id)
+          if (routine === undefined) throw new Error('That routine is not in this project.')
+          if (action.kind === 'routine-remove') {
+            return { label: 'Remove routine ' + routine.name, details: [], call: ['routines.remove', project.id, routine.id] }
+          }
+          return {
+            label: (action.enabled ? 'Resume routine ' : 'Pause routine ') + routine.name, details: [],
+            call: ['routines.save', project.id, { id: routine.id, enabled: action.enabled }],
+          }
+        }
         case 'copy-agent': {
           const node = computers.find(each => each.id === action.computer)
           if (node?.canCopy !== true) throw new Error('Choose this computer or an online linked computer.')
@@ -653,7 +680,13 @@ export async function runProposal(
     let outcome: ProposalOutcome = 'skipped'
     if (!stopped) {
       try {
-        const call = check(index, created)
+        let call = check(index, created)
+        if (call[0] === 'routines.save' && !('name' in call[2])) {
+          const [, id, change] = call
+          const routine = ctx.projects.routines(id).find(each => each.id === change.id)
+          if (routine === undefined) throw new Error('That routine no longer exists in this project.')
+          call = ['routines.save', id, { ...routine, enabled: change.enabled }]
+        }
         const result = await invoke(...resolveCall(call, created))
         if (action.teamNode !== undefined) {
           const nodeId = action.teamNode

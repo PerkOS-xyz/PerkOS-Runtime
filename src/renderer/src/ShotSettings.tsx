@@ -29,11 +29,13 @@ const runtimes: RuntimeStatus[] = [
       models: [
         {
           id: 'gpt-oss-20b', label: 'GPT-OSS 20B', sizeGb: 11.6, haveGb: 4.9, needMemoryGb: 14,
+          section: 'regular', source: 'unsloth/gpt-oss-20b-GGUF', tested: true,
           needDiskGb: 8.7, usesGb: 12.4, thinks: true, fitsDisk: true, fitsMemory: true,
           onDisk: false, inUse: false, recommended: true, download: { state: 'running', percent: 42 },
         },
         {
           id: 'qwen3.5-4b', label: 'Qwen3.5 4B', sizeGb: 2.7, haveGb: 2.7, needMemoryGb: 5.3,
+          section: 'regular', source: 'unsloth/Qwen3.5-4B-GGUF', tested: true,
           needDiskGb: 0, usesGb: 5.3, thinks: false, fitsDisk: true, fitsMemory: true,
           onDisk: true, inUse: true, recommended: false, loaded: { context: 16384 },
         },

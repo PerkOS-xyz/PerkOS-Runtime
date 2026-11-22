@@ -41,7 +41,7 @@ interface Look {
   current: LocalModel | undefined
   /** Every known model whose file is here. */
   onDisk: LocalModel[]
-  /** The offered models this computer has the memory for, whether or not they are here. */
+  /** The Regular models this computer has the memory for, whether or not they are here. */
   runnable: LocalModel[]
   /** The computer as it was read for this look, with what is on its disk of each model. */
   computer: Computer
@@ -71,13 +71,16 @@ class BuiltinRuntime implements BotRuntime {
   ) {}
 
   private look(): Look {
-    const offered = this.known.filter(model => model.proven)
+    const regular = this.known.filter(model => model.section === 'regular')
+    const tested = regular.filter(model => model.proven)
     // A file that is here whole counts whole; otherwise what a download that stopped left.
     const have = Object.fromEntries(this.known.map(model => [model.id, this.engine.has(model) ? model.bytes : this.engine.bytesOf(model)]))
     const computer = { ...this.computer(), have }
-    const offer = offerFor(computer, offered)
+    const offer = offerFor(computer, tested)
     const onDisk = this.engine.onDisk(this.known)
-    return { offer, onDisk, computer, runnable: runsOn(computer, offered), current: currentModel(this.choice.read(), this.known, onDisk, offer) }
+    // Explicit choices may be untested. The on-disk fallback and offer must be tested.
+    const current = currentModel(this.choice.read(), regular, onDisk.filter(model => model.section === 'regular' && model.proven), offer)
+    return { offer, onDisk, computer, runnable: runsOn(computer, regular), current }
   }
 
   /**
@@ -90,7 +93,7 @@ class BuiltinRuntime implements BotRuntime {
     const memoryGb = computer.memory / GIB
     const running = this.engine.running()
     const inUse = current !== undefined && this.engine.installed(current) ? current.id : undefined
-    const models = this.known.filter(model => model.proven).sort((one, other) => other.bytes - one.bytes).map((model): BuiltinModelView => {
+    const models = this.known.filter(model => model.section === 'regular').sort((one, other) => other.bytes - one.bytes).map((model): BuiltinModelView => {
       const have = computer.have?.[model.id] ?? 0
       const here = this.engine.has(model)
       const fits = runnable.some(each => each.id === model.id)
@@ -106,6 +109,10 @@ class BuiltinRuntime implements BotRuntime {
       return {
         id: model.id,
         label: model.label,
+        section: model.section,
+        source: model.source,
+        ...(model.base === undefined ? {} : { base: model.base }),
+        tested: model.proven,
         sizeGb: model.bytes / GB,
         thinks: model.thinks,
         // Measured with the context a computer with 16 GB or more gets. A smaller one gets half: not measured, not said.
@@ -208,9 +215,9 @@ class BuiltinRuntime implements BotRuntime {
     const cut = actionId.indexOf(':')
     const verb = cut === -1 ? actionId : actionId.slice(0, cut)
     const id = cut === -1 ? undefined : actionId.slice(cut + 1)
-    const { offer, current, onDisk, runnable } = this.look()
+    const { current, onDisk, runnable, computer } = this.look()
     if (verb === 'install') {
-      const model = id === undefined ? current : [offer.model, ...offer.smaller].find(each => each?.id === id)
+      const model = id === undefined ? current : runnable.find(each => each.id === id && fitsDisk(each, computer.freeDisk, computer.have?.[each.id]))
       if (model === undefined) throw new Error('That model is not offered for this computer.')
       return this.download(model)
     }
