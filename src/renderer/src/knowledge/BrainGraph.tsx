@@ -4,7 +4,7 @@ import { forceLink, forceManyBody, forceSimulation } from 'd3-force-3d'
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
 import sparkyHead from '../avatars/sparky-head.webp'
-import { drawGraphDiamond, drawGraphDot, drawGraphFace, drawGraphLabel, drawGraphSquare, graphColor } from '../graphDrawing'
+import { drawGraphDiamond, drawGraphDot, drawGraphFace, drawGraphSquare, graphColor } from '../graphDrawing'
 
 /** One scope and its notes, as the brain draws them. */
 export interface BrainScope {
@@ -28,6 +28,14 @@ interface Item {
 type Node = Item & { x: number; y: number; z: number }
 interface Link { source: string; target: string; kind: 'category' | 'note' | 'hub' }
 const linkDistance = { hub: 140, category: 55, note: 16 }
+const labelPriority = { center: 0, hub: 1, category: 2, note: 3 }
+const initialView = { zoom: 1, panX: 0, panY: 0 }
+const initialRotation = { yaw: 0, pitch: 0 }
+const depthScale = (node: Node): number => node.kind === 'center' ? 1 : 0.9 + node.z * 0.2
+
+interface LabelBox { left: number; right: number; top: number; bottom: number }
+const overlaps = (a: LabelBox, b: LabelBox): boolean =>
+  a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 
 const radius = (node: Item, depthScale = 1): number => {
   if (node.kind === 'category') return Math.min(9, (4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1) * depthScale)
@@ -99,10 +107,11 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
 }) {
   const box = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
-  const drag = useRef<{ id: number; x: number; y: number; yaw: number; pitch: number; moved: boolean } | undefined>(undefined)
-  const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 })
+  const drag = useRef<{ id: number; x: number; y: number; yaw: number; pitch: number; panX: number; panY: number; pan: boolean; moved: boolean } | undefined>(undefined)
+  const [rotation, setRotation] = useState(initialRotation)
   const [turning, setTurning] = useState(false)
-  const [zoom, setZoom] = useState(1)
+  const [view, setView] = useState(initialView)
+  const { zoom, panX, panY } = view
   const [size, setSize] = useState({ width: 600, height: 400 })
   const [hover, setHover] = useState<string | undefined>()
   const [face, setFace] = useState<HTMLImageElement | undefined>()
@@ -151,7 +160,15 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     const wheel = (event: WheelEvent): void => {
       event.preventDefault()
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1)
-      setZoom(current => Math.min(6, Math.max(0.3, current * Math.exp(-delta * 0.002))))
+      const bounds = element.getBoundingClientRect()
+      const x = event.clientX - bounds.left - bounds.width / 2
+      const y = event.clientY - bounds.top - bounds.height / 2
+      setView(current => {
+        const zoom = Math.min(12, Math.max(0.3, current.zoom * Math.exp(-delta * 0.002)))
+        if (zoom === current.zoom) return current
+        const ratio = zoom / current.zoom
+        return { zoom, panX: x + (current.panX - x) * ratio, panY: y + (current.panY - y) * ratio }
+      })
     }
     element.addEventListener('wheel', wheel, { passive: false })
     return () => element.removeEventListener('wheel', wheel)
@@ -172,12 +189,15 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     }).sort((a, b) => a.z - b.z)
   }, [data, rotation, size])
 
+  const labelOrder = useMemo(() => [...projected].sort((a, b) =>
+    labelPriority[a.kind] - labelPriority[b.kind] || (b.count ?? 0) - (a.count ?? 0)
+  ), [projected])
+
   useThemeRevision()
   const theme = readTheme()
-  const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
+  const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D) => {
     const { x, y } = node
-    const depthScale = node.kind === 'center' ? 1 : 0.9 + node.z * 0.2
-    const r = radius(node, depthScale)
+    const r = radius(node, depthScale(node))
     const hovered = hover === node.id
     const category = node.kind === 'category'
     ctx.save()
@@ -191,11 +211,6 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     } else {
       drawGraphDot(ctx, x, y, r, theme(graphColor.task), hovered ? 10 : 5)
     }
-    ctx.shadowBlur = 0
-    if (node.kind !== 'note' || hovered) {
-      const top = y + r * (node.kind === 'center' ? 1.35 : 1.25) + 2 / scale
-      drawGraphLabel(ctx, x, top, node.label, scale, (node.kind === 'note' ? 9 : 11) * depthScale, category, theme)
-    }
     ctx.restore()
   }, [lit, hover, face, theme])
 
@@ -205,7 +220,9 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     if (!ctx) return
     ctx.setTransform(pixels, 0, 0, pixels, 0, 0)
     ctx.clearRect(0, 0, size.width, size.height)
-    ctx.translate(size.width / 2, size.height / 2)
+    const originX = size.width / 2 + panX
+    const originY = size.height / 2 + panY
+    ctx.translate(originX, originY)
     ctx.scale(zoom, zoom)
     const byId = new Map(projected.map(node => [node.id, node]))
     for (const link of data.links) {
@@ -218,13 +235,71 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
       ctx.lineWidth = 0.7
       ctx.stroke()
     }
-    for (const node of projected) draw(node, ctx, zoom)
-  }, [data, draw, focus, hover, lit, pixels, projected, size, theme, zoom])
+    for (const node of projected) draw(node, ctx)
 
-  const pick = (event: PointerEvent<HTMLCanvasElement>): Node | undefined => {
+    ctx.setTransform(pixels, 0, 0, pixels, 0, 0)
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'top'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = 3.2
+    ctx.strokeStyle = theme('--graph-label-outline')
+    const measureLabel = (node: Node) => {
+      const fontSize = (node.kind === 'note' ? 9 : 11) * depthScale(node)
+      const font = `${node.kind === 'category' ? 600 : 500} ${fontSize}px 'IBM Plex Mono', monospace`
+      const x = originX + node.x * zoom
+      const y = originY + (node.y + radius(node, depthScale(node)) * (node.kind === 'center' ? 1.35 : 1.25)) * zoom + 2
+      ctx.font = font
+      const metrics = ctx.measureText(node.label)
+      const padding = ctx.lineWidth / 2
+      const box = {
+        left: x - (metrics.actualBoundingBoxLeft ?? metrics.width / 2) - padding,
+        right: x + (metrics.actualBoundingBoxRight ?? metrics.width / 2) + padding,
+        top: y - (metrics.actualBoundingBoxAscent ?? 0) - padding,
+        bottom: y + (metrics.actualBoundingBoxDescent ?? fontSize) + padding,
+      }
+      return { node, font, x, y, box }
+    }
+    const paintLabel = ({ node, font, x, y }: ReturnType<typeof measureLabel>): void => {
+      ctx.font = font
+      ctx.globalAlpha = (lit(node.id) ? 1 : 0.25) * (node.kind === 'center' ? 1 : 0.76 + node.z * 0.24)
+      ctx.fillStyle = theme(node.kind === 'category' ? '--graph-business-text' : '--graph-text')
+      ctx.strokeText(node.label, x, y)
+      ctx.fillText(node.label, x, y)
+    }
+
+    const centerLabel = measureLabel(labelOrder[0]!)
+    const hovered = hover === undefined ? undefined : byId.get(hover)
+    const hoveredLabel = hovered === undefined || hovered.kind === 'center' ? undefined : measureLabel(hovered)
+    const occupied = [centerLabel.box]
+    if (hoveredLabel !== undefined) {
+      // Reserve space for hover before placing optional labels.
+      if (overlaps(hoveredLabel.box, centerLabel.box)) {
+        const offset = centerLabel.box.bottom - hoveredLabel.box.top
+        hoveredLabel.y += offset
+        hoveredLabel.box.top = centerLabel.box.bottom
+        hoveredLabel.box.bottom += offset
+      }
+      occupied.push(hoveredLabel.box)
+    }
+    if (hovered?.kind !== 'center') paintLabel(centerLabel)
+    for (const node of labelOrder) {
+      if (node.kind === 'center' || node === hovered || node.z < -0.2 || (node.kind === 'note' && zoom < 2.5)) continue
+      const label = measureLabel(node)
+      const { box } = label
+      if (box.right <= 0 || box.left >= size.width || box.bottom <= 0 || box.top >= size.height) continue
+      if (occupied.some(placed => overlaps(placed, box))) continue
+      occupied.push(box)
+      paintLabel(label)
+    }
+    if (hoveredLabel !== undefined) paintLabel(hoveredLabel)
+    else if (hovered?.kind === 'center') paintLabel(centerLabel)
+    ctx.globalAlpha = 1
+  }, [data, draw, focus, hover, labelOrder, lit, panX, panY, pixels, projected, size, theme, zoom])
+
+  const pick = (event: Pick<PointerEvent<HTMLCanvasElement>, 'currentTarget' | 'clientX' | 'clientY'>): Node | undefined => {
     const bounds = event.currentTarget.getBoundingClientRect()
-    const x = (event.clientX - bounds.left - size.width / 2) / zoom
-    const y = (event.clientY - bounds.top - size.height / 2) / zoom
+    const x = (event.clientX - bounds.left - size.width / 2 - panX) / zoom
+    const y = (event.clientY - bounds.top - size.height / 2 - panY) / zoom
     let hit: Node | undefined
     let nearest = Infinity
     for (const node of projected) {
@@ -258,21 +333,27 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     <div className="brain" ref={box} data-shown="true">
       <canvas
         ref={canvas}
-        aria-label="Knowledge graph. Drag to rotate."
+        aria-label="Knowledge graph. Drag to rotate. Shift-drag to pan. Double-click empty space to reset."
         title={hoveredNote === undefined ? undefined : [hoveredNote.label, hoveredNote.excerpt].filter(Boolean).join('\n')}
         width={Math.round(size.width * pixels)}
         height={Math.round(size.height * pixels)}
         style={{ width: size.width, height: size.height, cursor: turning ? 'grabbing' : hover === undefined ? 'grab' : 'pointer' }}
+        onDoubleClick={event => {
+          if (pick(event) !== undefined) return
+          setView(initialView)
+          setRotation(initialRotation)
+          setHover(undefined)
+        }}
         onPointerDown={event => {
           if (event.button !== 0 || drag.current !== undefined) return
-          drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, ...rotation, moved: false }
+          drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, ...rotation, panX, panY, pan: event.shiftKey, moved: false }
           event.currentTarget.setPointerCapture(event.pointerId)
         }}
         onPointerMove={event => {
           const active = drag.current
           if (active === undefined) {
             const node = pick(event)
-            setHover(node?.kind === 'center' ? undefined : node?.id)
+            setHover(node?.id)
           } else if (active.id === event.pointerId) {
             const dx = event.clientX - active.x
             const dy = event.clientY - active.y
@@ -280,7 +361,8 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
             active.moved = true
             setTurning(true)
             setHover(undefined)
-            setRotation({ yaw: active.yaw + dx * 0.012, pitch: active.pitch - dy * 0.012 })
+            if (active.pan) setView(current => ({ ...current, panX: active.panX + dx, panY: active.panY + dy }))
+            else setRotation({ yaw: active.yaw + dx * 0.012, pitch: active.pitch - dy * 0.012 })
           }
         }}
         onPointerLeave={() => setHover(undefined)}
