@@ -17,6 +17,14 @@ import { sharedData } from './shared-data'
 
 let dataDir: string
 
+it('reads at most 30 distinct valid task files in order', () => {
+  const paths = ['a'.repeat(300), ...Array.from({ length: 30 }, (_, index) => `src/file-${index}.ts`)]
+  const files = ['', null, 1, {}, '   ', 'b'.repeat(301), paths[0], ...paths]
+  expect(readTask('p', 't', { name: 'Task', files })?.files).toEqual(paths.slice(0, 30))
+  expect(readTask('p', 't', { name: 'Task', files: [null, 1, ''] })).not.toHaveProperty('files')
+  expect(readTask('p', 't', { name: 'Task', files: 'src/file.ts' })).not.toHaveProperty('files')
+})
+
 it('reads proof tree identity and failed file lists together', () => {
   const proof = { label: 'Tests', status: 'failed', at: 1, tree: 'a'.repeat(40), ownFailedFiles: [], untouchedFailedFiles: ['tests/existing.test.ts'] }
   expect(readTask('p', 't', { name: 'Task', proof: [proof] })?.proof).toEqual([proof])
@@ -52,6 +60,36 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('the board in the shared change log', () => {
+  it('shares task files when created, updated, and cleared', async () => {
+    const ctx = await core()
+    const other = await core(mkdtempSync(join(dataDir, 'other-')))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      const scope = `project:${project.id}`
+      other.projects.adopt(project)
+      const sync = () => other.oplog.apply(scope, ctx.oplog.since(scope, other.oplog.vector(scope)))
+
+      const files = ['src/sign.ts', 'tests/sign.test.ts']
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the sign', files })
+      expect(task.files).toEqual(files)
+      sync()
+      expect(other.projects.task(task.id)?.files).toEqual(files)
+
+      const updatedFiles = ['src/new-sign.ts']
+      expect(ctx.projects.updateTask(task.id, { files: updatedFiles }).files).toEqual(updatedFiles)
+      expect(ctx.projects.updateTask(task.id, { priority: 'High' }).files).toEqual(updatedFiles)
+      sync()
+      expect(other.projects.task(task.id)?.files).toEqual(updatedFiles)
+
+      expect(ctx.projects.updateTask(task.id, { files: [] })).not.toHaveProperty('files')
+      sync()
+      expect(other.projects.task(task.id)).not.toHaveProperty('files')
+    } finally {
+      await other.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('shares the project router and clearing it with the other computers', async () => {
     const ctx = await core()
     const other = await core(mkdtempSync(join(dataDir, 'other-')))

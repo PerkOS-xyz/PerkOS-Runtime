@@ -125,6 +125,17 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
  * @param conflicts - its open conflicts.
  * @returns the task, or undefined when it was deleted or never got a name.
  */
+export function readTaskFiles(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const files = new Set<string>()
+  for (const path of value) {
+    if (typeof path !== 'string' || path.length > 300 || path.trim() === '') continue
+    files.add(path)
+    if (files.size === 30) break
+  }
+  return [...files]
+}
+
 export function readTask(projectId: string, id: string, fields: Record<string, unknown>, changedAt?: string, conflicts: readonly ConflictView[] = []): Task | undefined {
   const name = text(fields['name'])
   if (name === undefined || fields['deleted'] === true) return undefined
@@ -136,6 +147,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  const files = readTaskFiles(fields['files'])
+  if (files?.length) optional.files = files
   const mergeChecks = fields.mergeChecks as Task['mergeChecks'] | null
   if (mergeChecks && typeof mergeChecks.pr === 'string' && Number.isSafeInteger(mergeChecks.passed) && mergeChecks.passed > 0) {
     optional.mergeChecks = { pr: mergeChecks.pr, passed: mergeChecks.passed }
