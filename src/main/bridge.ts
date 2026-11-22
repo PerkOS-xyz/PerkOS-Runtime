@@ -38,6 +38,19 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    saveDesk: async (name, json) => {
+      const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export as desk', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      if (picked.canceled || !picked.filePath) return false
+      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
+      try {
+        await file.chmod(0o600)
+        await file.truncate()
+        await file.writeFile(json)
+      } finally {
+        await file.close()
+      }
+      return true
+    },
     saveLogs: async jsonl => {
       const picked = await dialog.showSaveDialog(dialogWindow(), {
         title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
@@ -98,7 +111,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'windows.open' || name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) {
+      if (name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

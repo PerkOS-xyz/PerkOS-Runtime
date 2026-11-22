@@ -10,6 +10,7 @@ import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import type { DeskAction } from '../shared/sparky-status'
+import { deskFromProject } from '../shared/desk-export'
 import { serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { readRoutine } from '../shared/routines'
@@ -59,6 +60,7 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  saveDesk?(name: string, json: string): Promise<boolean>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
   saveReport?(name: string, json: string): Promise<boolean>
   /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
@@ -119,7 +121,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -665,6 +667,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const audit = await projectAudit(ctx, text(id, 'project'))
       return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
+    },
+    'projects.exportDesk': async id => {
+      if (!host.local || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const project = projectForAction(id)
+      const origin = ctx.desks.forProject(project.desk)
+      const desk = deskFromProject({ project, ...(origin === undefined ? {} : { origin }), agents: ctx.bots.list() })
+      const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
+      return host.saveDesk(desk.id + '.desk.json', json)
     },
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
