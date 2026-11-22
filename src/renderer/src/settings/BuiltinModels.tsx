@@ -15,8 +15,43 @@ const modelSections = [
   { id: 'regular', heading: 'Regular', description: 'As their makers published them.' },
   { id: 'heretic', heading: 'Heretic', description: 'Open models changed so they do not refuse. Made by the community.' },
   { id: 'uncensored', heading: 'Uncensored', description: 'Models retrained not to refuse. Made by the community.' },
-  { id: 'custom', heading: 'Your own', description: 'Models you added by address. Not reviewed by PerkOS.' },
+  { id: 'custom', heading: 'Your own', description: 'Models you added by address.' },
 ] as const
+
+function CustomModelForm() {
+  const [address, setAddress] = useState('')
+  const [reading, setReading] = useState(false)
+  const [error, setError] = useState<string>()
+  const errorId = useId()
+
+  const add = async (): Promise<void> => {
+    if (reading || address.trim() === '') return
+    setReading(true)
+    setError(undefined)
+    try {
+      await window.perkos.runtimes.act('builtin', `custom:add:${address.trim()}`)
+      setAddress('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setReading(false)
+    }
+  }
+
+  return (
+    <form className="bm-row" onSubmit={event => { event.preventDefault(); void add() }}>
+      <div className="bm-main">
+        <label className="field">Address of a .gguf file on Hugging Face
+          <input value={address} readOnly={reading} aria-describedby={error === undefined ? undefined : errorId}
+            onChange={event => { setAddress(event.target.value); setError(undefined) }} />
+        </label>
+        {reading && <p className="bm-status" role="status">Reading the file's details…</p>}
+        {error !== undefined && <p className="error-line" id={errorId} role="alert">{error}</p>}
+      </div>
+      <button type="submit" className="ghost" disabled={reading || address.trim() === ''}>Add</button>
+    </form>
+  )
+}
 
 function HiddenModelSection({ section, heading, onAccept }: {
   section: BuiltinView['sections'][number]
@@ -118,7 +153,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
   const current = view.models.find(model => model.inUse)
   const visible = view.models.filter(model => !view.sections.some(section => section.id === model.section && !section.accepted))
   const listed = visible.filter(model => model.unavailable === undefined)
-  const cannot = visible.filter(model => model.unavailable !== undefined)
+  const cannot = visible.filter(model => model.unavailable !== undefined && model.section !== 'custom')
   const smallest = listed.at(-1)
   // Nothing here to use and no room to get anything: say how much room the smallest needs.
   const noRoom = listed.length > 0 && listed.every(model => !model.onDisk && !model.fitsDisk) && view.computer.freeDiskGb !== undefined && smallest !== undefined
@@ -153,6 +188,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
   }
 
   const actionsOf = (model: BuiltinModelView, warningId: string | undefined): ReactNode => {
+    if (model.unavailable !== undefined) return null
     const { download } = model
     if (download?.state === 'running') {
       return <button key="main" type="button" className="ghost" aria-label={`Cancel download of ${model.label}`} onClick={() => void run(model, 'cancel', `Download of ${model.label} paused.`)}>Cancel</button>
@@ -198,7 +234,8 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
       </div>
       {now.disk === undefined && <p className="hint bm-why">Free disk could not be read. Downloads are still allowed.</p>}
 
-      {view.computer.blocked !== undefined
+      <>
+        {view.computer.blocked !== undefined
         ? <p>{view.computer.blocked} Free online models and subscriptions are still available.</p>
         : (
           <>
@@ -214,10 +251,12 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
               </p>
             )}
             <div className="conn-eyebrow bm-title" id={title}>Models for this computer</div>
+          </>
+        )}
             {modelSections.map(({ id, heading, description }) => {
               const section = view.sections.find(section => section.id === id)
-              const models = listed.filter(model => model.section === id)
-              if (section === undefined && models.length === 0) return null
+              const models = (id === 'custom' ? visible : listed).filter(model => model.section === id)
+              if (id !== 'custom' && (view.computer.blocked !== undefined || (section === undefined && models.length === 0))) return null
               const headingId = `${title}-section-${id}`
               return (
                 <section key={id} aria-labelledby={headingId}>
@@ -229,10 +268,13 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                   {section?.accepted === false ? (
                     <HiddenModelSection section={section} heading={heading} onAccept={() => void onAct(`section:accept:${id}`)} />
                   ) : <p className="hint bm-section-description">{description}</p>}
+                  {id === 'custom' && <CustomModelForm />}
                   {models.length > 0 && <ul className="bm-list" aria-labelledby={headingId}>
                     {models.map(model => {
-                      const status = statusOf(model, view, current)
-                      const warningId = !model.onDisk && model.download === undefined && !model.tested ? `${title}-untested-${model.id}` : undefined
+                      const status = model.unavailable === 'system' ? 'Needs an Apple Silicon Mac.'
+                        : model.unavailable === 'memory' ? `Needs about ${gb(model.needMemoryGb)} of memory.` : statusOf(model, view, current)
+                      const warningId = model.unavailable === undefined && !model.onDisk && model.download === undefined && !model.tested ? `${title}-untested-${model.id}` : undefined
+                      const removeId = `custom:remove:${model.id}`
                       const percent = model.download?.percent
                       const progress = model.download === undefined || model.download.state === 'failed' ? undefined
                         : percent === undefined ? 'Starting download'
@@ -259,11 +301,17 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                             </div>
                             {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
                             {status !== '' && <p className="bm-status">{status}</p>}
+                            {id === 'custom' && <p className="bm-note">Not reviewed by PerkOS. Check its license and who made it.</p>}
                             {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
                           </div>
                           <div className="bm-acts">
-                            <span className="model-state">{stateOf(model, view)}</span>
+                            {model.unavailable === undefined && <span className="model-state">{stateOf(model, view)}</span>}
                             {actionsOf(model, warningId)}
+                            {id === 'custom' && <RuntimeActionButton key={removeId}
+                              action={{ id: removeId, label: 'Remove from the list', confirm: `Yes, remove ${model.label} from the list` }}
+                              name={`Remove ${model.label} from the list`}
+                              onRun={() => void run(model, removeId, `${model.label} removed from the list.`)}
+                            />}
                             {warningId !== undefined && <p className="bm-untested" id={warningId}>Not tested by PerkOS on this computer's engine yet. It may not load.</p>}
                           </div>
                           {progress !== undefined && (
@@ -304,8 +352,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                 </ul>
               </details>
             )}
-          </>
-        )}
+      </>
       <p className="bm-sr" role="status">{said}</p>
     </>
   )
