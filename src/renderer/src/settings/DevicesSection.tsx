@@ -152,6 +152,11 @@ export function DevicesSection() {
                     <SettingSwitch label="May delete projects" checked={device.removeProjects === true}
                       onChange={on => run(() => window.perkos.remote.setRemoveProjects(device.id, on))} />
                   </div>
+                  <div>
+                    <span>May work on tasks</span>
+                    <SettingSwitch label="May work on tasks" checked={device.buildTasks === true}
+                      onChange={on => run(() => window.perkos.remote.setBuildTasks(device.id, on))} />
+                  </div>
                 </div>
               )}
               {device.permission === undefined && <button type="button" className="ghost" onClick={() => run(async () => window.perkos.remote.revoke(device.id))}>{device.computer ? 'End link' : 'Unpair'}</button>}
