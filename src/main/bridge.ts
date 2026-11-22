@@ -2,12 +2,14 @@
  * The window's transport: the API in `api.ts` over Electron IPC, and core
  * events on one channel.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
+import type { AppWindows } from './app-windows'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
@@ -17,23 +19,26 @@ import { agentLaunch } from './agent-launch'
 export const EVENT_CHANNEL = 'perkos:event'
 
 /**
- * Wire the IPC handlers and the event channel for one window.
+ * Wire the IPC handlers and the event channel for the app's windows.
  * @param ctx - the core context.
- * @param window - the window that receives events.
+ * @param window - the first window and fallback dialog owner.
  * @param remote - remote access, which this computer's window manages.
+ * @param windows - the registered windows, when multiple windows are enabled.
  * @returns a disposer that removes the handlers.
  */
-export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess): () => void {
+export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess, windows?: AppWindows): () => void {
+  const callerWindow = new AsyncLocalStorage<BrowserWindow>()
+  const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   const api = createApi(ctx, {
     local: true,
     saveAudit: async (name, json) => {
-      const picked = await dialog.showSaveDialog(window, { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
     saveLogs: async jsonl => {
-      const picked = await dialog.showSaveDialog(window, {
+      const picked = await dialog.showSaveDialog(dialogWindow(), {
         title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
       })
       if (picked.canceled || !picked.filePath) return false
@@ -48,7 +53,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return true
     },
     saveReport: async (name, json) => {
-      const picked = await dialog.showSaveDialog(window, { title: 'Save a report', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
+      const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Save a report', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
@@ -56,7 +61,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
-      const picked = await dialog.showOpenDialog(window, {
+      const picked = await dialog.showOpenDialog(dialogWindow(), {
         title: 'Choose the folder this agent works in',
         buttonLabel: 'Work here',
         properties: ['openDirectory', 'createDirectory'],
@@ -72,8 +77,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     },
   })
   const send = (event: CoreEvent): void => {
-    if (window.isDestroyed()) return
-    window.webContents.send(EVENT_CHANNEL, event)
+    if (windows !== undefined) {
+      windows.send(EVENT_CHANNEL, event)
+    } else {
+      if (window.isDestroyed()) return
+      window.webContents.send(EVENT_CHANNEL, event)
+    }
     countWindowEvent(event)
   }
   const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
@@ -87,10 +96,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if ((name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) && (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame)) {
-        throw new Error(NOT_FROM_A_DEVICE)
+      if (name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) {
+        const ownsSender = windows === undefined
+          ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
+          : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
+        if (!ownsSender) throw new Error(NOT_FROM_A_DEVICE)
       }
-      return handler(...args)
+      if (windows === undefined) return handler(...args)
+      return callerWindow.run(windows.of(event.sender) ?? window, () => handler(...args))
     }))
   }
   const stop = forwardEvents(ctx, send)
