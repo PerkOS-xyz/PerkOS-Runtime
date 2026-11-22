@@ -1410,6 +1410,8 @@ export interface RemoteStatus {
   port: number
   /** Addresses other devices on this network (or the person's Tailscale network) can open. */
   urls: string[]
+  /** The same addresses with network labels, ordered for display. */
+  networks?: { url: string; label: string }[]
   /** A one-time code to pair a new device, while one is open. */
   pairing?: { code: string; expiresAt: number }
   devices: DeviceView[]
