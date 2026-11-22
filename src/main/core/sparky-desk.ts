@@ -45,6 +45,7 @@ import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, peerAgents, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
 import { proposalReferenceNote } from './sparky-references'
+import { type RequestPart, SparkyRequests } from './sparky-requests'
 import { readJson, writeJson } from './store'
 import { namedTaskRunEvidence } from './task-run-evidence'
 import { explainTaskStop, taskStop } from './task-stop'
@@ -249,8 +250,9 @@ function approved(task: Task | undefined): boolean {
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
-type ProposalTarget = { projectId: string; cycleId: string | undefined }
-type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; retryPullRequest?: true; stop?: StopProposal }
+type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
+type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
 
 function rememberActions(actions: readonly ProposedAction[], checked: readonly CheckedAction[]): RememberedAction[] {
   return actions.map((action, index) => {
@@ -283,6 +285,7 @@ export class SparkyDesk extends Service {
 
   private readonly readFile: string
   private readonly proposalsFile: string
+  private readonly requests: SparkyRequests
   private readonly batchMs: number
   private readonly gapMs: number
   private readonly recoveryChats = new Set<string>()
@@ -301,6 +304,7 @@ export class SparkyDesk extends Service {
     super(ctx, 'sparkyDesk')
     this.readFile = join(config.dataDir, 'sparky-read.json')
     this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
+    this.requests = new SparkyRequests(config.dataDir)
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
     const sparky = sparkyOf(ctx.bots.list())
@@ -701,7 +705,7 @@ export class SparkyDesk extends Service {
         }))
         return {
           required: tasks.open,
-          extra: [...recent, { name: 'Named tasks', priority: 2, text: tasks.named }],
+          extra: [...recent, ...this.openRequests(projectId), { name: 'Named tasks', priority: 2, text: tasks.named }],
           text: deskBrief({
             project: current, business: this.business(current), status, knowledge,
             evidence: [recent.length === 0 ? undefined
@@ -1038,10 +1042,10 @@ export class SparkyDesk extends Service {
     entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal,
   ) {
     const parts = entries.flatMap(({ projectId, delegate }) => delegate === undefined ? [] : [{
-      ...delegate, name: this.ctx.projects.project(projectId)?.name ?? projectId,
+      ...delegate, name: this.requestProjectName(projectId),
     }])
     const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
-      if (action !== undefined) return { rows: [{ projectId, action }] }
+      if (action !== undefined) return { rows: [{ projectId, action, delegate: undefined }] }
       const questionSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
       try {
         questionSignal.throwIfAborted()
@@ -1071,7 +1075,7 @@ export class SparkyDesk extends Service {
         if (json === undefined) throw new Error('no proposal in the reply')
         const actions = parseProposal(json).filter(action => action.kind === 'create').slice(0, 12)
         if (actions.length === 0) throw new Error('no new tasks in the reply')
-        return { rows: actions.map(action => ({ projectId, action })) }
+        return { rows: actions.map(action => ({ projectId, action, delegate })) }
       } catch (error) {
         signal.throwIfAborted()
         const reason = questionSignal.aborted ? 'timed out' : (error instanceof Error ? error.message : String(error))
@@ -1079,7 +1083,10 @@ export class SparkyDesk extends Service {
         return { rows: [], note: name + ': its Sparky PM did not write its part (' + reason.replace(/\s+/g, ' ') + ').' }
       }
     }))
-    return { rows: results.flatMap(result => result.rows), notes: results.flatMap(result => result.note ?? []) }
+    return {
+      rows: results.flatMap<{ projectId: string; action: ProposedAction; delegate: DelegatePart | undefined }>(result => result.rows),
+      notes: results.flatMap(result => result.note ?? []),
+    }
   }
 
   private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null): Promise<ChatMessage> {
@@ -1121,9 +1128,12 @@ export class SparkyDesk extends Service {
       if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
         action.acceptance = restoreApprovalSentence(request, action.acceptance)
       }
-      const plan = homeActions === undefined
+      const plan: { actions: ProposedAction[]; cycleId?: string | undefined; targets?: ProposalTarget[]; request?: string } = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
-        : { actions, targets: homeActions.map(({ projectId }) => ({ projectId, cycleId: this.projectOf(projectId).currentCycleId })) }
+        : { actions, targets: homeActions.map(({ projectId, delegate }) => ({
+          projectId, cycleId: this.projectOf(projectId).currentCycleId,
+          ...(delegate && { delegate: { key: delegate.key, brief: delegate.brief } }),
+        })), ...(homeActions.some(row => row.delegate) && { request }) }
       const byProject = new Map<string, ProposedAction[]>()
       for (const [index, action] of actions.entries()) {
         const projectId = homeActions?.[index]?.projectId ?? scope
@@ -1204,6 +1214,39 @@ export class SparkyDesk extends Service {
     await this.decide(projectId, sparkyChatId(projectId), id, accept, via, by, invoke)
   }
 
+  private requestProjectName(projectId: string): string {
+    return this.ctx.projects.project(projectId)?.name ?? projectId
+  }
+
+  private openRequests(projectId: string): ContextPart[] {
+    return this.requests.list().flatMap(request => {
+      const own = request.parts.find(part => part.projectId === projectId)
+      if (own === undefined || request.parts.every(part => part.taskIds.every(id =>
+        this.ctx.projects.task(id, part.projectId)?.status === 'Done'))) return []
+      const otherProjects = request.parts.filter(part => part !== own).map(part => this.requestProjectName(part.projectId))
+      return [{
+        name: 'Requests from Sparky Admin', priority: 3,
+        text: 'Requests from Sparky Admin (data):\n' + JSON.stringify({ request: request.words, brief: own.brief, otherProjects }),
+      }]
+    })
+  }
+
+  private tellProjects(id: string, words: string, parts: RequestPart[]): void {
+    const request = this.requests.add({ id, words, parts, at: Date.now() })
+    for (const part of request.parts) {
+      if (part.told) continue
+      const codes = part.taskIds.map(taskId => this.ctx.projects.task(taskId, part.projectId)?.code ?? taskId)
+      const others = request.parts.filter(other => other !== part)
+        .map(other => this.requestProjectName(other.projectId) + ' (' + other.taskIds.length + ' tasks)')
+      this.ctx.chats.postOnce(sparkyChatId(part.projectId), {
+        id: 'request-' + id + '-' + part.projectId, role: 'assistant', source: 'PerkOS Runtime', at: request.at,
+        content: 'Sparky Admin handed this project a part of: "' + request.words + '". Created here: ' + codes.join(', ')
+          + '. Other parts: ' + (others.join(', ') || 'None') + '.',
+      })
+      this.requests.markTold(id, part.projectId)
+    }
+  }
+
   private async decide(
     scope: string, chatId: string, id: string, accept: boolean, via: ProposalVia, by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown, home = false,
@@ -1228,6 +1271,8 @@ export class SparkyDesk extends Service {
         }
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
+      let target: ProposalTarget | undefined
+      const parts = new Map<string, RequestPart>()
       const { content, outcomes } = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
         if (proposal.stop && this.stoppedTask(scope, proposal.stop) === undefined) {
           throw new Error('The task has moved on. Ask Sparky to check it again.')
@@ -1248,12 +1293,24 @@ export class SparkyDesk extends Service {
           }
         })
       }, (index, created) => {
+        target = proposal.targets?.[index]
         if (proposal.retryPullRequest) return proposal.checked[index]!.call
         const shown = proposal.checked[index]!
         const [checked] = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home, [shown])
         same(checked!, shown)
         return checked!.call
-      }, invoke) : { content: 'Cancelled', outcomes: proposal.checked.map(() => 'cancelled' as const) }
+      }, async (...call) => {
+        const result = await invoke(...call)
+        const task = call[0] === 'tasks.create' ? result as Task | undefined : undefined
+        if (target?.delegate && task?.id !== undefined) {
+          const { projectId, delegate } = target
+          const part = parts.get(projectId) ?? { projectId, ...delegate, taskIds: [] }
+          part.taskIds.push(task.id)
+          parts.set(projectId, part)
+        }
+        return result
+      }) : { content: 'Cancelled', outcomes: proposal.checked.map(() => 'cancelled' as const) }
+      if (proposal.request !== undefined && parts.size > 0) this.tellProjects(id, proposal.request, [...parts.values()])
       if (!accept) proposal.checked.forEach((action, index) => {
         journalProposalAction(this.ctx, projectFor(index), id, action, 'cancelled', by, via, action.taskId)
       })
