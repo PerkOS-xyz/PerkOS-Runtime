@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
 import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
@@ -27,6 +28,9 @@ export const tools = [
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
+  tool('work_next', 'Wait for your next task. Requires May work on tasks. Waits 60 seconds by default, up to 600 seconds. Follow the instructions you receive and work only inside the folder you are given. Never commit, push or open a pull request. The app does that. When finished, call work_hand_in with one or two sentences on what changed, then call work_next again.', { wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 60 } }),
+  tool('work_hand_in', 'Hand in your finished task with one or two sentences on what changed. The app runs checks and handles review and merge. Call work_next again for the next task.', { summary: string }, ['summary']),
+  tool('work_release', 'Give back the task if you cannot finish it. Say why, then call work_next for the next task.', { reason: string }, ['reason']),
   tool('list_projects', 'List project IDs and names.'),
   tool('project_remove', 'Permanently delete a project along with its tasks and chat. Provide the project ID and its exact name. The person must have turned on May delete projects for this device in Settings, Devices.', { project: string, name: string }, ['project', 'name']),
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
@@ -121,6 +125,28 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.flatMap(({ node, error }) => error === undefined ? [] : [{ id: node.id, name: node.name, error }]) }
   }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
+  if (name === 'work_next') {
+    const deadline = performance.now() + ((input.wait_seconds as number | undefined) ?? 60) * 1000
+    do {
+      const order = await client.call('work.next')
+      if (order !== null) return order
+      const remaining = deadline - performance.now()
+      if (remaining <= 2000) {
+        if (remaining > 0) await delay(remaining)
+        break
+      }
+      await delay(2000)
+    } while (performance.now() < deadline)
+    return 'No task is waiting.'
+  }
+  if (name === 'work_hand_in') {
+    await client.call('work.handIn', [s('summary')])
+    return 'Task handed in.'
+  }
+  if (name === 'work_release') {
+    await client.call('work.release', [s('reason')])
+    return 'Task released.'
+  }
   if (name === 'digest') {
     const range = Math.min(DIGEST_MAX_RANGE_MS, ((input.hours as number | undefined) ?? 24) * 3_600_000)
     return client.call('reports.digest', [input.project, Date.now() - range])
