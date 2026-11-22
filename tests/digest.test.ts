@@ -98,7 +98,7 @@ it('preserves the protected call lists', () => {
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'projects.setRouter', 'router.takes', 'router.setTakes',
-    'logs.export', 'projects.exportAudit', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
+    'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
   ])

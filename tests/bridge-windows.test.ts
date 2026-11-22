@@ -1,21 +1,27 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { NOT_FROM_A_DEVICE } from '../src/main/api'
+import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 
+import { buildApi } from '../src/shared/client'
+import { readDesk } from '../src/shared/desks'
+
 type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
-  handlers: new Map<string, (event: Sender) => Promise<unknown>>(),
-  save: vi.fn(async () => ({ canceled: true })),
+  handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
+  save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
   open: vi.fn(async () => ({ canceled: true })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },
   ipcMain: {
-    handle: (name: string, handler: (event: Sender) => Promise<unknown>) => handlers.set(name, handler),
+    handle: (name: string, handler: (event: Sender, ...args: unknown[]) => Promise<unknown>) => handlers.set(name, handler),
     removeHandler: (name: string) => handlers.delete(name),
   },
 }))
@@ -83,4 +89,61 @@ it('parents open dialogs to the calling window and falls back to the first windo
   expect(open).toHaveBeenLastCalledWith(second.window, expect.anything())
   await expect(pickFolder(makeWindow().event)).resolves.toBeUndefined()
   expect(open).toHaveBeenLastCalledWith(first.window, expect.anything())
+})
+
+it('exports checked desk JSON privately from the calling window and returns false on cancel', async () => {
+  const { ctx, second } = setup(true)
+  const origin = readDesk({
+    format: 1, version: 1, id: 'original', tier: 'public', name: 'Original', description: 'Original desk',
+    seats: [{ id: 'builder', role: 'builder', name: 'Builder' }],
+    steps: [
+      { id: 'project', title: 'Project', questions: [{ id: 'name', kind: 'text', fills: 'project.name', label: 'Name' }] },
+      { id: 'team', title: 'Team', questions: [{ id: 'builder-seat', kind: 'seat', seat: 'builder' }] },
+    ],
+  })
+  const desk = { id: origin.id, version: origin.version }
+  const project = vi.fn(() => ({
+    name: 'Demo Desk', goal: 'A project to publish', desk,
+    team: [{ seat: 'builder', role: 'builder', agentName: 'Local Builder', agentId: 'local-agent', nodeId: 'local-node' }],
+  }))
+  const forProject = vi.fn(() => origin)
+  Object.assign(ctx, {
+    projects: { project },
+    desks: { forProject },
+    bots: { list: () => [{ id: 'local-agent', instructions: 'Current instructions' }] },
+  })
+  const client = buildApi(async <T>(name: string, ...args: unknown[]) =>
+    await handlers.get('perkos:' + name)!(second.event, ...args) as T, () => () => {})
+  const dir = await mkdtemp(join(tmpdir(), 'perkos-export-desk-'))
+  try {
+    const filePath = join(dir, 'demo-desk.desk.json')
+    await writeFile(filePath, 'Previous file contents', { mode: 0o644 })
+    save.mockResolvedValueOnce({ canceled: false, filePath })
+    await expect(client.projects.exportDesk('p')).resolves.toBe(true)
+    expect(project).toHaveBeenCalledWith('p')
+    expect(forProject).toHaveBeenCalledWith(desk)
+    expect(save).toHaveBeenLastCalledWith(second.window, expect.objectContaining({
+      title: 'Export as desk', defaultPath: 'demo-desk.desk.json',
+    }))
+    const json = await readFile(filePath, 'utf8')
+    const exported = readDesk(JSON.parse(json))
+    expect(json).toEqual(JSON.stringify(exported, null, 2))
+    expect(exported).toMatchObject({
+      id: 'demo-desk', description: 'A project to publish', steps: origin.steps,
+      seats: [{ id: 'builder', name: 'Builder', instructions: 'Current instructions' }],
+    })
+    expect((await stat(filePath)).mode & 0o777).toBe(0o600)
+    await expect(client.projects.exportDesk('p')).resolves.toBe(false)
+    await expect(handlers.get('perkos:projects.exportDesk')!(makeWindow().event, 'p')).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(save).toHaveBeenCalledTimes(2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('refuses a paired device before reading project data or saving a desk', () => {
+  const saveDesk = vi.fn()
+  const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
+  expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
+  expect(saveDesk).not.toHaveBeenCalled()
 })
