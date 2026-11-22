@@ -24,8 +24,10 @@ export function watchLessons(ctx: Context, dataDir: string, everyMs = 60_000): (
   async function look(): Promise<void> {
     const self = ctx.nodes.self().id
     for (const project of ctx.projects.list()) {
+      const designatedNode = project.router?.nodeId ?? project.merger?.nodeId
+      if (designatedNode !== undefined && designatedNode !== self) continue
       const board = ctx.projects.board(project.id)
-      if (project.router?.nodeId !== self && !board.some(task => (task.ownerNode ?? task.createdOn) === self)) continue
+      if (designatedNode === undefined && !board.some(task => (task.ownerNode ?? task.createdOn) === self)) continue
       const previous = progress[project.id]
       const finished = board.flatMap(task => task.status === 'Done' && task.statusAt !== undefined
         && task.statusAt > (previous?.reviewed[task.id] ?? -Infinity)

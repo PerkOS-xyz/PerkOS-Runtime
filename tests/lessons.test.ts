@@ -8,7 +8,7 @@ import { watchLessons } from '../src/main/core/lessons'
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, force: true })))
 
-function fixture(answer: string) {
+function fixture(answer: string, roles: { router?: { nodeId: string }; merger?: { nodeId: string } } = { router: { nodeId: 'local' } }, nodeId = 'local') {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lessons-'))
   dirs.push(dataDir)
   const board = Array.from({ length: 35 }, (_, i) => ({
@@ -20,8 +20,8 @@ function fixture(answer: string) {
   const addLesson = vi.fn()
   const write = vi.fn()
   const ctx = {
-    nodes: { self: () => ({ id: 'local' }) },
-    projects: { list: () => [{ id: 'p', router: { nodeId: 'local' } }], board: () => board.slice(0, count) },
+    nodes: { self: () => ({ id: nodeId }) },
+    projects: { list: () => [{ id: 'p', ...roles }], board: () => board.slice(0, count) },
     work: { consult }, knowledge: { addLesson, lessons: () => 'Known lesson', rules: () => 'Known rule' },
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
       { event: 'task.sent_back', data: { note: 'x'.repeat(400) } },
@@ -30,6 +30,28 @@ function fixture(answer: string) {
   } as unknown as Context
   return { start: () => watchLessons(ctx, dataDir, 0), finish: (n: number) => { count = n }, consult, addLesson, write }
 }
+
+it.each([
+  ['router', { router: { nodeId: 'designated' }, merger: { nodeId: 'local' } }, 'designated', 'local'],
+  ['merger', { merger: { nodeId: 'designated' } }, 'designated', 'local'],
+  ['task owner when neither role is set', {}, 'local', 'other'],
+] as const)('consults only on the %s computer', async (_role, roles, eligible, ineligible) => {
+  const answer = '[{"text":"Name the test.","tasks":["P-1"]}]'
+  const other = fixture(answer, roles, ineligible)
+  const chosen = fixture(answer, roles, eligible)
+  const otherPass = other.start()
+  const chosenPass = chosen.start()
+  other.finish(1)
+  chosen.finish(1)
+  await Promise.all([otherPass(), chosenPass()])
+  other.finish(11)
+  chosen.finish(11)
+  await Promise.all([otherPass(), chosenPass()])
+  expect(other.consult).not.toHaveBeenCalled()
+  expect(other.addLesson).not.toHaveBeenCalled()
+  expect(chosen.consult).toHaveBeenCalledTimes(1)
+  expect(chosen.addLesson).toHaveBeenCalledTimes(1)
+})
 
 it('consults once for ten Done tasks with their evidence and stores grounded lessons', async () => {
   const f = fixture('[{"text":"Name the test.","tasks":["P-0"]},{"text":"Invented evidence.","tasks":["P-99"]}]')
