@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Bot, BuildWait, Project, RosterNode, Task, TaskDraft, WorkState } from '../../shared/contract'
+import type { Bot, BuildWait, Project, RosterNode, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, routineSchedule, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -51,6 +51,8 @@ type WindowCall =
   | [typeof PR_RETRY, string, string, string]
   | [typeof FINISH_REVIEW, string, string]
   | ['tasks.create', TaskDraft]
+  | ['routines.save', string, RoutineDraft | { id: string; enabled: boolean }]
+  | ['routines.remove', string, string]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
   | ['tasks.note' | 'tasks.sendBack', string, string]
@@ -349,6 +351,21 @@ export function checkActions(
       const task = 'task' in action ? get(action.task) : undefined
       const label = task === undefined ? '' : taskLabel(task)
       switch (action.kind) {
+        case 'routine': {
+          const { kind: _kind, ...draft } = action
+          return {
+            label: `Create routine ${draft.name}, ${routineSchedule(draft.every)}, for ${draft.agentId}`,
+            details: ['Computer: ' + draft.ownerNode, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : [])],
+            call: ['routines.save', project.id, { ...draft, enabled: true }],
+          }
+        }
+        case 'routine-set':
+          return {
+            label: (action.enabled ? 'Resume routine ' : 'Pause routine ') + action.routine, details: [],
+            call: ['routines.save', project.id, { id: action.routine, enabled: action.enabled }],
+          }
+        case 'routine-remove':
+          return { label: 'Remove routine ' + action.routine, details: [], call: ['routines.remove', project.id, action.routine] }
         case 'copy-agent': {
           const node = computers.find(each => each.id === action.computer)
           if (node?.canCopy !== true) throw new Error('Choose this computer or an online linked computer.')
@@ -651,7 +668,13 @@ export async function runProposal(
     let outcome: ProposalOutcome = 'skipped'
     if (!stopped) {
       try {
-        const call = check(index, created)
+        let call = check(index, created)
+        if (call[0] === 'routines.save' && !('name' in call[2])) {
+          const [, id, change] = call
+          const routine = ctx.projects.routines(id).find(each => each.id === change.id)
+          if (routine === undefined) throw new Error('That routine no longer exists in this project.')
+          call = ['routines.save', id, { ...routine, enabled: change.enabled }]
+        }
         const result = await invoke(...resolveCall(call, created))
         if (action.teamNode !== undefined) {
           const nodeId = action.teamNode
