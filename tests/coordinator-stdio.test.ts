@@ -46,8 +46,15 @@ const learningTasks = Array.from({ length: 10 }, (_, index) => ({
 }))
 const image = { id: 'a'.repeat(64), name: 'board.png', width: 1280, height: 800 }
 const pngData = 'iVBORw0KGgoAAAANSUhEUg=='
+const longReviewNote = 'a'.repeat(3_000) + 'truncated text'
+const changes = [{ path: 'src/example.ts', added: 2, removed: 1 }]
 const capturedTask = {
-  ...task, status: 'Review', proof: [
+  ...task, status: 'Review', result: 'Implemented the change.', reviewNotice: 'Waiting for you',
+  reviews: [
+    { round: 1, state: 'sent back', agentName: 'Reviewer', nodeName: 'Other computer', note: 'Add coverage.\nCheck the empty case.', finishedAt: 100 },
+    { round: 2, state: 'reviewing', note: longReviewNote },
+  ],
+  proof: [
     { status: 'passed', label: 'Screenshot 1', at: 200, image, command: 'npm run shot -- --size 1280x800 --view board --out old.png' },
     { status: 'passed', label: 'Screenshot 2', at: 100, image: { id: 'b'.repeat(64), name: 'home.png', width: 960, height: 600 },
       capture: { taskId: task.id, taskCode: task.code, attemptId: 'task-id:2', runNumber: 2, computer: 'other-id', shot: { size: '960x600', view: 'home', chat: 'open' } } },
@@ -108,6 +115,7 @@ beforeEach(async () => {
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
         'tasks.list': message.args[0] === 'learning-project' ? learningTasks : message.args[0] === 'project' ? [stoppingTask ?? capturedTask, movedTask] : [],
+        'tasks.diff': changes,
         'knowledge.notes': message.args[0] === 'project:learning-project' ? learningNotes.map(({ body: _, ...note }) => note) : [],
         'knowledge.read': message.args[0] === 'project:learning-project' ? learningNotes.find(note => note.id === message.args[1]) : undefined,
         'coordination.get': { messages: [
@@ -149,6 +157,29 @@ it('reports send-back counts for the requested project’s rules and lessons', a
     },
   ])
   expect(await callTool(client, 'learning', { project: 'project' })).toEqual([])
+})
+
+it('returns the task result, changes and reviewer notes in oldest-first order', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'task_result', { project: 'project', task: 'TASK-1' })).toEqual({
+    result: 'Implemented the change.',
+    changes,
+    reviews: [
+      { round: 1, state: 'sent back', reviewer: 'Reviewer', computer: 'Other computer', note: 'Add coverage.\nCheck the empty case.', finishedAt: '1970-01-01T00:00:00.100Z' },
+      { round: 2, state: 'reviewing', note: 'a'.repeat(3_000) + ' …' },
+    ],
+    notice: 'Waiting for you',
+  })
+  expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.diff', args: [task.id] }))
+})
+
+it('returns an empty review list when a task has no reviews', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'task_result', { project: 'project', task: 'TASK-2' })).toEqual({
+    result: 'No result yet.',
+    changes,
+    reviews: [],
+  })
 })
 
 it('names the linked computer when a forwarded request times out', async () => {
