@@ -7,14 +7,43 @@ import { isMergeTurnWaiting, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } fro
 const WAIT_MS = 30 * 60_000
 const REMINDER_MS = 60 * 60_000
 
-const activeByContext = new WeakMap<Context, Map<string, MergeStall>>()
+type StallListener = (projectId: string, alert: MergeStall | undefined, previous: MergeStall | undefined) => void
 
-/** Share the alerts posted by the window notifier with status readers in this runtime. */
-export function activeMergeStalls(ctx: Context): Map<string, MergeStall> {
+class ActiveMergeStalls extends Map<string, MergeStall> {
+  private readonly listeners = new Set<StallListener>()
+
+  listen(listener: StallListener): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  override set(projectId: string, alert: MergeStall): this {
+    const previous = this.get(projectId)
+    super.set(projectId, alert)
+    if (alert.at !== previous?.at) {
+      for (const listener of this.listeners) listener(projectId, alert, previous)
+    }
+    return this
+  }
+
+  override delete(projectId: string): boolean {
+    const previous = this.get(projectId)
+    const deleted = super.delete(projectId)
+    if (deleted) {
+      for (const listener of this.listeners) listener(projectId, undefined, previous)
+    }
+    return deleted
+  }
+}
+
+const activeByContext = new WeakMap<Context, ActiveMergeStalls>()
+
+/** Share the window notifier's active alerts and their changes in this runtime. */
+export function activeMergeStalls(ctx: Context): ActiveMergeStalls {
   const root = ctx.root ?? ctx
   let active = activeByContext.get(root)
   if (active === undefined) {
-    active = new Map()
+    active = new ActiveMergeStalls()
     activeByContext.set(root, active)
   }
   return active

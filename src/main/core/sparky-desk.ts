@@ -297,7 +297,16 @@ export class SparkyDesk extends Service {
     })
     const recoveryPoll = setInterval(() => this.resumeWaiting(true), RECOVERY_POLL_MS)
     recoveryPoll.unref()
+    const offStalls = activeMergeStalls(ctx).listen((projectId, alert, previous) => {
+      const at = alert?.at ?? previous?.at
+      this.queue(projectId, {
+        key: `merge-stall:${projectId}:${alert === undefined ? 'cleared' : 'active'}:${at}`,
+        what: 'sparky', name: 'Sparky',
+        line: alert?.text ?? 'The project merge turn is no longer stalled.',
+      })
+    })
     ctx.effect(() => () => {
+      offStalls()
       clearInterval(recoveryPoll)
       for (const timer of this.timers.values()) clearTimeout(timer)
       this.timers.clear()

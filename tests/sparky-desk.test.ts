@@ -15,7 +15,7 @@ import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import type { WorkloadCharts } from '../src/shared/sparky-workload'
 import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW, NOT_FROM_A_DEVICE } from '../src/main/api'
-import { activeMergeStalls } from '../src/main/merge-stall'
+import { activeMergeStalls, MergeStallWatch } from '../src/main/merge-stall'
 import { overview } from '../src/coordinator/overview'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -829,6 +829,46 @@ describe("a project's own chat with Sparky", () => {
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')[1]?.content).toBe(`${task.code} Checkout page: Approved by its reviewer.`)
     await ctx.fiber.dispose()
+  })
+
+  it('reports a merge stall in its project chat, reminds hourly, and reports its end once', async () => {
+    const ctx = await core()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const start = Date.UTC(2026, 10, 21, 2, 7)
+    vi.setSystemTime(start)
+    try {
+      const { project, task } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Another project' })
+      const waiting: Task = {
+        ...task, status: 'Review', approvedHead: 'head', dispatchState: 'awaiting_merge',
+        mergeApproval: { at: start }, reviewNotice: 'Waiting for the project merge turn for 0s (held by TASK-343 for 5m 1s).',
+      }
+      const watch = new MergeStallWatch()
+      const active = activeMergeStalls(ctx)
+      const lines = () => cards(ctx.sparkyDesk.history(project.id), 'news').map(message => message.content)
+      watch.observe([waiting, { ...waiting, id: 'second' }], start)
+      const check = async (minutes: number) => {
+        vi.setSystemTime(start + minutes * 60_000)
+        const alert = watch.current(Date.now())
+        if (alert === undefined) active.delete(project.id)
+        else active.set(project.id, alert)
+        await vi.advanceTimersByTimeAsync(250)
+      }
+      const stalled = '2 approved tasks have been waiting for the merge turn since 2026-11-21 02:07 UTC. No merge recorded. TASK-343 holds the merge turn.'
+      await check(30)
+      expect(lines()).toEqual([])
+      await check(31)
+      expect(lines()).toEqual([stalled])
+      expect(cards(ctx.sparkyDesk.history(other.id), 'news')).toEqual([])
+      await check(90)
+      expect(lines()).toEqual([stalled])
+      await check(91)
+      expect(lines()).toEqual([stalled, stalled])
+      watch.observe([], Date.now())
+      await check(92)
+      await check(93)
+      expect(lines()).toEqual([stalled, stalled, 'The project merge turn is no longer stalled.'])
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('announces an all-Done board again only after a new task is added and the board is Done again', async () => {
