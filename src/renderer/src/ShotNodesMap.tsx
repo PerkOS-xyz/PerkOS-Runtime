@@ -16,7 +16,7 @@ const nodes: NodeView[] = [
 ]
 const runtime = (id: string, label: string, system: string, chip: string | undefined, memoryGb: number): RuntimeStatus => ({
   id, label, where: 'On this computer', local: true, state: 'ready', detail: '', models: [], defaultModel: '', actions: [],
-  builtin: { computer: { ...(chip === undefined ? {} : { chip }), system, arch: 'arm64', appleSilicon: system === 'macOS', memoryGb, budgetGb: memoryGb / 2 }, busy: false, models: [] },
+  builtin: { computer: { ...(chip === undefined ? {} : { chip }), system, arch: 'arm64', appleSilicon: system === 'macOS', memoryGb, budgetGb: memoryGb / 2 }, busy: false, sections: [], models: [] },
 })
 const bot = (id: string, name: string, role: string, extra: Partial<Bot> = {}): Bot => ({ id, name, role, runtime: 'codex', model: '', instructions: '', createdAt: 0, ...extra })
 const slots = (cores: number, count: number): CheckSlots => ({ setting: 'auto', slots: count, cores, workers: 2 })
