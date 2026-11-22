@@ -198,9 +198,9 @@ async function main(): Promise<void> {
     allowsMicrophone(permission, contents === window.webContents && details.isMainFrame === true,
       details.requestingUrl?.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', details.mediaType === 'audio' ? ['audio'] : []))
   const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()), (step, detail) => ctx.log.write('info', 'voice.step', { data: { ...detail, step } }))
-  const openWindow = (projectId: string): void => {
+  const openWindow = (projectId?: string): void => {
     const url = new URL(appUrl)
-    url.search = new URLSearchParams({ project: projectId }).toString()
+    url.search = new URLSearchParams(projectId === undefined ? { home: '1' } : { project: projectId }).toString()
     const target = new BrowserWindow(windowOptions)
     target.once('ready-to-show', () => target.show())
     setNavigationRules(target)
@@ -212,7 +212,7 @@ async function main(): Promise<void> {
     void loading.catch(error => {
       if (target.isDestroyed()) return
       target.destroy()
-      ctx.log.error('window.render', 'Open project window', error)
+      ctx.log.error('window.render', 'Open window', error)
     })
   }
   const disconnect = connectBridge(ctx, window, remote, windows, openWindow)
@@ -348,7 +348,7 @@ async function main(): Promise<void> {
     showPrimary()
     window.webContents.send('perkos:go', place)
   }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu(process.platform, go)))
+  Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu(process.platform, go, openWindow)))
   // About says this app's own name and version, not those of the bundle it runs from.
   app.setAboutPanelOptions({
     applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__,

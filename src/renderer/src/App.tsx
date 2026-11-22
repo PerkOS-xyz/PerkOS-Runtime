@@ -102,7 +102,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     else action()
   }, [])
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
-  const [startupProjectId] = useState(() => new URLSearchParams(location.search).get('project'))
+  const [{ startupProjectId, startupHome }] = useState(() => {
+    const query = new URLSearchParams(location.search)
+    return { startupProjectId: query.get('project'), startupHome: query.get('home') === '1' }
+  })
   const openedStartupProject = useRef(false)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
@@ -274,7 +277,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       }).catch(() => undefined).finally(() => { chatsWithEvents = undefined }),
     ]).finally(async () => {
       if (!mounted) return
-      if (startupProjectId !== null) {
+      if (startupHome || startupProjectId !== null) {
         setLoaded(true)
         return
       }
@@ -412,7 +415,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [liveStore, startupProjectId, localBusiness])
+  }, [liveStore, startupProjectId, startupHome, localBusiness])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.

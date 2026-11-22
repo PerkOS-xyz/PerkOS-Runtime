@@ -373,7 +373,20 @@ it('starts on Home when the startup address names an unknown project', async () 
     window.history.replaceState(null, '', address)
   }
 })
-it('restores and persists the last project business on startup', async () => {
+it('starts on Home when the startup address requests Home despite a saved project', async () => {
+  const address = location.href
+  try {
+    window.history.replaceState(null, '', '?home=1')
+    await start({ id: 'p', orgId: 'perkos' })
+    expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+    expect(container.querySelector('[data-board]')).toBeNull()
+    expect(setActive).not.toHaveBeenCalled()
+  } finally {
+    window.history.replaceState(null, '', address)
+  }
+})
+it('restores and persists the last project business when the startup address has no query', async () => {
+  expect(location.search).toBe('')
   await start({ id: 'p', orgId: 'perkos' })
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
