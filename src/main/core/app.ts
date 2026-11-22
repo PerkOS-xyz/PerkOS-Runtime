@@ -54,6 +54,7 @@ import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
 import { watchRoutines } from './routines'
+import { watchOutsideWaits } from './outside-waits'
 import { Scheduler } from './scheduler'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
@@ -192,6 +193,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Home)
   watchLessons(ctx, options.dataDir)
   watchRoutines(ctx, options.now)
+  watchOutsideWaits(ctx)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
   return { ctx, remote }
