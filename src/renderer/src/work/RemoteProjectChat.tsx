@@ -5,6 +5,7 @@ import { projectChatId } from '../../../shared/chats'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { ago } from '../nodes/useNodes'
+import { useOnDevice } from '../remote/device'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -35,6 +36,7 @@ export function RemoteProjectChat({ node, projectId, projectName, bot }: {
   const [live, setLive] = useState<LiveTurn | undefined>()
   const [notice, setNotice] = useState<string | undefined>()
   const online = node.state === 'online'
+  const onDevice = useOnDevice()
 
   const load = useCallback((): void => {
     // While the other computer is away it has nothing to read: what was read last stays, and the banner says why.
@@ -120,6 +122,7 @@ export function RemoteProjectChat({ node, projectId, projectName, bot }: {
 
       <Conversation
         speaker={speaker}
+        liveTalk={!onDevice}
         history={history}
         live={live}
         notice={notice}

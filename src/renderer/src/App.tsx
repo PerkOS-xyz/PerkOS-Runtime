@@ -1328,6 +1328,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
 
       <Conversation
         speaker={bot}
+        liveTalk={!onDevice}
         above={updateNotice}
         history={shown}
         live={arriving}
