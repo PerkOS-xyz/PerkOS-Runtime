@@ -847,8 +847,21 @@ it('tries untouched test failures again at 15, 30 and 60 minutes when the check 
   noRepairTry(now())
 }, 60_000)
 
-it('merges again a task whose merge an app restart cut short', async () => {
-  const { ctx: work, now, journal, puts } = await approved({ notice: 'Running merge checks' })
+it('names the other tasks when a combined merge check starts', async () => {
+  const { ctx: work, project, now } = await approved()
+  const followers = ['first', 'second'].map(approvedHead => {
+    const task = work.projects.createTask({ projectId: project.id, name: approvedHead, status: 'Review' })
+    work.projects.record(task.id, { approvedHead, approvalBy: 'reviewer', dispatchState: 'awaiting_merge' })
+    return work.projects.task(task.id)!
+  })
+  await work.work['inMergeLine'](now(), async ({ groupStarted }) => {
+    groupStarted?.(followers.map(task => task.approvedHead!))
+    expect(now().reviewNotice).toBe(`Running merge checks together with ${followers[0]!.code} and ${followers[1]!.code}`)
+  })
+})
+
+it.each(['Running merge checks', 'Running merge checks together with TASK-12 and TASK-13'])('retries a merge cut short by a restart with notice %s', async notice => {
+  const { ctx: work, now, journal, puts } = await approved({ notice })
   vi.useFakeTimers({ toFake: ['Date'] })
   later(minute)
   await work.work.checkMerges()

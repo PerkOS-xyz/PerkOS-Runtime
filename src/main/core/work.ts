@@ -1235,6 +1235,15 @@ export class Work extends Service {
               return follower.approvedHead ? [follower.approvedHead] : []
             })
           },
+          groupStarted: heads => {
+            if (controller.signal.aborted) return
+            const board = this.ctx.projects.board(task.projectId)
+            const others = heads.flatMap(head => board
+              .filter(card => card.id !== task.id && card.approvedHead === head)
+              .map(card => card.code ?? card.name))
+            const names = others.length ? new Intl.ListFormat('en').format(others) : 'other approved tasks'
+            this.noteMerge(task.id, `Running merge checks together with ${names}`)
+          },
           groupChecked: group => {
             if (this.gone()) return
             const current = this.ctx.projects.task(task.id)
