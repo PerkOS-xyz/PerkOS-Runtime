@@ -3,8 +3,9 @@ import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } f
 import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
+import { execFile } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
@@ -21,6 +22,8 @@ import { forwardEvents } from '../src/main/events'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
+vi.mock('node:child_process', { spy: true })
+vi.mock('node:os', { spy: true })
 
 it.each([
   ['8.8.8.8', 'Outside your network'],
@@ -84,6 +87,9 @@ describe('remote access', () => {
   })
 
   afterEach(async () => {
+    vi.mocked(execFile).mockRestore()
+    vi.mocked(networkInterfaces).mockRestore()
+    vi.mocked(platform).mockRestore()
     await remote.stop()
     await ctx.fiber.dispose()
     rmSync(dataDir, { recursive: true, force: true })
@@ -93,10 +99,53 @@ describe('remote access', () => {
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
 
+  it.each(['linux', 'macOS success', 'macOS failure'] as const)('labels network addresses with %s', async mode => {
+    const entry = (address: string) => ({
+      address, family: 'IPv4' as const, internal: false,
+      netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null,
+    })
+    vi.mocked(networkInterfaces).mockReturnValue({
+      bridge0: [entry('192.168.64.1')],
+      utun0: [entry('100.111.238.93')],
+      eth0: [entry('192.168.10.81'), entry('192.168.10.14')],
+      wlan0: [entry('192.168.10.50')],
+      en1: [entry('169.254.167.99')],
+      public: [entry('8.8.8.8')],
+    })
+    vi.mocked(platform).mockReturnValue(mode === 'linux' ? 'linux' : 'darwin')
+    const command = vi.mocked(execFile).mockReturnValue({} as ReturnType<typeof execFile>)
+    const url = (address: string): string => `http://${address}:${port}`
+    expect(remote.status()).toMatchObject({ enabled: false, urls: [], networks: [] })
+    const initial = await remote.enable()
+    const urls = ['192.168.64.1', '100.111.238.93', '192.168.10.81', '192.168.10.14', '192.168.10.50', '169.254.167.99'].map(url)
+    const networks = (wired: string) => [
+      { url: url('192.168.10.50'), label: 'Wi-Fi' },
+      { url: url('192.168.10.14'), label: wired },
+      { url: url('192.168.10.81'), label: wired },
+      { url: url('100.111.238.93'), label: 'Tailscale' },
+      { url: url('169.254.167.99'), label: 'Direct cable, no network' },
+      { url: url('192.168.64.1'), label: 'Virtual machines on this computer' },
+    ]
+    expect(initial).toMatchObject({ enabled: true, urls, networks: networks('Wired') })
+    if (mode === 'linux') {
+      expect(command).not.toHaveBeenCalled()
+      return
+    }
+    expect(command).toHaveBeenCalledExactlyOnceWith('networksetup', ['-listallhardwareports'], { timeout: 2000 }, expect.any(Function))
+    const publish = vi.spyOn(ctx, 'emit')
+    const callback = command.mock.calls[0]?.[3] as (error: Error | null, stdout: string) => void
+    callback(mode === 'macOS failure' ? new Error('networksetup failed') : null, 'Hardware Port: Dock\nDevice: eth0\n')
+    const expected = { urls, networks: networks(mode === 'macOS success' ? 'Wired: Dock' : 'Wired') }
+    expect(remote.status()).toMatchObject(expected)
+    expect(publish).toHaveBeenCalledWith('remote/changed', expect.objectContaining(expected))
+    publish.mockRestore()
+  })
+
   it('binds both loopback families, refuses private peers, and keeps the choice after restarting', async () => {
     expect(remote.status().reach).toBe('network')
     await remote.setReach('local')
     await remote.enable()
+    expect(remote.status()).not.toHaveProperty('networks')
     const servers = (remote as unknown as { servers: Set<Server> }).servers
     expect([...servers].map(server => (server.address() as { address: string }).address).sort()).toEqual(['127.0.0.1', '::1'])
     const response = { writeHead: (code: number) => { expect(code).toBe(403); return { end: () => {} } } }

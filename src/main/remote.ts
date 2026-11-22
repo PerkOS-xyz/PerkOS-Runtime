@@ -7,13 +7,14 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
+import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { TLSSocket } from 'node:tls'
 import type { Socket } from 'node:net'
-import { networkInterfaces } from 'node:os'
+import { networkInterfaces, platform } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
@@ -34,6 +35,7 @@ import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from '
 import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
+import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, taskInPermission, versionForLink } from './link-permission'
 import type {} from './plugins/node-load'
@@ -234,6 +236,7 @@ interface Session {
 
 export class RemoteAccess {
   private server: Server | undefined
+  private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
   private readonly servers = new Set<Server>()
   private readonly tlsConnections = new Set<Socket>()
@@ -663,14 +666,15 @@ export class RemoteAccess {
   /** @returns what the Settings screen shows. */
   status(): RemoteStatus {
     const enabled = this.server !== undefined
-    const urls = enabled ? this.urls() : []
+    const reach = this.reach()
+    const addresses = enabled ? this.urls(reach) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
     const fingerprint = this.ctx.get('nodes')?.self().fingerprint
     return {
       enabled,
       ...(fingerprint === undefined ? {} : { fingerprint }),
-      reach: this.reach(),
+      reach,
       port: this.port,
-      urls,
+      ...addresses,
       ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
       devices: this.devices().map((device): DeviceView => ({
         id: device.id,
@@ -697,16 +701,22 @@ export class RemoteAccess {
     this.ctx.emit('remote/changed', this.status())
   }
 
-  private urls(): string[] {
-    if (this.reach() === 'local') return [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`]
-    const urls: string[] = []
-    for (const entries of Object.values(networkInterfaces())) {
+  private urls(reach: RemoteReach): Pick<RemoteStatus, 'urls' | 'networks'> {
+    if (reach === 'local') return { urls: [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`] }
+    const networks: { url: string; label: string; address: string }[] = []
+    for (const [name, entries] of Object.entries(networkInterfaces())) {
       for (const entry of entries ?? []) {
         if (entry.internal || entry.family !== 'IPv4' || !nearby(entry.address)) continue
-        urls.push(`http://${entry.address}:${this.port}`)
+        networks.push({
+          url: `http://${entry.address}:${this.port}`,
+          label: networkLabel(name, entry.address, this.hardwarePorts),
+          address: entry.address,
+        })
       }
     }
-    return urls
+    const urls = networks.map(({ url }) => url)
+    networks.sort((a, b) => networkRank(a.label) - networkRank(b.label) || a.address.localeCompare(b.address))
+    return { urls, networks: networks.map(({ url, label }) => ({ url, label })) }
   }
 
   /** Start serving when the saved setting (or `forceOn`) says so. */
@@ -992,6 +1002,15 @@ export class RemoteAccess {
       this.problem = undefined
       this.ticker = setInterval(() => this.tick(), TICK_MS)
       this.ticker.unref()
+      this.hardwarePorts = undefined
+      if (platform() === 'darwin') {
+        const server = this.server
+        execFile('networksetup', ['-listallhardwareports'], { timeout: 2000 }, (error, stdout) => {
+          if (this.server !== server) return
+          this.hardwarePorts = error ? undefined : parseHardwarePorts(stdout)
+          this.changed()
+        })
+      }
     } catch (error: unknown) {
       await this.stop()
       this.ctx.get('log')?.error('remote.start', 'remote.ts start', error, { expected: (error as NodeJS.ErrnoException).code === 'EADDRINUSE' })
