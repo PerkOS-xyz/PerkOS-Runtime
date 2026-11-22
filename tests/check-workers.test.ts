@@ -24,13 +24,24 @@ it('passes Vitest and Jest the worker limit of the slot', async () => {
   expect(await limitedCommand(dir, 'npx vitest run', 3)).toBe('npx vitest run --maxWorkers=3')
 })
 
-it.each(['2.1.9', undefined, 'unreadable'])('sets a minimum for Vitest with installed version fixture %s', async version => {
+it('sets a minimum for Vitest 2', async () => {
   scripts({ test: 'vitest run' })
-  if (version !== undefined) {
-    mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
-    writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), version === 'unreadable' ? '{' : JSON.stringify({ version }))
-  }
+  mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), '{"version":"2.1.9"}')
   expect(await limitedCommand(dir, 'npm test', 2)).toBe('npm test -- --maxWorkers=2 --minWorkers=1')
+})
+
+it.each([
+  ['missing package file', undefined],
+  ['malformed package file', '{'],
+  ['unparseable version', '{"version":"unknown"}'],
+])('sets only a maximum for Vitest with a %s', async (_description, contents) => {
+  scripts({ test: 'vitest run' })
+  if (contents !== undefined) {
+    mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
+    writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), contents)
+  }
+  expect(await limitedCommand(dir, 'npm test', 2)).toBe('npm test -- --maxWorkers=2')
 })
 
 it('leaves other commands, and a limit the project sets itself, unchanged', async () => {
@@ -46,7 +57,7 @@ it('leaves other commands, and a limit the project sets itself, unchanged', asyn
 
 it('leaves a limit the project sets in its test config unchanged', async () => {
   scripts({ test: 'vitest run', unit: 'vitest run --config vitest.unit.config.ts' })
-  expect(await limitedCommand(dir, 'npm test', 12)).toBe('npm test -- --maxWorkers=12 --minWorkers=1')
+  expect(await limitedCommand(dir, 'npm test', 12)).toBe('npm test -- --maxWorkers=12')
   writeFileSync(join(dir, 'vitest.unit.config.ts'), "export default { test: { pool: 'forks', poolOptions: { forks: { singleFork: true } } } }")
   expect(await limitedCommand(dir, 'npm run unit', 12)).toBe('npm run unit')
   writeFileSync(join(dir, 'vitest.config.ts'), 'export default { test: { maxWorkers: 1 } }')

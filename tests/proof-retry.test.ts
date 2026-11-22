@@ -455,7 +455,7 @@ it('keeps many untouched timeouts away from the builder when their headings scro
   expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
   expect(review.state).toBe('approved')
   expect(runShell).toHaveBeenCalledTimes(2)
-  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+ --minWorkers=1)?$/) }))
+  expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+)?$/) }))
 })
 
 /** Vitest's output for one failure thrown from a source file, with a stack frame there and in node_modules. */
