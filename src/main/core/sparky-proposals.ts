@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import type { Bot, BuildWait, Project, RosterNode, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
+import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
 import { copyNames, FINISH_REVIEW, routineSchedule, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
@@ -325,6 +325,7 @@ function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId:
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
   created: ReadonlyMap<string, string> = new Map(), home = false, shown?: readonly CheckedAction[],
+  routines: readonly Routine[] = [],
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -355,19 +356,28 @@ export function checkActions(
       switch (action.kind) {
         case 'routine': {
           const { kind: _kind, ...draft } = action
+          const computer = computers.find(each => each.id === draft.ownerNode)
+          if (computer === undefined) throw new Error('Choose a known computer for the routine.')
+          const agent = computer.agents.find(each => each.id === draft.agentId)
+          if (agent === undefined) throw new Error('The routine agent is unavailable on ' + computer.name + '.')
           return {
-            label: `Create routine ${draft.name}, ${routineSchedule(draft.every)}, for ${draft.agentId}`,
-            details: ['Computer: ' + draft.ownerNode, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : [])],
+            label: `Create routine ${draft.name}, ${routineSchedule(draft.every)}, for ${agent.name}`,
+            details: ['Computer: ' + computer.name, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : [])],
             call: ['routines.save', project.id, { ...draft, enabled: true }],
           }
         }
         case 'routine-set':
-          return {
-            label: (action.enabled ? 'Resume routine ' : 'Pause routine ') + action.routine, details: [],
-            call: ['routines.save', project.id, { id: action.routine, enabled: action.enabled }],
+        case 'routine-remove': {
+          const routine = routines.find(each => each.id === action.routine && each.projectId === project.id)
+          if (routine === undefined) throw new Error('That routine is not in this project.')
+          if (action.kind === 'routine-remove') {
+            return { label: 'Remove routine ' + routine.name, details: [], call: ['routines.remove', project.id, routine.id] }
           }
-        case 'routine-remove':
-          return { label: 'Remove routine ' + action.routine, details: [], call: ['routines.remove', project.id, action.routine] }
+          return {
+            label: (action.enabled ? 'Resume routine ' : 'Pause routine ') + routine.name, details: [],
+            call: ['routines.save', project.id, { id: routine.id, enabled: action.enabled }],
+          }
+        }
         case 'copy-agent': {
           const node = computers.find(each => each.id === action.computer)
           if (node?.canCopy !== true) throw new Error('Choose this computer or an online linked computer.')

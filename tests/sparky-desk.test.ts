@@ -1449,9 +1449,11 @@ describe('Sparky proposals', () => {
         enabled: false, lastRun: '1970-01-01T00:00:00.000Z',
       }))
       expect(ctx.sparkyDesk.history(project.id).at(-1)?.card).toMatchObject({ rows: [
-        { label: 'Create routine Inventory, every 6 hours, for ' + agent },
-        { label: 'Pause routine ' + morning.id },
-        { label: 'Remove routine ' + obsolete.id },
+        { label: 'Create routine Inventory, every 6 hours, for Builder', details: [
+          'Computer: ' + ctx.nodes.self().name, 'Check stock.', 'Report shortages.',
+        ] },
+        { label: 'Pause routine Morning checks' },
+        { label: 'Remove routine Old checks' },
       ] })
       expect(ctx.projects.routines(project.id)).toHaveLength(2)
       expect(ctx.projects.routines(project.id)).toEqual(expect.arrayContaining([morning, obsolete]))
@@ -1459,11 +1461,40 @@ describe('Sparky proposals', () => {
       expect(ctx.projects.routines(project.id)).toHaveLength(2)
       expect(ctx.projects.routines(project.id)).toEqual(expect.arrayContaining([
         { ...morning, enabled: false },
-        expect.objectContaining({ name: 'Inventory', acceptance: 'Report shortages.', enabled: true, every: { kind: 'hours', hours: 6 } }),
+        expect.objectContaining({ name: 'Inventory', agentId: agent, ownerNode: computer, acceptance: 'Report shortages.', enabled: true, every: { kind: 'hours', hours: 6 } }),
       ]))
       const resume = await offer(ctx, project.id, [{ kind: 'routine-set', routine: morning.id, enabled: true }])
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.card).toMatchObject({ rows: [{ label: 'Resume routine Morning checks' }] })
       await resume.decide(true)
       expect(ctx.projects.routines(project.id)).toContainEqual(morning)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('refuses routine proposals with unknown assignments or routines from another project', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other project' })
+      const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' }).id
+      const computer = ctx.nodes.self().id
+      const foreign = ctx.projects.saveRoutine({
+        projectId: other.id, name: 'Other checks', prompt: 'Check stock.', agentId: agent, ownerNode: computer,
+        every: { kind: 'hours', hours: 6 }, enabled: true,
+      })
+      const create = { kind: 'routine', name: 'Inventory', prompt: 'Check stock.', agent, computer, hours: 6 }
+      for (const [action, reason] of [
+        [{ ...create, computer: 'unknown' }, 'Choose a known computer for the routine.'],
+        [{ ...create, agent: 'unknown' }, 'The routine agent is unavailable on ' + ctx.nodes.self().name + '.'],
+        [{ kind: 'routine-set', routine: foreign.id, enabled: false }, 'That routine is not in this project.'],
+        [{ kind: 'routine-remove', routine: foreign.id }, 'That routine is not in this project.'],
+      ] as const) {
+        answer = 'PROPOSE: ' + JSON.stringify([action])
+        const { turnId } = ctx.sparkyDesk.send(project.id, 'Please change the routine.', true)
+        await until(() => ctx.sparkyDesk.history(project.id).some(message => message.id === turnId))
+        const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
+        expect(reply?.card).toBeUndefined()
+        expect(reply?.content).toContain('No proposal was made. Action 1: ' + reason)
+      }
     } finally { await ctx.fiber.dispose() }
   })
 

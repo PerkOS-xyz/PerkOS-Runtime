@@ -981,7 +981,10 @@ export class SparkyDesk extends Service {
   }
 
   private check(project: Project, actions: readonly ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, created?: ReadonlyMap<string, string>, home = false, shown?: readonly CheckedAction[]): CheckedAction[] {
-    const checked = checkActions(project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers), actions, created, home, shown)
+    const checked = checkActions(
+      project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers),
+      actions, created, home, shown, this.ctx.projects.routines(project.id),
+    )
     return home ? checked.map(action => ({ ...action, label: action.label + ' in ' + project.name + ' (' + this.business(project) + ')' })) : checked
   }
 
