@@ -35,6 +35,15 @@ const ruleProposal = {
   id: 'rule', taskId: task.id, text: 'Record test results.',
   action: { kind: 'accept-rule', label: 'Accept', rule: 'Record test results.' },
 }
+const learningNotes = [
+  { id: 'rule', category: 'Rules', updatedAt: 100, body: 'Record test results.' },
+  { id: 'lesson', category: 'Lessons', updatedAt: 200, body: 'Check the exit code.\nSeen in: TASK-1' },
+  { id: 'result', category: 'Learned', updatedAt: 100, body: 'Task result.' },
+]
+const learningTasks = Array.from({ length: 10 }, (_, index) => ({
+  id: `done-${index}`, projectId: 'learning-project', status: 'Done', statusAt: 95 + index + Number(index >= 5),
+  reviewRounds: index < 2 || index === 6 ? 1 : 0,
+}))
 const image = { id: 'a'.repeat(64), name: 'board.png', width: 1280, height: 800 }
 const pngData = 'iVBORw0KGgoAAAANSUhEUg=='
 const capturedTask = {
@@ -98,7 +107,9 @@ beforeEach(async () => {
         } : { merged: [], running: [], groups: [] },
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
-        'tasks.list': message.args[0] === 'project' ? [stoppingTask ?? capturedTask, movedTask] : [],
+        'tasks.list': message.args[0] === 'learning-project' ? learningTasks : message.args[0] === 'project' ? [stoppingTask ?? capturedTask, movedTask] : [],
+        'knowledge.notes': message.args[0] === 'project:learning-project' ? learningNotes.map(({ body: _, ...note }) => note) : [],
+        'knowledge.read': message.args[0] === 'project:learning-project' ? learningNotes.find(note => note.id === message.args[1]) : undefined,
         'coordination.get': { messages: [
           { ...question, to: 'person' },
           { ...ruleProposal, to: 'person' },
@@ -125,6 +136,21 @@ afterEach(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()))
   await rm(directory, { recursive: true, force: true })
 })
+it('reports send-back counts for the requested project’s rules and lessons', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'learning', { project: 'learning-project' })).toEqual([
+    {
+      text: 'Record test results.', at: 100, before: { finished: 5, sentBack: 2 }, after: { finished: 5, sentBack: 1 },
+      enough: true, sentence: 'After this note 1 of 5 tasks were sent back; before it 2 of 5.',
+    },
+    {
+      text: 'Check the exit code.', at: 200, before: { finished: 10, sentBack: 3 }, after: { finished: 0, sentBack: 0 },
+      enough: false, sentence: 'Not enough tasks yet to tell.',
+    },
+  ])
+  expect(await callTool(client, 'learning', { project: 'project' })).toEqual([])
+})
+
 it('names the linked computer when a forwarded request times out', async () => {
   await client.pair('123456')
   await client.connect()

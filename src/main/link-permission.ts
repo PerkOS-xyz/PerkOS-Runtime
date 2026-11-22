@@ -18,7 +18,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
     projects.clearFolder projects.git.branch projects.git.commit projects.git.push projects.git.pull
     projects.git.openPullRequest projects.setAccess projects.setAllowed projects.closeCycle projects.closeCurrentCycle
     projects.setRebalanceWaiting projects.setAutoRun projects.setReviewLimit projects.setReviewRoundLimit
-    projects.setSelfRepair projects.changeSetting checks.setSlots profile.update connections.connect
+    projects.setSelfRepair projects.setLearnAlone projects.changeSetting checks.setSlots profile.update connections.connect
     connections.disconnect knowledge.write knowledge.remove knowledge.open nodes.setBuilderLimit nodes.requestUpdate brakes.stop brakes.resume`],
 ]
 const byMethod = new Map(groups.flatMap(([action, names]) => names.split(/\s+/).map(name => [name, action] as const)))

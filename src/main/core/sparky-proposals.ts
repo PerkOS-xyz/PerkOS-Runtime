@@ -41,7 +41,7 @@ type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'p
 export type SettingCall =
   | ['projects.setReview', string, NonNullable<Project['review']>]
   | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
-  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setMergeAfterApproval', string, boolean]
+  | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setLearnAlone' | 'projects.setMergeAfterApproval', string, boolean]
   | ['projects.setRouter', string, true | null | { moves: boolean }]
   | ['projects.update', string, { excludedBuildAgents: string[] }]
   | ['projects.setMerger', string, Project['merger']]
@@ -282,6 +282,8 @@ export function checkSetting(project: Project, computers: readonly Assignment[],
       return row('auto run', switchLabel(project.autoRun === true), switchLabel(value), ['projects.setAutoRun', id, value])
     case 'selfRepair':
       return row('self-repair', switchLabel(project.selfRepair !== false), switchLabel(value), ['projects.setSelfRepair', id, value])
+    case 'learnAlone':
+      return row('automatic rule acceptance', switchLabel(project.learnAlone !== false), switchLabel(value), ['projects.setLearnAlone', id, value])
     case 'rebalanceWaiting':
       return row('moving waiting tasks', switchLabel(project.rebalanceWaiting !== false), switchLabel(value), ['projects.setRebalanceWaiting', id, value])
   }
