@@ -23,6 +23,9 @@ let initialSeq: number
 const router = { nodeId: 'router-id', name: 'Router', moves: true }
 let projectRouter: typeof router | undefined
 let projectRemovalError: string | undefined
+const workOrder = { agent: { id: 'agent', name: 'Builder' }, folder: '/work/task', instructions: 'Build the task.' }
+let pendingOrder: typeof workOrder | null
+let workError: string | undefined
 let stoppingTask: (typeof task & { ownerNode: string; ownerName?: string }) | undefined
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
@@ -47,6 +50,8 @@ beforeEach(async () => {
   initialSeq = 1
   projectRouter = undefined
   projectRemovalError = undefined
+  pendingOrder = null
+  workError = undefined
   stoppingTask = undefined
   directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
   server = createServer(async (req, res) => {
@@ -65,6 +70,11 @@ beforeEach(async () => {
     socket.on('message', raw => {
       const message = JSON.parse(String(raw))
       calls.push(message)
+      if (message.method.startsWith('work.')) {
+        const result = message.method === 'work.next' ? pendingOrder : undefined
+        socket.send(JSON.stringify({ id: message.id, result, error: workError }))
+        return
+      }
       if (message.method === 'nodes.call' && message.args[1] === 'bots.update') return
       if (message.method === 'projects.remove' && projectRemovalError) {
         socket.send(JSON.stringify({ id: message.id, error: projectRemovalError }))
@@ -184,6 +194,32 @@ it('preserves the app refusal when deleting a project', async () => {
   projectRemovalError = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
   await expect(callTool(client, 'project_remove', { project: 'project', name: 'Test project' }))
     .rejects.toHaveProperty('message', projectRemovalError)
+})
+
+it('takes a work order that appears while waiting', async () => {
+  await client.pair('123456')
+  const waiting = callTool(client, 'work_next', { wait_seconds: 4 })
+  await expect.poll(() => calls.map(call => call.method)).toEqual(['work.next'])
+  pendingOrder = workOrder
+  expect(await waiting).toEqual(workOrder)
+  expect(calls.map(call => call.method)).toEqual(['work.next', 'work.next'])
+})
+
+it('reports when no work order arrives before the wait ends', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'work_next', { wait_seconds: 1 })).toBe('No task is waiting.')
+  expect(calls.map(call => call.method)).toEqual(['work.next'])
+  await expect(callTool(client, 'work_next', { wait_seconds: 601 })).rejects.toThrow('Provide a valid wait_seconds.')
+})
+
+it('forwards the summary and release reason to the app', async () => {
+  await client.pair('123456')
+  expect(await callTool(client, 'work_hand_in', { summary: 'Updated the menu.' })).toBe('Task handed in.')
+  expect(await callTool(client, 'work_release', { reason: 'The required file is missing.' })).toBe('Task released.')
+  expect(calls.map(({ method, args }) => ({ method, args }))).toEqual([
+    { method: 'work.handIn', args: ['Updated the menu.'] },
+    { method: 'work.release', args: ['The required file is missing.'] },
+  ])
 })
 
 it('sends task_create and task_send_back using project-scoped waits', async () => {
@@ -345,6 +381,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   expect(initialized.instructions).toMatch(/Sparky[\s\S]*Backlog[\s\S]*In progress[\s\S]*Review[\s\S]*Done/)
   expect(initialized.instructions).toContain('Never approve work, merge it, or change access or permissions.')
   expect(initialized.instructions).toContain('Use workload for charts.')
+  expect(initialized.instructions).toMatch(/May work on tasks.*builder on the board.*work_next.*work_hand_in.*work_release/)
   send(2, 'tools/call', { name: 'pair', arguments: { code: '123456' } })
   expect((await response(2)).result.isError).toBeUndefined()
   send(3, 'tools/call', { name: 'wait_for', arguments: { milestones: ['merged'], timeout_ms: 2000 } })
@@ -358,6 +395,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
   expect(listed.find(t => t.name === 'overview')?.description).toContain('Use workload for charts.')
+  expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['work_next', 'work_hand_in', 'work_release']))
   send(5, 'tools/call', { name: 'overview', arguments: {} })
   const overview = JSON.parse((await response(5)).result.content[0].text)
   expect(overview.summary).toContain('TASK-1 (Send back from the task card)')
@@ -393,6 +431,9 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   const event = { type: 'task/milestone', code: 'TASK-1', milestone: 'merged', pr: 'https://github.com/a/b/pull/1', summary: 'The menu now shows prices.' }
   peer.send(JSON.stringify({ seq: 2, event }))
   expect(JSON.parse((await response(3)).result.content[0].text)).toEqual([event])
+  workError = 'Turn on May work on tasks for this device under Devices in Settings.'
+  send(7, 'tools/call', { name: 'work_next' })
+  expect((await response(7)).result).toEqual({ isError: true, content: [{ type: 'text', text: workError }] })
   expect(printed).not.toContain(secret)
   lines.close()
 })
