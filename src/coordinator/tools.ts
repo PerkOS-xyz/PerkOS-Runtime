@@ -56,7 +56,7 @@ export const tools = [
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
-  tool('task_result', 'Read the agent result and changes from tasks.diff.', { project: string, task: string }, ['project', 'task']),
+  tool('task_result', 'Read the agent result, the reviewer notes and the changes of a task.', { project: string, task: string }, ['project', 'task']),
   tool('task_captures', 'List the proof captures shown on the task card, newest attempt first. Use the task ID or code.', { project: string, task: string }, ['project', 'task']),
   tool('task_capture', 'Read a proof capture as a PNG image. Use the image ID from task_captures.', { project: string, task: string, image: string }, ['project', 'task', 'image']),
   tool('sparky_questions', 'Read unanswered questions for the person, excluding rule proposals by default. Pass rules: true to read only open rule proposals.', { project: string, rules: { type: 'boolean' } }, ['project']),
@@ -262,7 +262,19 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
-  if (name === 'task_result') return { result: task.result ?? 'No result yet.', changes: await client.call('tasks.diff', [task.id]) }
+  if (name === 'task_result') return {
+    result: task.result ?? 'No result yet.',
+    changes: await client.call('tasks.diff', [task.id]),
+    reviews: (task.reviews ?? []).map(review => ({
+      round: review.round,
+      state: review.state,
+      ...(review.agentName === undefined ? {} : { reviewer: review.agentName }),
+      ...(review.nodeName === undefined ? {} : { computer: review.nodeName }),
+      note: review.note.length > 3_000 ? review.note.slice(0, 3_000) + ' …' : review.note,
+      ...(review.finishedAt === undefined ? {} : { finishedAt: new Date(review.finishedAt).toISOString() }),
+    })),
+    ...(task.reviewNotice === undefined ? {} : { notice: task.reviewNotice }),
+  }
   if (name === 'task_captures' || name === 'task_capture') {
     if (task.projectId !== s('project')) throw new Error('That task was not found in this project.')
     const images = proofImagesOf(task.proof)
