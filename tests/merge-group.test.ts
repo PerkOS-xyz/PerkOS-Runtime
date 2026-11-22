@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
-import { mergeChain } from '../src/main/core/merge-group'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { checkGroup, mergeChain } from '../src/main/core/merge-group'
+import * as shell from '../src/main/core/shell'
 
 let repo: string
 let base: string
@@ -34,7 +35,10 @@ beforeEach(() => {
   base = commitFile('shared', 'base\n')
 })
 
-afterEach(() => rmSync(repo, { recursive: true, force: true }))
+afterEach(() => {
+  vi.restoreAllMocks()
+  rmSync(repo, { recursive: true, force: true })
+})
 
 it('builds the same ordered merge tree as Git without changing the checkout or refs', async () => {
   const heads = ['one', 'two', 'three'].map(name => branch(name))
@@ -81,4 +85,31 @@ it('returns the base and its tree when the head is already contained', async () 
     tree: sh('rev-parse', 'HEAD^{tree}'),
     heads: [],
   })
+})
+
+it.each([
+  { outcome: 'passes', code: 0, change: undefined, passed: true },
+  { outcome: 'fails', code: 1, change: undefined, passed: false },
+  { outcome: 'leaves an unstaged change', code: 0, change: 'unstaged', passed: false },
+  { outcome: 'leaves a staged change', code: 0, change: 'staged', passed: false },
+])('checks the combined tree once and cleans up when the check $outcome', async ({ code, change, passed }) => {
+  const chain = (await mergeChain(repo, base, [branch('first'), branch('second')]))!
+  const worktrees = sh('worktree', 'list', '--porcelain')
+  const checked: { folder: string; tree: string }[] = []
+  const run = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const gitAt = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    checked.push({ folder: cwd, tree: gitAt('rev-parse', 'HEAD^{tree}') })
+    if (change) writeFileSync(join(cwd, 'shared'), 'changed by check\n')
+    if (change === 'staged') gitAt('add', 'shared')
+    return { code, signal: null, timedOut: false, output: '' }
+  })
+
+  expect(await checkGroup({
+    folder: repo, projectRoot: repo, base, chain, checks: [{ label: 'Check', command: 'npm run check' }],
+    full: true, turn: { code: 'GROUP-1' },
+  })).toBe(passed)
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(checked).toEqual([{ folder: expect.stringContaining('/perkos-merge-group-'), tree: chain.tree }])
+  expect(sh('worktree', 'list', '--porcelain')).toBe(worktrees)
+  expect(existsSync(checked[0]!.folder)).toBe(false)
 })

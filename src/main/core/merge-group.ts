@@ -1,4 +1,12 @@
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { CheckCache } from './check-cache'
+import { checkLine, type CheckTurn } from './check-line'
 import { git } from './git'
+import { checkJournal, runChecks, type Check } from './proof'
+import { removeRunTemp } from './run-temp'
+import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 export interface MergeChain {
   commit: string
@@ -51,4 +59,50 @@ export async function mergeChain(
   }
 
   return signal?.aborted ? undefined : { commit, tree, heads: mergedHeads }
+}
+
+export async function checkGroup(input: {
+  folder: string
+  projectRoot: string
+  base: string
+  chain: MergeChain
+  checks: Check[]
+  full: boolean
+  checkMinutes?: number
+  cache?: CheckCache
+  turn: CheckTurn
+}): Promise<boolean> {
+  const { folder, projectRoot, base, chain, checks, full, checkMinutes, cache, turn } = input
+  const { signal, log, fields } = turn
+  signal?.throwIfAborted()
+  const temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-group-'))
+  try {
+    const added = await git(folder, ['worktree', 'add', '--detach', temporary, chain.commit], undefined, signal)
+    signal?.throwIfAborted()
+    if (added.code !== 0) return false
+
+    return await checkLine.run({ ...turn, kind: 'merge' }, async ({ workers }) => {
+      const journal = (phase: 'setup' | 'merge') => checkJournal(log, fields ?? {}, { kind: 'merge', phase, tree: chain.tree })
+      const setup = await runWorktreeSetup({
+        projectRoot, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
+      })
+      signal?.throwIfAborted()
+      if (setup === 'skipped') return false
+
+      const results = await runChecks({
+        folder: temporary, base, checks, full, workers, signal, cache, expectedTree: chain.tree,
+        retryUntouchedInPlace: false, checkMinutes, onFinished: journal('merge'),
+      })
+      signal?.throwIfAborted()
+      if (results.length !== checks.length || !results.every(check => check.status === 'passed')) return false
+      const indexed = await git(temporary, ['write-tree'], undefined, signal)
+      if (indexed.code !== 0 || indexed.stdout.trim() !== chain.tree) return false
+      return (await git(temporary, ['diff', '--quiet'], undefined, signal)).code === 0
+    })
+  } finally {
+    try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
+    catch { /* Remove the directory even if Git cannot unregister it. */ }
+    await removeRunTemp(temporary, fields)
+    signal?.throwIfAborted()
+  }
 }
