@@ -1,5 +1,6 @@
 import { buildAgentExclusion } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
+import { boardStatusLine } from '../../../shared/board-status-line'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
 import { useProgressClock } from './ColumnProgress'
@@ -495,6 +496,11 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const waitingGroups = idle?.waitingGroups
   const selectedGroup = waitingFilter?.projectId === project.id
     ? waitingGroups?.find(group => group.taskIds.includes(waitingFilter.taskId)) : undefined
+  const idleReason = workload?.idleReason
+  const idleGroups = idleReason === undefined ? undefined : waitingGroups?.map(group => ({ group, label: waitingGroupText(group) }))
+  const statusLine = idleGroups === undefined ? boardStatusLine(visible)
+    : idleReason + (idleGroups.length === 0 ? '' : ` ${idleGroups.map(({ label }) => label).join(', ')}.`)
+  const resetFilterLabel = 'Show all cards'
   const cards = selectedGroup === undefined ? visible : projectTasks.filter(task => selectedGroup.taskIds.includes(task.id))
   const archivedTask = dialog?.task && (dialog.task.cycleId ?? cycleId(project.id, 1)) !== current ? tasks.find(t => t.id === dialog.task?.id) ?? dialog.task : undefined
   const cycle = project.cycles?.find(c => c.id === shown)
@@ -670,15 +676,15 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
           {routinesOpen && <ProjectRoutines key={project.id} projectId={project.id} crews={crews} tasks={tasks}
             onOpenTask={task => { showBoard(); openTask(task) }} />}
-          {!routinesOpen && !editing && !gitOpen && (!knowledge || maximized) && workload?.idleReason !== undefined && waitingGroups !== undefined &&
-            <p className="board-builder-idle">
-              {workload.idleReason}{waitingGroups.map((group, index) => <span key={group.taskIds[0]}>
+          {!routinesOpen && !editing && !gitOpen && (!knowledge || maximized) &&
+            <p className="board-builder-idle" title={selectedGroup !== undefined && idleGroups !== undefined ? `${statusLine} ${resetFilterLabel}` : statusLine}>
+              {idleGroups === undefined ? statusLine : <>{idleReason}{idleGroups.map(({ group, label }, index) => <span key={group.taskIds[0]}>
                 {index === 0 ? ' ' : ', '}<button type="button" className="link-button" aria-pressed={selectedGroup === group}
                   onClick={() => setWaitingFilter(selectedGroup === group ? undefined : { projectId: project.id, taskId: group.taskIds[0]! })}>
-                  {waitingGroupText(group)}
+                  {label}
                 </button>
-              </span>)}{waitingGroups.length > 0 && '.'}
-              {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>Show all cards</button></>}
+              </span>)}{idleGroups.length > 0 && '.'}
+              {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>{resetFilterLabel}</button></>}</>}
             </p>}
           {editing || routinesOpen ? null : gitOpen && project.folder !== undefined
             ? <GitPanel project={project} onChanged={setGit} />

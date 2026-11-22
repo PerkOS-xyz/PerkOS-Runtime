@@ -111,14 +111,14 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it('filters the board cards by the selected builder idle group', async () => {
+it('keeps the status line above the board as builders go from busy to idle and filters cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const waitingGroups = [
     { kind: 'merge', count: 1, taskIds: ['merge'] },
     { kind: 'parent', count: 1, taskIds: ['child'], parents: ['TASK-42'] },
   ]
   window.perkos = {
-    home: { workload: async () => ({ idleReason: 'Nothing is ready to build.', waitingGroups }) },
+    home: { workload: async () => busy ? {} : { idleReason: 'Nothing is ready to build.', waitingGroups } },
     coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {},
   }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
@@ -126,10 +126,24 @@ it('filters the board cards by the selected builder idle group', async () => {
     { ...task, id: 'merge', status: 'Review', dispatchState: 'awaiting_merge' },
     { ...task, id: 'child', name: 'Dependent work', parents: ['merge'] },
   ]
-  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const render = tasks => act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  let busy = true
+  await render([
+    ...tasks,
+    { ...task, id: 'running', status: 'In progress' },
+    { ...task, id: 'past', cycleId: 'p:cycle:2' },
+  ])
   const line = host.querySelector('.board-builder-idle')
+  expect(line.textContent).toBe('1 in progress, 1 in review, 1 in backlog.')
+  expect(line.title).toBe(line.textContent)
+  expect(line.nextElementSibling).toBe(host.querySelector('.board-columns'))
+  busy = false
+  await render(tasks)
+  expect(host.querySelector('.board-builder-idle')).toBe(line)
   expect(line.textContent).toBe('Nothing is ready to build. 1 waits for its merge, 1 waits for TASK-42.')
+  expect(line.title).toBe(line.textContent)
   await act(async () => line.querySelector('button').click())
+  expect(line.title).toBe(line.textContent)
   expect(host.querySelectorAll('.board-card')).toHaveLength(1)
   expect(host.querySelector('.board-card').textContent).toContain(task.name)
   await act(async () => [...line.querySelectorAll('button')].find(button => button.textContent === 'Show all cards').click())
@@ -662,7 +676,7 @@ it('moves notices into the header and restores focus on Escape, outside click an
   const bell = host.querySelector('.project-head .project-notifications-button')
   const panel = host.querySelector('.project-notifications-panel')
   const tabs = host.querySelector('.desk-center-tabs')
-  expect(tabs.nextElementSibling).toBe(host.querySelector('.board-columns'))
+  expect(tabs.nextElementSibling).toBe(host.querySelector('.board-builder-idle'))
   expect(host.querySelector('.board-area .sparky-notes')).toBeNull()
   expect(bell.textContent).toBe('1')
   expect(bell.getAttribute('aria-label')).toBe('1 item needs you')
