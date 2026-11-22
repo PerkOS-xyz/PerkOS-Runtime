@@ -345,10 +345,11 @@ it.each([false, true])('rechecks with the follower outside the turn when main mo
 })
 
 it.each([
+  { outcome: 'peer-passed group', checked: [], passed: true, peerPasses: true },
   { outcome: 'passing group', checked: [true], passed: true },
   { outcome: 'failing group', checked: [true, false], passed: false },
   { outcome: 'conflicting follower', checked: [false], passed: undefined },
-])('checks a $outcome before taking the merge turn', async ({ checked, passed }) => {
+])('checks a $outcome before taking the merge turn', async ({ checked, passed, peerPasses }) => {
   sh(repo, 'switch', '-qc', 'follower', 'main')
   write('follower.txt', 'follower change\n')
   if (passed === undefined) write('feature', 'conflicting change\n')
@@ -364,14 +365,17 @@ it.each([
   const reusedChecks = vi.fn()
   const waitingToRetry = vi.fn()
   const beforeTurn = vi.fn()
-  const peerChecks = vi.fn(async () => false)
+  const peerChecks = vi.fn(async () => peerPasses === true)
   const writeJournal = vi.fn()
   const runAttempt = vi.fn()
   const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
     expect(runAttempt).not.toHaveBeenCalled()
     expect(existsSync(join(cwd, 'feature'))).toBe(true)
     const hasFollower = existsSync(join(cwd, 'follower.txt'))
-    if (hasFollower) expect(groupStarted).toHaveBeenCalledExactlyOnceWith([follower])
+    if (hasFollower) {
+      expect(groupStarted).toHaveBeenCalledExactlyOnceWith([follower])
+      expect(peerChecks).toHaveBeenCalledTimes(1)
+    }
     expect(hasFollower).toBe(checked[check.mock.calls.length - 1])
     return { code: hasFollower && passed === false ? 1 : 0, signal: null, timedOut: false, output: '' }
   })
@@ -385,7 +389,7 @@ it.each([
   expect(check).toHaveBeenCalledTimes(checked.length)
   expect(groupFollowers).toHaveBeenCalledTimes(1)
   expect(runAttempt).toHaveBeenCalledTimes(1)
-  expect(peerChecks).toHaveBeenCalledTimes(passed === true ? 0 : 1)
+  expect(peerChecks).toHaveBeenCalledTimes(passed === false ? 2 : 1)
   expect(waitingToRetry).not.toHaveBeenCalled()
   const events = writeJournal.mock.calls.filter(([, event]) => event === 'merge.group_checked')
   if (passed === undefined) {
@@ -395,6 +399,7 @@ it.each([
   } else {
     expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
     const [{ tree }] = groupChecked.mock.calls[0]!
+    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower] }, undefined, undefined)
     expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
   }
   if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')

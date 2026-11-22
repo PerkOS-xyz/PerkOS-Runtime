@@ -859,8 +859,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (request == null) return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt)
       const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
       const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+      const heads = field(request, 'heads')
+      if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
+        || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
-        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full })
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),

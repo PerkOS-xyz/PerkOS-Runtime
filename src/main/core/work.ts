@@ -1005,7 +1005,7 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     const project = task && this.ctx.projects.project(task.projectId)
     if (!input || !task?.pushRepo || !project?.folder || !peerMayCheck(task, peer, project.merger?.nodeId)
-      || task.approvedHead !== input.head || input.full !== (project.access === 'full')
+      || task.approvedHead !== (input.heads === undefined ? input.head : input.heads[0]) || input.full !== (project.access === 'full')
       || this.freeForMergeChecks(true) === undefined) return undefined
     const remaining = Math.min(expiresAt - Date.now(), (project.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000)
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined
