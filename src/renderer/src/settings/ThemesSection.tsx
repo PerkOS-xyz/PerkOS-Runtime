@@ -1,6 +1,6 @@
 import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
@@ -100,6 +100,9 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
   const [stellarFocused, setStellarFocused] = useState(false)
+  const groupId = useId()
+  const [openMenu, setOpenMenu] = useState<string>()
+  const moreButton = useRef<HTMLButtonElement>(null)
   const hasNativeAbout = navigator.userAgent.includes('Macintosh') && navigator.userAgent.includes('Electron/')
   const selected = appearance.getPreference()
   const choose = appearance.choose
@@ -149,6 +152,92 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const edit = (theme: ThemeFile, original: ThemeFile): void => {
     appearance.preview(theme)
     setForm({ kind: 'duplicate', theme, original })
+  }
+
+  const groups: Record<'PerkOS' | 'Dark' | 'Light' | 'Networks' | 'Your themes', [string, BuiltInTheme][]> = {
+    PerkOS: [], Dark: [], Light: [], Networks: [], 'Your themes': [],
+  }
+  for (const entry of Object.entries(appearance.themes)) {
+    const [id, { scheme, caption }] = entry
+    if (appearance.getCustomTheme(id)) groups['Your themes'].push(entry)
+    else if (id === 'perkos' || id === 'perkos-light') groups.PerkOS.push(entry)
+    else if (caption) groups.Networks.push(entry)
+    else groups[scheme === 'dark' ? 'Dark' : 'Light'].push(entry)
+  }
+
+  const closeMenu = (): void => {
+    moreButton.current?.focus()
+    setOpenMenu(undefined)
+  }
+
+  const renderTheme = ([id, { label, scheme, caption, mark }]: [string, BuiltInTheme]) => {
+    const theme = appearance.getCustomTheme(id)
+    const stellar = mark === 'stellar-logo-white.png'
+    return (
+      <div className="theme-entry" key={id} role="group" aria-label={label}>
+        <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
+          aria-label={stellar ? 'Stellar theme' : undefined}
+          onFocus={stellar ? () => setStellarFocused(true) : undefined}
+          onBlur={stellar ? () => setStellarFocused(false) : undefined}>
+          <ThemePreview id={id} theme={theme}
+            mark={stellar ? <img className="theme-preview-mark" src={stellarLogo} alt="" /> : undefined} />
+          <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
+        </button>
+        {stellar && (selected === id || stellarFocused) && <StellarNotices />}
+        {caption && <small className="theme-caption">{caption}</small>}
+        <div className="theme-more" onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setOpenMenu(current => current === id ? undefined : current)
+        }} onKeyDown={event => {
+          if (event.key !== 'Escape' || openMenu !== id) return
+          event.stopPropagation()
+          closeMenu()
+        }}>
+          <button ref={openMenu === id ? moreButton : undefined} type="button" className="ghost theme-more-toggle"
+            aria-label={`More actions for ${label}`} aria-expanded={openMenu === id}
+            onClick={event => {
+              event.currentTarget.focus()
+              setOpenMenu(openMenu === id ? undefined : id)
+            }}>More</button>
+          {openMenu === id && (
+            <div className="theme-more-actions">
+              {(['Export', 'Duplicate'] as const).map(action => (
+                <button key={action} type="button" className="ghost" disabled={reading} onClick={event => {
+                  closeMenu()
+                  setError('')
+                  try {
+                    const preview = event.currentTarget.closest('.theme-entry')!.querySelector('.theme-preview')!
+                    const source = action === 'Export' && theme ? theme : readPalette(appearance, label, scheme, preview)
+                    if (action === 'Export') downloadTheme(source)
+                    else {
+                      const copy = { ...source, name: `${source.name.slice(0, 75)} copy` }
+                      edit(copy, copy)
+                    }
+                  } catch (reason) {
+                    reportError(reason)
+                  }
+                }}>{action}</button>
+              ))}
+              {theme && <>
+                <button type="button" className="ghost" disabled={reading} onClick={() => {
+                  closeMenu()
+                  setError('')
+                  setForm({ kind: 'rename', id, name: theme.name })
+                }}>Rename</button>
+                <button type="button" className="ghost" onClick={() => {
+                  closeMenu()
+                  setError('')
+                  try {
+                    appearance.deleteTheme(id)
+                  } catch (reason) {
+                    reportError(reason)
+                  }
+                }}>Delete</button>
+              </>}
+            </div>
+          )}
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -231,58 +320,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
               </SettingRow>
             })}
           </div>
-          <div className="theme-grid" role="group" aria-label="Themes">
-            {Object.entries(appearance.themes).map(([id, { label, scheme, caption, mark }]) => {
-              const theme = appearance.getCustomTheme(id)
-              const stellar = mark === 'stellar-logo-white.png'
-              return (
-                <div className="theme-entry" key={id} role="group" aria-label={label}>
-                  <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
-                    aria-label={stellar ? 'Stellar theme' : undefined}
-                    onFocus={stellar ? () => setStellarFocused(true) : undefined}
-                    onBlur={stellar ? () => setStellarFocused(false) : undefined}>
-                    <ThemePreview id={id} theme={theme}
-                      mark={stellar ? <img className="theme-preview-mark" src={stellarLogo} alt="" /> : undefined} />
-                    <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
-                  </button>
-                  {stellar && (selected === id || stellarFocused) && <StellarNotices />}
-                  {caption && <small className="theme-caption">{caption}</small>}
-                  <div className="theme-actions">
-                    {(['Export', 'Duplicate'] as const).map(action => (
-                      <button key={action} type="button" className="ghost" disabled={reading} onClick={event => {
-                        setError('')
-                        try {
-                          const preview = event.currentTarget.closest('.theme-entry')!.querySelector('.theme-preview')!
-                          const source = action === 'Export' && theme ? theme : readPalette(appearance, label, scheme, preview)
-                          if (action === 'Export') downloadTheme(source)
-                          else {
-                            const copy = { ...source, name: `${source.name.slice(0, 75)} copy` }
-                            edit(copy, copy)
-                          }
-                        } catch (reason) {
-                          reportError(reason)
-                        }
-                      }}>{action}</button>
-                    ))}
-                    {theme && <>
-                      <button type="button" className="ghost" disabled={reading} onClick={() => {
-                        setError('')
-                        setForm({ kind: 'rename', id, name: theme.name })
-                      }}>Rename</button>
-                      <button type="button" className="ghost" onClick={() => {
-                        setError('')
-                        try {
-                          appearance.deleteTheme(id)
-                        } catch (reason) {
-                          reportError(reason)
-                        }
-                      }}>Delete</button>
-                    </>}
-                  </div>
-                </div>
-              )
-            })}
-          </div>
+          {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
+            <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
+              <h4 id={`${groupId}-${index}`}>{label}</h4>
+              <div className="theme-grid">{themes.map(renderTheme)}</div>
+            </section>
+          ))}
         </>
       )}
       {!hasNativeAbout && (
