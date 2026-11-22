@@ -163,6 +163,7 @@ export const journalEvents = {
   'router.started': ['waitedMs', 'wouldMove'],
   'router.unreachable': ['nodeId'],
   'router.would_move': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],
+  'routine.fired': ['routineId'], 'routine.skipped': ['routineId', 'reason'],
   'run.temp_not_removed': ['path', 'code'],
   'run.finished': [...runtimeFields, 'kind', 'attemptId', 'agentId', 'chatId', 'durationMs', 'firstOutputMs', 'outcome', 'turns', 'toolCalls', 'tokens'],
   'scheduler.failed': ['phase', 'error'],
