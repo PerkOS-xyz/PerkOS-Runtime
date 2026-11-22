@@ -16,6 +16,7 @@ beforeEach(() => {
 })
 afterEach(async () => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   await act(() => root.unmount())
   container.remove()
 })
@@ -32,7 +33,7 @@ const onDisk = sizeGb => ({ onDisk: true, haveGb: sizeGb, needDiskGb: 0 })
 
 const render = view => act(async () => root.render(<BuiltinModels view={{ sections: [], ...view }} onAct={onAct} onCheck={onCheck} />))
 const text = () => container.textContent
-const rows = () => [...container.querySelectorAll('.bm-row')]
+const rows = () => [...container.querySelectorAll('li.bm-row')]
 const row = label => rows().find(each => each.querySelector('strong').textContent === label)
 const buttons = within => [...within.querySelectorAll('button')].filter(button => !button.closest('details:not([open])'))
 const state = within => within.querySelector('.model-state').textContent
@@ -49,7 +50,7 @@ it('says what the computer has and why these models, then lists them largest fir
   expect(text()).toContain('A model may use up to about 57.6 GB of your memory, which is 60%. Your other apps keep the rest.')
 
   expect(rows().map(each => each.querySelector('strong').textContent)).toEqual(['Qwen3-Coder 30B A3B', 'GPT-OSS 20B', 'Qwen3.5 4B'])
-  expect([...container.querySelectorAll('h4')].map(heading => heading.textContent)).toEqual(['Regular'])
+  expect([...container.querySelectorAll('h4')].map(heading => heading.textContent)).toEqual(['Regular', 'Your own'])
   const best = row('Qwen3-Coder 30B A3B')
   expect(best.querySelector('.option-tag').textContent).toBe('Recommended')
   expect(best.querySelector('.option-where').textContent).toBe('18.6 GB download · uses about 20.9 GB of memory')
@@ -95,6 +96,61 @@ it('groups models in section order and describes untested downloads', async () =
   expect(document.getElementById(download.getAttribute('aria-describedby')).textContent)
     .toBe("Not tested by PerkOS on this computer's engine yet. It may not load.")
   expect(row('Qwen3.5 4B').querySelector('.bm-untested')).toBeNull()
+})
+
+const customAddress = 'https://huggingface.co/maker/model/resolve/main/model.gguf'
+const ownModel = (over = {}) => model('custom-model', 'My model', 3, { section: 'custom', ...over })
+const customView = { computer: computer(), busy: false, models: [] }
+
+async function submitAddress(address) {
+  const field = container.querySelector('form input')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, address)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await press(field.form.querySelector('button'))
+  return field
+}
+
+it('reads a custom address and lists the new model with its size and notice', async () => {
+  // Even a model too large for this computer belongs in Your own.
+  const candidate = ownModel({ unavailable: 'memory' })
+  let finish
+  const add = vi.fn(() => new Promise(resolve => { finish = resolve }))
+  vi.stubGlobal('perkos', { runtimes: { act: add } })
+  await render(customView)
+  const field = await submitAddress(customAddress)
+  expect(add).toHaveBeenCalledExactlyOnceWith('builtin', `custom:add:${customAddress}`)
+  expect(field.form.textContent).toContain("Reading the file's details…")
+  expect(field.form.querySelector('button').disabled).toBe(true)
+
+  await act(async () => finish())
+  await render({ ...customView, models: [candidate] })
+  expect(field.value).toBe('')
+  const added = row(candidate.label)
+  expect(added.closest('section').querySelector('h4').textContent).toBe('Your own')
+  expect(added.textContent).toContain('3.0 GB')
+  expect(added.textContent).toContain('Not reviewed by PerkOS. Check its license and who made it.')
+})
+
+it('shows the runtime refusal under the address field', async () => {
+  const refusal = 'Use an HTTPS address for a .gguf file on Hugging Face.'
+  vi.stubGlobal('perkos', { runtimes: { act: vi.fn().mockRejectedValue(new Error(refusal)) } })
+  await render(customView)
+  const field = await submitAddress('https://example.com/model.gguf')
+  expect(field.form.querySelector('[role="alert"]').textContent).toBe(refusal)
+  expect(field.value).toBe('https://example.com/model.gguf')
+})
+
+it('removes a custom model from the list on the second press', async () => {
+  const candidate = ownModel()
+  await render({ ...customView, models: [candidate] })
+  const remove = buttons(row(candidate.label)).find(button => button.textContent === 'Remove from the list')
+  await press(remove)
+  expect(remove.textContent).toBe('Yes, remove My model from the list')
+  expect(onAct).not.toHaveBeenCalled()
+  await press(remove)
+  expect(onAct).toHaveBeenCalledExactlyOnceWith('custom:remove:custom-model')
 })
 
 it.each([
@@ -304,6 +360,7 @@ it('says why no model runs here, and still shows what the computer has', async (
   expect(text()).toContain('A local model needs at least 8 GB of memory. This computer has 4 GB. Free online models and subscriptions are still available.')
   expect(container.querySelector('.bm-list')).toBeNull()
   expect(text()).not.toContain('Models for this computer')
+  expect(text()).toContain('Your own')
 })
 
 it('reads the computer again when asked, and says what changed', async () => {
