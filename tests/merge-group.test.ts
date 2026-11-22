@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { checkGroup, mergeChain } from '../src/main/core/merge-group'
+import { checkGroup, groupCovers, mergeChain } from '../src/main/core/merge-group'
 import * as shell from '../src/main/core/shell'
 
 let repo: string
@@ -85,6 +85,40 @@ it('returns the base and its tree when the head is already contained', async () 
     tree: sh('rev-parse', 'HEAD^{tree}'),
     heads: [],
   })
+})
+
+it('covers the next head while the remaining merges reproduce the checked tree', async () => {
+  const a = branch('a')
+  const b = branch('b')
+  const c = branch('c')
+  const group = (await mergeChain(repo, base, [a, b, c]))!
+  const outside = branch('outside')
+
+  expect(await groupCovers(repo, group, base, a)).toBe(true)
+  expect(await groupCovers(repo, group, base, b)).toBe(false)
+  expect(await groupCovers(repo, group, base, outside)).toBe(false)
+
+  sh('merge', '--no-ff', '--no-edit', a)
+  const afterA = sh('rev-parse', 'HEAD')
+  expect(await groupCovers(repo, group, afterA, b)).toBe(true)
+  expect(await groupCovers(repo, group, afterA, a)).toBe(false)
+
+  sh('merge', '--no-ff', '--no-edit', b)
+  expect(await groupCovers(repo, group, sh('rev-parse', 'HEAD'), c)).toBe(true)
+
+  const changed = commitFile('extra', 'extra\n')
+  for (const head of group.heads) {
+    expect(await groupCovers(repo, group, changed, head)).toBe(false)
+  }
+})
+
+it('returns false when Git cannot read the base or an earlier head', async () => {
+  const a = branch('a')
+  const b = branch('b')
+  const group = (await mergeChain(repo, base, [a, b]))!
+
+  expect(await groupCovers(repo, group, 'missing-base', a)).toBe(false)
+  expect(await groupCovers(repo, { ...group, heads: ['missing-head', b] }, base, b)).toBe(false)
 })
 
 it.each([

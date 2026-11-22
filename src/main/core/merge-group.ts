@@ -61,6 +61,30 @@ export async function mergeChain(
   return signal?.aborted ? undefined : { commit, tree, heads: mergedHeads }
 }
 
+/** Verify that the remaining merges reproduce the checked tree in order. */
+export async function groupCovers(
+  folder: string,
+  group: { heads: readonly string[]; tree: string },
+  base: string,
+  head: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const index = group.heads.indexOf(head)
+  if (index === -1 || signal?.aborted) return false
+
+  try {
+    for (const earlier of group.heads.slice(0, index)) {
+      const ancestor = await git(folder, ['merge-base', '--is-ancestor', '--', earlier, base], undefined, signal)
+      if (ancestor.code !== 0 || signal?.aborted) return false
+    }
+
+    const chain = await mergeChain(folder, base, group.heads.slice(index), { signal })
+    return !signal?.aborted && chain?.heads[0] === head && chain.tree === group.tree
+  } catch {
+    return false
+  }
+}
+
 export async function checkGroup(input: {
   folder: string
   projectRoot: string
