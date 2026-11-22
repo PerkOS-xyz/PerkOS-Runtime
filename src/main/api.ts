@@ -256,6 +256,17 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
   const pin = field(value, 'pin')
   const ownerNode = field(value, 'ownerNode')
   const parents = field(value, 'parents')
+  const waits = field(value, 'outsideWaits')
+  const invalidWaits = 'outsideWaits must be a list of { projectId, task }.'
+  if (waits !== undefined && (!Array.isArray(waits) || waits.length > 20)) throw new Error(invalidWaits)
+  const outsideWaits = waits === undefined ? undefined : Array.from(waits, (wait: unknown) => {
+    const projectId = field(wait, 'projectId')
+    const task = field(wait, 'task')
+    if (typeof wait !== 'object' || wait === null || Array.isArray(wait) || Object.keys(wait).length !== 2
+      || typeof projectId !== 'string' || !projectId.trim() || projectId.length > 200
+      || typeof task !== 'string' || !task.trim() || task.length > 200) throw new Error(invalidWaits)
+    return { projectId, task }
+  })
   const acceptance = field(value, 'acceptance')
   const files = field(value, 'files')
   return {
@@ -267,6 +278,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     ...(typeof agentId === 'string' ? { agentId } : {}),
     ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
     ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
+    ...(outsideWaits === undefined ? {} : { outsideWaits }),
     ...(typeof acceptance === 'string' ? { acceptance } : {}),
     ...(Array.isArray(files) ? { files } : {}),
   }
