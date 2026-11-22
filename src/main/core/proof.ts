@@ -205,7 +205,13 @@ export async function workerFlag(folder: string, command: string, workers: numbe
   if (workers === undefined) return ''
   const test = await testRunner(folder, command)
   if (!test || !/^(?:npx )?(?:vitest|jest)\b/.test(test.runner) || await projectLimitsWorkers(folder, test.runner)) return ''
-  return ` --maxWorkers=${Math.max(1, Math.floor(workers))}`
+  const max = ` --maxWorkers=${Math.max(1, Math.floor(workers))}`
+  if (!/^(?:npx )?vitest\b/.test(test.runner)) return max
+  // Silent: if the installed version cannot be read, keep the maximum alone.
+  const pkg = await readJsonFile(join(folder, 'node_modules', 'vitest', 'package.json')).catch(() => undefined) as { version?: unknown } | undefined
+  const major = typeof pkg?.version === 'string' ? /^(\d+)\.\d+\.\d+(?:[-+].+)?$/.exec(pkg.version)?.[1] : undefined
+  // Older Vitest can reject a maximum below its default minimum before running any tests.
+  return major !== undefined && Number(major) < 3 ? max + ' --minWorkers=1' : max
 }
 
 /** The command a check runs: a known test runner gets the worker limit. */
