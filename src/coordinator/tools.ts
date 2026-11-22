@@ -1,5 +1,5 @@
 import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
-import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion } from '../shared/contract'
+import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion, RoutineDraft } from '../shared/contract'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
 import { Coordinator } from './client'
@@ -28,6 +28,13 @@ export const tools = [
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
   tool('list_projects', 'List project IDs and names.'),
+  tool('routine_list', 'List the scheduled routines for a project.', { project: string }, ['project']),
+  tool('routine_save', 'Save a routine using hours or a daily HH:MM time. Supply a routine ID to edit it.', {
+    project: string, routine: string, name: string, prompt: string, acceptance: string, agent: string, computer: string,
+    hours: { type: 'integer', minimum: 1, maximum: 168 }, daily: { ...string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
+    enabled: { type: 'boolean' },
+  }, ['project', 'name', 'prompt', 'agent', 'computer']),
+  tool('routine_remove', 'Remove a routine from a project by ID.', { project: string, routine: string }, ['project', 'routine']),
   tool('project_remove', 'Permanently delete a project along with its tasks and chat. Provide the project ID and its exact name. The person must have turned on May delete projects for this device in Settings, Devices.', { project: string, name: string }, ['project', 'name']),
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
   tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
@@ -71,6 +78,19 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'routine_list') return client.call('routines.list', [input.project])
+  if (name === 'routine_remove') return client.call('routines.remove', [input.project, input.routine])
+  if (name === 'routine_save') {
+    const daily = typeof input.daily === 'string' ? /^([01][0-9]|2[0-3]):([0-5][0-9])$/.exec(input.daily) : null
+    if (input.hours === undefined ? !daily : input.daily !== undefined) throw new Error('Provide either hours or a daily time in HH:MM.')
+    const routine: RoutineDraft = {
+      ...(input.routine === undefined ? {} : { id: s('routine') }),
+      name: s('name'), prompt: s('prompt'), agentId: s('agent'), ownerNode: s('computer'),
+      acceptance: input.acceptance as string | undefined, enabled: (input.enabled as boolean | undefined) ?? true,
+      every: daily ? { kind: 'daily', hour: Number(daily[1]), minute: Number(daily[2]) } : { kind: 'hours', hours: input.hours as number },
+    }
+    return client.call('routines.save', [input.project, routine])
+  }
   if (name === 'overview') return overview(client)
   if (name === 'project_settings') return client.call('projects.getSettings', [input.project])
   if (name === 'cycle_close') return client.call('projects.closeCurrentCycle', [input.project, input.cycle])

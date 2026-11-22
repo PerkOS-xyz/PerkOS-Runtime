@@ -401,6 +401,8 @@ export interface Routine {
   lastTaskId?: string
 }
 
+export type RoutineDraft = Omit<Routine, 'id' | 'projectId' | 'createdAt' | 'lastRunAt' | 'lastTaskId'> & { id?: string }
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -1724,6 +1726,11 @@ export interface PerkosApi {
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
     create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+  }
+  routines: {
+    list(projectId: string): Promise<Routine[]>
+    save(projectId: string, routine: RoutineDraft): Promise<Routine>
+    remove(projectId: string, routineId: string): Promise<void>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>
