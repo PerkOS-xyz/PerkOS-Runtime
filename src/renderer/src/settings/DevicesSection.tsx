@@ -91,8 +91,11 @@ export function DevicesSection() {
       {status.enabled && (
         <>
           <div className="devices-urls">
-            <span>{status.reach === 'local' ? 'Open on this computer' : 'Open on the other device'}</span>
-            {status.urls.length === 0 ? <code>No network found. Connect this computer to Wi-Fi or Tailscale.</code> : status.urls.map(url => <code key={url}>{url}</code>)}
+            <span>{status.reach === 'local' ? 'Open on this computer' : "This computer's addresses. Open one on the other device:"}</span>
+            {(status.networks?.length ?? status.urls.length) === 0
+              ? <code>No network found. Connect this computer to Wi-Fi or Tailscale.</code>
+              : status.networks?.map(({ label, url }) => <div key={url}>{label} <code>{url}</code></div>)
+                ?? status.urls.map(url => <code key={url}>{url}</code>)}
           </div>
           {pairing === undefined
             ? <button type="button" className="primary devices-pair" onClick={() => run(window.perkos.remote.pair)} disabled={status.urls.length === 0}>Pair a device</button>

@@ -196,6 +196,43 @@ it('defaults reachability to the network and saves Only this computer', async ()
   }
 })
 
+it.each(['labeled', 'older', 'local'])('shows addresses for %s status', async kind => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const local = kind === 'local'
+  const urls = local ? ['http://127.0.0.1:3170'] : ['http://100.111.238.93:3170', 'http://192.168.10.81:3170']
+  const networks = [
+    { label: 'Wi-Fi', url: urls[1] },
+    { label: 'Tailscale', url: urls[0] },
+  ]
+  const status = { enabled: true, port: 3170, urls, devices: [],
+    ...(kind === 'labeled' ? { networks } : {}),
+    ...(local ? { reach: 'local' } : {}),
+  }
+  window.perkos = { remote: { status: async () => status }, onEvent: () => () => {} }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => { root.render(<DevicesSection />) })
+    const addresses = container.querySelector('.devices-urls')
+    expect(addresses.firstElementChild.textContent).toBe(local
+      ? 'Open on this computer'
+      : "This computer's addresses. Open one on the other device:")
+    const codes = [...addresses.querySelectorAll('code')]
+    if (kind === 'labeled') {
+      expect(codes.map(code => [code.parentElement.textContent, code.textContent]))
+        .toEqual(networks.map(({ label, url }) => [label + ' ' + url, url]))
+    } else {
+      expect([...addresses.children].slice(1)).toEqual(codes)
+      expect(codes.map(code => code.textContent)).toEqual(urls)
+    }
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('opens a code, copies the selected client configuration and tests the same pairing', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const writeText = vi.fn(async () => {})
