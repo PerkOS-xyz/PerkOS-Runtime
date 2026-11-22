@@ -99,7 +99,7 @@ it('loads the five notification settings, updates the count, and reloads saved c
   const card = container.querySelector('[aria-labelledby="notifications-title"]')
   const count = card.querySelector('[aria-live]')
   expect(count.textContent).toBe('4 of 5 on')
-  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(5)
+  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(6)
   for (const { id, label } of NOTICE_KINDS) {
     const wasOn = id !== 'conflicts'
     expect(control(label).textContent).toBe(wasOn ? 'On' : 'Off')
@@ -112,6 +112,21 @@ it('loads the five notification settings, updates the count, and reloads saved c
     expect(control(label).textContent).toBe(id === 'conflicts' ? 'On' : 'Off')
   }
   expect(container.querySelector('[aria-live="polite"]').textContent).toBe('1 of 5 on')
+})
+
+it('loads and saves the in-app notice switch', async () => {
+  localStorage.setItem('perkos.toasts', 'off')
+  await settings('general')
+  const toggle = control('Notices inside the app')
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  await click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  expect(localStorage.getItem('perkos.toasts')).toBeNull()
+  await click(toggle)
+  expect(localStorage.getItem('perkos.toasts')).toBe('off')
+  await reopenGeneral()
+  expect(control('Notices inside the app').getAttribute('aria-checked')).toBe('false')
+  localStorage.removeItem('perkos.toasts')
 })
 
 it('sends a test notification from General', async () => {

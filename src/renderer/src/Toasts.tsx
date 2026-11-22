@@ -1,10 +1,18 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { X } from 'lucide-react'
 import { addToast, toastOf, type Toast } from '../../shared/toasts'
+import { readToastPref, subscribeToastPref } from './toast-pref'
 
 type OpenTask = (projectId: string, taskId: string) => void
 
-export function Toasts({ onScreen, onOpen }: { onScreen: string | undefined; onOpen: OpenTask }) {
+type ToastProps = { onScreen: string | undefined; onOpen: OpenTask }
+
+export function Toasts(props: ToastProps) {
+  const enabled = useSyncExternalStore(subscribeToastPref, readToastPref)
+  return enabled ? <ActiveToasts {...props} /> : null
+}
+
+function ActiveToasts({ onScreen, onOpen }: ToastProps) {
   const [list, setList] = useState<Toast[]>([])
   const [hovered, setHovered] = useState(false)
   const [focused, setFocused] = useState(false)
