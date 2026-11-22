@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule } from '../src/shared/sparky-proposal'
+import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -1091,6 +1091,14 @@ describe('Sparky proposals', () => {
   it('includes the task name rule in both proposal briefs', () => {
     expect(proposalBrief).toContain(taskNameRule)
     expect(homeProposalBrief).toContain(taskNameRule)
+  })
+
+  it.each([['project', proposalBrief], ['Home', homeProposalBrief]])('includes the task scope rules in the %s proposal brief', (_name, brief) => {
+    expect(brief).toContain(`${taskNameRule}\n${taskScopeRules}\n`)
+    expect(brief).toContain('Keep each task to one small change: propose one task for each problem in the request and one task for each part of a problem when its parts change different files.')
+    expect(brief).toContain('In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.')
+    expect(brief).toContain('End each prompt with: "Change only the files named here and their tests. If the task needs another file or grows past what it asks, stop and say what is missing in the result."')
+    expect(brief).toContain('When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.')
   })
 
   it.each([

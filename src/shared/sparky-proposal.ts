@@ -7,6 +7,12 @@ export { splitProposal, proposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
 const TASK_NAME_LIMIT = 120
 export const taskNameRule = `Use a non-empty task name of at most ${TASK_NAME_LIMIT} characters on one line, without hidden or control characters.`
+export const taskScopeRules = [
+  'Keep each task to one small change: propose one task for each problem in the request and one task for each part of a problem when its parts change different files.',
+  'In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.',
+  'End each prompt with: "Change only the files named here and their tests. If the task needs another file or grows past what it asks, stop and say what is missing in the result."',
+  'When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.',
+].join('\n')
 
 export class InvalidTaskName extends Error {
   constructor(readonly index: number, readonly reason: string) {
@@ -55,6 +61,7 @@ export const proposalBrief = [
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
   taskNameRule,
+  taskScopeRules,
   '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
@@ -77,6 +84,7 @@ export const homeProposalBrief = [
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
   taskNameRule,
+  taskScopeRules,
   '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits replaces the whole list.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,
