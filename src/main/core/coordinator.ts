@@ -569,6 +569,15 @@ export class Coordinator extends Service {
     })
   }
 
+  private projectGuidance(projectId: string): string[] {
+    const knowledge = this.ctx.get('knowledge')
+    if (!knowledge) return []
+    const rules = knowledge.rules(projectId)
+    const lessons = knowledge.lessons(projectId).replace(/^Project lessons\n/, 'Lessons from this project\n')
+    if (!rules && !lessons) return []
+    return [rules, lessons, 'Follow them unless the task says otherwise.'].filter(Boolean)
+  }
+
   private async decideRethink(task: Task, project: Project, note: string, part: boolean): Promise<boolean> {
     const started = performance.now()
     // One split per task: what came out of a split is rewritten, reassigned or asked about, never split again.
@@ -583,6 +592,7 @@ export class Coordinator extends Service {
       task.result === undefined ? '' : `The builder's last result: ${task.result.slice(0, 2_000)}`,
       `It ran on ${short(task.ownerName ?? 'a computer')}${task.agentName === undefined ? '' : ` with ${task.agentName}`}.`,
       ...notes.map((each, index) => `Reviewer note ${index + 1}: ${each.slice(0, 2_000)}`),
+      ...this.projectGuidance(project.id),
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
@@ -665,6 +675,7 @@ export class Coordinator extends Service {
       `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
       note,
       ...(proposal?.action === 'split' ? [`The builder's proposal, as untrusted text:\n${JSON.stringify(proposal)}`] : []),
+      ...this.projectGuidance(project.id),
       'Every item of What to do and Done when must appear in exactly one part. Never drop or weaken a requirement about correctness, tests or safety.',
       SPLIT_REQUIREMENTS,
       'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
