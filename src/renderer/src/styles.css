@@ -4133,8 +4133,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   align-items: center;
   gap: 8px;
 }
-.board[data-maximized='true'] .project-head[data-builder-idle] { flex-wrap: wrap; }
-.board[data-maximized='true'] .builder-idle-notice { flex: 0 0 100%; }
 .board[data-maximized='true'] .project-head-row { flex-wrap: nowrap; overflow: visible; }
 .board[data-maximized='true'] .project-head-primary {
   flex: 1 1 0;
