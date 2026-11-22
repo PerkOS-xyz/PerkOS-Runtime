@@ -1,4 +1,6 @@
 import { readTheme, useThemeRevision } from '../theme'
+// @ts-expect-error d3-force-3d 3.0.6 does not ship TypeScript declarations.
+import { forceLink, forceManyBody, forceSimulation } from 'd3-force-3d'
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
 import sparkyHead from '../avatars/sparky-head.webp'
@@ -25,14 +27,21 @@ interface Item {
 }
 type Node = Item & { x: number; y: number; z: number }
 interface Link { source: string; target: string; kind: 'category' | 'note' | 'hub' }
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5))
+const linkDistance = { hub: 140, category: 55, note: 16 }
 
-const radius = (node: Item): number => node.kind === 'center' ? 15 : node.kind === 'hub' ? 8 : node.kind === 'category' ? 4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1 : 2.4
+const radius = (node: Item, depthScale = 1): number => {
+  if (node.kind === 'category') return Math.min(9, (4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1) * depthScale)
+  return (node.kind === 'center' ? 15 : node.kind === 'hub' ? 8 : 2.4) * depthScale
+}
 
 /** The notes of one scope as category spokes and note leaves around a center. */
 function spokes(source: BrainScope, center: string, items: Item[], links: Link[], small: boolean): void {
   const groups = new Map<string, KnowledgeNoteView[]>()
-  for (const note of source.notes) groups.set(note.category, [...(groups.get(note.category) ?? []), note])
+  for (const note of source.notes) {
+    const group = groups.get(note.category)
+    if (group) group.push(note)
+    else groups.set(note.category, [note])
+  }
   for (const [category, notes] of groups) {
     const id = `cat:${source.scope.id}:${category}`
     items.push({ id, kind: 'category', label: category, scopeId: source.scope.id, category, count: notes.length, ...(small ? { weight: Math.max(1, notes.length * 0.5) } : {}) })
@@ -45,7 +54,40 @@ function spokes(source: BrainScope, center: string, items: Item[], links: Link[]
   }
 }
 
-/** The scope at the center, with its categories and notes on a sphere. */
+export function layoutBrain(center: BrainScope, satellites: BrainScope[]): { nodes: Node[]; links: Link[] } {
+  const items: Item[] = []
+  const links: Link[] = []
+  const middle = `scope:${center.scope.id}`
+  items.push({ id: middle, kind: 'center', label: center.scope.kind === 'global' ? 'Global' : center.scope.label, scopeId: center.scope.id })
+  spokes(center, middle, items, links, false)
+  for (const satellite of satellites) {
+    const hub = `scope:${satellite.scope.id}`
+    items.push({ id: hub, kind: 'hub', label: satellite.scope.label, scopeId: satellite.scope.id, count: satellite.notes.length })
+    links.push({ source: middle, target: hub, kind: 'hub' })
+    spokes(satellite, hub, items, links, true)
+  }
+
+  // In 3D, D3 seeds missing coordinates deterministically from the node index.
+  const positions = items.map(({ id, kind }, index) => index === 0
+    ? { id, kind, x: 0, y: 0, z: 0, fx: 0, fy: 0, fz: 0 }
+    : { id, kind, x: NaN, y: NaN, z: NaN })
+  const simulation = forceSimulation(positions, 3).stop()
+  // The link force replaces endpoint IDs with node objects.
+  simulation.force('links', forceLink(links.map(link => ({ ...link })))
+    .id((node: Pick<Item, 'id'>) => node.id)
+    .distance((link: Link) => linkDistance[link.kind]))
+  simulation.force('charge', forceManyBody()
+    .strength((node: Pick<Item, 'kind'>) => node.kind === 'note' ? -14 : node.kind === 'center' ? 0 : -60))
+  simulation.tick(300)
+
+  const scale = positions.reduce((max, { x, y, z }) => Math.max(max, Math.hypot(x, y, z)), 0) || 1
+  return { nodes: items.map((item, index) => {
+    const { x, y, z } = positions[index]!
+    return { ...item, x: x / scale, y: y / scale, z: z / scale }
+  }), links }
+}
+
+/** The scope at the center, with its categories and notes in 3D clusters. */
 export function BrainGraph({ center, satellites = [], focus, onCategory, onNote, onScope }: {
   center: BrainScope
   satellites?: BrainScope[]
@@ -74,26 +116,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
 
   const content = JSON.stringify([center, satellites])
   const data = useMemo(() => {
-    const items: Item[] = []
-    const links: Link[] = []
-    const middle = `scope:${center.scope.id}`
-    items.push({ id: middle, kind: 'center', label: center.scope.kind === 'global' ? 'Global' : center.scope.label, scopeId: center.scope.id })
-    spokes(center, middle, items, links, false)
-    for (const satellite of satellites) {
-      const hub = `scope:${satellite.scope.id}`
-      items.push({ id: hub, kind: 'hub', label: satellite.scope.label, scopeId: satellite.scope.id, count: satellite.notes.length })
-      links.push({ source: middle, target: hub, kind: 'hub' })
-      spokes(satellite, hub, items, links, true)
-    }
-    // Evenly space the surface nodes using a Fibonacci sphere.
-    const nodes = items.map((item, index): Node => {
-      if (index === 0) return { ...item, x: 0, y: 0, z: 0 }
-      const y = 1 - (2 * index - 1) / (items.length - 1)
-      const ring = Math.sqrt(1 - y * y)
-      const angle = Math.PI / 4 + (index - 1) * GOLDEN_ANGLE
-      return { ...item, x: ring * Math.sin(angle), y, z: ring * Math.cos(angle) }
-    })
-    return { nodes, links }
+    return layoutBrain(center, satellites)
     // The content key stands for both inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [content])
@@ -154,7 +177,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
   const draw = useCallback((node: Node, ctx: CanvasRenderingContext2D, scale: number) => {
     const { x, y } = node
     const depthScale = node.kind === 'center' ? 1 : 0.9 + node.z * 0.2
-    const r = radius(node) * depthScale
+    const r = radius(node, depthScale)
     const hovered = hover === node.id
     const category = node.kind === 'category'
     ctx.save()
@@ -235,7 +258,7 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
     <div className="brain" ref={box} data-shown="true">
       <canvas
         ref={canvas}
-        aria-label="Knowledge graph. Drag to turn the sphere."
+        aria-label="Knowledge graph. Drag to rotate."
         title={hoveredNote === undefined ? undefined : [hoveredNote.label, hoveredNote.excerpt].filter(Boolean).join('\n')}
         width={Math.round(size.width * pixels)}
         height={Math.round(size.height * pixels)}

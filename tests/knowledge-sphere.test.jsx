@@ -2,9 +2,12 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import * as forces from 'd3-force-3d'
 import { KnowledgeView } from '../src/renderer/src/knowledge/KnowledgeView'
-import { BrainGraph } from '../src/renderer/src/knowledge/BrainGraph'
+import { BrainGraph, layoutBrain } from '../src/renderer/src/knowledge/BrainGraph'
 import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
+
+vi.mock('d3-force-3d', { spy: true })
 
 const scope = { id: 'project:p', kind: 'project', label: 'Launch' }
 const globalScope = { id: 'global', kind: 'global', label: 'Global' }
@@ -75,6 +78,55 @@ function pointer(canvas, type, { x, y }) {
 const notePosition = () => circles.find(circle => circle.radius < 3)
 const noteOpacity = () => context.fill.mock.results.map(result => result.value).findLast(([color]) => color === '#999')[2]
 
+function categoryNotes(category, count) {
+  return Array.from({ length: count }, (_, index) => ({ ...note, id: `${category}-${index}`, category }))
+}
+
+it('lays out reproducible 3D clusters around a fixed center within a unit radius', () => {
+  const center = { scope: globalScope, notes: categoryNotes('Guides', 6) }
+  const satellites = [{ scope, notes: [...categoryNotes('Decisions', 8), ...categoryNotes('Research', 10)] }]
+  const { nodes, links } = layoutBrain(center, satellites)
+  expect(layoutBrain(structuredClone(center), structuredClone(satellites))).toEqual({ nodes, links })
+  expect(nodes[0]).toMatchObject({ kind: 'center', x: 0, y: 0, z: 0 })
+  const distances = nodes.map(({ x, y, z }) => Math.hypot(x, y, z))
+  expect(distances.every(distance => distance <= 1 + Number.EPSILON)).toBe(true)
+  expect(Math.max(...distances)).toBeCloseTo(1)
+  expect(distances.some(distance => distance > 0 && distance < 0.9)).toBe(true)
+  const categories = nodes.filter(node => node.kind === 'category')
+  for (const leaf of nodes.filter(node => node.kind === 'note')) {
+    const distanceTo = category => Math.hypot(leaf.x - category.x, leaf.y - category.y, leaf.z - category.z)
+    const parent = categories.find(category => category.id === links.find(link => link.target === leaf.id).source)
+    for (const other of categories.filter(category => category !== parent)) {
+      expect(distanceTo(parent)).toBeLessThan(distanceTo(other))
+    }
+  }
+})
+
+it('caps the drawn category radius and reuses a large layout until data changes', () => {
+  const simulate = vi.mocked(forces.forceSimulation)
+  simulate.mockClear()
+  const center = { scope: globalScope, notes: categoryNotes('Decisions', 300) }
+  const satellites = [{ scope, notes: [...categoryNotes('Guides', 200), ...categoryNotes('Research', 200)] }]
+  const render = data => root.render(<BrainGraph center={data} satellites={satellites} onCategory={() => {}} onNote={() => {}} />)
+  act(() => render(center))
+  expect(context.roundRect).toHaveBeenCalled()
+  for (const [, , width] of context.roundRect.mock.calls) expect(width).toBeLessThanOrEqual(9 * 1.8)
+  expect(simulate).toHaveBeenCalledOnce()
+  const canvas = container.querySelector('canvas')
+  canvas.setPointerCapture = vi.fn()
+  act(() => {
+    pointer(canvas, 'pointerdown', { x: 0, y: 0 })
+    pointer(canvas, 'pointermove', { x: 65, y: 45 })
+    pointer(canvas, 'pointerup', { x: 65, y: 45 })
+    canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 }))
+  })
+  expect(context.scale).toHaveBeenLastCalledWith(Math.exp(0.2), Math.exp(0.2))
+  act(() => render(structuredClone(center)))
+  expect(simulate).toHaveBeenCalledOnce()
+  act(() => render({ ...center, notes: center.notes.slice(1) }))
+  expect(simulate).toHaveBeenCalledTimes(2)
+})
+
 it('draws the System map shapes, glow and labels with a legend and counts', async () => {
   const canvas = await show({ scope: globalScope, onBrowse: () => {} })
   const graph = canvas.closest('.brain')
@@ -126,7 +178,7 @@ it('omits absent kinds from the legend', () => {
   expect(container.querySelector('.home-map-stats').textContent).toBe('0 categories · 0 notes')
 })
 
-it('rotates on a mouse drag and opens a project note at its new position on click', async () => {
+it('rotates on drag, zooms on wheel and opens a project note at its new position on click', async () => {
   const canvas = await show({ scope: globalScope, onBrowse: () => {} })
   const start = notePosition()
   const startOpacity = noteOpacity()
@@ -139,13 +191,15 @@ it('rotates on a mouse drag and opens a project note at its new position on clic
   const turned = notePosition()
   expect(turned.x).not.toBeCloseTo(start.x)
   expect(turned.y).not.toBeCloseTo(start.y)
-  expect(turned.radius).toBeGreaterThan(start.radius)
-  expect(noteOpacity()).toBeGreaterThan(startOpacity)
+  expect(turned.radius).not.toBeCloseTo(start.radius)
+  expect(noteOpacity()).not.toBeCloseTo(startOpacity)
   act(() => pointer(canvas, 'pointerup', end))
   expect(read).not.toHaveBeenCalled()
+  act(() => canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 })))
+  const zoomed = { x: turned.x * Math.exp(0.2), y: turned.y * Math.exp(0.2) }
   await act(async () => {
-    pointer(canvas, 'pointerdown', turned)
-    pointer(canvas, 'pointerup', turned)
+    pointer(canvas, 'pointerdown', zoomed)
+    pointer(canvas, 'pointerup', zoomed)
   })
   expect(read).toHaveBeenCalledExactlyOnceWith(scope.id, note.id)
   expect(container.querySelector('.home-card .kn-note h3').textContent).toBe(note.title)
