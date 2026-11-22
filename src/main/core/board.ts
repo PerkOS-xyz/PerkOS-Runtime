@@ -137,6 +137,23 @@ export function readTaskFiles(value: unknown): string[] | undefined {
   return [...files]
 }
 
+function readOutsideWaits(value: unknown): NonNullable<Task['outsideWaits']> {
+  const waits: NonNullable<Task['outsideWaits']> = []
+  if (!Array.isArray(value)) return waits
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const raw = entry as Record<string, unknown>
+    const projectId = text(raw.projectId)
+    const taskId = text(raw.taskId)
+    const label = text(raw.label)
+    const status = raw.status as TaskStatus | 'unknown'
+    if (!projectId || !taskId || !label || (status !== 'unknown' && !TASK_STATUSES.includes(status))) continue
+    waits.push({ projectId, taskId, label, status })
+    if (waits.length === 20) break
+  }
+  return waits
+}
+
 export function readTask(projectId: string, id: string, fields: Record<string, unknown>, changedAt?: string, conflicts: readonly ConflictView[] = []): Task | undefined {
   const name = text(fields['name'])
   if (name === undefined || fields['deleted'] === true) return undefined
@@ -145,6 +162,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const status = fields['status']
   const priority = fields['priority']
   const parents = Array.isArray(fields['parents']) ? fields['parents'].filter((item): item is string => typeof item === 'string') : []
+  const outsideWaits = readOutsideWaits(fields.outsideWaits)
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
@@ -276,6 +294,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     priority: TASK_PRIORITIES.includes(priority as TaskPriority) ? (priority as TaskPriority) : 'Medium',
     ...optional,
     ...(parents.length === 0 ? {} : { parents }),
+    ...(outsideWaits.length === 0 ? {} : { outsideWaits }),
     ...(splitInto.length === 0 ? {} : { splitInto }),
     ...(proof === undefined ? {} : { proof }),
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),

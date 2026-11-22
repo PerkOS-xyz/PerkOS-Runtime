@@ -17,6 +17,21 @@ import { sharedData } from './shared-data'
 
 let dataDir: string
 
+it('reads the first 20 valid outside waits from the shared record', () => {
+  const statuses = ['Backlog', 'In progress', 'Review', 'Done', 'unknown']
+  const waits = Array.from({ length: 21 }, (_, index) => ({
+    projectId: 'api', taskId: String(index), label: `PerkOS API TASK-${index}`,
+    status: statuses[index % statuses.length],
+  }))
+  const first = waits[0]!
+  const broken = [null, 'api', [], { ...first, projectId: 1 }, { ...first, taskId: null },
+    { ...first, label: undefined }, { ...first, status: 'Queued' }]
+  expect(readTask('p', 't', { name: 'Task', outsideWaits: [...broken, ...waits] })?.outsideWaits)
+    .toEqual(waits.slice(0, 20))
+  expect(readTask('p', 't', { name: 'Task', outsideWaits: broken })).not.toHaveProperty('outsideWaits')
+  expect(readTask('p', 't', { name: 'Task', outsideWaits: first })).not.toHaveProperty('outsideWaits')
+})
+
 it('reads at most 30 distinct valid task files in order', () => {
   const paths = ['a'.repeat(300), ...Array.from({ length: 30 }, (_, index) => `src/file-${index}.ts`)]
   const files = ['', null, 1, {}, '   ', 'b'.repeat(301), paths[0], ...paths]
