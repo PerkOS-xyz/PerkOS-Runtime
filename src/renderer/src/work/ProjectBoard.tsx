@@ -554,6 +554,11 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     for (const task of ready) window.perkos.tasks.start(task.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
   }
 
+  const openWindow = (): void => {
+    setError(undefined)
+    window.perkos.windows.open(project.id).catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+
   const move = (taskId: string, status: TaskStatus): void => {
     setOver(undefined)
     const task = tasks.find(item => item.id === taskId)
@@ -567,7 +572,11 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const panelControls = header.row2.filter(control => control === 'knowledge' || control === 'terminal' || control === 'changes')
   const maximizeLabel = maximized ? 'Restore' : 'Maximize'
   const shortcut = mac ? 'Cmd+Shift+M' : 'Ctrl+Shift+M'
-  const controls: Record<ProjectHeaderControl, ReactNode> = {
+  type HeaderControl = ProjectHeaderControl | 'newWindow'
+  const secondaryControls: HeaderControl[] = maximized
+    ? ['maximize', 'newWindow']
+    : header.row2.flatMap<HeaderControl>(control => control === 'settings' ? ['newWindow', control] : [control])
+  const controls: Record<HeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <div className="board-progress">
       <SettingSelect label="Cycle" value={shown} onChange={value => {
@@ -594,6 +603,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     chat: <button ref={chatToggleRef} type="button" className="ghost icon-label" aria-pressed={desk === undefined ? showChat : undefined} onClick={desk === undefined ? onToggleChat : () => { if (maximized) onMaximized?.(false); setLayout({ sparky: true, conversation: 'chat' }) }}><MessageSquare aria-hidden="true" />{legacyChat ? 'Hide chat' : 'Chat'}</button>,
     maximize: <button ref={maximizeRef} type="button" className="ghost icon-label" aria-pressed={maximized} aria-keyshortcuts={mac ? 'Meta+Shift+M' : 'Control+Shift+M'} title={`${maximizeLabel} board (${shortcut})`} onClick={toggleMaximized}>{maximized ? <Minimize aria-hidden="true" /> : <Maximize aria-hidden="true" />}{maximizeLabel}</button>,
     settings: <button type="button" className="ghost" onClick={event => showSettings(event.currentTarget)}>Project settings</button>,
+    newWindow: onDevice ? undefined : <button type="button" className="ghost icon-label" onClick={openWindow}>New window</button>,
     changes: <button type="button" className="ghost icon-label git-toggle" aria-pressed={gitOpen} onClick={() => { if (knowledge) onToggleKnowledge?.(); setGitOpen(open => !open) }} title={gitOpen ? 'Back to the board' : 'Changes, commit, push and pull request'}><GitCompareArrows aria-hidden="true" />Changes{git !== undefined && git.files.length > 0 && <b className="git-count">{git.files.length}</b>}</button>,
     checkoutBranch: <p className="source project-checkout">This computer’s checkout: <code>{git?.branch ?? 'Detached HEAD'}</code></p>,
     terminal: <button type="button" className="ghost icon-label" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the project's folder, to build, run and look at what agents changed"><SquareTerminal aria-hidden="true" />Terminal</button>,
@@ -603,13 +613,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     lead: coordination.lead !== undefined && crews.length > 1 ? <p className="source" title={`Sparky on ${coordination.lead.holderName} plans this project and decides about tasks that keep failing`}>Led from {shortNodeName(coordination.lead.holderName)}</p> : null,
   }
   // These wrappers supply project-control-plan/settings for the responsive More menu.
-  const renderControls = (items: readonly ProjectHeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
+  const renderControls = (items: readonly HeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
   const board = (
     <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
       <header className="stage-head project-head" data-builder-idle={idleNotice !== undefined || undefined} style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
-        <div className="project-head-row project-head-secondary">{renderControls(maximized ? ['maximize'] : header.row2)}
+        <div className="project-head-row project-head-secondary">{renderControls(secondaryControls)}
           <div className="project-control project-control-more"><button ref={moreButton} type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>
         </div>
         <section ref={moreRef} id={moreId} popover="auto" className="project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">

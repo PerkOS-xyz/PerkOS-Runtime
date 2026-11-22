@@ -89,7 +89,6 @@ it('stops grouping a failed head for the lifetime of its record', () => {
   const first = approved('first', { approvedHead: group.heads[0], reviewedAt: 1 })
   const follower = approved('later')
   const board = [first, follower, approved('holder', { status: 'Done', mergeGroup: group })]
-  expect(followersInLine(board, first, group.at - 1)).toEqual([follower])
   expect(followersInLine(board, first, group.at)).toEqual([])
   expect(followersInLine(board, first, now)).toEqual([])
   expect(followersInLine(board, first, now + 1)).toEqual([follower])
@@ -102,12 +101,28 @@ it('finds the latest current passing record that contains the head', () => {
     latest,
     { ...latest, at: latest.at - 1 },
     { ...latest, passed: false, at: now },
-    { ...latest, at: now + 1 },
     { ...latest, heads: [group.base, group.tree], at: now },
   ]
   const board = groups.map((mergeGroup, i) => approved(String(i), { mergeGroup }))
   expect(passedGroup(board, group.heads[1], now)).toBe(latest)
   expect(passedGroup(board.slice(0, 1), group.heads[1], now)).toBeUndefined()
   expect(passedGroup(board, 'unknown', now)).toBeUndefined()
-  expect(passedGroup(board, group.base, now)).toBe(groups[5])
+  expect(passedGroup(board, group.base, now)).toBe(groups[4])
+})
+
+it.each([
+  [2 * 60_000, true],
+  [5 * 60_000, true],
+  [5 * 60_000 + 1, false],
+  [10 * 60_000, false],
+])('checks passing and failed records stamped %i ms ahead', (ahead, isCurrent) => {
+  const passingGroup = { ...group, passed: true, at: now + ahead }
+  const passingRecord = approved('passing-record', { mergeGroup: passingGroup })
+  expect(passedGroup([passingRecord], group.heads[0], now)).toBe(isCurrent ? passingGroup : undefined)
+
+  const first = approved('first', { reviewedAt: 1 })
+  const followers = group.heads.map((head, i) => approved(`follower-${i}`, { approvedHead: head }))
+  const failedRecord = approved('failed-record', { status: 'Done', mergeGroup: { ...group, at: now + ahead } })
+  expect(followersInLine([first, ...followers, failedRecord], first, now))
+    .toEqual(isCurrent ? [] : followers)
 })

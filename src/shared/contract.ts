@@ -406,6 +406,8 @@ export interface Task {
   name: string
   /** What the agent should do. */
   prompt: string
+  /** Project-relative paths this task expects to change. */
+  files?: string[]
   status: TaskStatus
   /** The current Done status came from closing a replaced review. */
   reviewClosed?: true
@@ -830,7 +832,7 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause'>> & { pin?: boolean }
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & { pin?: boolean }
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
