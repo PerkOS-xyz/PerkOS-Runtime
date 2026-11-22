@@ -30,6 +30,7 @@ export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns']
 }
 
 export const TASK = 'task'
+export const ROUTINE = 'routine'
 export const BUILD_MOVE = 'buildMove'
 
 interface BuildAssignment { ownerNode: string | null; agentId: string | null }

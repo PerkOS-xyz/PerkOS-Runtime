@@ -60,6 +60,34 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('the board in the shared change log', () => {
+  it('shares routine creation, edits, and removal across computers', async () => {
+    const ctx = await core()
+    const other = await core(mkdtempSync(join(dataDir, 'other-')))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      other.projects.adopt(project)
+      const scope = `project:${project.id}`
+      const sync = (from = ctx, to = other) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+      const routine = ctx.projects.saveRoutine({
+        projectId: project.id, name: 'Check launch', prompt: 'Read the launch log',
+        agentId: 'agent', ownerNode: ctx.nodes.self().id, every: { kind: 'hours', hours: 2 }, enabled: true,
+      })
+      sync()
+      expect(other.projects.routines(project.id)).toEqual([routine])
+      const edited = other.projects.saveRoutine({ ...routine, enabled: false })
+      sync(other, ctx)
+      expect(ctx.projects.routines(project.id)).toEqual([{ ...routine, enabled: false }])
+      expect(edited.createdAt).toBe(routine.createdAt)
+      ctx.projects.removeRoutine(project.id, routine.id)
+      sync()
+      expect(ctx.projects.routines(project.id)).toEqual([])
+      expect(other.projects.routines(project.id)).toEqual([])
+    } finally {
+      await other.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('shares task files when created, updated, and cleared', async () => {
     const ctx = await core()
     const other = await core(mkdtempSync(join(dataDir, 'other-')))
