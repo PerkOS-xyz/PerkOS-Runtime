@@ -22,10 +22,14 @@ beforeEach(() => {
   context.createLinearGradient = () => ({ addColorStop: vi.fn() })
   circles = []
   labels = []
-  context.clearRect.mockImplementation(() => { circles = []; labels = [] })
+  context.clearRect.mockImplementation(() => {
+    circles = []
+    labels = []
+    context.stroke.mockClear()
+  })
   context.arc = (x, y, radius) => { circles.push({ x, y, radius }) }
   context.fill = vi.fn(() => [context.fillStyle, context.shadowBlur, context.globalAlpha])
-  context.stroke = vi.fn(() => [context.strokeStyle, context.lineWidth])
+  context.stroke = vi.fn(() => [context.strokeStyle, context.lineWidth, context.globalAlpha])
   context.measureText = vi.fn(text => ({ width: text.length * 6 }))
   context.fillText = vi.fn((text, x, y) => {
     if (context.font.includes('IBM Plex Mono')) labels.push({ text, x, y, font: context.font })
@@ -97,6 +101,60 @@ function categoryNotes(category, count) {
   return Array.from({ length: count }, (_, index) => ({ ...note, id: `${category}-${index}`, category }))
 }
 
+const noteRef = ({ scopeId, id }) => ({ scopeId, id })
+
+it('draws one line per visible note pair and pulls linked notes closer in 3D', () => {
+  const first = { ...note, scopeId: globalScope.id }
+  const second = { ...note, category: 'Guides' }
+  const center = { scope: globalScope, notes: [first] }
+  const satellites = [{ scope, notes: [second] }]
+  const linkedCenter = {
+    ...center,
+    notes: [{ ...first, links: [noteRef(second), { scopeId: scope.id, id: 'missing' }] }],
+  }
+  const linkedSatellites = [{ scope, notes: [{ ...second, related: [noteRef(first)] }] }]
+  const linked = layoutBrain(linkedCenter, linkedSatellites)
+  expect(linked.links.filter(link => link.kind === 'related')).toEqual([
+    { source: 'note:global:plan', target: 'note:project:p:plan', kind: 'related' },
+  ])
+  const distance = ({ nodes }) => {
+    const [a, b] = nodes.filter(node => node.kind === 'note')
+    return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+  }
+  expect(distance(linked)).toBeLessThan(distance(layoutBrain(center, satellites)))
+  act(() => root.render(<BrainGraph center={linkedCenter} satellites={linkedSatellites} onCategory={() => {}} onNote={() => {}} />))
+  expect(context.stroke.mock.results.map(result => result.value).filter(([, width]) => width === 0.5))
+    .toEqual([['#112233', 0.5, 0.75]])
+})
+
+it('lights direct neighbors and their line when hovering either endpoint', () => {
+  const [first, second, unrelated] = categoryNotes('Guides', 3).map(item => ({ ...item, scopeId: globalScope.id }))
+  first.related = [noteRef(second)]
+  const center = { scope: globalScope, notes: [first, second, unrelated] }
+  act(() => root.render(<BrainGraph center={center} onCategory={() => {}} onNote={() => {}} />))
+  const canvas = container.querySelector('canvas')
+  const dots = circles.filter(({ radius }) => radius <= 3)
+  const linkedDots = dots.filter(({ radius }) => radius === 3)
+  expect(linkedDots).toHaveLength(2)
+  const dotOpacities = () => context.fill.mock.results.map(result => result.value)
+    .filter(([color]) => color === '#999').slice(-3).map(([, , alpha]) => alpha)
+  const initial = dotOpacities()
+  for (const endpoint of linkedDots) {
+    act(() => pointer(canvas, 'pointermove', endpoint))
+    expect(dotOpacities()).toEqual(initial.map((alpha, index) => dots[index].radius === 3 ? alpha : alpha * 0.25))
+    expect(context.stroke.mock.results.at(-1).value).toEqual(['#334455', 0.5, 1])
+  }
+})
+
+it.each([[9, 4.2], [100, 6]])('draws a note with %i links at radius %s', (count, expectedRadius) => {
+  const neighbors = categoryNotes('Guides', count).map(item => ({ ...item, scopeId: globalScope.id }))
+  const first = { ...note, scopeId: globalScope.id, links: neighbors.map(noteRef) }
+  const center = { scope: globalScope, notes: [first, ...neighbors] }
+  act(() => root.render(<BrainGraph center={center} onCategory={() => {}} onNote={() => {}} />))
+  expect(circles.filter(({ radius }) => radius > 3).map(({ radius }) => radius))
+    .toContainEqual(expect.closeTo(expectedRadius))
+})
+
 it('lays out reproducible 3D clusters around a fixed center within a unit radius', () => {
   const center = { scope: globalScope, notes: categoryNotes('Guides', 6) }
   const satellites = [{ scope, notes: [...categoryNotes('Decisions', 8), ...categoryNotes('Research', 10)] }]
@@ -155,7 +213,7 @@ it('draws the System map shapes, glow and labels with a legend and counts', asyn
     ['#ff9900', 10, expect.any(Number)],
     ['#999', 5, expect.any(Number)],
   ]))
-  expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#112233', 0.7])
+  expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#112233', 0.7, 1])
   for (const [label, color] of [['Global', '#eee'], ['Launch', '#eee'], ['Decisions', '#fff']]) {
     expect(context.fillText.mock.results.map(result => result.value)).toContainEqual(
       [label, expect.stringContaining("'IBM Plex Mono', monospace"), color],
@@ -168,7 +226,7 @@ it('draws the System map shapes, glow and labels with a legend and counts', asyn
     [note.title, expect.stringContaining("'IBM Plex Mono', monospace"), '#eee'],
   )
   expect(context.strokeText.mock.results.map(result => result.value)).toContainEqual([note.title, '#000'])
-  expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#334455', 0.7])
+  expect(context.stroke.mock.results.map(result => result.value)).toContainEqual(['#334455', 0.7, 1])
 })
 
 it('anchors wheel zoom at the pointer, pans with Shift and resets the view on an empty double click', async () => {
