@@ -1034,7 +1034,10 @@ export class SparkyDesk extends Service {
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
     const parse = (json: string) => {
       const homeActions = home ? parseHomeProposal(json) : undefined
-      return { homeActions, actions: homeActions?.map(each => each.action) ?? parseProposal(json) }
+      return { homeActions, actions: homeActions?.map(({ action }) => {
+        if (action === undefined) throw new Error('Sparky project handoffs are not available yet.')
+        return action
+      }) ?? parseProposal(json) }
     }
     let firstReason: string | undefined
     try {

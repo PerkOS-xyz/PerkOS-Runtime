@@ -92,6 +92,8 @@ export const homeProposalBrief = [
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
   'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
+  'When a request needs new tasks in a project, do not write those tasks: hand that project its part with a delegate action and its Sparky PM writes them. Say in the brief what that project must deliver and what it can count on from the other parts. Use "needs" when a part cannot start before another is done. Keep create only for a single small task the person dictated word for word.',
+  '- {"project":"project-id","kind":"delegate","key":"api","brief":"what this project must deliver","needs":["@admin"]}. Use up to five delegates, one per project, with unique keys of 1 to 30 lowercase letters, digits or dashes, and briefs of 1 to 2,000 characters. Omit "needs" when there are no prerequisites.',
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
   taskNameRule,
@@ -301,13 +303,61 @@ export function parseProposal(json: string): ProposedAction[] {
   return proposalList(json).map(parseAction)
 }
 
-export function parseHomeProposal(json: string): { projectId: string; action: ProposedAction }[] {
-  return proposalList(json).map((raw, index) => {
+type Delegate = { key: string; brief: string; needs: string[] }
+
+// Home entries carry either a task action or a delegate handoff.
+type HomeProposalEntry = { projectId: string } & (
+  { action: ProposedAction; delegate?: never } | { delegate: Delegate; action?: never }
+)
+
+export function parseHomeProposal(json: string): HomeProposalEntry[] {
+  const delegates = new Map<string, Delegate>()
+  const projects = new Set<string>()
+  const entries = proposalList(json).map((raw, index): HomeProposalEntry => {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
     const { project, ...fields } = raw as Record<string, unknown>
+    if (fields.kind === 'delegate') {
+      only(fields, ['key', 'brief', 'needs'])
+      const projectId = string(project, 'project', 200)
+      const { key, needs: rawNeeds } = fields
+      if (typeof key !== 'string' || key.length === 0 || key.length > 30 || /[^a-z0-9-]/.test(key)) {
+        throw new Error('Use 1 to 30 lowercase letters, digits or dashes for the delegate key.')
+      }
+      if (delegates.has('@' + key)) throw new Error(`The delegate key "${key}" is repeated.`)
+      if (projects.has(projectId)) throw new Error(`Use only one delegate for project "${projectId}".`)
+      if (delegates.size === 5) throw new Error('Use at most five delegates in one proposal.')
+      if (rawNeeds !== undefined && !Array.isArray(rawNeeds)) throw new Error('Delegate needs must be a list of @key references.')
+      const needs = (rawNeeds ?? []).map((need: unknown): string => {
+        if (typeof need !== 'string' || !need.startsWith('@') || need.length < 2 || need.length > 31 || /[^a-z0-9-]/.test(need.slice(1))) {
+          throw new Error('Write each delegate need as an @key reference.')
+        }
+        return need
+      })
+      if (new Set(needs).size !== needs.length) throw new Error(`Delegate "${key}" repeats a need.`)
+      if (needs.includes('@' + key)) throw new Error(`Delegate "${key}" cannot need itself.`)
+      const delegate = { key, brief: string(fields.brief, 'delegate brief', 2000), needs }
+      delegates.set('@' + key, delegate)
+      projects.add(projectId)
+      return { projectId, delegate }
+    }
     if (fields.kind !== 'create' && fields.kind !== 'update' && fields.kind !== 'start' && fields.kind !== 'done') {
       throw new Error('Home proposals can only create, update, move, start or finish tasks. ' + personOnlySettings)
     }
     return { projectId: string(project, 'project', 200), action: parseAction(fields, index) }
   })
+  for (const { action } of entries) {
+    if (action?.kind === 'create' && delegates.has('@' + action.key)) throw new Error(`The delegate key "${action.key}" is repeated.`)
+  }
+  for (const { key, needs } of delegates.values()) {
+    for (const need of needs) {
+      if (!delegates.has(need)) throw new Error(`Delegate "${key}" needs ${need}, which is missing from the proposal.`)
+    }
+  }
+  const pending = new Map(delegates)
+  while (pending.size > 0) {
+    const ready = [...pending].filter(([, { needs }]) => needs.every(need => !pending.has(need)))
+    if (ready.length === 0) throw new Error('Delegate needs form a circle.')
+    for (const [key] of ready) pending.delete(key)
+  }
+  return entries
 }
