@@ -142,7 +142,8 @@ export function isMergeTurnWaiting(notice: string | undefined): boolean {
   return notice === MERGE_TURN_WAITING || notice?.startsWith(MERGE_TURN_WAITING + ' ') === true
 }
 
-export const MERGE_RUNNING = /^(Waiting for the project merge turn(?: |$)|Waiting for checks on |Running merge checks$|Main moved while merging\. Checking again\.$)/
+const MERGE_CHECKS_RUNNING = /^(Waiting for checks on |Running merge checks(?:$| together with ))/
+export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|^(Waiting for the project merge turn(?: |$)|Main moved while merging\\. Checking again\\.$)`)
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -224,7 +225,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Bringing the latest main into it: it conflicts with main\.$/, kind: 'none', reason: 'the owner is bringing the latest main into it' },
   { match: /^Waiting for you: the latest main could not be brought in: /, kind: 'person', reason: 'the latest main could not be brought in' },
   { match: /^Main conflicted with it again after 3 resolutions\./, kind: 'person', reason: 'main conflicted with it again after 3 resolutions' },
-  { match: /^(Waiting for checks on |Running merge checks$)/, kind: 'none', reason: 'checks in progress' },
+  { match: MERGE_CHECKS_RUNNING, kind: 'none', reason: 'checks in progress' },
   { match: MERGE_CHECK_TIMEOUT, kind: 'none', reason: 'merge checks timed out' },
   { match: /^Merge checks failed in tests this task did not change:/, kind: 'none', reason: 'untouched tests failed' },
   { match: /^Merge checks keep failing in tests this task did not change:/, kind: 'person', reason: 'tests it did not change keep failing' },

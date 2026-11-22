@@ -169,6 +169,36 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
 it.each([
+  { rules: true, lessons: true },
+  { rules: true, lessons: false },
+  { rules: false, lessons: true },
+  { rules: false, lessons: false },
+])('includes project guidance in both repair prompts when rules=$rules and lessons=$lessons', async ({ rules, lessons }) => {
+  const { ctx } = await machine()
+  await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Repair guidance' })
+  const rule = 'Run the type check before handing in.'
+  const lesson = 'Initialize the cache before reading from it.'
+  if (rules) ctx.knowledge.write(`project:${project.id}`, { title: 'Type check', body: rule, category: 'Rules' })
+  if (lessons) ctx.knowledge.addLesson(project.id, { text: lesson, evidence: ['TASK-1'] })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix', ownerNode: ctx.nodes.self().id })
+  ctx.projects.record(task.id, { status: 'Review', reviewRounds: 2 })
+  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"continue"}')
+
+  await ctx.coordinator.rethink(task.id, 'Second reviewer note.')
+  await ctx.coordinator.splitOversized(project, ctx.projects.task(task.id)!, 'Too large.', undefined, new AbortController().signal)
+
+  expect(consult).toHaveBeenCalledTimes(2)
+  for (const [prompt] of consult.mock.calls) {
+    if (rules) expect(prompt).toContain(`Project rules\n### Rules · Type check\n${rule}`)
+    else expect(prompt).not.toContain('Project rules')
+    if (lessons) expect(prompt).toContain(`Lessons from this project\n\n${lesson}`)
+    else expect(prompt).not.toContain('Lessons from this project')
+    expect(prompt.includes('Follow them unless the task says otherwise.')).toBe(rules || lessons)
+  }
+})
+
+it.each([
   { file: '  PACKAGE.JSON  ', waitsForSecond: true },
   { file: 'tsconfig.node.json', waitsForSecond: false },
 ])('schedules the third part of an oversized task with file "$file"', async ({ file, waitsForSecond }) => {

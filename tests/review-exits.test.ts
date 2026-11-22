@@ -50,6 +50,9 @@ it('gives the wait before an approved task is merged again by itself', () => {
   expect(noticeLine(timeout, true, undefined, 0)).toBe(`${timeout}. The merge runs again by itself.`)
   expect(taskSummary({ status: 'Review', proof: [{ command: 'npm test', label: 'Tests', status: 'skipped', timedOut: true, note: 'Stopped after 20 minutes', at: 1 }] })).toMatchObject({ checks: 'Stopped after 20 minutes', failed: false })
   expect(mergeAgainAfter('Running merge checks', 0)).toBe(0)
+  const combined = 'Running merge checks together with TASK-12 and TASK-13'
+  expect(mergeAgainAfter(combined, 0)).toBe(0)
+  expect(reviewExit(combined)).toMatchObject({ kind: 'none', reason: 'checks in progress' })
   expect(mergeAgainAfter('Waiting for checks on TASK-4', 1)).toBe(0)
   expect(mergeAgainAfter('Running merge checks', 4)).toBeUndefined()
   expect(mergeAgainAfter('Waiting for the project merge turn', 4)).toBe(0)

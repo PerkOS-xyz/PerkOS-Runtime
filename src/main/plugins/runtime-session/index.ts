@@ -33,7 +33,11 @@ class SessionRuntime implements BotRuntime {
       state: models.length ? 'ready' : 'needs-setup',
       detail: models.length ? 'Available for board tasks.' : 'Pair an MCP device and allow it to build tasks.',
       models,
-      modelCatalog: devices.map(device => ({ slug: device.id, displayName: device.name, contextWindow: 0 })),
+      modelCatalog: devices.map(device => ({
+        slug: device.id,
+        displayName: device.online ? device.name : `${device.name} (not connected)`,
+        contextWindow: 0,
+      })),
       defaultModel: models[0] ?? '',
       actions: [],
     }
@@ -44,8 +48,12 @@ class SessionRuntime implements BotRuntime {
       yield { type: 'text', delta: 'Outside sessions only work on board tasks.' }
       return
     }
-    if (!this.builders().some(device => device.id === model)) {
+    const device = this.builders().find(device => device.id === model)
+    if (device === undefined) {
       throw new Error('The selected outside session must be paired and allowed to build tasks.')
+    }
+    if (!device.online) {
+      throw new Error(`The outside session ${device.name} is not connected. Open it and connect it to PerkOS Runtime, then start the task again.`)
     }
     const prompt = messages.map(message => message.content).join('\n\n')
     const delta = await this.orders.offer({ agentId: bot.id, folder: workspace.folder, prompt }, { signal })

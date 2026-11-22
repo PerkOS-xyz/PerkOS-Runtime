@@ -359,6 +359,7 @@ it.each([
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
 
   const groupFollowers = vi.fn(() => [follower])
+  const groupStarted = vi.fn()
   const groupChecked = vi.fn()
   const reusedChecks = vi.fn()
   const waitingToRetry = vi.fn()
@@ -370,12 +371,13 @@ it.each([
     expect(runAttempt).not.toHaveBeenCalled()
     expect(existsSync(join(cwd, 'feature'))).toBe(true)
     const hasFollower = existsSync(join(cwd, 'follower.txt'))
+    if (hasFollower) expect(groupStarted).toHaveBeenCalledExactlyOnceWith([follower])
     expect(hasFollower).toBe(checked[check.mock.calls.length - 1])
     return { code: hasFollower && passed === false ? 1 : 0, signal: null, timedOut: false, output: '' }
   })
 
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
-    ...options, attempts: 1, beforeTurn, groupFollowers, groupChecked, reusedChecks, waitingToRetry, peerChecks,
+    ...options, attempts: 1, beforeTurn, groupFollowers, groupStarted, groupChecked, reusedChecks, waitingToRetry, peerChecks,
     checkTurn: { code: task.id, log: { write: writeJournal } as never },
     runAttempt: finish => { runAttempt(); return finish() },
   })).toContain('Merged by PerkOS Runtime')
@@ -387,6 +389,7 @@ it.each([
   expect(waitingToRetry).not.toHaveBeenCalled()
   const events = writeJournal.mock.calls.filter(([, event]) => event === 'merge.group_checked')
   if (passed === undefined) {
+    expect(groupStarted).not.toHaveBeenCalled()
     expect(groupChecked).not.toHaveBeenCalled()
     expect(events).toEqual([])
   } else {

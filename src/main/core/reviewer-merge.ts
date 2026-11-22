@@ -170,6 +170,7 @@ export interface MergeOptions {
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
   groupFollowers?: () => string[]
+  groupStarted?: (heads: string[]) => void
   groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean }) => void
   groupProof?: (head: string) => { heads: string[]; tree: string; note: string } | undefined
   mergeTurn?: MergeTurn
@@ -629,10 +630,22 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (followers?.length) {
       const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {
+        const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
+        let waited = false
+        startGroup?.()
         groupPassed = await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
-          turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
+          turn: {
+            code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle,
+            ...(startGroup && {
+              waiting: code => {
+                waited = true
+                options.checkTurn?.waiting?.(code)
+              },
+              ready: () => { if (waited) startGroup() },
+            }),
+          },
         })
         await validateChecks()
         const { heads, tree } = chain
