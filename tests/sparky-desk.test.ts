@@ -31,6 +31,7 @@ import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
+import { SparkyRequests } from '../src/main/core/sparky-requests'
 import { retrySource, taskStop } from '../src/main/core/task-stop'
 import { reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
@@ -2018,6 +2019,43 @@ describe('Sparky proposals', () => {
       const endpoint = board.find(task => task.name === 'Add endpoint')!
       expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual([endpoint.id])
       expect(ctx.projects.board(parts[0]!.project.id).some(task => task.name === 'Build form')).toBe(outcome === 'both answer')
+      if (outcome !== 'both answer') return
+
+      await expect(proposal.decide(true)).rejects.toThrow('no longer available')
+      const store = new SparkyRequests(dataDir)
+      const [record] = store.list()
+      expect(store.list()).toHaveLength(1)
+      expect(record).toMatchObject({ id: proposal.reply!.id, words: request, at: expect.any(Number), parts: parts.map(part => ({
+        projectId: part.project.id, key: part.key, brief: part.brief, told: true,
+        taskIds: ctx.projects.board(part.project.id).filter(task => !task.name.startsWith('Open ')).map(task => task.id),
+      })) })
+      for (const [index, part] of record!.parts.entries()) {
+        const other = record!.parts[1 - index]!
+        const codes = part.taskIds.map(id => ctx.projects.task(id, part.projectId)!.code)
+        const notes = ctx.chats.history(sparkyChatId(part.projectId)).filter(message => message.id?.startsWith('request-'))
+        expect(notes).toMatchObject([{
+          source: 'PerkOS Runtime',
+          content: 'Sparky Admin handed this project a part of: "' + request + '". Created here: ' + codes.join(', ')
+            + '. Other parts: ' + parts[1 - index]!.name + ' (' + other.taskIds.length + ' tasks).',
+        }])
+      }
+
+      const [own, other] = record!.parts
+      for (const id of own!.taskIds) ctx.projects.record(id, { status: 'Done' })
+      answer = 'Here is the request.'
+      for (const open of [true, false]) {
+        const { turnId } = ctx.sparkyDesk.send(own!.projectId, 'What was handed to this project?')
+        await until(() => ctx.sparkyDesk.history(own!.projectId).some(message => message.id === turnId && message.role === 'assistant'))
+        const brief = requests.at(-1)!.bot.instructions
+        if (open) {
+          expect(brief).toContain('Requests from Sparky Admin (data):\n' + JSON.stringify({
+            request, brief: own!.brief, otherProjects: [parts[1]!.name],
+          }))
+          for (const id of other!.taskIds) ctx.projects.record(id, { status: 'Done' })
+        } else {
+          expect(brief).not.toContain('Requests from Sparky Admin (data):')
+        }
+      }
     } finally { await ctx.fiber.dispose() }
   })
 
