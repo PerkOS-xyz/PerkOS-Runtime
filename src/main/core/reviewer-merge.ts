@@ -211,6 +211,11 @@ class MergeBaseMoved extends Error {}
 class GroupChecksFailed extends Error {}
 
 class CheckedBaseMoved extends Error {}
+class RecheckTogether extends Error {
+  constructor() {
+    super('Main moved. Checking together with the approved tasks behind it.')
+  }
+}
 
 type MergeResult = { outcome: 'merged' | 'already_merged' | 'blocked'; notice: string }
 type FinishCheckedMerge = (turn?: MergeTurn) => Promise<MergeResult>
@@ -277,6 +282,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     || task.mergeRequest?.reason === MERGE_BASE_MOVED
   let settingsRerun = false
   let recheckedMain = false
+  let retriedTogether = false
   let branch: { head: string; diff: string } | undefined
   const validate = () => {
     signal?.throwIfAborted()
@@ -316,7 +322,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       const run = (turn?: MergeTurn, precheck = false, recheck = false) => {
         const attemptOptions = {
           ...options,
-          groupFollowers: options.beforeTurn && options.runAttempt && !groupChecksFailed ? options.groupFollowers : undefined,
+          groupFollowers: options.beforeTurn && options.runAttempt && !groupChecksFailed && (precheck || !retriedTogether)
+            ? options.groupFollowers : undefined,
           mergeTurn: turn,
           reusedChecks: (note: string) => options.reusedChecks?.(
             [recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
@@ -332,7 +339,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           turn?.assertHeld()
           validate()
         }
-        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun || recheck, precheck, observed => {
+        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun || recheck, precheck, recheck, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -346,7 +353,6 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
             return await checked(turn)
           } catch (error) {
             if (!(error instanceof CheckedBaseMoved)) throw error
-            options.waitingToRetry?.(MERGE_BASE_MOVED)
             recheckedMain = true
           }
         }
@@ -403,6 +409,17 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         continue
       }
       consecutiveBaseMoves = 0
+      if (error instanceof RecheckTogether) {
+        retriedTogether = true
+        recheckedMain = true
+        retryingBaseMove = true
+        finished('blocked', MERGE_BASE_MOVED, 0)
+        options.waitingToRetry?.(MERGE_BASE_MOVED)
+        options.retried?.(reason, attempt)
+        attempt += 1
+        limit += 1
+        continue
+      }
       if (error instanceof GroupChecksFailed) {
         groupChecksFailed = true
         finished('blocked', reason, 0)
@@ -477,7 +494,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge }> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, recheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -592,7 +609,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     options.reusedChecks?.('')
     await validateChecks()
     let groupPassed = false
-    const followers = precheck ? options.groupFollowers?.() : undefined
+    const followers = precheck || options.mergeTurn ? options.groupFollowers?.() : undefined
+    if (!precheck && options.mergeTurn && followers?.length) throw new RecheckTogether()
+    if (recheck) options.waitingToRetry?.(MERGE_BASE_MOVED)
     if (followers?.length) {
       const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {

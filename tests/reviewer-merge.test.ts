@@ -250,6 +250,60 @@ it('holds the merge turn for the check rerun when main moves during the initial 
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
 })
 
+it.each([false, true])('rechecks with the follower outside the turn when main moves (moves twice: %s)', async movesTwice => {
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const store = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
+  const stop = AbortSignal.timeout(30_000)
+  sh(repo, 'switch', '-qc', 'follower', 'main')
+  write('follower.txt', 'follower change\n')
+  commit()
+  const follower = head
+  sh(repo, 'switch', '-q', 'task')
+  head = sh(repo, 'rev-parse', 'HEAD')
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+
+  const checked: unknown[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    checked.push({
+      holder: await store.observe!(stop),
+      feature: existsSync(join(cwd, 'feature')),
+      follower: existsSync(join(cwd, 'follower.txt')),
+      newMain: existsSync(join(cwd, 'main-only.txt')),
+      latestMain: existsSync(join(cwd, 'latest-main.txt')),
+    })
+    if (checked.length === 1) advance('main-only.txt', 'main moved during checks\n')
+    if (checked.length === 2 && movesTwice) advance('latest-main.txt', 'main moved again\n')
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  const waitingToRetry = vi.fn()
+  const attemptFinished = vi.fn()
+  const journal = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, attempts: 1, beforeTurn: vi.fn(), groupFollowers: () => [follower], waitingToRetry, attemptFinished,
+    runAttempt: (finish, validate, notice) => withMergeTurn(store, stop, validate, notice!, journal, finish, { pollMs: 10 }),
+  })).toContain('Merged by PerkOS Runtime')
+  expect(merged).toBe(true)
+  expect(checked).toEqual([
+    { holder: undefined, feature: true, follower: true, newMain: false, latestMain: false },
+    { holder: undefined, feature: true, follower: true, newMain: true, latestMain: false },
+    ...(movesTwice ? [{
+      holder: { code: 'TASK-1', startedAt: expect.any(Number) },
+      feature: true, follower: false, newMain: true, latestMain: true,
+    }] : []),
+  ])
+  expect(waitingToRetry.mock.calls).toEqual(movesTwice ? [[MERGE_BASE_MOVED], [MERGE_BASE_MOVED]] : [[MERGE_BASE_MOVED]])
+  expect(retries).toEqual(['Main moved. Checking together with the approved tasks behind it.'])
+  expect(attemptFinished.mock.calls.map(([{ attempt, outcome, reason, permanent }]) => ({ attempt, outcome, reason, permanent }))).toEqual([
+    { attempt: 1, outcome: 'blocked', reason: MERGE_BASE_MOVED, permanent: false },
+    { attempt: 2, outcome: 'merged', reason: null, permanent: false },
+  ])
+  expect(journal.mock.calls.map(([event]) => event)).toEqual([
+    'merge.turn_taken', 'merge.turn_released', 'merge.turn_taken', 'merge.turn_released',
+  ])
+  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+})
+
 it.each([
   { outcome: 'passing group', checked: [true], passed: true },
   { outcome: 'failing group', checked: [true, false], passed: false },
