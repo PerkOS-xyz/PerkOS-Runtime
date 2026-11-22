@@ -7,8 +7,9 @@ import { SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { Toasts } from './Toasts'
+import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
@@ -81,6 +82,7 @@ export function App() {
 }
 
 function WindowContent({ liveStore }: { liveStore: LiveStore }) {
+  const boardOnScreen = useSyncExternalStore(subscribeBoardOnScreen, readBoardOnScreen)
   const [bots, setBots] = useState<Bot[]>([])
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
   const [selectedId, setSelectedId] = useState<string | undefined>()
@@ -1189,7 +1191,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
       </ViewBoundary>
-      <Toasts onScreen={view === 'project' ? projectId : undefined} onOpen={(id, taskId) => openNotice(id, [taskId])} />
+      <Toasts onScreen={boardOnScreen} onOpen={(id, taskId) => openNotice(id, [taskId])} />
     </AppShell>
   )
 }

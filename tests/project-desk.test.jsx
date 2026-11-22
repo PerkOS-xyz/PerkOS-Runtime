@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs'
-import { act, useState } from 'react'
+import { act, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
 import { ProjectChat } from '../src/renderer/src/work/ProjectChat'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { Toasts } from '../src/renderer/src/Toasts'
+import { readBoardOnScreen, subscribeBoardOnScreen } from '../src/renderer/src/work/board-on-screen'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => <div>Knowledge content</div> }))
@@ -103,6 +105,42 @@ it('renders Files only on Editor and keeps chat open across project tabs', async
   expect(host.querySelector('.board-columns')).not.toBeNull()
   expect(left()).toBeNull()
   expect(right()).toBe(chat)
+})
+
+it('shows project notices only when its board and right panel are out of view', async () => {
+  const listeners = new Set()
+  api.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  function View({ showDesk = true }) {
+    const onScreen = useSyncExternalStore(subscribeBoardOnScreen, readBoardOnScreen)
+    return <>{showDesk && <Desk />}<Toasts onScreen={onScreen} onOpen={noop} /></>
+  }
+  const send = taskId => act(async () => {
+    for (const listener of listeners) listener({
+      type: 'task/milestone', milestone: 'merged', projectId: project.id, taskId,
+      code: taskId, name: 'Count beans', at: 100,
+    })
+  })
+  const notices = () => [...host.querySelectorAll('.toast strong')].map(node => node.textContent)
+
+  await act(async () => root.render(<View />))
+  await click(button('Hide the chat panel'))
+  await send('SHOP-1')
+  expect(notices()).toEqual([])
+
+  await click(tab('Editor'))
+  await send('SHOP-2')
+  expect(notices()).toEqual(['SHOP-2 merged'])
+
+  await click(button('Show chat'))
+  await send('SHOP-3')
+  expect(notices()).toEqual(['SHOP-2 merged'])
+
+  await act(async () => root.render(<View showDesk={false} />))
+  await send('SHOP-4')
+  expect(notices()).toEqual(['SHOP-2 merged', 'SHOP-4 merged'])
 })
 
 const lastTask = { id: 'run', code: 'SHOP-7', projectId: 'shop', name: 'Count beans', status: 'Done', priority: 'Medium', createdAt: 0, updatedAt: 0 }
