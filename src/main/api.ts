@@ -603,6 +603,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   }
   const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? { by, invoke: invokeProposal } : undefined
   const handlers: Record<string, Handler> = {
+    ...sessionWork(ctx, host),
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
       console.info('[notice] Test requested')
@@ -1496,11 +1497,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
   if (viewOnly) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(VIEW_ONLY) }
+      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(paired && WORK_CALLS.has(name) ? WORK_PERMISSION : VIEW_ONLY) }
     }
   }
   return {
-    handlers: { ...handlers, ...sessionWork(ctx, host) },
+    handlers,
     dispose: () => {
       for (const id of opened) ctx.terminals.close(id)
       opened.clear()
