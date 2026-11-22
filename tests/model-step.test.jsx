@@ -8,7 +8,7 @@ import { ModelStep } from '../src/renderer/src/welcome/ModelStep'
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: ({ thinking }) => <i data-orb data-thinking={thinking} /> }))
 
 const base = (id, state, more = {}) => ({ id, label: id, where: 'Somewhere', local: id !== 'free', state, detail: '', models: [], defaultModel: '', actions: [], ...more })
-const model = (id, label, sizeGb, more = {}) => ({ id, label, sizeGb, thinks: false, needMemoryGb: sizeGb + 2, needDiskGb: sizeGb + 2, haveGb: 0, onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...more })
+const model = (id, label, sizeGb, more = {}) => ({ id, label, section: 'regular', source: 'test/repo', tested: true, sizeGb, thinks: false, needMemoryGb: sizeGb + 2, needDiskGb: sizeGb + 2, haveGb: 0, onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...more })
 const builtin = (memoryGb, models = [model('big', 'Big', 11.6, { recommended: true }), model('small', 'Qwen3.5 4B', 2.74)], more = {}) => base('builtin', 'needs-setup', { label: 'Built-in model', builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb, budgetGb: memoryGb * 0.6 }, busy: false, models }, ...more })
 const subscription = (id, label) => base(id, 'needs-setup', { label, local: false, subscription: true, actions: [{ id: 'connect', label: `Connect ${label}`, primary: true }], cli: { installed: true, signedIn: true, connected: false, login: 'login' } })
 const free = base('free', 'needs-setup')

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { Bot, RuntimeStatus } from '../src/shared/contract'
+import type { Bot, BuiltinModelView, RuntimeStatus } from '../src/shared/contract'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { answers, canAnswer, hasModel, modelAdvice, runtimeForSparky, sparkyOf } from '../src/shared/setup'
 
@@ -33,7 +33,7 @@ describe('first run', () => {
 })
 
 describe('what Sparky recommends about the model he thinks with', () => {
-  const model = (id: string, sizeGb: number, more: object = {}) => ({ id, label: id, sizeGb, thinks: false, needMemoryGb: sizeGb + 2, needDiskGb: sizeGb + 2, haveGb: 0, onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...more })
+  const model = (id: string, sizeGb: number, more: Partial<BuiltinModelView> = {}): BuiltinModelView => ({ id, label: id, section: 'regular', source: 'test/repo', tested: true, sizeGb, thinks: false, needMemoryGb: sizeGb + 2, needDiskGb: sizeGb + 2, haveGb: 0, onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...more })
   const builtin = (memoryGb: number, models = [model('big', 11.6, { recommended: true }), model('small', 2.7)], more: Partial<RuntimeStatus> = {}): RuntimeStatus => ({
     ...status('builtin', 'needs-setup'),
     builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb, budgetGb: memoryGb * 0.6 }, busy: false, models },
@@ -87,6 +87,11 @@ describe('what Sparky recommends about the model he thinks with', () => {
     expect(modelAdvice([builtin(96, [model('small', 2.7), model('big', 11.6, { onDisk: true, haveGb: 11.6 })])], true)).toMatchObject({ local: { action: 'install:big', here: true } })
     // One that does not fit the disk or the memory is not offered.
     expect(modelAdvice([builtin(96, [model('small', 2.7, { fitsDisk: false }), model('big', 11.6)])], true)).toMatchObject({ local: { action: 'install:big' } })
+  })
+
+  it('offers a tested model even when a smaller untested model is already on disk', () => {
+    const models = [model('untested', 2, { tested: false, onDisk: true }), model('tested', 3)]
+    expect(modelAdvice([builtin(96, models)], true)).toMatchObject({ local: { action: 'install:tested' } })
   })
 
   it('says so when the computer has little memory, and why when it cannot run a model at all', () => {

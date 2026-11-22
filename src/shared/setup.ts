@@ -194,7 +194,7 @@ export function modelAdvice(runtimes: readonly RuntimeStatus[], online: boolean,
   if (first !== undefined) return { kind: 'connect', ...first, others: signedIn.slice(1).map(each => each.runtime) }
 
   const view = builtin?.builtin
-  const fitting = view?.models.filter(model => model.unavailable === undefined && model.fitsMemory && model.fitsDisk) ?? []
+  const fitting = view?.models.filter(model => model.tested && model.unavailable === undefined && model.fitsMemory && model.fitsDisk) ?? []
   // One that is here already needs no model download. Else the smallest: the first answer comes soonest, and a
   // stronger one can follow later.
   const pick = fitting.filter(model => model.onDisk).sort((a, b) => a.sizeGb - b.sizeGb)[0] ?? [...fitting].sort((a, b) => a.sizeGb - b.sizeGb)[0]
