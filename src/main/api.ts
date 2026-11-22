@@ -149,6 +149,8 @@ export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit ag
 
 const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
 const COORDINATOR_NO_LINKED_PROJECT_REMOVAL = 'A coordinator can only delete projects on the computer it is paired with.'
+const COORDINATOR_NO_TASK_REMOVAL = 'To let this coordinator delete tasks, turn on May delete projects under Devices in Settings.'
+const COORDINATOR_NO_LINKED_TASK_REMOVAL = 'A coordinator can only delete tasks on the computer it is paired with.'
 
 /** What a paired phone or browser is told when it asks for one of those. */
 export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
@@ -813,6 +815,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
     },
     'tasks.remove': async id => {
+      if (coordinate) {
+        if (!paired) throw new Error(COORDINATOR_NO_LINKED_TASK_REMOVAL)
+        if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_TASK_REMOVAL)
+      }
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
       ctx.projects.removeTask(text(id, 'task'))
@@ -1334,6 +1340,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       if (coordinate && method === 'projects.remove') throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
+      if (coordinate && method === 'tasks.remove') throw new Error(COORDINATOR_NO_LINKED_TASK_REMOVAL)
       // A coordinator creates and edits agents on another computer only when the person let it here; that computer
       // checks the fields and its lists, and both journals keep it.
       if (coordinate && COORDINATOR_AGENT_CALLS.has(text(method, 'call'))) {
