@@ -18,7 +18,9 @@ import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } fr
 import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
+import { wasMerged } from '../../shared/leftover'
 import { needsYou } from '../../shared/needs-you'
+import { taskReport } from '../../shared/reports'
 import { noticeLine, repairsToday } from '../../shared/review-exits'
 import { mergeCardState } from '../../shared/merges'
 import { builtInStatusReply as STATUS_REPLY, sparkyProblem, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
@@ -264,6 +266,8 @@ export class SparkyDesk extends Service {
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly seen = new Set<string>()
+  private readonly openTasks = new Map<string, Set<string>>()
+  private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
@@ -314,7 +318,14 @@ export class SparkyDesk extends Service {
       }
       this.milestone(event)
     })
-    ctx.on('tasks/changed', projectId => {
+    for (const project of ctx.projects.list()) {
+      const tasks = ctx.projects.board(project.id)
+      const open = new Set(tasks.filter(task => task.status !== 'Done').map(task => task.id))
+      this.openTasks.set(project.id, open)
+      if (open.size === 0 && tasks.length > 0) this.completedBoards.set(project.id, new Set(tasks.map(task => task.id)))
+    }
+    ctx.on('tasks/changed', (projectId, tasks) => {
+      this.checkBoardCompletion(projectId, tasks)
       for (const [key, pending] of this.linkedStops) {
         if (pending.projectId !== projectId || this.stoppedTask(projectId, pending.stop) === undefined) continue
         this.linkedStops.delete(key)
@@ -1368,6 +1379,31 @@ export class SparkyDesk extends Service {
       content: statusText(status),
       at: Date.now(),
       card: { kind: 'status', status },
+    })
+  }
+
+  private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
+    const previous = this.openTasks.get(projectId)
+    const open = new Set(tasks.filter(task => task.status !== 'Done').map(task => task.id))
+    this.openTasks.set(projectId, open)
+    if (open.size > 0 || !tasks.some(task => previous?.has(task.id))) return
+
+    const completed = this.completedBoards.get(projectId)
+    if (completed !== undefined && !tasks.some(task => !completed.has(task.id))) return
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined) return
+    this.completedBoards.set(projectId, new Set(tasks.map(task => task.id)))
+
+    const now = Date.now()
+    const midnight = new Date(now).setHours(0, 0, 0, 0)
+    const merged = tasks.filter(task => {
+      if (!wasMerged(task) && task.mergeRequest?.state !== 'merged') return false
+      const { at } = taskReport(task)
+      return at >= midnight && at <= now
+    }).length
+    this.queue(projectId, {
+      key: `board-completed:${randomUUID()}`, what: 'sparky', name: 'Sparky',
+      line: `Everything in ${project.name} is done: ${tasks.length} tasks, ${merged} merged today.`,
     })
   }
 
