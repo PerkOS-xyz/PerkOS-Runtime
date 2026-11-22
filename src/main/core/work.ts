@@ -20,7 +20,7 @@ import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
 import { MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnBudget, type MergeTurnHolder, type MergeTurnStore } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
-import { followersInLine } from '../../shared/merge-group-line'
+import { followersInLine, passedGroup } from '../../shared/merge-group-line'
 import { waitingFor } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 /**
@@ -1232,6 +1232,20 @@ export class Work extends Service {
             if (current && this.ctx.projects.owns(current)) {
               this.ctx.projects.record(task.id, { mergeGroup: { ...group, at: Date.now(), nodeId: this.ctx.nodes.self().id } })
             }
+          },
+          groupProof: head => {
+            const board = this.ctx.projects.board(task.projectId)
+            const group = passedGroup(board, head, Date.now())
+            if (!group) return undefined
+
+            const others = group.heads.flatMap(approvedHead => board
+              .filter(card => card.id !== task.id && card.approvedHead === approvedHead)
+              .map(card => card.code ?? card.name))
+            const names = others.length ? new Intl.ListFormat('en').format(others) : 'other approved tasks'
+            const self = this.ctx.nodes.self()
+            const computer = (self.id === group.nodeId ? self : this.ctx.nodes.list().find(node => node.id === group.nodeId))?.name
+              ?? 'another computer'
+            return { heads: group.heads, tree: group.tree, note: `Merge checks passed for this task together with ${names} on ${computer}.` }
           },
           peerChecks: async (input, turn, ready) => {
             const self = this.ctx.nodes.self()
