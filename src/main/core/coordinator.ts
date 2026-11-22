@@ -482,8 +482,22 @@ export class Coordinator extends Service {
   private acceptRule(projectId: string, messageId: string, rule: string, by?: Initiator): void {
     const knowledge = this.ctx.get('knowledge')
     if (!knowledge) throw new Error('Knowledge is unavailable.')
-    const existing = knowledge.ruleNotes(projectId).find(note => same(note.body, rule))
-    if (!existing) knowledge.write(projectScope(projectId), { title: rule, body: rule, category: 'Rules' })
+    const notes = knowledge.ruleNotes(projectId)
+    const existing = notes.some(note => same(note.body, rule))
+    if (!existing) {
+      const updatedAt = Math.max(Date.now(), Math.ceil(notes[0]?.updatedAt ?? 0) + 1)
+      knowledge.write(projectScope(projectId), { title: rule, body: rule, category: 'Rules' }, 'person', updatedAt)
+      const { omitted } = knowledge.rulesWithOverflow(projectId)
+      if (omitted > 0) {
+        this.ctx.get('chats')?.postOnce(sparkyChatId(projectId), {
+          id: `rule-overflow-${messageId}`,
+          role: 'assistant',
+          source: 'PerkOS Runtime',
+          content: `${omitted} older rules no longer fit in what agents are sent. Open Knowledge, Rules, and merge or delete some.`,
+          at: Date.now(),
+        })
+      }
+    }
     this.close(projectId, messageId, 'Rule accepted.', by)
   }
 
