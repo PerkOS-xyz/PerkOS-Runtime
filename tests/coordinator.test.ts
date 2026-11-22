@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { createApi } from '../src/main/api'
+import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
@@ -71,6 +73,40 @@ it('carries a window request to the named computer', async () => {
 })
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('lets a coordinator set, read and clear cross-project waits through the task API', async () => {
+  const { ctx } = await machine()
+  const orgId = ctx.orgs.active()
+  const project = ctx.projects.create({ orgId, name: 'Admin console' }).id
+  const apiProject = ctx.projects.create({ orgId, name: 'PerkOS API' }).id
+  const dependency = ctx.projects.createTask({ projectId: apiProject, name: 'Build API', status: 'In progress' })
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const call = vi.fn(async (method: string, args: unknown[] = []) => handlers[method]!(...args))
+  const client = { call } as unknown as CoordinatorClient
+  const draft = { project, name: 'Build console', prompt: 'Use the API', computer: ctx.nodes.self().id }
+  const outsideWaits = [`PerkOS API ${dependency.code} (In progress)`]
+
+  const created = await callTool(client, 'task_create', { ...draft, outsideWaits: [`${apiProject}/${dependency.code}`] })
+  expect(created).toMatchObject({ outsideWaits })
+  expect(call).toHaveBeenCalledWith('tasks.create', [expect.objectContaining({
+    outsideWaits: [{ projectId: apiProject, task: dependency.code }],
+  })])
+  const task = (created as { id: string }).id
+  await expect(callTool(client, 'board', { project })).resolves.toMatchObject([{ id: task, outsideWaits }])
+  await expect(callTool(client, 'task_update', { project, task, outsideWaits: ['missing-slash'] }))
+    .rejects.toThrow('Write a wait for another project as <project id>/<task code>.')
+  for (const invalid of [null, [{ projectId: apiProject, task: '' }], [{ projectId: apiProject, task: 'x'.repeat(201) }],
+    Array.from({ length: 21 }, () => ({ projectId: apiProject, task: dependency.id }))]) {
+    expect(() => handlers['tasks.update']!(task, { outsideWaits: invalid }, project))
+      .toThrow('outsideWaits must be a list of { projectId, task }.')
+  }
+  await expect(callTool(client, 'task_update', { project, task, outsideWaits: [] })).resolves.not.toHaveProperty('outsideWaits')
+  expect(call).toHaveBeenCalledWith('tasks.update', [task, { outsideWaits: [] }, project])
+  const [cleared] = await callTool(client, 'board', { project }) as unknown[]
+  expect(cleared).not.toHaveProperty('outsideWaits')
+  await expect(callTool(client, 'task_update', { project, task, outsideWaits: [`${apiProject}/${dependency.id}`] }))
+    .resolves.toMatchObject({ outsideWaits })
+})
 
 it('requires agent-management permission and starts a review pass after creating a local reviewer', async () => {
   const { ctx } = await machine()

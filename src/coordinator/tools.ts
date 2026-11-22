@@ -18,7 +18,8 @@ import { linkedTimeout } from '../shared/linked-timeout'
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
 const agentFields = { name: string, role: string, runtime: string, model: string, daily_limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, instructions: string }
-const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, pin: { type: 'boolean' }, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings }
+const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, pin: { type: 'boolean' }, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings, outsideWaits: strings }
+const outsideWaitsDescription = ' outsideWaits makes the task wait for tasks of other projects, written as <project id>/<task code>.'
 function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
@@ -51,8 +52,8 @@ export const tools = [
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('learning', 'Compare completed tasks and send-backs in the seven days before and after each project rule or lesson.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
-  tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.', { project: string, ...taskFields }, ['project', 'name', 'prompt']),
-  tool('task_update', 'Update task fields. Project identifies its board.', { project: string, task: string, ...taskFields }, ['project', 'task']),
+  tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.' + outsideWaitsDescription, { project: string, ...taskFields }, ['project', 'name', 'prompt']),
+  tool('task_update', 'Update task fields. Project identifies its board.' + outsideWaitsDescription, { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
@@ -220,6 +221,13 @@ export async function callTool(client: Coordinator, name: string, input: Record<
       .map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
   }
   if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
+  const outsideWaits = (input.outsideWaits as string[] | undefined)?.map(wait => {
+    const [projectId, task, extra] = wait.split('/')
+    if (!projectId?.trim() || !task?.trim() || extra !== undefined) {
+      throw new Error('Write a wait for another project as <project id>/<task code>.')
+    }
+    return { projectId, task }
+  })
   if (name === 'task_create') {
     if (input.agent && !input.computer) throw new Error('Give the computer of that agent too.')
     if (!input.agent && !input.computer) {
@@ -250,6 +258,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     id: t.id, code: t.code, name: t.name, status: t.status,
     agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode,
     waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [],
+    ...(t.outsideWaits?.length ? { outsideWaits: t.outsideWaits.map(wait => `${wait.label} (${wait.status})`) } : {}),
     notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
       : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
       : t.reviewNotice ?? t.error,
@@ -258,7 +267,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     ...(t.warning === undefined ? {} : { warning: t.warning }),
   })
   if (name === 'board') return tasks.map(compact)
-  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, pin: input.pin, priority: input.priority, parents: input.waits }).filter(([, v]) => v !== undefined))
+  const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, pin: input.pin, priority: input.priority, parents: input.waits, outsideWaits }).filter(([, v]) => v !== undefined))
   if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
