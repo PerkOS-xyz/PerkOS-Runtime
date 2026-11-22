@@ -377,6 +377,15 @@ export interface MergeTurnOverruns {
   checkMinutes: number
 }
 
+export interface MergeGroup {
+  base: string
+  heads: string[]
+  tree: string
+  passed: boolean
+  at: number
+  nodeId: string
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -468,6 +477,7 @@ export interface Task {
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeTurnOverruns?: MergeTurnOverruns
+  mergeGroup?: MergeGroup
   mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */

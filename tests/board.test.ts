@@ -143,6 +143,36 @@ describe('the board in the shared change log', () => {
     await ctx.fiber.dispose()
   })
 
+  it('shares the merge group recorded and cleared by the task owner', async () => {
+    const ctx = await core()
+    const other = await core(mkdtempSync(join(dataDir, 'other-')))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      const scope = `project:${project.id}`
+      other.projects.adopt(project)
+      const nodeId = ctx.nodes.self().id
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the sign', ownerNode: nodeId })
+      const mergeGroup = {
+        base: 'a'.repeat(40), heads: ['b'.repeat(40), 'c'.repeat(40)], tree: 'd'.repeat(40),
+        passed: true, at: 123, nodeId,
+      }
+      const sync = () => other.oplog.apply(scope, ctx.oplog.since(scope, other.oplog.vector(scope)))
+
+      expect(ctx.projects.record(task.id, { mergeGroup }).mergeGroup).toEqual(mergeGroup)
+      sync()
+      expect(other.projects.task(task.id)?.mergeGroup).toEqual(mergeGroup)
+
+      expect(ctx.projects.record(task.id, { mergeGroup: null })).not.toHaveProperty('mergeGroup')
+      sync()
+      expect(other.projects.task(task.id)).not.toHaveProperty('mergeGroup')
+      expect(readTask(project.id, task.id, { name: task.name, mergeGroup: { ...mergeGroup, heads: [] } }))
+        .not.toHaveProperty('mergeGroup')
+    } finally {
+      await other.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('marks a task changed on two computers at once, and settles it with the value the person picks', async () => {
     const ctx = await core()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
