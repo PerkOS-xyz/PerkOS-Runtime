@@ -18,6 +18,40 @@ const modelSections = [
   { id: 'custom', heading: 'Your own', description: 'Models you added by address. Not reviewed by PerkOS.' },
 ] as const
 
+function HiddenModelSection({ section, heading, onAccept }: {
+  section: BuiltinView['sections'][number]
+  heading: string
+  onAccept: () => void
+}) {
+  const warningId = useId()
+  const [confirming, setConfirming] = useState(false)
+  const verb = section.id === 'heretic' ? 'changed' : 'retrained'
+  return (
+    <div className="bm-row">
+      <div className="bm-main">
+        <div>{section.models} {section.models === 1 ? 'model' : 'models'}, hidden.</div>
+        {confirming && <p id={warningId} className="bm-status" role="status">
+          These models were {verb} by people in the community so they do not refuse requests. PerkOS did not make or review them. You are responsible for how you use them.
+        </p>}
+      </div>
+      <button type="button" className="ghost" aria-describedby={confirming ? warningId : undefined}
+        onBlur={() => setConfirming(false)}
+        onKeyDown={event => { if (event.key === 'Escape') setConfirming(false) }}
+        onClick={event => {
+          if (confirming) {
+            setConfirming(false)
+            onAccept()
+          } else {
+            event.currentTarget.focus()
+            setConfirming(true)
+          }
+        }}>
+        {confirming ? `Yes, show ${heading} models` : `Show ${heading} models`}
+      </button>
+    </div>
+  )
+}
+
 /** What the strip shows about the computer, as text, so two readings can be compared. */
 export function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
   const chip = computer.chip ?? (computer.appleSilicon ? 'Apple Silicon' : computer.system === 'macOS' ? 'Intel Mac' : `${computer.system}, ${computer.arch}`)
@@ -82,8 +116,9 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
 
   const now = facts(view.computer)
   const current = view.models.find(model => model.inUse)
-  const listed = view.models.filter(model => model.unavailable === undefined)
-  const cannot = view.models.filter(model => model.unavailable !== undefined)
+  const visible = view.models.filter(model => !view.sections.some(section => section.id === model.section && !section.accepted))
+  const listed = visible.filter(model => model.unavailable === undefined)
+  const cannot = visible.filter(model => model.unavailable !== undefined)
   const smallest = listed.at(-1)
   // Nothing here to use and no room to get anything: say how much room the smallest needs.
   const noRoom = listed.length > 0 && listed.every(model => !model.onDisk && !model.fitsDisk) && view.computer.freeDiskGb !== undefined && smallest !== undefined
@@ -180,14 +215,21 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
             )}
             <div className="conn-eyebrow bm-title" id={title}>Models for this computer</div>
             {modelSections.map(({ id, heading, description }) => {
+              const section = view.sections.find(section => section.id === id)
               const models = listed.filter(model => model.section === id)
-              if (models.length === 0) return null
+              if (section === undefined && models.length === 0) return null
               const headingId = `${title}-section-${id}`
               return (
                 <section key={id} aria-labelledby={headingId}>
-                  <h4 className="bm-section-heading" id={headingId}>{heading}</h4>
-                  <p className="hint bm-section-description">{description}</p>
-                  <ul className="bm-list" aria-labelledby={headingId}>
+                  <div className="option-head">
+                    <h4 className="bm-section-heading" id={headingId}>{heading}</h4>
+                    {section?.accepted && <button type="button" className="ghost" aria-label={`Hide ${heading} models`}
+                      onClick={() => void onAct(`section:hide:${id}`)}>Hide</button>}
+                  </div>
+                  {section?.accepted === false ? (
+                    <HiddenModelSection section={section} heading={heading} onAccept={() => void onAct(`section:accept:${id}`)} />
+                  ) : <p className="hint bm-section-description">{description}</p>}
+                  {models.length > 0 && <ul className="bm-list" aria-labelledby={headingId}>
                     {models.map(model => {
                       const status = statusOf(model, view, current)
                       const warningId = !model.onDisk && model.download === undefined && !model.tested ? `${title}-untested-${model.id}` : undefined
@@ -243,7 +285,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                         </li>
                       )
                     })}
-                  </ul>
+                  </ul>}
                 </section>
               )
             })}

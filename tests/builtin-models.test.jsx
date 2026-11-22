@@ -30,7 +30,7 @@ const middle = (over = {}) => model('gpt-oss-20b', 'GPT-OSS 20B', 11.6, { usesGb
 const small = (over = {}) => model('qwen3.5-4b', 'Qwen3.5 4B', 2.7, { usesGb: 5.3, ...over })
 const onDisk = sizeGb => ({ onDisk: true, haveGb: sizeGb, needDiskGb: 0 })
 
-const render = view => act(async () => root.render(<BuiltinModels view={view} onAct={onAct} onCheck={onCheck} />))
+const render = view => act(async () => root.render(<BuiltinModels view={{ sections: [], ...view }} onAct={onAct} onCheck={onCheck} />))
 const text = () => container.textContent
 const rows = () => [...container.querySelectorAll('.bm-row')]
 const row = label => rows().find(each => each.querySelector('strong').textContent === label)
@@ -81,10 +81,11 @@ it('groups models in section order and describes untested downloads', async () =
   const heretic = model('heretic', 'Heretic variant', 3, { section: 'heretic', source: 'community/variant', base: 'Qwen3.5 4B', tested: false })
   const uncensored = model('uncensored', 'Uncensored variant', 3, { section: 'uncensored' })
   const custom = model('custom', 'My model', 3, { section: 'custom' })
-  await render({ computer: computer(), busy: false, models: [custom, uncensored, small(), heretic] })
+  const sections = ['heretic', 'uncensored'].map(id => ({ id, accepted: true, models: 1 }))
+  await render({ computer: computer(), busy: false, models: [custom, uncensored, small(), heretic], sections })
 
   const headings = [...container.querySelectorAll('h4')]
-  expect(headings.map(heading => [heading.textContent, heading.parentElement.querySelector('li strong').textContent])).toEqual([
+  expect(headings.map(heading => [heading.textContent, heading.closest('section').querySelector('li strong').textContent])).toEqual([
     ['Regular', 'Qwen3.5 4B'], ['Heretic', 'Heretic variant'], ['Uncensored', 'Uncensored variant'], ['Your own', 'My model'],
   ])
   const variant = row(heretic.label)
@@ -96,9 +97,44 @@ it('groups models in section order and describes untested downloads', async () =
   expect(row('Qwen3.5 4B').querySelector('.bm-untested')).toBeNull()
 })
 
+it.each([
+  ['heretic', 'Heretic', 'changed', 1],
+  ['uncensored', 'Uncensored', 'retrained', 2],
+])('opens and hides the %s section with explicit confirmation', async (id, heading, verb, count) => {
+  const variant = model(id, `${heading} variant`, 3, { section: id })
+  const unavailable = model(`${id}-large`, `Large ${heading} variant`, 30, { section: id, unavailable: 'memory' })
+  const view = { computer: computer(), busy: false, models: [small()], sections: [{ id, accepted: false, models: count }] }
+  await render(view)
+
+  const section = [...container.querySelectorAll('h4')].find(each => each.textContent === heading).closest('section')
+  expect(section.textContent).toContain(`${count} ${count === 1 ? 'model' : 'models'}, hidden.`)
+  expect(section.querySelector('ul')).toBeNull()
+  expect(text()).not.toContain(variant.label)
+  const show = buttons(section)[0]
+  expect(show.textContent).toBe(`Show ${heading} models`)
+  await press(show)
+  expect(onAct).not.toHaveBeenCalled()
+  expect(text()).not.toContain(variant.label)
+  expect(show.textContent).toBe(`Yes, show ${heading} models`)
+  expect(document.getElementById(show.getAttribute('aria-describedby')).textContent.trim())
+    .toBe(`These models were ${verb} by people in the community so they do not refuse requests. PerkOS did not make or review them. You are responsible for how you use them.`)
+  await press(show)
+  expect(onAct).toHaveBeenCalledExactlyOnceWith(`section:accept:${id}`)
+
+  await render({ ...view, sections: [{ ...view.sections[0], accepted: true }], models: [...view.models, variant, unavailable] })
+  expect(row(variant.label)).toBeDefined()
+  const hide = buttons(section).find(button => button.textContent === 'Hide')
+  await press(hide)
+  expect(onAct).toHaveBeenLastCalledWith(`section:hide:${id}`)
+
+  await render({ ...view, models: [...view.models, variant, unavailable] })
+  expect(text()).not.toContain(variant.label)
+  expect(text()).not.toContain(unavailable.label)
+})
+
 it.each([true, false])('keeps focus on Cancel when a download starts (tested: %s)', async tested => {
   const candidate = small({ tested })
-  const view = { computer: computer(), busy: false, models: [candidate] }
+  const view = { computer: computer(), busy: false, models: [candidate], sections: [] }
   onAct.mockImplementation(async () => {
     root.render(<BuiltinModels
       view={{ ...view, busy: true, models: [{ ...candidate, download: { state: 'running' } }] }}
