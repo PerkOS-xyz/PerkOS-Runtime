@@ -12,7 +12,7 @@ function fixture(answer: string) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lessons-'))
   dirs.push(dataDir)
   const board = Array.from({ length: 20 }, (_, i) => ({
-    id: String(i), code: 'P-' + i, name: 'Task ' + i, ownerNode: 'local', status: 'Done',
+    id: String(i), code: 'P-' + i, name: 'Task ' + i, createdOn: 'local', status: 'Done',
     statusAt: i < 10 ? 100 + i : i, // The second batch arrives late from sync.
   }))
   let count = 9
@@ -26,7 +26,7 @@ function fixture(answer: string) {
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
       { event: 'task.sent_back', data: { note: 'x'.repeat(400) } },
       ...['merge.checks_failed', 'repair.split', 'task.needs_person'].map(event => ({ event })),
-    ] : [] }) },
+    ] : [{ event: 'task.needs_person', data: { reasonKind: 'ready-for-review' } }] }) },
   } as unknown as Context
   return { start: () => watchLessons(ctx, dataDir, 0), finish: (n: number) => { count = n }, consult, addLesson, write }
 }
@@ -43,6 +43,7 @@ it('consults once for ten Done tasks with their evidence and stores grounded les
   expect(prompt.tasks.map((task: { code: string }) => task.code)).toEqual(Array.from({ length: 10 }, (_, i) => 'P-' + i))
   expect(prompt).toMatchObject({ lessons: 'Known lesson', rules: 'Known rule' })
   expect(prompt.tasks[0]).toMatchObject({ name: 'Task 0', sentBack: 1, sendBackNotes: ['x'.repeat(300)], split: true, mergeChecksFailed: true, stoppedForPerson: true })
+  expect(prompt.tasks[1].stoppedForPerson).toBe(false)
   expect(f.addLesson).toHaveBeenCalledExactlyOnceWith('p', { text: 'Name the test.', evidence: ['P-0'] })
   expect(f.write).toHaveBeenCalledExactlyOnceWith('info', 'sparky.lessons', { projectId: 'p', data: { stored: 1 } })
 })

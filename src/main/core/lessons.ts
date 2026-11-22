@@ -23,7 +23,7 @@ export function watchLessons(ctx: Context, dataDir: string, everyMs = 60_000): (
     const self = ctx.nodes.self().id
     for (const project of ctx.projects.list()) {
       const board = ctx.projects.board(project.id)
-      if (project.router?.nodeId !== self && !board.some(task => task.ownerNode === self)) continue
+      if (project.router?.nodeId !== self && !board.some(task => (task.ownerNode ?? task.createdOn) === self)) continue
       const previous = progress[project.id] ?? { reviewed: {}, count: 0, lookedAt: 0 }
       const finished = board.flatMap(task => task.status === 'Done' && task.statusAt !== undefined
         && task.statusAt > (previous.reviewed[task.id] ?? 0)
@@ -74,7 +74,8 @@ async function evidence(ctx: Context, task: Task) {
     sendBackNotes,
     mergeChecksFailed: !!(task.mergeCheckOutput || task.mergeRequest?.mergeCheckOutput) || events.some(entry => entry.event === 'merge.checks_failed'),
     split: !!(task.splitInto?.length || task.splitFrom) || events.some(entry => entry.event === 'repair.split' || entry.event === 'repair.size_split'),
-    stoppedForPerson: events.some(entry => entry.event === 'task.needs_person' || entry.event === 'task.stopped')
+    stoppedForPerson: events.some(entry => entry.event === 'task.stopped'
+      || (entry.event === 'task.needs_person' && (entry.data as { reasonKind?: string } | undefined)?.reasonKind !== 'ready-for-review'))
       || task.reviews?.some(review => review.state === 'asked the person') === true,
   }
 }
