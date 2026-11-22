@@ -288,6 +288,7 @@ function projectSettings(project: Project) {
     mergeMaxDiff: project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF,
     checkMinutes: project.checkMinutes ?? DEFAULT_CHECK_MINUTES,
     selfRepair: project.selfRepair !== false,
+    learnAlone: project.learnAlone !== false,
     rebalanceWaiting: project.rebalanceWaiting !== false,
   }
 }
@@ -546,6 +547,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.setReviewRoundLimit': (id, limit) => {
       return ctx.projects.setReviewRoundLimit(text(id, 'project'), typeof limit === 'number' ? limit : Number.NaN)
     },
+    'projects.setLearnAlone': (id, on) => ctx.projects.setLearnAlone(text(id, 'project'), on === true),
     'projects.setSelfRepair': (id, on) => {
       return ctx.projects.setSelfRepair(text(id, 'project'), on === true)
     },
@@ -741,6 +743,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return projectActions['projects.setMergePolicy'](...args)
     },
     'projects.setReviewRoundLimit': localSetting(projectActions['projects.setReviewRoundLimit']),
+    'projects.setLearnAlone': localSetting(projectActions['projects.setLearnAlone']),
     'projects.setSelfRepair': localSetting(projectActions['projects.setSelfRepair']),
     'projects.setMergeAfterApproval': localSetting(projectActions['projects.setMergeAfterApproval']),
     'projects.setMerger': localSetting(projectActions['projects.setMerger']),

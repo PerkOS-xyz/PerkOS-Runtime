@@ -2602,6 +2602,7 @@ describe('Sparky proposals', () => {
         ['mergeMaxDiff', 100_000, '80,000 characters', '100,000 characters'],
         ['checkMinutes', 20, '12 minutes', '20 minutes'],
         ['selfRepair', false, 'On', 'Off'],
+        ['learnAlone', false, 'On', 'Off'],
         ['rebalanceWaiting', false, 'On', 'Off'],
         ['autoRun', true, 'Off', 'On'],
       ] as const
@@ -2615,7 +2616,7 @@ describe('Sparky proposals', () => {
       expect(ctx.projects.project(project.id)).toMatchObject({
         review: 'reviewer', reviewLimit: 0, reviewRoundLimit: 4, router: { nodeId, moves: true },
         merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
-        checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+        checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
         mergeSensitivePaths: ['private/**'],
         excludedBuildAgents: [nodeId + ':' + agent.id],
       })
