@@ -1947,7 +1947,7 @@ describe('Sparky proposals', () => {
     }
   }
 
-  it.each(['both answer', 'one fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
+  it.each(['both answer', 'one fails', 'prerequisite fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
     const ctx = await core(true)
     try {
       await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
@@ -1992,16 +1992,20 @@ describe('Sparky proposals', () => {
         return
       }
       const long = 'x'.repeat(30)
-      questions[1]!.answer(outcome === 'both fail' ? 'No tasks.' : 'PROPOSE: ' + JSON.stringify([
+      const apiAnswered = outcome !== 'both fail' && outcome !== 'prerequisite fails'
+      const consoleAnswered = outcome === 'both answer' || outcome === 'prerequisite fails'
+      questions[1]!.answer(!apiAnswered ? 'No tasks.' : 'PROPOSE: ' + JSON.stringify([
         { kind: 'create', key: 'tests', name: 'Add endpoint' },
         { kind: 'create', key: long + 'a', name: 'Add access check' },
         { kind: 'create', key: long + 'b', name: 'Add audit entry' },
         { kind: 'create', name: 'Test endpoint', waits: ['@tests', '@' + long + 'a', '@' + long + 'b'] },
+        { kind: 'create', name: 'Document endpoint', waits: ['@tests'] },
         { kind: 'setting', field: 'autoRun', value: true },
       ]))
-      questions[0]!.answer(outcome === 'both answer' ? 'PROPOSE: ' + JSON.stringify([
+      questions[0]!.answer(consoleAnswered ? 'PROPOSE: ' + JSON.stringify([
         { kind: 'create', key: 'tests', name: 'Build form' },
         { kind: 'create', name: 'Test form', waits: ['@tests'] },
+        { kind: 'create', name: 'Document form' },
       ]) : 'PROPOSE: invalid')
       const proposal = await offered
       const failed = 'Admin console: its Sparky PM did not write its part (The action list is not valid JSON.).'
@@ -2012,30 +2016,46 @@ describe('Sparky proposals', () => {
         return
       }
       const labels = [
-        ...(outcome === 'both answer' ? ['Create Build form in Admin console (My business)', 'Create Test form in Admin console (My business)'] : []),
-        'Create Add endpoint in Desk API (My business)',
-        'Create Add access check in Desk API (My business)',
-        'Create Add audit entry in Desk API (My business)',
-        'Create Test endpoint in Desk API (My business)',
+        ...(consoleAnswered ? ['Build form', 'Test form', 'Document form'].map(name => 'Create ' + name + ' in Admin console (My business)') : []),
+        ...(apiAnswered ? ['Add endpoint', 'Add access check', 'Add audit entry', 'Test endpoint', 'Document endpoint']
+          .map(name => 'Create ' + name + ' in Desk API (My business)') : []),
       ]
       expect(proposal.reply?.card).toMatchObject({
         kind: 'proposal', rows: labels.map(label => ({ label })),
         ...(outcome === 'one fails' ? { intro: expect.stringContaining(failed) } : {}),
       })
+      const waitLine = 'Waits for Desk API: Test endpoint, Document endpoint'
+      const card = proposal.reply?.card
+      if (card?.kind !== 'proposal') throw new Error('Expected the Home proposal card')
+      expect(card.rows.filter(row => row.details.includes(waitLine)).map(row => row.label))
+        .toEqual(outcome === 'both answer' ? [labels[0], labels[2]] : [])
+      if (!apiAnswered) expect(card.intro).toContain('Admin console could not be made to wait for Desk API: that part was not written.')
       const stored = Object.values(JSON.parse(readFileSync(join(dataDir, 'sparky-proposals.json'), 'utf8'))) as {
         actions: { key?: string }[]
       }[]
       expect(stored[0]!.actions.flatMap(({ key }) => key ?? [])).toEqual([
-        ...(outcome === 'both answer' ? ['console-tests'] : []),
-        'api-tests', 'api-' + 'x'.repeat(26), 'api-' + 'x'.repeat(24) + '-2',
+        ...(apiAnswered ? ['api-tests', 'api-' + 'x'.repeat(26), 'api-' + 'x'.repeat(24) + '-2'] : []),
+        ...(consoleAnswered ? ['console-tests'] : []),
       ])
+      const create = vi.spyOn(ctx.projects, 'createTask')
       await proposal.decide(true)
+      expect(create.mock.calls.map(([draft]) => draft.name)).toEqual([
+        ...(apiAnswered ? ['Add endpoint', 'Add access check', 'Add audit entry', 'Test endpoint', 'Document endpoint'] : []),
+        ...(consoleAnswered ? ['Build form', 'Test form', 'Document form'] : []),
+      ])
       const board = ctx.projects.board(parts[1]!.project.id)
-      expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual(
+      if (apiAnswered) expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual(
         ['Add endpoint', 'Add access check', 'Add audit entry'].map(name => board.find(task => task.name === name)!.id),
       )
       const consoleBoard = ctx.projects.board(parts[0]!.project.id)
-      expect(consoleBoard.some(task => task.name === 'Build form')).toBe(outcome === 'both answer')
+      expect(consoleBoard.some(task => task.name === 'Build form')).toBe(consoleAnswered)
+      for (const [draft] of create.mock.calls) {
+        const waits = outcome === 'both answer' && ['Build form', 'Document form'].includes(draft.name)
+          ? ['Test endpoint', 'Document endpoint'].map(name => ({
+            projectId: parts[1]!.project.id, task: board.find(task => task.name === name)!.id,
+          })) : undefined
+        expect(draft.outsideWaits).toEqual(waits)
+      }
       if (outcome !== 'both answer') return
       expect(consoleBoard.find(task => task.name === 'Test form')?.parents).toEqual([
         consoleBoard.find(task => task.name === 'Build form')!.id,
@@ -2045,7 +2065,8 @@ describe('Sparky proposals', () => {
       const store = new SparkyRequests(dataDir)
       const [record] = store.list()
       expect(store.list()).toHaveLength(1)
-      expect(record).toMatchObject({ id: proposal.reply!.id, words: request, at: expect.any(Number), parts: parts.map(part => ({
+      const orderedParts = [parts[1]!, parts[0]!]
+      expect(record).toMatchObject({ id: proposal.reply!.id, words: request, at: expect.any(Number), parts: orderedParts.map(part => ({
         projectId: part.project.id, key: part.key, brief: part.brief, told: true,
         taskIds: ctx.projects.board(part.project.id).filter(task => !task.name.startsWith('Open ')).map(task => task.id),
       })) })
@@ -2056,7 +2077,7 @@ describe('Sparky proposals', () => {
         expect(notes).toMatchObject([{
           source: 'PerkOS Runtime',
           content: 'Sparky Admin handed this project a part of: "' + request + '". Created here: ' + codes.join(', ')
-            + '. Other parts: ' + parts[1 - index]!.name + ' (' + other.taskIds.length + ' tasks).',
+            + '. Other parts: ' + orderedParts[1 - index]!.name + ' (' + other.taskIds.length + ' tasks).',
         }])
       }
 
@@ -2069,13 +2090,31 @@ describe('Sparky proposals', () => {
         const brief = requests.at(-1)!.bot.instructions
         if (open) {
           expect(brief).toContain('Requests from Sparky Admin (data):\n' + JSON.stringify({
-            request, brief: own!.brief, otherProjects: [parts[1]!.name],
+            request, brief: own!.brief, otherProjects: [orderedParts[1]!.name],
           }))
           for (const id of other!.taskIds) ctx.projects.record(id, { status: 'Done' })
         } else {
           expect(brief).not.toContain('Requests from Sparky Admin (data):')
         }
       }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('rejects a Home handoff that exceeds the task outside-wait limit before confirmation', async () => {
+    const ctx = await core(true)
+    try {
+      const entries = ['console', 'api', 'audit'].map(key => ({
+        project: ctx.projects.create({ name: key, orgId: ctx.orgs.active() }).id,
+        key, brief: 'Plan ' + key, kind: 'delegate',
+        ...(key === 'console' && { needs: ['@api', '@audit'] }),
+      }))
+      vi.spyOn(ctx.work, 'consult').mockResolvedValue('PROPOSE: ' + JSON.stringify(
+        Array.from({ length: 11 }, (_, index) => ({ kind: 'create', name: 'Task ' + index })),
+      ))
+      const { reply } = await offerAtHome(ctx, entries)
+      expect(reply?.card).toBeUndefined()
+      expect(reply?.content).toContain('console would need more than 20 outside waits per task.')
+      expect(entries.every(({ project }) => ctx.projects.board(project).length === 0)).toBe(true)
     } finally { await ctx.fiber.dispose() }
   })
 

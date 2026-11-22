@@ -251,7 +251,7 @@ function approved(task: Task | undefined): boolean {
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
-type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart }
+type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart; outsideWaits?: number[] }
 type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
 
 function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, used: Set<string>): void {
@@ -1072,8 +1072,8 @@ export class SparkyDesk extends Service {
   private async expandDelegates(
     entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal,
   ) {
-    const parts = entries.flatMap(({ projectId, delegate }) => delegate === undefined ? [] : [{
-      ...delegate, name: this.requestProjectName(projectId),
+    const parts = entries.flatMap(({ projectId, delegate }, index) => delegate === undefined ? [] : [{
+      ...delegate, name: this.requestProjectName(projectId), index,
     }])
     const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
       if (action !== undefined) return { rows: [{ projectId, action, delegate: undefined }] }
@@ -1120,10 +1120,37 @@ export class SparkyDesk extends Service {
       const delegate = rows[0]?.delegate
       if (delegate !== undefined) namespaceDelegateKeys(rows.map(({ action }) => action), delegate.key, used)
     }
-    return {
-      rows: results.flatMap<{ projectId: string; action: ProposedAction; delegate: DelegatePart | undefined }>(result => result.rows),
-      notes: results.flatMap(result => result.note ?? []),
+    const notes = results.flatMap(result => result.note ?? [])
+    const rows: ((typeof results)[number]['rows'][number] & { outsideWaits?: number[] })[] = []
+    const lastTasks = new Map<number, number[]>()
+    const append = (index: number): number[] => {
+      const existing = lastTasks.get(index)
+      if (existing !== undefined) return existing
+      const { rows: partRows } = results[index]!
+      const last: number[] = []
+      lastTasks.set(index, last)
+      const part = parts.find(part => part.index === index)
+      const outsideWaits = partRows.length === 0 ? [] : (part?.needs ?? []).flatMap(need => {
+        const needed = parts.find(part => '@' + part.key === need)!
+        const tasks = append(needed.index)
+        if (tasks.length === 0) notes.push(part!.name + ' could not be made to wait for ' + needed.name + ': that part was not written.')
+        return tasks
+      })
+      const keys = new Set(partRows.flatMap(({ action }) => action.kind === 'create' && action.key !== undefined ? ['@' + action.key] : []))
+      const waitedFor = new Set(partRows.flatMap(({ action }) => action.kind === 'create' ? action.waits ?? [] : []))
+      for (const row of partRows) {
+        const { action } = row
+        if (action.kind === 'create' && (action.key === undefined || !waitedFor.has('@' + action.key))) last.push(rows.length)
+        const first = action.kind === 'create' && !action.waits?.some(wait => keys.has(wait))
+        if (first && outsideWaits.length > 20) {
+          throw new Error(part!.name + ' would need more than 20 outside waits per task. Ask Sparky to split the request.')
+        }
+        rows.push(first && outsideWaits.length > 0 ? { ...row, outsideWaits } : row)
+      }
+      return last
     }
+    entries.forEach((_, index) => append(index))
+    return { rows, notes }
   }
 
   private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null): Promise<ChatMessage> {
@@ -1167,9 +1194,10 @@ export class SparkyDesk extends Service {
       }
       const plan: { actions: ProposedAction[]; cycleId?: string | undefined; targets?: ProposalTarget[]; request?: string } = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
-        : { actions, targets: homeActions.map(({ projectId, delegate }) => ({
+        : { actions, targets: homeActions.map(({ projectId, delegate, outsideWaits }) => ({
           projectId, cycleId: this.projectOf(projectId).currentCycleId,
           ...(delegate && { delegate: { key: delegate.key, brief: delegate.brief } }),
+          ...(outsideWaits && { outsideWaits }),
         })), ...(homeActions.some(row => row.delegate) && { request }) }
       const byProject = new Map<string, ProposedAction[]>()
       for (const [index, action] of actions.entries()) {
@@ -1186,6 +1214,20 @@ export class SparkyDesk extends Service {
         if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
       }
       const checked = this.checkProposal(scope, plan, peers)
+      for (const [index, target] of plan.targets?.entries() ?? []) {
+        const byProject = new Map<string, string[]>()
+        for (const wait of target.outsideWaits ?? []) {
+          const { projectId } = plan.targets![wait]!
+          const call = checked[wait]!.call
+          if (call[0] !== 'tasks.create') continue
+          const names = byProject.get(projectId) ?? []
+          names.push(call[1].name)
+          byProject.set(projectId, names)
+        }
+        for (const [projectId, names] of byProject) {
+          checked[index]!.details.push('Waits for ' + this.requestProjectName(projectId) + ': ' + names.join(', '))
+        }
+      }
       const displayed = parsed.entries?.some(entry => entry.delegate !== undefined)
         ? [...new Set(parsed.entries.map(entry => entry.projectId))].flatMap(projectId =>
           checked.filter((_, index) => homeActions?.[index]?.projectId === projectId))
@@ -1308,7 +1350,8 @@ export class SparkyDesk extends Service {
         }
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
-      let target: ProposalTarget | undefined
+      let actionIndex = 0
+      const createdTasks = new Map<number, string>()
       const parts = new Map<string, RequestPart>()
       const { content, outcomes } = accept ? await runProposal(this.ctx, projectFor, id, by, via, proposal.checked, () => {
         if (proposal.stop && this.stoppedTask(scope, proposal.stop) === undefined) {
@@ -1330,16 +1373,23 @@ export class SparkyDesk extends Service {
           }
         })
       }, (index, created) => {
-        target = proposal.targets?.[index]
+        actionIndex = index
         if (proposal.retryPullRequest) return proposal.checked[index]!.call
         const shown = proposal.checked[index]!
         const [checked] = this.check(this.projectOf(projectFor(index)), [proposal.actions[index]!], peers, created, home, [shown])
         same(checked!, shown)
-        return checked!.call
+        const call = checked!.call
+        const waits = proposal.targets?.[index]?.outsideWaits
+        if (call[0] !== 'tasks.create' || waits === undefined) return call
+        return [call[0], { ...call[1], outsideWaits: waits.map(wait => ({
+          projectId: projectFor(wait), task: createdTasks.get(wait)!,
+        })) }]
       }, async (...call) => {
         const result = await invoke(...call)
         const task = call[0] === 'tasks.create' ? result as Task | undefined : undefined
+        const target = proposal.targets?.[actionIndex]
         if (target?.delegate && task?.id !== undefined) {
+          createdTasks.set(actionIndex, task.id)
           const { projectId, delegate } = target
           const part = parts.get(projectId) ?? { projectId, ...delegate, taskIds: [] }
           part.taskIds.push(task.id)
