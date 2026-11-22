@@ -179,6 +179,39 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  const catalogueNames = ['Analytics', 'Design', 'Engineering', 'Finance', 'Operations', 'Research', 'Support']
+  const openPicker = async (count) => {
+    const desks = catalogueNames.slice(0, count).reverse().map(name => ({
+      id: name.toLowerCase(), version: 1, tier: 'public', name, seats: 1,
+      description: name === 'Support' ? 'Help customers with their accounts.' : 'Start with a team.',
+    }))
+    const getCatalogue = async () => ({ desks })
+    await act(async () => { root.render(<DeskPicker getCatalogue={getCatalogue} onPick={() => {}} onBlank={() => {}} onClose={() => {}} />) })
+  }
+  const cardNames = () => [...container.querySelectorAll('.desk-card b')].map(each => each.textContent)
+
+  it('shows six desks in name order without a search field', async () => {
+    await openPicker(6)
+    expect(container.querySelector('input')).toBeNull()
+    expect(cardNames()).toEqual([...catalogueNames.slice(0, 6), 'Blank project'])
+  })
+
+  it('searches seven desks by name and description and always offers a blank project', async () => {
+    await openPicker(7)
+    expect(container.querySelector('label[for="desk-search"]').textContent).toBe('Search desks')
+    expect(cardNames()).toEqual([...catalogueNames, 'Blank project'])
+    await type('#desk-search', 'GINeer')
+    expect(cardNames()).toEqual(['Engineering', 'Blank project'])
+    await type('#desk-search', 'CUSTOMERS')
+    expect(cardNames()).toEqual(['Support', 'Blank project'])
+    await type('#desk-search', 'missing')
+    expect(cardNames()).toEqual(['Blank project'])
+    expect(container.querySelector('[role="status"]').textContent).toBe('No desk matches. Try another word, or start a blank project.')
+    await type('#desk-search', '')
+    expect(cardNames()).toEqual([...catalogueNames, 'Blank project'])
+    expect(container.querySelector('[role="status"]')).toBeNull()
+  })
+
   it('previews a desk theme without applying it to the window', async () => {
     const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e' } }
     window.perkos.desks.get = async () => readDesk({ ...desk, theme })

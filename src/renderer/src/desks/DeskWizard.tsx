@@ -72,6 +72,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
 }) {
   const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
   const [error, setError] = useState<string>()
+  const [search, setSearch] = useState('')
   useEffect(() => {
     let live = true
     let timer: ReturnType<typeof setTimeout>
@@ -88,6 +89,12 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
     void read()
     return () => { live = false; clearTimeout(timer) }
   }, [getCatalogue])
+  const desks = catalogue?.desks ?? []
+  const canSearch = desks.length > 6
+  const query = canSearch ? search.toLowerCase() : ''
+  const visibleDesks = desks
+    .filter(desk => desk.name.toLowerCase().includes(query) || desk.description.toLowerCase().includes(query))
+    .sort((a, b) => a.name.localeCompare(b.name))
   const modal = useModal(onClose)
   return (
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}>
@@ -96,8 +103,15 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
         <p className="dialog-lead">A desk brings a team and asks what it needs to know. You answer, look it over, and then it is made.</p>
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         {catalogue?.offlineSince !== undefined && <p className="dialog-lead" role="status">Showing the desks from {new Date(catalogue.offlineSince).toLocaleDateString()}. Could not reach PerkOS just now.</p>}
+        {canSearch && (
+          <div className="field">
+            <label htmlFor="desk-search">Search desks</label>
+            <input id="desk-search" type="search" value={search} onChange={event => setSearch(event.target.value)} />
+          </div>
+        )}
+        {canSearch && visibleDesks.length === 0 && <p className="dialog-lead" role="status">No desk matches. Try another word, or start a blank project.</p>}
         <ul className="desk-cards" aria-busy={catalogue === undefined && error === undefined}>
-          {catalogue?.desks.map(desk => (
+          {visibleDesks.map(desk => (
             <li key={desk.id}>
               <button type="button" className="desk-card" onClick={() => onPick(desk.id)}>
                 <span className="desk-card-head"><b>{desk.name}</b><small>{TIER[desk.tier]}</small></span>
