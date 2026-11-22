@@ -1,5 +1,5 @@
 /**
- * How the tasks of one board wait for each other. Pure functions, for the
+ * How tasks wait for work on their own board and in other projects. Pure functions, for the
  * scheduler and the window alike.
  */
 import type { Task } from './contract'
@@ -24,12 +24,17 @@ export function resolveTaskParents(text: string, board: readonly Pick<Task, 'id'
  * @param board - a project's board.
  * @returns for each task, the tasks it waits for that are not Done yet. A task deleted since does not hold anything up.
  */
-export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>> {
+export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents' | 'outsideWaits'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>> {
   const byId = new Map(board.map(task => [task.id, task]))
-  return new Map(board.map(task => [task.id, (task.parents ?? []).flatMap(id => {
-    const parent = byId.get(id)
-    return parent === undefined || parent.status === 'Done' ? [] : [parent]
-  })]))
+  return new Map(board.map(task => [task.id, [
+    ...(task.parents ?? []).flatMap(id => {
+      const parent = byId.get(id)
+      return parent === undefined || parent.status === 'Done' ? [] : [parent]
+    }),
+    ...(task.outsideWaits ?? []).flatMap(({ projectId, taskId, label, status }) => status === 'Done' ? [] : [{
+      id: `outside:${projectId}:${taskId}`, name: label, code: label, status: status === 'unknown' ? 'Backlog' : status,
+    }]),
+  ]]))
 }
 
 /**

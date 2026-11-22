@@ -461,6 +461,8 @@ export interface Task {
   }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
+  /** Tasks in other projects, with their last known status. */
+  outsideWaits?: { projectId: string; taskId: string; label: string; status: TaskStatus | 'unknown' }[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
