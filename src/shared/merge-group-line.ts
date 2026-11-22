@@ -3,6 +3,7 @@ import { mergeAgainAfter } from './review-exits'
 
 export const MERGE_GROUP_MAX = 10
 export const MERGE_GROUP_AGE_MS = 24 * 60 * 60_000
+export const MERGE_GROUP_SKEW_MS = 5 * 60_000
 
 function isObjectId(value: unknown): value is string {
   return typeof value === 'string' && value.length >= 40 && value.length <= 64 && !/[^0-9a-f]/.test(value)
@@ -21,7 +22,7 @@ export function readMergeGroup(value: unknown): MergeGroup | undefined {
 }
 
 function currentGroup(group: MergeGroup | undefined, now: number): group is MergeGroup {
-  return group !== undefined && group.at <= now && now - group.at < MERGE_GROUP_AGE_MS
+  return group !== undefined && group.at <= now + MERGE_GROUP_SKEW_MS && now - group.at < MERGE_GROUP_AGE_MS
 }
 
 export function followersInLine(board: readonly Task[], task: Task, now: number): Task[] {
