@@ -356,6 +356,7 @@ describe("a project's own chat with Sparky", () => {
       const sparky = sparkyOf(ctx.bots.list())!
       await until(() => ctx.chats.history(sparky.id).at(-1)?.role === 'assistant')
       const brief = requests[0]!.bot.instructions
+      expect(brief).toContain("You are Sparky Admin: you see every project of this person and you coordinate with the Sparky PM of each project, who knows that project's rules, lessons and board.\nOn Home you can propose task changes")
       const block = brief.match(/Lessons from these projects\n(?:[^\n]+\n?)+/)?.[0].trimEnd()
       expect(block?.length).toBeLessThanOrEqual(600)
       expect(block).toContain(`${project.name}: Check payments.`)
@@ -705,7 +706,7 @@ describe("a project's own chat with Sparky", () => {
     // Sparky reads the snapshot in its brief, and answers in the person's language; the card itself is never sent.
     const instructions = requests[0]?.bot.instructions ?? ''
     expect(instructions.startsWith(sparky.instructions)).toBe(true)
-    expect(instructions).toContain('one on one with the person about the project "Coffee shop"')
+    expect(instructions).toContain('You are Sparky PM of the project "Coffee shop": Sparky Admin sees every project and may hand this project a part of a larger request. You are one on one with the person about the project "Coffee shop"')
     expect(instructions).toContain("Answer in the language of the person's last message")
     expect(instructions).toContain(`Needs you: ${task.code}\n${task.code} Checkout page · Checks failed before the merge: npm test.`)
     expect(requests[0]?.messages.map(message => message.content)).toEqual(['¿Qué me necesita hoy?'])
