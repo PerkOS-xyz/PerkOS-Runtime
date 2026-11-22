@@ -852,7 +852,10 @@ export interface PlannedTask {
 }
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
-export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & { pin?: boolean }
+export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & {
+  pin?: boolean
+  outsideWaits?: { projectId: string; task: string }[]
+}
 
 /** A node of the local knowledge graph: the system's businesses, agents, projects, tasks and models. */
 export interface GraphNode {
