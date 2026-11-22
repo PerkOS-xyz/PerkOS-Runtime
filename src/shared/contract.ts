@@ -1000,7 +1000,7 @@ export interface BuiltinView {
   }
   /** A download is running. One runs at a time. */
   busy: boolean
-  /** The models offered, largest first, and any other model whose file is on this computer. */
+  /** The Regular catalog models, largest first. */
   models: BuiltinModelView[]
 }
 
@@ -1008,6 +1008,13 @@ export interface BuiltinView {
 export interface BuiltinModelView {
   id: string
   label: string
+  section: 'regular' | 'heretic' | 'uncensored' | 'custom'
+  /** The publisher's repository. */
+  source: string
+  /** The model this variant was made from, when applicable. */
+  base?: string
+  /** Seen to load and answer on the pinned engine. */
+  tested: boolean
   sizeGb: number
   /** It always reasons before it answers, so its answers start a moment later. */
   thinks: boolean
@@ -1023,7 +1030,7 @@ export interface BuiltinModelView {
   onDisk: boolean
   /** It answers for this computer. */
   inUse: boolean
-  /** The one the app picks for this computer: the largest that fits. */
+  /** The one the app recommends for this computer: the largest tested model that fits. */
   recommended: boolean
   fitsMemory: boolean
   fitsDisk: boolean

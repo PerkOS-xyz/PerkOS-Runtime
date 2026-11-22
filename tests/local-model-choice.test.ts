@@ -241,7 +241,7 @@ describe('the built-in runtime and the model of the computer', () => {
     await ctx.fiber.dispose()
   })
 
-  it('does not run what nobody saw work or what does not fit, though its file is here', async () => {
+  it('does not switch to models that exceed available memory, though their files are here', async () => {
     putEngine()
     put(SMALL, UNSEEN, LARGE)
     // 24 GB has no room for the large one in memory.
@@ -272,9 +272,11 @@ describe('the built-in runtime and the model of the computer', () => {
 
   it('moves to a downloaded model only once it is here whole, and keeps answering meanwhile', async () => {
     const payload = Buffer.from('a small file standing in for a model, served from this test')
+    let requests = 0
     let release: () => void = () => {}
     const held = new Promise<void>(resolve => { release = resolve })
     server = createServer((_request, response) => {
+      requests += 1
       void held.then(() => {
         response.writeHead(200, { 'content-length': payload.length })
         response.end(payload)
@@ -282,12 +284,21 @@ describe('the built-in runtime and the model of the computer', () => {
     })
     await new Promise<void>(resolve => server?.listen(0, '127.0.0.1', resolve))
     const url = `http://127.0.0.1:${(server?.address() as AddressInfo).port}/next.gguf`
-    // Bigger than the small model, so it is the one this computer is offered.
-    const next: LocalModel = { ...MIDDLE, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: createHash('sha256').update(payload).digest('hex') }
+    // An untested model is available by explicit action.
+    const next: LocalModel = { ...MIDDLE, proven: false, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: createHash('sha256').update(payload).digest('hex') }
     const wrong: LocalModel = { ...LARGE, id: 'wrong', label: 'Wrong', file: 'wrong.gguf', url, sha256: '0'.repeat(64) }
     putEngine()
     put(SMALL)
     const { ctx, status, act } = await runtimeOn(mac(96), [SMALL, next, wrong])
+
+    const before = await status()
+    expect(before).toMatchObject({ state: 'ready', defaultModel: SMALL.id })
+    expect(before.builtin?.models.find(model => model.id === next.id)).toMatchObject({
+      tested: false, recommended: false, onDisk: false, fitsMemory: true,
+    })
+    expect(existsSync(modelFile(next))).toBe(false)
+    expect(ids(before)).not.toContain(`install:${next.id}`)
+    expect(requests).toBe(0)
 
     const downloading = act(`install:${next.id}`)
     const during = await status()
@@ -297,6 +308,7 @@ describe('the built-in runtime and the model of the computer', () => {
     expect(existsSync(choiceFile())).toBe(false)
     release()
     await downloading
+    expect(requests).toBe(1)
     expect(await status()).toMatchObject({ state: 'ready', models: [next.id], defaultModel: next.id })
     expect(new ModelChoice(choiceFile()).read()).toBe(next.id)
 
@@ -306,6 +318,11 @@ describe('the built-in runtime and the model of the computer', () => {
     expect(after).toMatchObject({ state: 'ready', defaultModel: next.id, detail: 'The downloaded file did not match its checksum and was deleted. Try again.' })
     expect(new ModelChoice(choiceFile()).read()).toBe(next.id)
     expect(existsSync(modelFile(wrong))).toBe(false)
+
+    await act(`use:${SMALL.id}`)
+    expect(ids(await status())).toContain(`use:${next.id}`)
+    await act(`use:${next.id}`)
+    expect(await status()).toMatchObject({ state: 'ready', defaultModel: next.id })
     await ctx.fiber.dispose()
   })
 
@@ -341,15 +358,21 @@ describe('what the screen is told about this computer and its models', () => {
     return found
   }
 
-  it('says what the computer has, and lists the models it is offered, largest first', async () => {
-    const { ctx, status } = await runtimeOn(mac(96, { chip: 'Apple M2 Max' }))
+  it('says what the computer has and lists all nine Regular catalog models, largest first', async () => {
+    const { ctx, status } = await runtimeOn(mac(96, { chip: 'Apple M2 Max' }), LOCAL_MODELS)
     const seen = await status()
     expect(seen.builtin?.computer).toEqual({ chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 96, budgetGb: 96 * 0.6, freeDiskGb: 500 })
     expect(seen.builtin?.busy).toBe(false)
-    // Only what was seen to work is listed.
-    expect(seen.builtin?.models.map(each => each.id)).toEqual([LARGE.id, MIDDLE.id, SMALL.id])
+    const regular = LOCAL_MODELS.filter(each => each.section === 'regular').sort((a, b) => b.bytes - a.bytes)
+    expect(seen.builtin?.models).toHaveLength(9)
+    expect(seen.builtin?.models.map(({ id, section, source, base, tested }) => ({ id, section, source, base, tested }))).toEqual(
+      regular.map(({ id, section, source, base, proven }) => ({ id, section, source, base, tested: proven })),
+    )
+    expect(seen.builtin?.models.filter(each => each.recommended).map(({ id, tested }) => ({ id, tested }))).toEqual([
+      { id: LARGE.id, tested: true },
+    ])
     expect(model(seen, LARGE.id)).toEqual({
-      id: LARGE.id, label: 'Qwen3-Coder 30B A3B', sizeGb: LARGE.bytes / GB, thinks: false, usesGb: 20.9,
+      id: LARGE.id, label: 'Qwen3-Coder 30B A3B', section: 'regular', source: LARGE.source, tested: true, sizeGb: LARGE.bytes / GB, thinks: false, usesGb: 20.9,
       // The rule's own numbers: the file plus 3 GB of memory, and the file plus 2 GB of disk.
       needMemoryGb: LARGE.bytes / GB + 3, needDiskGb: LARGE.bytes / GB + 2, haveGb: 0,
       onDisk: false, inUse: false, recommended: true, fitsMemory: true, fitsDisk: true,
