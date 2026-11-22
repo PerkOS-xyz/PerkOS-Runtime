@@ -658,8 +658,11 @@ else process.exit(1);
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000, pullRequests: { open, find, view: find, close: gitClosePullRequest } })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shipping test' })
-  const task = ctx.projects.createTask({ projectId: project.id, name: 'Add feature' })
+  const task = ctx.projects.createTask(scenario === 'empty'
+    ? { projectId: project.id, name: 'Check for a defect', prompt: 'Investigate and only change files if there is a defect.' }
+    : { projectId: project.id, name: 'Add feature' })
   ctx.projects.record(task.id, { status: 'Review', reviewedBy: 'Reviewer', reviewedAt: Date.now(), worktree, branch: 'task',
+    ...(scenario === 'empty' ? { result: 'Checked and found no defect.' } : {}),
     ...(local || missingDestination ? {} : { pushRepo: 'a/b' }), ...(scenario === 'in main' ? { pr: pr.url } : {}) })
 
   const result = await ctx.work.approve(task.id, true)
