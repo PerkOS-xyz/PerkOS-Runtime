@@ -118,7 +118,7 @@ it.each([
   vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
     { files: ['package.json'], name: 'Part one', prompt: 'First half', acceptance: 'Tests pass' },
     { files: ['package.json'], name: 'Part two', prompt: 'Second half', acceptance: 'Tests pass' },
-    { files: ['package.json'], name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
+    { files: ['package-lock.json'], name: 'Part three', prompt: 'The rest', acceptance: 'Tests pass', needs },
   ], note: 'The reviewer says it is only half done.' }))
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
   ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 2, branch: 'task-1' })

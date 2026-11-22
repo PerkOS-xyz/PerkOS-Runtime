@@ -168,6 +168,72 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it.each([
+  { file: '  PACKAGE.JSON  ', waitsForSecond: true },
+  { file: 'tsconfig.node.json', waitsForSecond: false },
+])('schedules the third part of an oversized task with file "$file"', async ({ file, waitsForSecond }) => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Split scheduling' })
+  const task = ctx.projects.createTask({
+    projectId: project.id, name: 'Original', prompt: 'First change. Second change. Third change.',
+    acceptance: 'Tests pass.', ownerNode: ctx.nodes.self().id,
+  })
+  ctx.projects.record(task.id, { status: 'In progress', worktree: process.cwd() })
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First', prompt: 'First change.', acceptance: 'Tests pass.', files: ['tsconfig.web.json'] },
+    { name: 'Second', prompt: 'Second change.', acceptance: 'Tests pass.', files: ['package.json'] },
+    { name: 'Third', prompt: 'Third change.', acceptance: 'Tests pass.', files: [file] },
+  ], note: 'Three changes.' }))
+
+  expect(await ctx.coordinator.splitOversized(project, ctx.projects.task(task.id)!, 'Too large.', undefined,
+    new AbortController().signal)).toContain('Sparky split the task:')
+  const parts = ctx.projects.board(project.id)
+  const second = parts.find(part => part.name === 'Second')!
+  const third = parts.find(part => part.name === 'Third')!
+  expect(second.parents).toEqual([task.id])
+  expect(third.parents).toEqual(waitsForSecond ? [task.id, second.id] : [task.id])
+  if (waitsForSecond) {
+    expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+      to: 'person', answer: expect.stringContaining(`${third.code} also waits for ${second.code}.`),
+    }))
+  }
+})
+
+it('orders split parts that share a file after two reviewer send-backs', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Split scheduling' })
+  const task = ctx.projects.createTask({
+    projectId: project.id, name: 'Original', prompt: 'First change. Second change. Third change.',
+    acceptance: 'Tests pass.', ownerNode: ctx.nodes.self().id,
+  })
+  ctx.projects.record(task.id, { status: 'Review', reviewRounds: 2, worktree: process.cwd() })
+  for (const [index, note] of ['First reviewer note', 'Second reviewer note'].entries()) {
+    const review = {
+      id: 'split-review-' + index, projectId: project.id, taskId: task.id, round: index + 1,
+      agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Local',
+      source: 'source', prompt: 'Review', createdAt: Date.now() + index, state: 'queued' as const, note: '',
+    }
+    ctx.projects.createReview(review)
+    ctx.projects.recordReview(review, { state: 'sent back', note, finishedAt: Date.now() + index })
+  }
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify({ action: 'split', tasks: [
+    { name: 'First', prompt: 'First change.', acceptance: 'Tests pass.', files: ['tsconfig.web.json'] },
+    { name: 'Second', prompt: 'Second change.', acceptance: 'Tests pass.', files: ['package.json'] },
+    { name: 'Third', prompt: 'Third change.', acceptance: 'Tests pass.', files: ['  PACKAGE.JSON  '] },
+  ], note: 'Three changes.' }))
+  vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+
+  expect(await ctx.coordinator.rethink(task.id, 'Second reviewer note')).toBe(true)
+  const parts = ctx.projects.board(project.id)
+  const second = parts.find(part => part.name === 'Second')!
+  const third = parts.find(part => part.name === 'Third')!
+  expect(second.parents).toEqual([task.id])
+  expect(third.parents).toEqual([task.id, second.id])
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    to: 'person', answer: expect.stringContaining(`${third.code} also waits for ${second.code}.`),
+  }))
+})
+
 describe('Sparky\'s decision about a failing task', () => {
   it('reads a reassignment or a question, and nothing else', () => {
     expect(readDecision('Sure: {"action":"reassign","agent":"Codex","computer":"Mac Studio","note":"Codex knows the API."}')).toEqual({ action: 'reassign', agent: 'Codex', computer: 'Mac Studio', note: 'Codex knows the API.' })
