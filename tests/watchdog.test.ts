@@ -7,9 +7,10 @@ import { startWatchdog, watch, type WatchdogEvent } from '../src/main/watchdog'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn(() => ({ once: vi.fn(), unref: vi.fn() })) }))
 
-it.each(['SIGINT', 'SIGTERM'] as const)('writes a stopping heartbeat before quitting on %s', signal => {
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
+
+it.each(signals)('writes a stopping heartbeat before quitting on %s', signal => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-watchdog-'))
-  const signals = ['SIGINT', 'SIGTERM'] as const
   const existing = new Map(signals.map(name => [name, process.rawListeners(name)]))
   const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
   const heartbeatPath = join(dataDir, 'watchdog', 'heartbeat.json')

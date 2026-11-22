@@ -148,7 +148,7 @@ export function startWatchdog(options: {
     clearInterval(timer)
     heartbeat()
   }
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.once(signal, () => {
       stop()
       quit()
