@@ -3429,6 +3429,11 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .kn-note-meta { margin: 0; font-size: 12px; color: var(--text-faint); }
 .kn-note-meta code { font-family: var(--font-mono); font-size: 11px; }
 .kn-note-body { margin-top: 8px; white-space: pre-wrap; font-size: 14.5px; line-height: 1.6; color: var(--text); }
+.kn-note-links { margin-top: 8px; }
+.kn-note-links h4 { margin: 0 0 6px; color: var(--text-muted); font-size: 12px; }
+.kn-note-links .kn-row { padding: 6px 10px; }
+.kn-note-links .kn-row-title { font-size: 13px; overflow-wrap: anywhere; }
+.kn-note-links .kn-row-meta { max-width: 18ch; overflow: hidden; text-overflow: ellipsis; }
 .kn-note-actions { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 14px; }
 .kn-confirm { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-muted); }
 .kn-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; animation: rise 220ms ease both; }

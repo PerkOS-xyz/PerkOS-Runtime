@@ -25,7 +25,16 @@ const EXAMPLE: Record<KnowledgeScope['kind'], { title: string; category: string 
 }
 
 /** A note's text as it reads: links to other notes (`[[Menu]]`, `[[Menu|the menu]]`) show as their words. */
-const readable = (body: string): string => body.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2').replace(/\[\[([^\]]+)\]\]/g, '$1')
+const readable = (body: string): string => body.replace(
+  /\[\[([^\[\]|\r\n]+)(?:\|([^\[\]\r\n]*))?\]\]/g,
+  (_match, title: string, label?: string) => label ?? title,
+)
+
+const RELATIONSHIPS = [
+  ['links', 'Links'],
+  ['related', 'Related tasks'],
+  ['backlinks', 'Linked from'],
+] as const
 
 function ago(at: number): string {
   const minutes = Math.round((Date.now() - at) / 60000)
@@ -68,6 +77,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [notes, setNotes] = useState<KnowledgeNoteView[] | undefined>()
   const [filter, setFilter] = useState<string | undefined>()
   const [open, setOpen] = useState<KnowledgeNote | undefined>()
+  const [linkedScopes, setLinkedScopes] = useState<{ note: KnowledgeNote; scopes: BrainScope[] }>()
   const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [confirmDelete, setConfirmDelete] = useState(false)
@@ -106,6 +116,22 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       if ((event.type === 'knowledge' && event.scopeId !== scope.id) || event.type === 'projects') gather()
     })
   }, [scope.id, scope.kind])
+
+  useEffect(() => {
+    if (open === undefined) return
+    const scopeIds = new Set(RELATIONSHIPS.flatMap(([key]) => (open[key] ?? []).map(target => target.scopeId)))
+    scopeIds.delete(scope.id)
+    if (scopeIds.size === 0) return
+    let active = true
+    void window.perkos.knowledge.scopes().then(async all => {
+      const available = await Promise.all(all.filter(item => scopeIds.has(item.id)).map(async item => ({
+        scope: item,
+        notes: await window.perkos.knowledge.notes(item.id).catch(() => []),
+      })))
+      if (active) setLinkedScopes({ note: open, scopes: available })
+    }).catch((failure: unknown) => { if (active) setError(reason(failure)) })
+    return () => { active = false }
+  }, [open, scope.id])
 
   const copy = async (): Promise<void> => {
     setError(undefined)
@@ -245,6 +271,34 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
             <h3>{open.title}</h3>
             <p className="kn-note-meta">{sourceLabel(open.source)} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
             <div className="kn-note-body"><AnswerText text={readable(open.body.trim())} /></div>
+            {RELATIONSHIPS.map(([key, heading]) => {
+              const targets = (open[key] ?? []).flatMap(target => {
+                const external = linkedScopes?.note === open
+                  ? linkedScopes.scopes.find(item => item.scope.id === target.scopeId)
+                  : undefined
+                const source = target.scopeId === scope.id ? { scope, notes } : external
+                const note = source?.notes?.find(item => item.id === target.id)
+                if (source === undefined || note === undefined) return []
+                const label = target.scopeId === open.scopeId ? undefined : source.scope.label
+                return [{ note, label }]
+              })
+              return targets.length > 0 && (
+                <section key={key} className="kn-note-links">
+                  <h4>{heading}</h4>
+                  <ul className="kn-list">
+                    {targets.map(({ note, label }) => (
+                      <li key={`${note.scopeId}:${note.id}`} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
+                        <button type="button" className="kn-row" onClick={() => read(note)}>
+                          <i aria-hidden="true" />
+                          <span className="kn-row-title">{note.title}</span>
+                          {label !== undefined && <span className="kn-row-meta">{label}</span>}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )
+            })}
             <footer className="kn-note-actions">
               <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, title: open.title, category: open.category, body: open.body })}><PencilLine aria-hidden="true" />Edit</button>
               {confirmDelete
