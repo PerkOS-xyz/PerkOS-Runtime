@@ -36,7 +36,7 @@ describe('what Sparky recommends about the model he thinks with', () => {
   const model = (id: string, sizeGb: number, more: Partial<BuiltinModelView> = {}): BuiltinModelView => ({ id, label: id, section: 'regular', source: 'test/repo', tested: true, sizeGb, thinks: false, needMemoryGb: sizeGb + 2, needDiskGb: sizeGb + 2, haveGb: 0, onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...more })
   const builtin = (memoryGb: number, models = [model('big', 11.6, { recommended: true }), model('small', 2.7)], more: Partial<RuntimeStatus> = {}): RuntimeStatus => ({
     ...status('builtin', 'needs-setup'),
-    builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb, budgetGb: memoryGb * 0.6 }, busy: false, models },
+    builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb, budgetGb: memoryGb * 0.6 }, busy: false, sections: [], models },
     ...more,
   })
   const subscription = (id: string, cli: Partial<NonNullable<RuntimeStatus['cli']>> = {}, state: RuntimeStatus['state'] = 'needs-setup'): RuntimeStatus => ({
@@ -100,7 +100,7 @@ describe('what Sparky recommends about the model he thinks with', () => {
     // A computer sold as 16 GB reports a little less on some systems: it is not a small one.
     expect(modelAdvice([builtin(15.6, [model('small', 2.7)])], true)).toMatchObject({ small: false })
     expect(modelAdvice([builtin(12, [model('small', 2.7)])], true)).toMatchObject({ small: true })
-    const blocked: RuntimeStatus = { ...builtin(4, []), state: 'unavailable', detail: 'Too little memory.', builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 4, budgetGb: 2.4, blocked: 'A local model needs 8 GB of memory.' }, busy: false, models: [] } }
+    const blocked: RuntimeStatus = { ...builtin(4, []), state: 'unavailable', detail: 'Too little memory.', builtin: { computer: { system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 4, budgetGb: 2.4, blocked: 'A local model needs 8 GB of memory.' }, busy: false, sections: [], models: [] } }
     expect(modelAdvice([blocked], true)).toEqual({ kind: 'choose', small: true, memoryGb: 4, why: 'A local model needs 8 GB of memory.' })
     // Nothing is known of this computer: the way online is still there.
     expect(modelAdvice([status('free', 'needs-setup')], true)).toEqual({ kind: 'choose', small: false })
