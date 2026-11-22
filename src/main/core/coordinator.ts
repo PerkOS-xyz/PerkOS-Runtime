@@ -745,7 +745,7 @@ export class Coordinator extends Service {
     const first = kept[0]!
     const rest = kept.slice(1)
     const [second, third] = rest
-    const sharedFile = sizeRepair && second !== undefined && third !== undefined
+    const sharedFile = second !== undefined && third !== undefined
       && third.files.some(file =>
         file.trim() !== '' && second.files.some(earlier => same(earlier, file)))
     if (sharedFile && third.needs?.includes(2) !== true) third.needs = [...(third.needs ?? []), 2]
