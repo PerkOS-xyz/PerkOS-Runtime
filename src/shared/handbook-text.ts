@@ -162,7 +162,7 @@ Topics: link, node, another computer, other computer, mac, phone, iphone, androi
 - Each agent answers on its own computer, with the models and subscriptions set up there.
 - To work on a project from another computer: open the project and, in the sidebar under Also work on it from, press the linked computer, then choose its folder there. After that a task can be given to an agent on that computer. Each computer works in its own folder, and the app does not copy files between them.
 - Global notes sync by themselves between linked computers. A project's board and notes sync once both computers work on that project. Chats and the files in a project's folder do not sync.
-- To use the app from a phone or a browser: on the computer open Settings, Devices, turn it on and press Pair a device. On the phone scan the QR code, or open the address shown under Open on the other device and type the six-digit code. Then press Pair. The code works once, for ten minutes.
+- To use the app from a phone or a browser: on the computer open Settings, Devices, turn it on and press Pair a device. On the phone scan the QR code, or open one of the addresses under This computer's addresses and type the six-digit code. Then press Pair. The code works once, for ten minutes.
 - A paired device is set to Look and act or Only look.
 - The phone and the computer must be on the same local network or on the person's Tailscale network.
 - A paired phone or browser leaves some things to a computer: creating and editing agents, choosing folders and access, accepting a merge, setting up models and keys, and signing in to the PerkOS account.

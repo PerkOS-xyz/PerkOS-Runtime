@@ -262,7 +262,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Pair a device', 'src/renderer/src/settings/DevicesSection.tsx'],
   ['Look and act', 'src/renderer/src/settings/DevicesSection.tsx'],
   ['Only look', 'src/renderer/src/settings/DevicesSection.tsx'],
-  ['Open on the other device', 'src/renderer/src/settings/DevicesSection.tsx'],
+  ["This computer's addresses", 'src/renderer/src/settings/DevicesSection.tsx'],
   ['Join a computer', 'src/renderer/src/nodes/NodesView.tsx'],
   ['New note', 'src/renderer/src/knowledge/KnowledgeView.tsx'],
   ['About PerkOS', 'src/renderer/src/knowledge/KnowledgeView.tsx'],
