@@ -704,6 +704,15 @@ it('bad verdict leaves the task for the person', async () => {
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
+it('records a built-in review with a bold verdict label', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); const r = reviewer(ctx)
+  answer = async () => 'Checked the diff and tests.\n**VERDICT:** approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await settled(ctx, t.id)
+  expect(ctx.projects.task(t.id)?.reviewedBy).toBe(r.name)
+  expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and tests.' })
+  expect(asked).toHaveLength(1)
+})
 it('two computers do not both review the same task', async () => {
   const a = await machine(); const b = await machine()
   const { task: t, project } = task(a); reviewer(a); reviewer(b)
@@ -2241,7 +2250,7 @@ it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back
   expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
 })
 
-it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
+it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', 'Checked.\n**VERDICT:** send back\n**VERDICT:** approve', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
   expect(readVerdict(answer)).toBeUndefined()
 })
 

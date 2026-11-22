@@ -5497,7 +5497,7 @@ function short(text: string): string {
  * @returns the text after a `LOOK:` or `DECISION:` label at the start of a line, the line or the label wrapped in
  *   markdown like the verdict line; undefined when the line does not start with it.
  */
-function labelled(line: string, label: 'LOOK' | 'DECISION' | 'REASON'): string | undefined {
+function labelled(line: string, label: 'LOOK' | 'DECISION' | 'REASON' | 'VERDICT'): string | undefined {
   const trimmed = line.trim()
   const inline = new RegExp(`^(\\*\\*|__|\`|\\*|_)?${label}:\\1(.*)$`).exec(trimmed)
   if (inline !== null) return inline[2]!.trim()
@@ -5530,20 +5530,19 @@ export function readVerdict(answer: string, emptyChange = false): Verdict | unde
     catch { /* Older verdicts still work without metadata. */ }
   }
   const raw = rawLines.pop()?.trim() ?? ''
-  // A final verdict line wrapped in markdown still counts.
-  const last = raw.replace(/^(\*\*|__|`|\*|_)(VERDICT: (?:approve|send back|ask the person))\1$/, '$2')
+  const kind = labelled(raw, 'VERDICT')
   const reasons: string[] = []
   const lines = rawLines.filter(line => {
     const reason = labelled(line, 'REASON')
     if (reason === undefined) return true
-    if (last === 'VERDICT: send back') {
+    if (kind === 'send back') {
       reasons.push(...reason.split(',').map(word => word.trim().toLowerCase()).filter(isReviewReason))
     }
     return false
   })
   // Another line that is itself a verdict (even in markdown) is ambiguous; a note that quotes the word is not.
   if (lines.some(line => line.trim().replace(/^[*_`>#\s-]+/, '').startsWith('VERDICT:'))) return undefined
-  if (last === 'VERDICT: approve') {
+  if (kind === 'approve') {
     // What to look at after the merge runs from its LOOK: line to the verdict, apart from the note, so a long
     // note never cuts it.
     const start = lines.findIndex(line => labelled(line, 'LOOK') !== undefined)
@@ -5554,8 +5553,8 @@ export function readVerdict(answer: string, emptyChange = false): Verdict | unde
     return { ...metadata, kind: 'approve', note: short(note), ...(look === '' ? {} : { look: short(look) }) }
   }
   const note = lines.join('\n').trim()
-  if (last === 'VERDICT: send back' && note.length > 0 && note.length <= 3000) return { ...metadata, kind: 'send back', note, reasons: reasons.length === 0 ? ['other'] : reasons }
-  if (last === 'VERDICT: ask the person') {
+  if (kind === 'send back' && note.length > 0 && note.length <= 3000) return { ...metadata, kind: 'send back', note, reasons: reasons.length === 0 ? ['other'] : reasons }
+  if (kind === 'ask the person') {
     // Only a decision a person must make stops the task: the line above the verdict names its kind.
     const at = lines.findLastIndex(line => line.trim() !== '')
     const decision = at < 0 ? undefined : labelled(lines[at]!, 'DECISION')?.toLowerCase()
