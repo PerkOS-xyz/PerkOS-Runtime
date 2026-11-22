@@ -12,6 +12,7 @@ import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-fi
 import type { DeskAction } from '../shared/sparky-status'
 import { serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
+import { readRoutine } from '../shared/routines'
 /**
  * The core's API as one table of named handlers, for any transport: the
  * window's IPC (`bridge.ts`) and other devices over WebSocket (`remote.ts`).
@@ -191,6 +192,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
+  'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
@@ -662,6 +664,25 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const audit = await projectAudit(ctx, text(id, 'project'))
       return host.saveAudit('project-audit.json', JSON.stringify(audit, null, 2))
     },
+    'routines.list': id => ctx.projects.routines(text(id, 'project')),
+    'routines.save': async (id, value) => {
+      const projectId = text(id, 'project')
+      const routineId = optionalText(field(value, 'id'), 'routine')
+      const routine = readRoutine(projectId, routineId ?? '', {
+        name: field(value, 'name'), prompt: field(value, 'prompt'), acceptance: field(value, 'acceptance'),
+        agentId: field(value, 'agentId'), ownerNode: field(value, 'ownerNode'), every: field(value, 'every'),
+        enabled: field(value, 'enabled'), createdAt: 0,
+      })
+      if (!routine) throw new Error('Invalid routine.')
+      const { id: _id, createdAt: _createdAt, ...draft } = routine
+      const { agentId, ownerNode } = draft
+      const exists = ownerNode === ctx.nodes.self().id
+        ? ctx.bots.get(agentId) !== undefined
+        : (await ctx.nodes.call(ownerNode, 'bots.list', [], through()) as Bot[]).some(bot => bot.id === agentId)
+      if (!exists) throw new Error('That agent does not exist on the selected computer.')
+      return ctx.projects.saveRoutine({ ...draft, ...(routineId === undefined ? {} : { id: routineId }) })
+    },
+    'routines.remove': (id, routineId) => ctx.projects.removeRoutine(text(id, 'project'), text(routineId, 'routine')),
     'projects.list': () => ctx.projects.list(),
     'projects.create': value => ctx.projects.create({
       orgId: text(field(value, 'orgId'), 'business'),

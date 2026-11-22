@@ -13,7 +13,8 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Stats, StatsReader } from '../src/main/core/stats'
 import { fromJson, RemoteAccess } from '../src/main/remote'
-import type { Bot, NodeView, ReviewRecord } from '../src/shared/contract'
+import type { Bot, NodeView, ReviewRecord, Routine } from '../src/shared/contract'
+import { buildApi } from '../src/shared/client'
 import { askingOf, type Asking } from '../src/shared/initiator'
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator } from '../src/coordinator/client'
@@ -83,6 +84,51 @@ afterEach(async () => {
   await here.fiber.dispose()
   await studio.fiber.dispose()
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
+})
+
+describe('project routines', () => {
+  beforeEach(async () => {
+    await here.plugin(Projects, { dataDir: dirs[0]! })
+  })
+
+  it('lets the window and acting devices manage routines and lets view-only devices list them', async () => {
+    const project = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime' }).id
+    const agent = here.bots.create({ name: 'Checker', role: '', runtime: 'codex', model: '', instructions: '' })
+    const window = buildApi(async <T>(method: string, ...args: unknown[]) =>
+      await call(here, { local: true, ...remote }, method, ...args) as T, () => () => {})
+    const view: ApiHost = { local: false, scope: 'view', ...remote }
+    const act: ApiHost = { ...view, scope: 'act' }
+    const draft = { name: 'Check status', prompt: 'Read the report', agentId: agent.id, ownerNode: here.nodes.self().id, every: { kind: 'hours' as const, hours: 2 }, enabled: true }
+    const saved = await window.routines.save(project, draft)
+    expect(await window.routines.list(project)).toEqual([saved])
+    const edited = await call(here, act, 'routines.save', project, { ...draft, id: saved.id, enabled: false })
+    expect(edited).toEqual({ ...saved, enabled: false })
+    expect(await call(here, view, 'routines.list', project)).toEqual([edited])
+    await expect(call(here, view, 'routines.save', project, draft)).rejects.toThrow(VIEW_ONLY)
+    await expect(call(here, view, 'routines.remove', project, saved.id)).rejects.toThrow(VIEW_ONLY)
+    await expect(window.routines.save(project, { ...draft, agentId: 'missing' })).rejects.toThrow('That agent does not exist on the selected computer.')
+    await call(here, act, 'routines.remove', project, saved.id)
+    expect(await window.routines.list(project)).toEqual([])
+    const second = await window.routines.save(project, draft)
+    await window.routines.remove(project, second.id)
+    expect(await window.routines.list(project)).toEqual([])
+  })
+
+  it('uses the routine calls through coordinator tools and checks the linked owner for its agent', async () => {
+    const project = here.projects.create({ orgId: here.orgs.active(), name: 'Runtime' }).id
+    const agent = studio.bots.create({ name: 'Checker', role: '', runtime: 'codex', model: '', instructions: '' })
+    const client = { call: (method: string, args: unknown[]) => call(here, helper(false), method, ...args) } as unknown as Coordinator
+    const input = { project, name: 'Check status', prompt: 'Read the report', computer: 'node-studio', agent: agent.id }
+    await expect(callTool(client, 'routine_save', { ...input, hours: 2, daily: '09:30' })).rejects.toThrow('Provide either hours or a daily time in HH:MM.')
+    await expect(callTool(client, 'routine_save', { ...input, agent: 'missing', hours: 2 })).rejects.toThrow('That agent does not exist on the selected computer.')
+    const saved = await callTool(client, 'routine_save', { ...input, daily: '09:30' }) as Routine
+    expect(saved).toMatchObject({ agentId: agent.id, enabled: true, every: { kind: 'daily', hour: 9, minute: 30 } })
+    const edited = await callTool(client, 'routine_save', { ...input, routine: saved.id, hours: 2, enabled: false })
+    expect(edited).toEqual({ ...saved, enabled: false, every: { kind: 'hours', hours: 2 } })
+    expect(await callTool(client, 'routine_list', { project })).toEqual([edited])
+    await callTool(client, 'routine_remove', { project, routine: saved.id })
+    expect(await callTool(client, 'routine_list', { project })).toEqual([])
+  })
 })
 
 describe('a coordinator creating and editing agents', () => {

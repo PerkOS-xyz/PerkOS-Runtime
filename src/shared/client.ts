@@ -55,6 +55,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
     },
+    routines: {
+      list: projectId => call('routines.list', projectId),
+      save: (projectId, routine) => call('routines.save', projectId, routine),
+      remove: (projectId, routineId) => call('routines.remove', projectId, routineId),
+    },
     projects: {
       exportAudit: id => call('projects.exportAudit', id),
       list: () => call('projects.list'),
