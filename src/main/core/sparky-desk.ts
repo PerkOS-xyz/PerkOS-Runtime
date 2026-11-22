@@ -254,6 +254,37 @@ type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart }
 type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
 
+function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, used: Set<string>): void {
+  const keys = new Map<string, string>()
+  for (const action of actions) {
+    if (action.kind === 'create' && action.key !== undefined) keys.set('@' + action.key, '')
+  }
+  // Leave undefined references unresolved even if they match a generated key.
+  for (const action of actions) {
+    for (const ref of [...('waits' in action ? action.waits ?? [] : []),
+      ...('task' in action ? [action.task] : []), ...('parent' in action ? [action.parent] : [])]) {
+      if (ref.startsWith('@') && !keys.has(ref)) used.add(ref.slice(1))
+    }
+  }
+  for (const ref of keys.keys()) {
+    const stem = delegateKey + '-' + ref.slice(1)
+    let key = stem.slice(0, 30)
+    for (let index = 2; used.has(key); index++) {
+      const suffix = '-' + index
+      key = stem.slice(0, 30 - suffix.length) + suffix
+    }
+    used.add(key)
+    keys.set(ref, '@' + key)
+  }
+  const rename = (ref: string) => keys.get(ref) ?? ref
+  for (const action of actions) {
+    if (action.kind === 'create' && action.key !== undefined) action.key = rename('@' + action.key).slice(1)
+    if ('waits' in action && action.waits !== undefined) action.waits = action.waits.map(rename)
+    if ('task' in action) action.task = rename(action.task)
+    if ('parent' in action) action.parent = rename(action.parent)
+  }
+}
+
 function rememberActions(actions: readonly ProposedAction[], checked: readonly CheckedAction[]): RememberedAction[] {
   return actions.map((action, index) => {
     const { label, call } = checked[index]!
@@ -1083,6 +1114,12 @@ export class SparkyDesk extends Service {
         return { rows: [], note: name + ': its Sparky PM did not write its part (' + reason.replace(/\s+/g, ' ') + ').' }
       }
     }))
+    const used = new Set(entries.flatMap(({ action }) =>
+      action?.kind === 'create' && action.key !== undefined ? [action.key] : []))
+    for (const { rows } of results) {
+      const delegate = rows[0]?.delegate
+      if (delegate !== undefined) namespaceDelegateKeys(rows.map(({ action }) => action), delegate.key, used)
+    }
     return {
       rows: results.flatMap<{ projectId: string; action: ProposedAction; delegate: DelegatePart | undefined }>(result => result.rows),
       notes: results.flatMap(result => result.note ?? []),

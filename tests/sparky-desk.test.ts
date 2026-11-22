@@ -1991,12 +1991,18 @@ describe('Sparky proposals', () => {
         expect((await offered).reply?.card).toBeUndefined()
         return
       }
+      const long = 'x'.repeat(30)
       questions[1]!.answer(outcome === 'both fail' ? 'No tasks.' : 'PROPOSE: ' + JSON.stringify([
-        { kind: 'create', key: 'publish', name: 'Add endpoint' },
-        { kind: 'create', name: 'Test endpoint', waits: ['@publish'] },
+        { kind: 'create', key: 'tests', name: 'Add endpoint' },
+        { kind: 'create', key: long + 'a', name: 'Add access check' },
+        { kind: 'create', key: long + 'b', name: 'Add audit entry' },
+        { kind: 'create', name: 'Test endpoint', waits: ['@tests', '@' + long + 'a', '@' + long + 'b'] },
         { kind: 'setting', field: 'autoRun', value: true },
       ]))
-      questions[0]!.answer(outcome === 'both answer' ? 'PROPOSE: [{"kind":"create","key":"publish","name":"Build form"}]' : 'PROPOSE: invalid')
+      questions[0]!.answer(outcome === 'both answer' ? 'PROPOSE: ' + JSON.stringify([
+        { kind: 'create', key: 'tests', name: 'Build form' },
+        { kind: 'create', name: 'Test form', waits: ['@tests'] },
+      ]) : 'PROPOSE: invalid')
       const proposal = await offered
       const failed = 'Admin console: its Sparky PM did not write its part (The action list is not valid JSON.).'
       if (outcome === 'both fail') {
@@ -2006,20 +2012,34 @@ describe('Sparky proposals', () => {
         return
       }
       const labels = [
-        ...(outcome === 'both answer' ? ['Create Build form in Admin console (My business)'] : []),
+        ...(outcome === 'both answer' ? ['Create Build form in Admin console (My business)', 'Create Test form in Admin console (My business)'] : []),
         'Create Add endpoint in Desk API (My business)',
+        'Create Add access check in Desk API (My business)',
+        'Create Add audit entry in Desk API (My business)',
         'Create Test endpoint in Desk API (My business)',
       ]
       expect(proposal.reply?.card).toMatchObject({
         kind: 'proposal', rows: labels.map(label => ({ label })),
         ...(outcome === 'one fails' ? { intro: expect.stringContaining(failed) } : {}),
       })
+      const stored = Object.values(JSON.parse(readFileSync(join(dataDir, 'sparky-proposals.json'), 'utf8'))) as {
+        actions: { key?: string }[]
+      }[]
+      expect(stored[0]!.actions.flatMap(({ key }) => key ?? [])).toEqual([
+        ...(outcome === 'both answer' ? ['console-tests'] : []),
+        'api-tests', 'api-' + 'x'.repeat(26), 'api-' + 'x'.repeat(24) + '-2',
+      ])
       await proposal.decide(true)
       const board = ctx.projects.board(parts[1]!.project.id)
-      const endpoint = board.find(task => task.name === 'Add endpoint')!
-      expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual([endpoint.id])
-      expect(ctx.projects.board(parts[0]!.project.id).some(task => task.name === 'Build form')).toBe(outcome === 'both answer')
+      expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual(
+        ['Add endpoint', 'Add access check', 'Add audit entry'].map(name => board.find(task => task.name === name)!.id),
+      )
+      const consoleBoard = ctx.projects.board(parts[0]!.project.id)
+      expect(consoleBoard.some(task => task.name === 'Build form')).toBe(outcome === 'both answer')
       if (outcome !== 'both answer') return
+      expect(consoleBoard.find(task => task.name === 'Test form')?.parents).toEqual([
+        consoleBoard.find(task => task.name === 'Build form')!.id,
+      ])
 
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       const store = new SparkyRequests(dataDir)
