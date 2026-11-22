@@ -38,7 +38,10 @@ export function watchLessons(ctx: Context, dataDir: string, everyMs = 60_000): (
         const reviewed = { ...progress[project.id]?.reviewed, ...Object.fromEntries(batch.map(({ task, at }) => [task.id, at])) }
         save(project.id, { reviewed, count: finished.length - offset - BATCH, lookedAt: Date.now() })
         const signal = AbortSignal.timeout(60_000)
-        const reply = await ctx.work.consult(prompt, signal, undefined, 'repair').catch(() => '')
+        const reply = await ctx.work.consult(prompt, signal, undefined, 'repair').catch(error => {
+          ctx.log.error('io.step', 'lessons.ts consult', error)
+          return ''
+        })
         const stored = signal.aborted ? 0 : store(ctx, project.id, reply, new Set(tasks.map(task => task.code)))
         ctx.log.write('info', 'sparky.lessons', { projectId: project.id, data: { stored } })
       }
