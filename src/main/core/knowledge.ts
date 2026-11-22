@@ -365,12 +365,48 @@ export class Knowledge extends Service {
     }).sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  private linkedNotes(scopeId: string): KnowledgeNote[] {
+    const notes = this.all(scopeId)
+    if (notes.length === 0) return notes
+
+    const byTitle = (sorted: KnowledgeNote[]): Map<string, KnowledgeNote> => {
+      const index = new Map<string, KnowledgeNote>()
+      for (const note of sorted) {
+        const title = note.title.toLowerCase()
+        if (!index.has(title)) index.set(title, note)
+      }
+      return index
+    }
+    const local = byTitle(notes)
+    const global = scopeId === GLOBAL_SCOPE ? local : byTitle(this.all(GLOBAL_SCOPE))
+    for (const note of notes) note.backlinks = []
+
+    for (const note of notes) {
+      const { scopeId, id } = note
+      const seen = new Set<string>()
+      note.links = []
+      for (const [, title] of note.body.matchAll(/\[\[([^\[\]|\r\n]+)(?:\|[^\[\]\r\n]*)?\]\]/g)) {
+        if (title === undefined) continue
+        const key = title.trim().toLowerCase()
+        const target = local.get(key) ?? global.get(key)
+        if (target === undefined || (target.scopeId === scopeId && target.id === id)) continue
+        const targetKey = `${target.scopeId}:${target.id}`
+        if (seen.has(targetKey)) continue
+        seen.add(targetKey)
+        note.links.push({ scopeId: target.scopeId, id: target.id })
+        // Global links resolve within Global, so only local sources can link back here.
+        target.backlinks?.push({ scopeId, id })
+      }
+    }
+    return notes
+  }
+
   /**
    * @param scopeId - `global` or `project:<id>`.
    * @returns the scope's notes, newest first.
    */
   notes(scopeId: string): KnowledgeNoteView[] {
-    return this.all(scopeId).map(({ body: _body, ...view }) => view)
+    return this.linkedNotes(scopeId).map(({ body: _body, ...view }) => view)
   }
 
   /**
@@ -379,7 +415,7 @@ export class Knowledge extends Service {
    * @returns the note with its text.
    */
   read(scopeId: string, noteId: string): KnowledgeNote {
-    const note = this.all(scopeId).find(each => each.id === noteId)
+    const note = this.linkedNotes(scopeId).find(each => each.id === noteId)
     if (note === undefined) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
     return note
   }

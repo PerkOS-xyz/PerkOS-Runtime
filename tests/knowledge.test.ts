@@ -131,6 +131,49 @@ describe('project lessons', () => {
   })
 })
 
+describe('note links', () => {
+  it('resolves titles in scope order and lists backlinks without modifying the body', () => {
+    const { id } = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Launch' })
+    const scope = `project:${id}`
+    const old = ctx.knowledge.write(scope, { title: 'Menu', body: '' }, 'person', 1)
+    const menu = ctx.knowledge.write(scope, { title: 'Menu', category: 'Decisions', body: '' }, 'person', 2)
+    const hours = ctx.knowledge.write(scope, { title: 'Hours', body: '' })
+    const team = ctx.knowledge.write('global', { title: 'Team', body: '' })
+    const globalMenu = ctx.knowledge.write('global', { title: 'Menu', body: '[[Team]] [[Launch Notes]]' }, 'person', 3)
+    const body = '[[mEnU]] [[Hours|opening hours]] [[Team]] [[Menu|the menu]] [[Missing]] [[Launch Notes]]\n'
+    const source = ctx.knowledge.write(scope, { title: 'Launch Notes', body })
+    const localRef = (id: string) => ({ scopeId: scope, id })
+    const links = [localRef(menu.id), localRef(hours.id), { scopeId: 'global', id: team.id }]
+
+    const notes = ctx.knowledge.notes(scope)
+    expect(notes.find(note => note.id === source.id)?.links).toEqual(links)
+    expect(notes.find(note => note.id === old.id)?.backlinks).toEqual([])
+    expect(notes.find(note => note.id === hours.id)?.backlinks).toEqual([localRef(source.id)])
+    expect(ctx.knowledge.read(scope, source.id)).toMatchObject({ links, backlinks: [], body })
+    expect(ctx.knowledge.read(scope, menu.id).backlinks).toEqual([localRef(source.id)])
+    expect(ctx.knowledge.read('global', team.id).backlinks).toEqual([{ scopeId: 'global', id: globalMenu.id }])
+  })
+
+  it('reads links and backlinks for 700 notes in under half a second', () => {
+    ctx.knowledge.overview('global')
+    const count = 700
+    for (let index = 0; index < count; index++) {
+      const next = (index + 1) % count
+      writeFileSync(join(vault, 'Global', `Note ${index}.md`),
+        `---\nperkos-id: note-${index}\n---\n[[Note ${next}]]\n`)
+    }
+
+    const start = performance.now()
+    const notes = ctx.knowledge.notes('global')
+    expect(performance.now() - start).toBeLessThan(500)
+    expect(notes).toHaveLength(count)
+    expect(notes.find(note => note.id === 'note-0')).toMatchObject({
+      links: [{ scopeId: 'global', id: 'note-1' }],
+      backlinks: [{ scopeId: 'global', id: 'note-699' }],
+    })
+  })
+})
+
 describe('knowledge scopes', () => {
   it('finds body matches, ranks the closest first, and falls back to the existing brief', () => {
     expect(ctx.knowledge.relevant('quasar')).toBe('')
