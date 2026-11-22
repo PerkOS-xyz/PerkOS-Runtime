@@ -6,6 +6,23 @@ import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { Work } from '../src/main/core/work'
 
+it('only admits a combined peer check when the first head is approved for the task', () => {
+  const approvedHead = 'a'.repeat(40)
+  const head = 'b'.repeat(40)
+  const task = { id: 'task', projectId: 'project', pushRepo: 'a/b', approvedHead, status: 'Review', dispatchState: 'awaiting_merge' }
+  const freeForMergeChecks = vi.fn(() => undefined)
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: { projects: { task: () => task, project: () => ({ folder: '/project', merger: { nodeId: 'peer' } }) } },
+    peerMergeJobs: new Map(), freeForMergeChecks,
+  })
+  const input = { base: 'c'.repeat(40), tree: 'd'.repeat(40), full: false }
+  const expiresAt = Date.now() + 60_000
+  expect(work.peerMergeCheck('peer', task.id, 'token', expiresAt, { ...input, head: approvedHead, heads: [head, approvedHead] })).toBeUndefined()
+  expect(freeForMergeChecks).not.toHaveBeenCalled()
+  work.peerMergeCheck('peer', task.id, 'token', expiresAt, { ...input, head, heads: [approvedHead, head] })
+  expect(freeForMergeChecks).toHaveBeenCalledExactlyOnceWith(true)
+})
+
 it.each([
   { scenario: 'first', expected: ['earlier', 'later'] },
   { scenario: 'queued', expected: [] },

@@ -1005,7 +1005,7 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     const project = task && this.ctx.projects.project(task.projectId)
     if (!input || !task?.pushRepo || !project?.folder || !peerMayCheck(task, peer, project.merger?.nodeId)
-      || task.approvedHead !== input.head || input.full !== (project.access === 'full')
+      || task.approvedHead !== (input.heads === undefined ? input.head : input.heads[0]) || input.full !== (project.access === 'full')
       || this.freeForMergeChecks(true) === undefined) return undefined
     const remaining = Math.min(expiresAt - Date.now(), (project.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000)
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined
@@ -4604,6 +4604,11 @@ export class Work extends Service {
   private startRun(run: Run, review?: ReviewRecord): void {
     const { agentId } = run.state
     const task = this.ctx.projects.task(review?.taskId ?? run.state.taskId)
+    const noticeBot = review === undefined ? this.ctx.bots.get(agentId) : undefined
+    const sessionName = noticeBot?.runtime === 'session' ? noticeBot.name : undefined
+    const waiting = sessionName === undefined ? undefined : `Waiting for ${sessionName} to take it.`
+    const working = `${sessionName} is working on it.`
+    let orderTimer: NodeJS.Timeout | undefined
     const previous = task?.connectionRetry === undefined ? undefined : task.attempt
     const runNumber = previous?.runNumber ?? (task?.attempt?.runNumber ?? 0) + 1
     const attempt = review === undefined && task !== undefined ? {
@@ -4630,15 +4635,32 @@ export class Work extends Service {
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
-      this.movement(run, THINKING)
+      this.movement(run, waiting ?? THINKING)
       // Linked computers that show this board see the task being worked here.
       if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) {
         this.ctx.projects.record(task.id, {
           dispatchState: 'working',
           attempt,
           observedRuntime: null,
-          ...(run.moved || task.connectionRetry !== undefined ? { waitNotice: null } : {}),
+          ...(waiting !== undefined ? { waitNotice: waiting }
+            : run.moved || task.connectionRetry !== undefined ? { waitNotice: null } : {}),
         })
+        if (waiting !== undefined) {
+          orderTimer = setInterval(() => {
+            if (this.gone() || run.controller.signal.aborted) {
+              clearInterval(orderTimer)
+              return
+            }
+            if (this.ctx.get('workOrders')?.open(agentId)?.takenAt === undefined) return
+            clearInterval(orderTimer)
+            const current = this.ctx.projects.task(task.id)
+            if (current?.attempt?.runId === attempt?.runId && current?.waitNotice === waiting && this.ctx.projects.owns(current)) {
+              this.ctx.projects.record(task.id, { waitNotice: working })
+              this.movement(run, working)
+              this.push(true)
+            }
+          }, 2_000).unref()
+        }
       }
       if (review === undefined && this.updateRestarts.length > 0) {
         for (const restart of this.updateRestarts) {
@@ -4675,6 +4697,7 @@ export class Work extends Service {
       failed = true
       this.ctx.get('log')?.error('work.step', 'work.ts startRun', error, logFields)
     }).finally(() => {
+      clearInterval(orderTimer)
       if (review === undefined) {
         journalRun.finish(run.controller.signal, failed)
         if (task && this.ctx.get('log')) this.ctx.projects.recordWorkDuration(task.id, Math.round(performance.now() - runStarted))
@@ -4683,6 +4706,13 @@ export class Work extends Service {
       this.removeRun(run.state.taskId)
       this.slotWaits.delete(run.state.taskId)
       if (this.gone()) return
+      if (waiting !== undefined) {
+        const current = this.ctx.projects.task(run.state.taskId)
+        if (current !== undefined && current.attempt?.runId === attempt?.runId
+            && (current.waitNotice === waiting || current.waitNotice === working) && this.ctx.projects.owns(current)) {
+          this.ctx.projects.record(current.id, { waitNotice: null })
+        }
+      }
       if (run.retryBuild) {
         const task = this.ctx.projects.task(run.state.taskId)
         if (task?.status === 'In progress' && task.dispatchState === 'queued' && this.ctx.projects.owns(task)) {
