@@ -24,9 +24,10 @@ export const EVENT_CHANNEL = 'perkos:event'
  * @param window - the first window and fallback dialog owner.
  * @param remote - remote access, which this computer's window manages.
  * @param windows - the registered windows, when multiple windows are enabled.
+ * @param openWindow - opens a desktop window for a project.
  * @returns a disposer that removes the handlers.
  */
-export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess, windows?: AppWindows): () => void {
+export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess, windows?: AppWindows, openWindow?: (projectId: string) => void): () => void {
   const callerWindow = new AsyncLocalStorage<BrowserWindow>()
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   const api = createApi(ctx, {
@@ -59,6 +60,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return true
     },
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
+    ...(openWindow === undefined ? {} : { openWindow }),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async current => {
       const picked = await dialog.showOpenDialog(dialogWindow(), {
@@ -96,7 +98,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) {
+      if (name === 'windows.open' || name === 'logs.export' || name === 'diagnostics.report' || name.startsWith('mcp.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

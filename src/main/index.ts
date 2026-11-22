@@ -13,6 +13,7 @@ import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, 
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { AppWindows } from './app-windows'
 import { timed } from './core/perf'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
@@ -121,7 +122,7 @@ async function main(): Promise<void> {
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize
-  const window = new BrowserWindow({
+  const windowOptions: Electron.BrowserWindowConstructorOptions = {
     width: Math.min(1440, area.width),
     height: Math.min(900, area.height),
     minWidth: 960,
@@ -136,8 +137,11 @@ async function main(): Promise<void> {
       sandbox: true,
       nodeIntegration: false,
     },
-  })
+  }
+  const window = new BrowserWindow(windowOptions)
   primaryWindow = window
+  const windows = new AppWindows()
+  windows.add(window)
   window.on('show', watchdog.refresh)
   window.on('hide', watchdog.refresh)
   writeJson(restartFile, {})
@@ -146,28 +150,36 @@ async function main(): Promise<void> {
     if (openRequested) showPrimary()
     else if (!startHidden) window.show()
   })
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
-    return { action: 'deny' }
-  })
-  window.webContents.on('will-navigate', event => event.preventDefault())
+  const setNavigationRules = (target: BrowserWindow): void => {
+    target.webContents.setWindowOpenHandler(({ url }) => {
+      if (url.startsWith('https://') || url.startsWith('http://')) void shell.openExternal(url)
+      return { action: 'deny' }
+    })
+    target.webContents.on('will-navigate', event => event.preventDefault())
+  }
+  setNavigationRules(window)
 
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
   const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
+  const projectUrls = new WeakMap<BrowserWindow, string>()
+  const fromAppWindow = (event: Electron.IpcMainEvent): boolean => {
+    const owner = windows.of(event.sender)
+    const frame = event.senderFrame
+    if (owner === undefined || frame == null || frame !== owner.webContents.mainFrame) return false
+    return owner === window ? ownUrl(frame.url) : frame.url.split('#')[0] === projectUrls.get(owner)
+  }
   // A window whose process went comes back by itself, three times a minute at most.
   guardWindow(crashes, window, appUrl)
   // In system mode Electron follows macOS and updates the renderer's media query.
   const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => timed('window.call.appearance', () => {
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-      || !ownUrl(event.senderFrame.url)) return
+    if (!fromAppWindow(event)) return
     if (source === 'system' || source === 'dark' || source === 'light') nativeTheme.themeSource = source
   })
   ipcMain.on('perkos:appearance', setAppearance)
   window.once('closed', () => ipcMain.removeListener('perkos:appearance', setAppearance))
   const drafts = new SparkyDrafts(join(dataDir, 'sparky-drafts.json'))
   const sparkyDraft = (event: Electron.IpcMainEvent, key: unknown, text?: unknown): void => {
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame
-      || !ownUrl(event.senderFrame.url) || typeof key !== 'string' || !/^(home|(?:project|team):[\w-]+)$/.test(key)) {
+    if (!fromAppWindow(event) || typeof key !== 'string' || !/^(home|(?:project|team):[\w-]+)$/.test(key)) {
       event.returnValue = null
       return
     }
@@ -186,7 +198,24 @@ async function main(): Promise<void> {
     allowsMicrophone(permission, contents === window.webContents && details.isMainFrame === true,
       details.requestingUrl?.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', details.mediaType === 'audio' ? ['audio'] : []))
   const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()), (step, detail) => ctx.log.write('info', 'voice.step', { data: { ...detail, step } }))
-  const disconnect = connectBridge(ctx, window, remote)
+  const openWindow = (projectId: string): void => {
+    const url = new URL(appUrl)
+    url.search = new URLSearchParams({ project: projectId }).toString()
+    const target = new BrowserWindow(windowOptions)
+    target.once('ready-to-show', () => target.show())
+    setNavigationRules(target)
+    windows.add(target)
+    projectUrls.set(target, url.href.split('#')[0] ?? '')
+    const loading = process.env['ELECTRON_RENDERER_URL'] !== undefined
+      ? target.loadURL(url.href)
+      : target.loadFile(join(import.meta.dirname, '../renderer/index.html'), { search: url.search })
+    void loading.catch(error => {
+      if (target.isDestroyed()) return
+      target.destroy()
+      ctx.log.error('window.render', 'Open project window', error)
+    })
+  }
+  const disconnect = connectBridge(ctx, window, remote, windows, openWindow)
   // An approval waiting on a linked computer, or here while the window is behind, reaches the person anyway.
   const stopApprovals = notifyApprovals(ctx, window)
   const stopWork = notifyWork(ctx, window)

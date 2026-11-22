@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildApi } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -64,6 +65,20 @@ afterEach(async () => {
   await ctx.fiber.dispose()
   vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('opens a known project in a desktop window and refuses unknown projects and paired devices', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const openWindow = vi.fn()
+  const desktop = createApi(ctx, { ...windowHost(site), openWindow })
+  const paired = createApi(ctx, { ...device, scope: 'act', openWindow })
+  const api = buildApi(async <T>(name: string, ...args: unknown[]) => desktop.handlers[name]!(...args) as T, () => () => {})
+
+  await api.windows.open(project.id)
+  expect(openWindow).toHaveBeenCalledWith(project.id)
+  await expect(api.windows.open('unknown')).rejects.toThrow('That project no longer exists.')
+  await expect(call(paired.handlers, 'windows.open', project.id)).rejects.toThrow(/desktop app on this computer/)
+  expect(openWindow).toHaveBeenCalledTimes(1)
 })
 
 it('sets the router only at the computer’s own window and uses its identity', async () => {
