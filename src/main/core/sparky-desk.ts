@@ -40,6 +40,7 @@ import { withoutUnseen } from '../../shared/unseen'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
 import type { ContextPart } from './context-budget'
+import { untilStopped } from './merge-check-computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, peerAgents, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
@@ -689,15 +690,7 @@ export class SparkyDesk extends Service {
         const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         signal?.throwIfAborted()
         snapshot = status
-        const notes = this.ctx.get('knowledge')
-        const rules = notes?.rules(projectId) ?? ''
-        const lessons = (notes?.lessons(projectId) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
-        const knowledge = [
-          rules,
-          lessons,
-          rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
-          notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):'),
-        ].filter(Boolean).join('\n\n')
+        const knowledge = this.projectKnowledge(projectId, text)
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(current, board, namedTasks(board, text))
         const recent = this.recentProposals(projectId)
@@ -1029,19 +1022,73 @@ export class SparkyDesk extends Service {
       .map(([id, peer]) => [id, { ...peers.get(id), ...peer, routing: peer.routing ?? peers.get(id)?.routing }] as const)])
   }
 
+  private projectKnowledge(projectId: string, text: string): string {
+    const notes = this.ctx.get('knowledge')
+    const rules = notes?.rules(projectId) ?? ''
+    const lessons = (notes?.lessons(projectId) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
+    return [
+      rules,
+      lessons,
+      rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
+      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):'),
+    ].filter(Boolean).join('\n\n')
+  }
+
+  private async expandDelegates(
+    entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal,
+  ) {
+    const parts = entries.flatMap(({ projectId, delegate }) => delegate === undefined ? [] : [{
+      ...delegate, name: this.ctx.projects.project(projectId)?.name ?? projectId,
+    }])
+    const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
+      if (action !== undefined) return { rows: [{ projectId, action }] }
+      const questionSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+      try {
+        questionSignal.throwIfAborted()
+        const project = this.projectOf(projectId)
+        const board = this.ctx.projects.board(projectId)
+        const tasks = taskContext(project, board, namedTasks(board, request + '\n' + delegate.brief))
+        const otherParts = parts.filter(part => part.key !== delegate.key)
+          .map(part => part.key + ': ' + part.name + ', ' + part.brief)
+        const prompt = [
+          sparkyPmSentence(project.name),
+          project.goal ? 'Project goal: ' + project.goal : '',
+          this.projectKnowledge(projectId, request + '\n' + delegate.brief),
+          tasks.open, tasks.named,
+          this.actionContext(project, peers),
+          proposalBrief,
+          'Sparky Admin hands this project a part of a larger request.',
+          'Request: ' + request,
+          'Your part: ' + delegate.brief,
+          'Other parts: ' + (otherParts.join('\n') || 'None.'),
+          'Write the tasks of your part as a proposal for this project only. Use up to 12 create actions.',
+        ].filter(Boolean).join('\n\n')
+        const work = this.ctx.get('work')
+        if (work === undefined) throw new Error('the planning service is unavailable')
+        const reply = await untilStopped(work.consult(prompt, questionSignal), questionSignal)
+        questionSignal.throwIfAborted()
+        const { json } = splitProposal(reply)
+        if (json === undefined) throw new Error('no proposal in the reply')
+        const actions = parseProposal(json).filter(action => action.kind === 'create').slice(0, 12)
+        if (actions.length === 0) throw new Error('no new tasks in the reply')
+        return { rows: actions.map(action => ({ projectId, action })) }
+      } catch (error) {
+        signal.throwIfAborted()
+        const reason = questionSignal.aborted ? 'timed out' : (error instanceof Error ? error.message : String(error))
+        const name = parts.find(part => part.key === delegate.key)!.name
+        return { rows: [], note: name + ': its Sparky PM did not write its part (' + reason.replace(/\s+/g, ' ') + ').' }
+      }
+    }))
+    return { rows: results.flatMap(result => result.rows), notes: results.flatMap(result => result.note ?? []) }
+  }
+
   private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
     if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
-    const parse = (json: string) => {
-      const homeActions = home ? parseHomeProposal(json) : undefined
-      return { homeActions, actions: homeActions?.map(({ action }) => {
-        if (action === undefined) throw new Error('Sparky project handoffs are not available yet.')
-        return action
-      }) ?? parseProposal(json) }
-    }
+    const parse = (json: string) => home ? { entries: parseHomeProposal(json) } : { actions: parseProposal(json) }
     let firstReason: string | undefined
     try {
-      const { homeActions, actions } = await (async () => {
+      const parsed = await (async () => {
         try {
           return parse(json)
         } catch (error) {
@@ -1063,6 +1110,12 @@ export class SparkyDesk extends Service {
           return parse(JSON.stringify(raw))
         }
       })()
+      const expanded = parsed.entries === undefined ? undefined : await this.expandDelegates(parsed.entries, request, held, signal)
+      signal.throwIfAborted()
+      const homeActions = expanded?.rows
+      const actions = parsed.actions ?? homeActions!.map(({ action }) => action)
+      const notes = expanded?.notes ?? []
+      if (actions.length === 0) return { ...message, content: ['No proposal was made.', ...notes].join('\n\n') }
       const peers = await this.currentPeers(held, asking)
       const [action] = actions
       if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
@@ -1078,7 +1131,6 @@ export class SparkyDesk extends Service {
         group.push(action)
         byProject.set(projectId, group)
       }
-      const notes: string[] = []
       const checkSignal = AbortSignal.any([signal, AbortSignal.timeout(2_000)])
       for (const [projectId, group] of byProject) {
         const project = this.projectOf(projectId)
@@ -1087,7 +1139,11 @@ export class SparkyDesk extends Service {
         if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
       }
       const checked = this.checkProposal(scope, plan, peers)
-      const rows = home ? checked.flatMap(action => proposalRows([action])) : proposalRows(checked)
+      const displayed = parsed.entries?.some(entry => entry.delegate !== undefined)
+        ? [...new Set(parsed.entries.map(entry => entry.projectId))].flatMap(projectId =>
+          checked.filter((_, index) => homeActions?.[index]?.projectId === projectId))
+        : checked
+      const rows = home ? displayed.flatMap(action => proposalRows([action])) : proposalRows(checked)
       const { cycleId, ...rest } = plan
       const taskSnapshots = checked.map(({ taskId }, index) => taskId === undefined || taskId.startsWith('@') ? null
         : taskSnapshot(this.ctx.projects.task(taskId, plan.targets?.[index]?.projectId ?? scope)))
