@@ -629,6 +629,23 @@
 .theme-trademarks h4 { margin: 0 0 4px; }
 
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; }
+.theme-group { margin-top: 16px; }
+.theme-group h4 { margin: 0 0 8px; }
+.theme-more { position: relative; justify-self: end; }
+.theme-more .theme-more-toggle { padding: 3px 8px; font-size: 12px; }
+.theme-more-actions {
+  position: absolute;
+  z-index: 2;
+  right: 0;
+  top: calc(100% + 4px);
+  display: grid;
+  gap: 4px;
+  padding: 4px;
+  border: var(--outline-weight, 1px) solid var(--line-strong);
+  border-radius: var(--control-radius, 8px);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-style, none);
+}
 .theme-entry, .theme-form { display: grid; gap: 8px; }
 .theme-entry { align-content: start; }
 .theme-actions { display: flex; flex-wrap: wrap; gap: 6px; }

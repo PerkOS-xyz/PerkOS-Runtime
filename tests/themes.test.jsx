@@ -154,7 +154,6 @@ it('shows system matching in General and keeps the saved dark and light pair', a
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
   const cards = [...document.querySelectorAll('.theme-card')]
-  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'PerkOS Light', 'Ember', 'Matrix', 'Retro Pop', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour', ...networkNames])
   expect(cards[0].getAttribute('aria-pressed')).toBe('true')
   expect(localStorage.getItem('perkos.theme')).toBeNull()
   act(() => cards[1].click())
@@ -538,12 +537,79 @@ function action(label, scope = document) {
   return [...scope.querySelectorAll('button')].find(button => button.textContent === label)
 }
 
+function openMore(entry = document.querySelector('.theme-entry')) {
+  act(() => action('More', entry).click())
+  return entry
+}
+
 async function importFile(text) {
   const input = document.querySelector('input[type=file]')
   const file = new File([text], 'shared.perkos-theme.json', { type: 'application/json' })
   Object.defineProperty(input, 'files', { configurable: true, value: [file] })
   await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
 }
+
+it('groups built-in themes in order and only shows Your themes after saving one', async () => {
+  openThemes()
+  const groups = () => [...document.querySelectorAll('.theme-group')].map(group => [
+    group.querySelector('h4').textContent,
+    [...group.querySelector('.theme-grid').children].map(entry => entry.getAttribute('aria-label')),
+  ])
+  const builtInGroups = [
+    ['PerkOS', ['PerkOS', 'PerkOS Light']],
+    ['Dark', ['Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood']],
+    ['Light', ['Retro Pop', 'Ember day', 'Golden hour']],
+    ['Networks', networkNames],
+  ]
+  expect(groups()).toEqual(builtInGroups)
+  await importFile(JSON.stringify(themeData()))
+  act(() => action('Use').click())
+  expect(groups()).toEqual([...builtInGroups, ['Your themes', ['Shared theme']]])
+})
+
+it('filters all groups by theme name and counts the visible cards', async () => {
+  openThemes()
+  await importFile(JSON.stringify({ ...themeData(), name: 'Shared Ember palette' }))
+  act(() => action('Use').click())
+  const input = document.querySelector('input[placeholder="Filter themes"]')
+  const count = document.querySelector('[role="status"]')
+  const type = value => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const headings = () => [...document.querySelectorAll('.theme-group h4')].map(heading => heading.textContent)
+  const names = () => [...document.querySelectorAll('.theme-entry')].map(entry => entry.getAttribute('aria-label'))
+
+  expect(count.textContent).toBe(`Showing ${11 + networks.length} themes`)
+  type('mBeR')
+  expect(headings()).toEqual(['Dark', 'Light', 'Your themes'])
+  expect(names()).toEqual(['Ember', 'Ember day', 'Shared Ember palette'])
+  expect(count.textContent).toBe('Showing 3 themes')
+
+  type('no matching name')
+  expect(headings()).toEqual([])
+  expect(count.textContent).toBe('Showing 0 themes')
+
+  type('')
+  expect(headings()).toEqual(['PerkOS', 'Dark', 'Light', 'Networks', 'Your themes'])
+  expect(count.textContent).toBe(`Showing ${11 + networks.length} themes`)
+})
+
+it('opens More without applying the card and dismisses it with Escape', () => {
+  openThemes()
+  const matrix = document.querySelector('.theme-entry[aria-label="Matrix"]')
+  expect(action('Export', matrix)).toBeUndefined()
+  openMore(matrix)
+  expect(window.perkosTheme.getPreference()).toBe('perkos')
+  expect(action('More', matrix).getAttribute('aria-expanded')).toBe('true')
+  const exportButton = action('Export', matrix)
+  act(() => exportButton.focus())
+  act(() => exportButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(action('Export', matrix)).toBeUndefined()
+  expect(document.activeElement).toBe(action('More', matrix))
+  act(() => matrix.querySelector('.theme-card').click())
+  expect(window.perkosTheme.getPreference()).toBe('matrix')
+})
 
 it.each([
   [JSON.stringify(themeData({ '--unknown': '#000' })), 'Unknown theme token: --unknown.'],
@@ -568,8 +634,10 @@ it('exports every built-in palette and re-imports representative themes', async 
   const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
   try {
     openThemes()
-    const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
-    for (const button of exports) act(() => button.click())
+    for (const entry of document.querySelectorAll('.theme-entry')) {
+      openMore(entry)
+      act(() => action('Export', entry).click())
+    }
     expect(createUrl).toHaveBeenCalledTimes(10 + networks.length)
     const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
       const text = await blob.text()
@@ -647,7 +715,7 @@ it('previews color edits, resets them, and restores a saved copy before renderin
   stylesheet.textContent = css
   try {
     openThemes()
-    const perkos = document.querySelector('.theme-entry')
+    const perkos = openMore()
     expect(action('Delete', perkos)).toBeUndefined()
     act(() => action('Duplicate', perkos).click())
     const documentRoot = document.documentElement
@@ -659,11 +727,12 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     expect(picker().value).toBe(initial)
     act(() => action('Cancel').click())
     expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
-    act(() => action('Duplicate').click())
+    const reopened = openMore()
+    act(() => action('Duplicate', reopened).click())
     changeInput(picker(), '#336699')
     act(() => action('Save').click())
     const id = window.perkosTheme.getPreference()
-    const copy = document.querySelector('[aria-label="PerkOS copy"]')
+    const copy = openMore(document.querySelector('[aria-label="PerkOS copy"]'))
     act(() => action('Rename', copy).click())
     changeInput(document.querySelector('.theme-form input'), 'My palette')
     act(() => action('Save').click())
@@ -684,7 +753,8 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     } finally {
       page.close()
     }
-    act(() => action('Delete', document.querySelector('[aria-label="My palette"]')).click())
+    const renamed = openMore(document.querySelector('[aria-label="My palette"]'))
+    act(() => action('Delete', renamed).click())
     expect(window.perkosTheme.getCustomTheme(id)).toBeUndefined()
     expect(documentRoot.dataset.theme).toBe('perkos')
     expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
