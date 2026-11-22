@@ -67,6 +67,46 @@ it.each([
   })
 })
 
+it.each([
+  { scenario: 'linked computer', nodeId: 'linked', names: 'TASK-12 and TASK-13', computer: 'Mac Studio' },
+  { scenario: 'local computer and missing code', nodeId: 'here', names: 'TASK-12 and Update tests', computer: 'Local Mac' },
+  { scenario: 'unknown computer and missing task heads', nodeId: 'unknown', names: 'other approved tasks', computer: 'another computer' },
+  { scenario: 'no record' },
+  { scenario: 'failed record' },
+  { scenario: 'head absent from record' },
+])('looks up merge group proof with $scenario', async ({ scenario, nodeId, names, computer }) => {
+  const task = { id: 'waiting', projectId: 'project', code: 'TASK-14', approvedHead: 'waiting' } as Task
+  const heads = ['leader', scenario === 'head absent from record' ? 'different' : 'waiting', 'follower']
+  const group = { base: 'base', heads, tree: 'tree', passed: scenario !== 'failed record', at: Date.now(), nodeId: nodeId ?? 'linked' }
+  const leader = {
+    id: 'leader', code: 'TASK-12',
+    approvedHead: nodeId === 'unknown' ? undefined : 'leader',
+    mergeGroup: scenario === 'no record' ? undefined : group,
+  } as Task
+  const follower = {
+    id: 'follower', code: nodeId === 'here' ? undefined : 'TASK-13', name: 'Update tests',
+    approvedHead: nodeId === 'unknown' ? undefined : 'follower',
+  } as Task
+  const board = vi.fn(() => [follower, task, leader])
+  const record = vi.fn()
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      projects: { board, record },
+      nodes: { self: () => ({ id: 'here', name: 'Local Mac' }), list: () => [{ id: 'linked', name: 'Mac Studio' }] },
+    },
+    gone: () => false, mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeOptions: () => ({}),
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+
+  await work.inMergeLine(task, async options => {
+    const proof = options.groupProof!(task.approvedHead!)
+    expect(proof).toEqual(names ? {
+      heads, tree: group.tree, note: `Merge checks passed for this task together with ${names} on ${computer}.`,
+    } : undefined)
+    expect(board).toHaveBeenCalledExactlyOnceWith(task.projectId)
+    expect(record).not.toHaveBeenCalled()
+  })
+})
+
 it.each([true, false])('keeps merge checks off a hot computer (free linked computer: %s)', async linkedFree => {
   const task = {
     id: 'TASK-343', projectId: 'project', status: 'Review', dispatchState: 'awaiting_merge',
