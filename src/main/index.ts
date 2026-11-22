@@ -160,13 +160,13 @@ async function main(): Promise<void> {
   setNavigationRules(window)
 
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
-  const ownUrl = (url: string): boolean => url.split('#')[0] === appUrl.split('#')[0]
   const projectUrls = new WeakMap<BrowserWindow, string>()
+  const pageForWindow = (owner: BrowserWindow): string | undefined => owner === window ? appUrl.split('#')[0] : projectUrls.get(owner)
   const fromAppWindow = (event: Electron.IpcMainEvent): boolean => {
     const owner = windows.of(event.sender)
     const frame = event.senderFrame
     if (owner === undefined || frame == null || frame !== owner.webContents.mainFrame) return false
-    return owner === window ? ownUrl(frame.url) : frame.url.split('#')[0] === projectUrls.get(owner)
+    return frame.url.split('#')[0] === pageForWindow(owner)
   }
   // A window whose process went comes back by itself, three times a minute at most.
   guardWindow(crashes, window, appUrl)
@@ -191,13 +191,21 @@ async function main(): Promise<void> {
   }
   ipcMain.on('perkos:sparky-draft', sparkyDraft)
   window.once('closed', () => ipcMain.removeListener('perkos:sparky-draft', sparkyDraft))
+  const allowsWindowMicrophone = (contents: Electron.WebContents | null, permission: string, mainFrame: boolean, url: string | undefined, mediaTypes?: string[]): boolean => {
+    if (contents === null || !mainFrame) return false
+    const owner = windows.of(contents)
+    const page = owner && pageForWindow(owner)
+    return page !== undefined && allowsMicrophone(permission, true, url?.split('#')[0] ?? '', page, mediaTypes)
+  }
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
-    callback(allowsMicrophone(permission, contents === window.webContents && details.isMainFrame, details.requestingUrl.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', 'mediaTypes' in details ? details.mediaTypes : []))
+    callback(allowsWindowMicrophone(contents, permission, details.isMainFrame, details.requestingUrl, 'mediaTypes' in details ? details.mediaTypes : []))
   })
   window.webContents.session.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    allowsMicrophone(permission, contents === window.webContents && details.isMainFrame === true,
-      details.requestingUrl?.split('#')[0] ?? '', appUrl.split('#')[0] ?? '', details.mediaType === 'audio' ? ['audio'] : []))
-  const stopSpeech = connectSpeech(window, dataDir, () => ownUrl(window.webContents.getURL()), (step, detail) => ctx.log.write('info', 'voice.step', { data: { ...detail, step } }))
+    allowsWindowMicrophone(contents, permission, details.isMainFrame === true, details.requestingUrl, details.mediaType === 'audio' ? ['audio'] : []))
+  const stopSpeech = connectSpeech(windows, dataDir, (owner, frameUrl) => {
+    const url = owner === window ? owner.webContents.getURL() : frameUrl
+    return url.split('#')[0] === pageForWindow(owner)
+  }, (step, detail) => ctx.log.write('info', 'voice.step', { data: { ...detail, step } }))
   const openWindow = (projectId?: string): void => {
     const url = new URL(appUrl)
     url.search = new URLSearchParams(projectId === undefined ? { home: '1' } : { project: projectId }).toString()

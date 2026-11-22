@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppWindows } from '../src/main/app-windows'
 
 // The app's side of dictation, with the speech library in the shape the app's own import gives it: one name by
 // itself and the rest under `default`. The test runner would spread the real library's names out and hide the
@@ -53,9 +54,16 @@ const { DOWNLOAD_PAUSED, voiceNote } = await import('../src/shared/speech')
 describe('dictation in the app', () => {
   let dir: string
   let stop: () => void
-  const frame = {}
+  const frame = { url: 'file:///app/index.html' }
   const kept: Array<[string, object]> = []
-  const window = { webContents: { mainFrame: frame } }
+  const makeWindow = (mainFrame: { url: string }) => ({
+    webContents: { mainFrame },
+    isDestroyed: () => false,
+    once: vi.fn(),
+  })
+  const window = makeWindow(frame)
+  let windows: AppWindows
+  let trustedPages: Map<unknown, string>
   const call = async (name: string, ...args: unknown[]): Promise<unknown> => handlers.get(`perkos:speech.${name}`)!({ sender: window.webContents, senderFrame: frame }, ...args)
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'perkos-speech-start-'))
@@ -65,12 +73,15 @@ describe('dictation in the app', () => {
     held.at = undefined
     held.go = undefined
     held.quiet = false
+    windows = new AppWindows()
+    windows.add(window as never)
+    trustedPages = new Map([[window, frame.url]])
     connect(8)
   })
   /** The app on a computer with this much memory. */
   const connect = (memoryGb: number): void => {
     stop?.()
-    stop = connectSpeech(window as never, dir, () => true, (step, detail) => { kept.push([step, detail]) }, memoryGb)
+    stop = connectSpeech(windows, dir, (owner, url) => url === trustedPages.get(owner), (step, detail) => { kept.push([step, detail]) }, memoryGb)
   }
   afterEach(() => { stop(); rmSync(dir, { recursive: true, force: true }) })
   /** How much of a model the app says is already on the disk. */
@@ -105,9 +116,31 @@ describe('dictation in the app', () => {
     expect(await call('stop', id)).toBe('')
   })
 
-  it('answers only the app window', async () => {
-    const other = { sender: {}, senderFrame: frame }
-    expect(() => handlers.get('perkos:speech.ready')!(other)).toThrow('Speech is available only in this computer')
+  it('returns dictation results to the calling project window', async () => {
+    const projectFrame = { url: 'file:///app/index.html?project=example' }
+    const project = makeWindow(projectFrame)
+    windows.add(project as never)
+    trustedPages.set(project, projectFrame.url)
+    const invoke = (name: string, ...args: unknown[]) =>
+      handlers.get(`perkos:speech.${name}`)!({ sender: project.webContents, senderFrame: projectFrame }, ...args)
+    await invoke('ready')
+    const id = await invoke('start')
+    expect(typeof id).toBe('string')
+    expect(await invoke('pcm', id, new Float32Array(512))).toBe(false)
+    expect(await invoke('stop', id)).toBe('')
+  })
+
+  it('refuses unregistered windows, subframes, and untrusted pages', () => {
+    const projectFrame = { url: 'file:///app/index.html?project=example' }
+    const project = makeWindow(projectFrame)
+    trustedPages.set(project, projectFrame.url)
+    const status = handlers.get('perkos:speech.status')!
+    const refusal = 'Speech is available only in this computer'
+    expect(() => status({ sender: project.webContents, senderFrame: projectFrame })).toThrow(refusal)
+    windows.add(project as never)
+    expect(() => status({ sender: project.webContents, senderFrame: { ...projectFrame } })).toThrow(refusal)
+    projectFrame.url = 'https://other.test/'
+    expect(() => status({ sender: project.webContents, senderFrame: projectFrame })).toThrow(refusal)
   })
 
   it('keeps the steps of a conversation by voice it knows, with short values and never anything else', async () => {
