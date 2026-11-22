@@ -11,6 +11,7 @@ import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteA
 import { cannotRunCommands } from '../../shared/command-status'
 import { buildAgentExclusion, buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
+import { fileWaits } from '../../shared/file-waits'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
@@ -294,7 +295,27 @@ export function checkCycleClose(project: Project, number: unknown): CheckedActio
   return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
 }
 
-type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState'>[]
+type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState' | 'files'>[]
+
+// A later explicit update can close a cycle through a wait we add now.
+function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId: string): Set<string> {
+  const graph = board.map(task => ({ id: task.id, code: task.code, parents: task.parents }))
+  const resolve = (ref: string) => graph.find(task => task.id === ref || task.code?.toUpperCase() === ref.toUpperCase())
+  const waiters = waitersOf(graph, taskId)
+  for (const action of actions) {
+    if (action.kind === 'create' && action.key !== undefined) {
+      const parents = action.waits?.map(ref => resolve(ref)?.id ?? ref)
+      graph.push({ id: '@' + action.key, code: undefined, parents })
+    } else if (action.kind === 'update' && action.waits !== undefined) {
+      const task = resolve(action.task)
+      if (task === undefined) continue
+      if (task.id === taskId) break
+      task.parents = action.waits.map(ref => resolve(ref)?.id ?? ref)
+    } else continue
+    for (const id of waitersOf(graph, taskId)) waiters.add(id)
+  }
+  return waiters
+}
 
 /** Resolve only project-owned tasks and known assignments. Parent changes are projected in batch order. */
 export function checkActions(
@@ -359,12 +380,13 @@ export function checkActions(
             if (key !== 'name' || action.kind !== 'create') details.push(title + ': ' + (value || 'Clear'))
           }
           if (waits !== undefined) {
-            const parents = (confirmedCreate?.parents ?? waits).map(get)
+            const parents = waits.map(get)
             const waiters = task === undefined ? new Set<string>() : waitersOf(board, task.id)
             if (parents.some(parent => parent.id === task?.id || waiters.has(parent.id))) throw new Error('Those waits would create a cycle.')
             patch.parents = [...new Set(parents.map(parent => parent.id))]
             details.push('Waits: ' + (parents.map(taskLabel).join(', ') || 'None'))
           }
+          if (confirmedCreate?.parents !== undefined) patch.parents = confirmedCreate.parents.map(ref => get(ref).id)
           if (files !== undefined) patch.files = files
           let group: string | undefined
           let assignmentReason: string | undefined
@@ -451,10 +473,26 @@ export function checkActions(
           if (assignmentReason !== undefined) details.push(assignmentReason)
           const explanation = assignmentReason === undefined ? {} : { assignmentReason }
           if (action.kind === 'create') {
-            const draft = { ...patch, name: action.name, projectId: project.id }
-            const creates = action.key === undefined ? undefined : '@' + action.key
+            const creates = action.key !== undefined ? '@' + action.key : shown?.[index]?.creates
+              ?? (files?.length ? '@file-waits:' + index : undefined)
             if (creates !== undefined) {
               if (board.some(each => each.id === creates)) throw new Error('Duplicate task key ' + action.key + '.')
+              if (shown === undefined && files?.length) {
+                const matches = fileWaits(files, board.filter(each => each.status !== 'Done'))
+                const waiters = matches.length === 0 ? undefined
+                  : futureWaiters([...board, { id: creates, name: action.name, status: 'Backlog', parents: patch.parents }],
+                    actions.slice(index + 1), creates)
+                for (const { id, file } of matches) {
+                  if (patch.parents?.includes(id) || waiters?.has(id)) continue
+                  patch.parents ??= []
+                  patch.parents.push(id)
+                  const parent = get(id)
+                  details.push('Waits for ' + (parent.code ?? parent.name) + ': both change `' + file + '`.')
+                }
+              }
+            }
+            const draft = { ...patch, name: action.name, projectId: project.id }
+            if (creates !== undefined) {
               board.push({ ...draft, id: creates, status: 'Backlog' })
             }
             return {
