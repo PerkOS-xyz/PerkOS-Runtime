@@ -1,14 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { DOWNLOAD_PAUSED, type SpeechStatus } from '../../../shared/speech'
+import { setVoiceLive, voiceLive, watchVoiceLive } from '../chat/voice-settings'
+import { SettingRow, SettingSwitch } from './SettingControls'
 
 /** Whether this window can hear: the app's own window can, a paired phone or browser cannot, and has no Voice section. */
 export const hasVoice = (): boolean => typeof window !== 'undefined' && window.runtimeSpeech !== undefined
 
 const megabytes = (bytes: number): string => `${Math.round(bytes / 1_000_000)} MB`
+const LIVE_LABEL = 'Start chats in live conversation'
 
 /** The model that turns speech into text: which one this computer uses, what it costs, and the way to change it. */
 export function SpeechSetting() {
   const api = window.runtimeSpeech
+  const live = useSyncExternalStore(watchVoiceLive, voiceLive, () => true)
   const [status, setStatus] = useState<SpeechStatus>()
   const [error, setError] = useState('')
   /** A download asked for from this page that has not ended. */
@@ -49,6 +53,9 @@ export function SpeechSetting() {
   return <section className="settings-section speech-setting" aria-label="Voice model">
     <h3>Voice model</h3>
     <p>Turns what you say into text. Audio stays on this computer.</p>
+    <SettingRow label={LIVE_LABEL} help="Starts listening when microphone access is already allowed.">
+      <SettingSwitch label={LIVE_LABEL} checked={live} onChange={setVoiceLive} />
+    </SettingRow>
     {status === undefined || using === undefined ? <p>Checking model</p> : <>
       <div className="segmented speech-models" role="radiogroup" aria-label="Voice model">
         {status.models.map(model => (
