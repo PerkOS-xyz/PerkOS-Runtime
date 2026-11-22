@@ -353,6 +353,8 @@ const REVIEW_RESUME_MS = 20 * 60_000
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
 const MERGE_OFFLINE_GRACE_MS = 5 * 60_000
+const MERGE_COOLING_GRACE_MS = 5 * 60_000
+const MERGE_COOLING_NOTICE = 'Waiting for the project merge turn while a computer cools.'
 const CANCELLED_REVIEW = 'Review cancelled because the task or project changed'
 /** The first pause of a task that found no reviewer; it doubles each time, up to `REVIEWER_WAIT_MAX_MS`. */
 export const REVIEWER_WAIT_MS = 15_000
@@ -1045,7 +1047,9 @@ export class Work extends Service {
   private earlierMerge(task: Task, approvedAt: number): Task | undefined {
     let first: Task | undefined
     let firstAt = approvedAt
-    const offlineBefore = Date.now() - MERGE_OFFLINE_GRACE_MS
+    const now = Date.now()
+    const offlineBefore = now - MERGE_OFFLINE_GRACE_MS
+    let noticeAt: Map<string, string> | undefined
     let nodes: ReturnType<typeof this.ctx.nodes.list> | undefined
     for (const other of this.ctx.projects.board(task.projectId)) {
       if (other.id === task.id || other.status !== 'Review' || other.dispatchState !== 'awaiting_merge') continue
@@ -1059,6 +1063,12 @@ export class Work extends Service {
         if (computerId !== undefined && computerId !== this.ctx.nodes.self().id) {
           const computer = (nodes ??= this.ctx.nodes.list()).find(node => node.id === computerId)
           if (computer?.state === 'offline' && computer.lastSeenAt !== undefined && computer.lastSeenAt < offlineBefore) continue
+        }
+        if (other.approvalBy === 'person' && card?.reason === MERGE_COOLING_NOTICE) {
+          if (now - this.mergeCardReasonSince(other) > MERGE_COOLING_GRACE_MS) continue
+        } else if (other.reviewNotice === MERGE_COOLING_NOTICE) {
+          noticeAt ??= this.ctx.oplog.changedAt(projectScope(task.projectId), TASK, 'reviewNotice')
+          if (now - Date.parse(noticeAt.get(other.id) ?? '') > MERGE_COOLING_GRACE_MS) continue
         }
         first = other
         firstAt = at
@@ -1076,7 +1086,6 @@ export class Work extends Service {
     this.mergeCheckStops.set(task.id, controllers)
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
-    const coolingNotice = 'Waiting for the project merge turn while a computer cools.'
     const tooHot = () => this.ctx.get('nodeLoad')?.thermalPressure === true
     const park = () => {
       if (!this.waitingForMergeTurn.has(controller)) {
@@ -1142,7 +1151,7 @@ export class Work extends Service {
         let localHolder: MergeTurnHolder | undefined
         try {
           return await withMergeTurn(store, controller.signal, validate, notice =>
-            showWaiting(!computer && tooHot() ? coolingNotice : notice),
+            showWaiting(!computer && tooHot() ? MERGE_COOLING_NOTICE : notice),
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: started => {
@@ -1275,9 +1284,9 @@ export class Work extends Service {
                 const current = this.ctx.projects.task(task.id)
                 if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
                   && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
-                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: coolingNotice }, fields.by)
+                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: MERGE_COOLING_NOTICE }, fields.by)
                 } else {
-                  this.noteMerge(task.id, coolingNotice)
+                  this.noteMerge(task.id, MERGE_COOLING_NOTICE)
                 }
                 if (!turn) park()
                 this.mergeWaitNotifications.get(task.id)?.()
