@@ -26,6 +26,7 @@ import { canRepairTask, CHANGED_AFTER_MAIN, commitSecretDetails, isWorkRetryNoti
 import { roundLimitRethinking, roundTwoRethinking } from '../../shared/review-rounds'
 import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, waitingForReviewer } from '../../shared/review'
 import { sparkyOf } from '../../shared/setup'
+import { wasMerged } from '../../shared/leftover'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
 import type { Initiator } from '../../shared/initiator'
 import { git, type TaskPushRepair } from './git'
@@ -349,8 +350,9 @@ export class Repair extends Service {
       }
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
+      const mainChanges = exit.reason === 'checks failed' ? this.mergesSinceReview(task) : ''
       const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''))
-      try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${printed}`) } catch (error) {
+      try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${mainChanges}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
         return false
       }
@@ -360,6 +362,19 @@ export class Repair extends Service {
     this.tell(project, task, note)
     this.journal(EVENT[exit.kind], task, exit.reason, since, { msg: note, data: { notice: task.reviewNotice, count: next.count, durationMs: duration() } })
     return true
+  }
+
+  private mergesSinceReview(task: Task): string {
+    const reviewedAt = task.reviewedAt
+    if (reviewedAt === undefined) return ''
+    const merged = this.ctx.projects.board(task.projectId)
+      .filter(other => other.id !== task.id && other.status === 'Done' && wasMerged(other))
+      .map(other => ({ task: other, doneAt: other.statusAt ?? other.mergeRequest?.mergedAt ?? other.updatedAt }))
+      .filter(other => other.doneAt > reviewedAt)
+      .sort((a, b) => b.doneAt - a.doneAt)
+      .slice(0, 5)
+      .map(({ task: other }) => other.code === undefined ? other.name : `${other.code} (${other.name})`)
+    return merged.length === 0 ? '' : `\n\nMain changed after your work was reviewed. These tasks merged since: ${merged.join(', ')}. Bring your tests in line with what they changed.`
   }
 
   /** Merge the latest main into a conflicting task and review it again, or send it back with the conflicting files. */

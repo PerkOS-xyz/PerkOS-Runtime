@@ -520,18 +520,34 @@ it('asks the builder only to resolve the files when the app left the merge open 
   expect(note).not.toContain('git merge origin/main')
 })
 
-it('sends a task back for a failed merge check with what the check printed', async () => {
-  const ctx = await machine(); const { task } = board(ctx)
+it.each([false, true])('sends failed merge check output with recent merges when present: %s', async recent => {
+  const ctx = await machine(); const { project, task } = board(ctx)
   const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
-  ctx.projects.record(task.id, { mergeCheckOutput: 'Tests (npm test)\n× keeps the composer on screen\nAssertionError: expected 86 to be 90' })
+  const reviewedAt = Date.now() - 10_000
+  const clock = vi.spyOn(Date, 'now')
+  const finish = (offset: number, merged = true, projectId = project.id) => {
+    const name = `Change ${offset}`
+    clock.mockReturnValue(reviewedAt + offset)
+    const other = ctx.projects.createTask({ projectId, name, prompt: 'x' })
+    ctx.projects.record(other.id, { status: 'Done', ...(merged ? { proof: [{ label: 'Merged', status: 'passed', at: Date.now() }] } : {}) })
+    return `${other.code} (${name})`
+  }
+  finish(-1)
+  finish(0)
+  finish(8, false)
+  finish(9, true, ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project', goal: '' }).id)
+  const changes = recent ? [3, 6, 1, 5, 2, 4].map(offset => [offset, finish(offset)] as const) : []
+  const latest = changes.sort(([a], [b]) => b - a).slice(0, 5).map(([, label]) => label)
+  clock.mockRestore()
+  const mergeCheckOutput = 'Tests (npm test)\n× keeps the composer on screen\nAssertionError: expected 86 to be 90'
+  ctx.projects.record(task.id, { reviewedAt, mergeCheckOutput })
   stuck(ctx, task.id, 'Waiting for you: checks: Tests', STUCK_MS + 1)
   await ctx.repair.pass()
   await expect.poll(() => sendBack.mock.calls.length).toBe(1)
-  const note = sendBack.mock.calls[0]![1]
-  expect(note).toContain('These checks failed before the merge.')
-  expect(note).toContain('Failed: Tests.')
-  expect(note).toContain('What the failed check printed:')
-  expect(note).toContain('AssertionError: expected 86 to be 90')
+  const mainChanges = recent ? `\n\nMain changed after your work was reviewed. These tasks merged since: ${latest.join(', ')}. Bring your tests in line with what they changed.` : ''
+  expect(sendBack.mock.calls[0]![1]).toBe(
+    `These checks failed before the merge. Fix them without changing behavior. Failed: Tests.${mainChanges}\n\nWhat the failed check printed:\n${mergeCheckOutput}`,
+  )
 })
 
 it('leaves a base check failure with the approved task without asking about it', async () => {
