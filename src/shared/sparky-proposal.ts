@@ -11,6 +11,7 @@ export const taskScopeRules = [
   'Keep each task to one small change: propose one task for each problem in the request and one task for each part of a problem when its parts change different files.',
   'In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.',
   'End each prompt with: "Change only the files named here and their tests. If the task needs another file or grows past what it asks, stop and say what is missing in the result."',
+  'List in "files" the paths each task changes, when you know them.',
   'When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.',
 ].join('\n')
 
@@ -29,6 +30,7 @@ type Fields = {
   acceptance?: string
   priority?: TaskPriority
   waits?: string[]
+  files?: string[]
   agent?: string
   computer?: string
 }
@@ -58,11 +60,11 @@ export const proposalBrief = [
   'When the person asks you to change this project, end your reply with a separate line starting PROPOSE: followed by a JSON array of up to 50 actions in execution order.',
   'The app shows one card and only the person can confirm it. Never claim it already ran. Never propose approval, merging, access or permission changes.',
   'Use only these objects and include only fields needed:',
-  '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
+  '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
   taskNameRule,
   taskScopeRules,
-  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits replaces the whole list. An empty array clears it.',
+  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits and files each replace the whole list. An empty array clears that list.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
   '- ' + doneBrief,
@@ -81,11 +83,11 @@ export const homeProposalBrief = [
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
   'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
-  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
+  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
   taskNameRule,
   taskScopeRules,
-  '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits replaces the whole list.',
+  '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits and files each replace the whole list.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,
   'For a task created earlier in the same project and proposal, add "key":"new-task" to its create action and refer to it as "@new-task". Task references and waits stay within their action’s project.',
@@ -121,7 +123,7 @@ export function copyNames(value: unknown, existing: readonly string[] = []): str
 const TEXT_FIELDS = [
   ['prompt', 8000, false], ['acceptance', 4000, true], ['agent', 200, false], ['computer', 200, false],
 ] as const
-const EDIT_FIELDS = ['name', ...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits']
+const EDIT_FIELDS = ['name', ...TEXT_FIELDS.map(([key]) => key), 'priority', 'waits', 'files']
 
 function taskName(value: unknown, index: number): string {
   if (typeof value !== 'string') throw new InvalidTaskName(index, 'The task name must be text.')
@@ -169,6 +171,15 @@ function fields(value: Record<string, unknown>): Fields {
   if (Object.hasOwn(value, 'waits')) {
     if (!Array.isArray(value.waits) || value.waits.length > 50) throw new Error('Waits must be a list of up to 50 tasks.')
     result.waits = value.waits.map(item => string(item, 'wait', 200))
+  }
+  if (Object.hasOwn(value, 'files')) {
+    if (!Array.isArray(value.files) || value.files.length > 30) throw new Error('Files must be a list of up to 30 paths.')
+    result.files = value.files.map(path => {
+      if (typeof path !== 'string') throw new Error('Each file path must be text.')
+      if (path.trim() === '') throw new Error('A file path is blank.')
+      if (path.length > 300) throw new Error('A file path is too long. Use at most 300 characters.')
+      return path
+    })
   }
   return result
 }

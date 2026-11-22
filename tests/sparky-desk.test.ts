@@ -2728,6 +2728,44 @@ describe('Sparky proposals', () => {
     expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('The acceptance is too long. Use at most 4000 characters.')
   })
 
+  it('shows proposed files beside the new task name and saves them on confirmation', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const files = ['src/menu.ts', 'tests/menu.test.ts']
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', files }])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]?.card
+      expect(card).toMatchObject({ rows: [{ label: 'Create Menu `src/menu.ts` `tests/menu.test.ts`' }] })
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id).find(task => task.name === 'Menu')?.files).toEqual(files)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('replaces the task file list when an update proposal is confirmed', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const created = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', files: ['src/old.ts'] }])
+      await created.decide(true)
+      const task = ctx.projects.board(project.id).find(task => task.name === 'Menu')!
+      const files = ['src/menu.ts']
+      const updated = await offer(ctx, project.id, [{ kind: 'update', task: task.code, files }])
+      await updated.decide(true)
+      expect(ctx.projects.task(task.id)?.files).toEqual(files)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    { files: 'src/menu.ts', reason: 'Files must be a list of up to 30 paths.' },
+    { files: Array.from({ length: 31 }, (_, index) => `src/file-${index}.ts`), reason: 'Files must be a list of up to 30 paths.' },
+    { files: [42], reason: 'Each file path must be text.' },
+    { files: [' '], reason: 'A file path is blank.' },
+    { files: ['a'.repeat(301)], reason: 'A file path is too long. Use at most 300 characters.' },
+  ])('refuses malformed proposal files with the reason $reason', ({ files, reason }) => {
+    expect(() => parseProposal(JSON.stringify([{ kind: 'create', name: 'Menu', files }]))).toThrow(reason)
+    expect(() => parseProposal(JSON.stringify([{ kind: 'update', task: 'TASK-1', files }]))).toThrow(reason)
+  })
+
   const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
   const menuCriteria = 'All prices are shown.'
   const menuAcceptance = menuCriteria + '\n\n' + approvalSentence
