@@ -256,12 +256,23 @@ it('times out in the local merge queue and skips the expired job when its holder
   expect(run).not.toHaveBeenCalled()
 })
 
+const cooling = 'Waiting for the project merge turn while a computer cools.'
+
 it.each([
   { state: 'online', minutesAgo: 6, approvalBy: 'person', bypass: false },
   { state: 'offline', minutesAgo: 4, approvalBy: 'person', bypass: false },
   { state: 'offline', minutesAgo: 6, approvalBy: 'person', bypass: true },
   { state: 'offline', minutesAgo: 6, approvalBy: 'reviewer', bypass: true },
-] as const)('queues by approval after a turn timeout ($state, seen $minutesAgo minutes ago, $approvalBy approval)', async ({ state, minutesAgo, approvalBy, bypass }) => {
+  { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: cooling, bypass: true },
+  { state: 'online', minutesAgo: 4, approvalBy: 'person', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: 'Running merge checks', bypass: false },
+  { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: cooling, bypass: true },
+  { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: 'Running merge checks', bypass: false },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: false },
+] as const)('queues by approval after a turn timeout ($state, $minutesAgo minutes ago, $approvalBy approval, $notice)', async (row) => {
+  const { state, minutesAgo, approvalBy, bypass } = row
+  const notice = 'notice' in row ? row.notice : undefined
   const approved = (id: string, at: number) => ({
     id, code: id, projectId: 'project', pushRepo: 'a/b', status: 'Review', dispatchState: 'awaiting_merge',
     mergeApproval: { at }, approvalBy: 'person',
@@ -273,11 +284,16 @@ it.each([
   const board = [later, earlier]
   let legacyHolding = true
   const take = vi.fn(async (expiresAt: number) => legacyHolding ? undefined : { lease: { version: 'turn', expiresAt } })
-  const lastSeenAt = Date.now() - minutesAgo * 60_000
+  const lastSeenAt = minutesAgo === undefined ? undefined : Date.now() - minutesAgo * 60_000
+  const changedAt = (_scope: string, entity: string, field: string) => {
+    const noticeField = approvalBy === 'person' ? entity === 'merge-request' && field === 'reason' : entity === 'task' && field === 'reviewNotice'
+    return noticeField && lastSeenAt !== undefined ? new Map([[earlier.id, new Date(lastSeenAt).toISOString()]]) : new Map()
+  }
   const work = Object.assign(Object.create(Work.prototype), {
     ctx: {
       nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: 'legacy', name: 'Workshop', state, lastSeenAt }] },
       projects: { board: () => board, task: () => undefined, project: () => ({ merger: { nodeId: approvalBy === 'reviewer' ? 'here' : 'legacy' } }) },
+      oplog: { changedAt },
       get: () => undefined, emit: vi.fn(),
     },
     mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
@@ -309,7 +325,8 @@ it.each([
   }
   await timeout(earlier, 'Workshop')
   legacyHolding = false
-  earlier.mergeRequest = { state: 'retry', reason: MERGE_TURN_TIMED_OUT } as NonNullable<Task['mergeRequest']>
+  if (notice !== undefined && approvalBy === 'reviewer') earlier.reviewNotice = notice
+  else earlier.mergeRequest = { state: 'retry', reason: notice ?? MERGE_TURN_TIMED_OUT } as NonNullable<Task['mergeRequest']>
   take.mockClear()
   if (bypass) {
     const { cutoff, result } = attempt(later)
