@@ -140,6 +140,7 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
+  learnAlone?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
   /** Default reviewer rounds per task before the project asks for help. */
@@ -1763,6 +1764,7 @@ export interface PerkosApi {
     setMergePolicy(id: string, paths: string[], maxLines: number, maxDiff?: number, checkMinutes?: number): Promise<Project>
     setMergeAfterApproval(id: string, on: boolean): Promise<Project>
     /** Let Sparky move stuck work on its own (on by default). */
+    setLearnAlone(id: string, on: boolean): Promise<Project>
     setSelfRepair(id: string, on: boolean): Promise<Project>
     /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
     setReviewLimit(id: string, limit: number): Promise<Project>
