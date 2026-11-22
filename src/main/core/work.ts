@@ -20,6 +20,7 @@ import { recordSizeRepair } from './repair'
 import { checkLine } from './check-line'
 import { MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnBudget, type MergeTurnHolder, type MergeTurnStore } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
+import { followersInLine } from '../../shared/merge-group-line'
 import { waitingFor } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 /**
@@ -1207,6 +1208,31 @@ export class Work extends Service {
       if (this.gone()) throw new Error('Work stopped.')
       return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
         () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure,
+          groupFollowers: () => {
+            const current = this.ctx.projects.task(task.id)
+            if (!current || !this.ctx.projects.owns(current) || tooHot()) return []
+            const approvedAt = current.mergeApproval?.at ?? current.reviewedAt
+            if (approvedAt === undefined || this.earlierMerge(current, approvedAt)) return []
+
+            const board = this.ctx.projects.board(current.projectId)
+            const self = this.ctx.nodes.self().id
+            const merger = this.ctx.projects.project(current.projectId)?.merger?.nodeId
+            let nodes: ReturnType<typeof this.ctx.nodes.list> | undefined
+            return followersInLine(board, current, Date.now()).flatMap(follower => {
+              const owner = follower.approvalBy === 'reviewer' ? follower.ownerNode : undefined
+              const computerId = owner ?? merger
+              if (computerId !== undefined && computerId !== self
+                && !(nodes ??= this.ctx.nodes.list()).some(node => node.id === computerId && node.state === 'online')) return []
+              return follower.approvedHead ? [follower.approvedHead] : []
+            })
+          },
+          groupChecked: group => {
+            if (this.gone()) return
+            const current = this.ctx.projects.task(task.id)
+            if (current && this.ctx.projects.owns(current)) {
+              this.ctx.projects.record(task.id, { mergeGroup: { ...group, at: Date.now(), nodeId: this.ctx.nodes.self().id } })
+            }
+          },
           peerChecks: async (input, turn, ready) => {
             const self = this.ctx.nodes.self()
             const waitSignal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
