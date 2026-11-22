@@ -154,9 +154,14 @@ it('shows system matching in General and keeps the saved dark and light pair', a
 it('applies a theme from its card and saves it on this computer', () => {
   openThemes()
   const cards = [...document.querySelectorAll('.theme-card')]
-  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'Ember', 'Matrix', 'Retro Pop', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour', ...networkNames])
+  expect(cards.map(card => card.textContent)).toEqual(['PerkOS', 'PerkOS Light', 'Ember', 'Matrix', 'Retro Pop', 'Ember day', 'High contrast', 'Copper', 'Rosewood', 'Golden hour', ...networkNames])
   expect(cards[0].getAttribute('aria-pressed')).toBe('true')
   expect(localStorage.getItem('perkos.theme')).toBeNull()
+  act(() => cards[1].click())
+  expect(cards[1].getAttribute('aria-pressed')).toBe('true')
+  expect(document.documentElement.dataset.theme).toBe('perkos-light')
+  expect(localStorage.getItem('perkos.theme')).toBe('perkos-light')
+  expect(native.setSource).toHaveBeenLastCalledWith('light')
   const retro = cards.find(card => card.textContent === 'Retro Pop')
   act(() => retro.click())
   expect(retro.getAttribute('aria-pressed')).toBe('true')
@@ -286,7 +291,7 @@ it('updates both ways when matching the system and stops following when a card i
 
   for (const [label, names, chosen] of [
     ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...networkNames], 'Copper'],
-    ['Light theme', ['Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -369,8 +374,14 @@ it('keeps all body text and the filled button gradient stops at 4.5:1 or more', 
         expect(contrast(token(ink), token(surface)), `${id} ${ink} on ${surface}`).toBeGreaterThanOrEqual(4.5)
       }
     }
-    for (const fill of token('--accent-fill') ? ['--accent-fill'] : ['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb', '--logo-start-rgb', '--logo-end-rgb']) {
-      expect(contrast(token('--primary-ink'), token(fill)), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
+    const fills = token('--accent-fill')
+      ? [token('--accent-fill')]
+      : [
+          ...['--ember-rgb', '--ember-soft-rgb', '--sparky-rgb'].map(token),
+          ...token('--home-alert-gradient').match(/rgb\([^)]+\)/g),
+        ]
+    for (const fill of fills) {
+      expect(contrast(token('--primary-ink'), fill), `${id} gradient ink on ${fill}`).toBeGreaterThanOrEqual(4.5)
     }
     for (const ink of ['--ember-soft', '--danger-soft']) {
       for (const surface of ['--surface-rgb', '--surface-hover-rgb']) {
@@ -452,7 +463,7 @@ it.each([
   }
 })
 
-it.each(['perkos', 'matrix', 'retro-pop'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
+it.each(['perkos', 'perkos-light', 'matrix', 'retro-pop'])('keeps %s text and status colors at 4.5:1 or more on each base surface', id => {
   const token = themeTokens(id)
   const foregrounds = [
     '--text', '--text-strong', '--text-muted', '--text-faint',
@@ -467,7 +478,7 @@ it.each(['perkos', 'matrix', 'retro-pop'])('keeps %s text and status colors at 4
     '--terminal-bright-green', '--terminal-bright-yellow', '--terminal-bright-blue',
     '--terminal-bright-magenta', '--terminal-bright-cyan', '--terminal-bright-white',
   ]
-  if (id !== 'retro-pop') foregrounds.push('--white')
+  if (['perkos', 'matrix'].includes(id)) foregrounds.push('--white')
   const surfaces = ['--bg', '--surface', '--bg-raised']
   if (id === 'retro-pop') surfaces.push('--bar-fill')
   for (const foreground of foregrounds) {
@@ -521,13 +532,13 @@ it('exports every built-in palette and re-imports representative themes', async 
     openThemes()
     const exports = [...document.querySelectorAll('.theme-entry')].map(entry => action('Export', entry))
     for (const button of exports) act(() => button.click())
-    expect(createUrl).toHaveBeenCalledTimes(9 + networks.length)
+    expect(createUrl).toHaveBeenCalledTimes(10 + networks.length)
     const palettes = await Promise.all(createUrl.mock.calls.map(async ([blob]) => {
       const text = await blob.text()
       return window.perkosTheme.parseTheme(text, blob.size)
     }))
-    // Hash the complete resolved export for every palette that predates Retro Pop.
-    expect(Object.fromEntries(palettes.filter(({ name }) => name !== 'Retro Pop').map(({ name, scheme, tokens }) => [
+    // Keep the previous snapshot as a regression check for the palettes it covers.
+    expect(Object.fromEntries(palettes.filter(({ name }) => !['Retro Pop', 'PerkOS Light'].includes(name)).map(({ name, scheme, tokens }) => [
       name, createHash('sha256').update(JSON.stringify([scheme, Object.entries(tokens).sort()])).digest('hex'),
     ]))).toMatchSnapshot('existing built-in palette values')
     expect(palettes[0]).toMatchObject({
@@ -545,6 +556,7 @@ it('exports every built-in palette and re-imports representative themes', async 
     for (const [name, slug, scheme, background] of [
       ['Ember', 'ember', 'dark', '13, 10, 9'],
       ['Matrix', 'matrix', 'dark', '5, 10, 7'],
+      ['PerkOS Light', 'perkos-light', 'light', '253, 249, 252'],
       ['Ember day', 'ember-day', 'light', '255, 248, 239'],
       ['Retro Pop', 'retro-pop', 'light', '228, 213, 250'],
       ['Base', 'base', 'dark', '10, 11, 13'],

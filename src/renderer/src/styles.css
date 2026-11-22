@@ -334,6 +334,25 @@
   --stop-ink: var(--primary-ink);
 }
 
+[data-theme='perkos-light'] {
+  color-scheme: light;
+  --bg-rgb: 253, 249, 252;
+  --bg-raised-rgb: 255, 255, 255;
+  --surface-rgb: 245, 236, 243;
+  --surface-hover-rgb: 236, 222, 234;
+  --text: #1b1833;
+  --text-muted: #45193c;
+  --text-faint: #76437b;
+  --ember-rgb: 142, 32, 81;
+  --ember-soft-rgb: 118, 67, 123;
+  --logo-start-rgb: 235, 27, 105;
+  --logo-end-rgb: 239, 91, 87;
+  --home-alert-gradient: linear-gradient(90deg, var(--ember), var(--ember-soft));
+  --line-ink-rgb: 118, 67, 123;
+  --primary-ink: #ffffff;
+  --welcome-glow-rgb: 250, 180, 108;
+}
+
 [data-theme='matrix'] {
   color-scheme: dark;
   --bg-rgb: 5, 10, 7;
@@ -459,7 +478,7 @@
   --primary-ink: #fff7df;
 }
 
-[data-theme='ember-day'], [data-theme='golden-hour'], [data-theme='retro-pop'], [data-theme-scheme='light'] {
+[data-theme='perkos-light'], [data-theme='ember-day'], [data-theme='golden-hour'], [data-theme='retro-pop'], [data-theme-scheme='light'] {
   --text-strong: var(--text);
   --terminal-bg: var(--bg);
   --popover-bg: var(--bg-raised);
@@ -507,6 +526,13 @@
   --qr-dark: var(--text);
   --qr-light: var(--bg);
   --knowledge-category-sl: 76%, 27%;
+}
+
+[data-theme='perkos-light'] {
+  --text-strong: #0e0716;
+  --ember-light-rgb: 142, 32, 81;
+  --sparky-rgb: 142, 32, 81;
+  --sparky-light: #8e2051;
 }
 
 [data-theme='retro-pop'] {

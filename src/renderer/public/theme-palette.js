@@ -40,6 +40,7 @@ function networkTheme(name, {
 
 export const builtInThemes = {
   perkos: { label: 'PerkOS', scheme: 'dark' },
+  'perkos-light': { label: 'PerkOS Light', scheme: 'light' },
   'ember-night': { label: 'Ember', scheme: 'dark' },
   matrix: { label: 'Matrix', scheme: 'dark' },
   'retro-pop': { label: 'Retro Pop', scheme: 'light' },
