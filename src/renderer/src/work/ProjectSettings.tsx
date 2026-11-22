@@ -22,7 +22,7 @@ const labels = {
   excludedBuildAgents: 'Builds tasks',
   excludedBuildNodes: 'Computers left out of new tasks',
   builders: 'Builders the router may use', mergerBuilds: 'The merging computer builds',
-  automatic: 'After you approve', selfRepair: 'Stuck work', paths: 'Sensitive paths',
+  automatic: 'After you approve', selfRepair: 'Stuck work', learnAlone: 'Automatic rule acceptance', paths: 'Sensitive paths',
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
   theme: 'Project theme', limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
@@ -44,6 +44,7 @@ function readSettings(project: Project, localId: string) {
     mergerBuilds: project.router?.settings?.mergerBuilds ?? 'last',
     automatic: project.mergeAfterApproval === true,
     selfRepair: project.selfRepair !== false,
+    learnAlone: project.learnAlone !== false,
     paths: (project.mergeSensitivePaths ?? ['.github/**']).join('\n'),
     lines: String(project.mergeMaxLines ?? 600),
     diff: String(project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
@@ -87,7 +88,7 @@ type Section = typeof sections[number]
 const sectionForField: Record<Field, Section> = {
   theme: 'Appearance', folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
   review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
-  selfRepair: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
+  selfRepair: 'Review and merge', learnAlone: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
   router: 'Routing', moves: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
   excludedBuildNodes: 'Routing', excludedBuildAgents: 'Routing', rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
@@ -279,6 +280,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       })
     })
     queue(['automatic'], () => api.setMergeAfterApproval(id, values.automatic))
+    queue(['learnAlone'], () => api.setLearnAlone(id, values.learnAlone))
     queue(['selfRepair'], () => api.setSelfRepair(id, values.selfRepair))
     const paths = values.paths.split('\n').map(path => path.trim()).filter(Boolean)
     queue(mergeFields, () => api.setMergePolicy(id, paths, lines, diff, checkMinutes))
@@ -401,6 +403,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       <Setting {...feedback('automatic')} hint="Automatic merging still follows your merge limits.">{id => <select id={id} value={values.automatic ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('automatic', event.target.value === 'auto')}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
       <p className="project-merge-summary">{reviewMergeSummary(values.review, values.automatic, mergerName)}</p>
       <Setting {...feedback('selfRepair')} hint="Choose whether Sparky moves stuck work or asks you first.">{id => <select id={id} value={values.selfRepair ? 'sparky' : 'ask'} disabled={disabled} onChange={event => edit('selfRepair', event.target.value === 'sparky')}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
+      <Setting {...feedback('learnAlone')} hint="Sparky can accept a rule when three different tasks lead to it.">{id => <select id={id} value={values.learnAlone ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('learnAlone', event.target.value === 'auto')}><option value="auto">Accept automatically</option><option value="ask">Ask me</option></select>}</Setting>
       <details className="project-merge-limits" ref={mergeDetails}><summary>Merge limits{mergeFields.some(changed) && <small className="merge-limits-changed">Changed</small>}</summary>
         <Setting {...feedback('paths')} hint="One glob per line. Matching changes require your attention.">{id => <textarea id={id} disabled={disabled} value={values.paths} rows={values.paths.split('\n').length} onChange={event => edit('paths', event.target.value)} />}</Setting>
         <Setting {...feedback('lines')} hint="Lines added plus removed. A larger change is reviewed, then waits for you. Raise it and waiting changes merge by themselves.">{id => <input id={id} type="number" min={0} max={MAX_MERGE_MAX_LINES} disabled={disabled} value={values.lines} onChange={event => edit('lines', event.target.value)} />}</Setting>

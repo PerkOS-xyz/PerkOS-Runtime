@@ -884,9 +884,9 @@ export class SparkyDesk extends Service {
 
   private actionContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
     const cycle = project.cycles?.find(each => each.id === project.currentCycleId)
-    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting } = project
+    const { review, reviewLimit, reviewRoundLimit, merger, mergeAfterApproval, autoRun, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair, rebalanceWaiting, learnAlone } = project
     const settings = { review, reviewLimit, reviewRoundLimit, merger: merger ?? null, mergeAfterApproval,
-      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false }
+      autoRun: autoRun === true, mergeMaxLines, mergeMaxDiff, checkMinutes, selfRepair: selfRepair !== false, rebalanceWaiting: rebalanceWaiting !== false, learnAlone: learnAlone !== false }
     return ['Current cycle: ' + (cycle?.number ?? 1),
       'Current project settings: ' + JSON.stringify(settings),
       this.buildContext(project, peers)].join('\n')
