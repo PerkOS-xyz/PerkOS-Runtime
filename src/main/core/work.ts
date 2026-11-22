@@ -4604,8 +4604,8 @@ export class Work extends Service {
   private startRun(run: Run, review?: ReviewRecord): void {
     const { agentId } = run.state
     const task = this.ctx.projects.task(review?.taskId ?? run.state.taskId)
-    const bot = review === undefined ? this.ctx.bots.get(agentId) : undefined
-    const sessionName = bot?.runtime === 'session' ? bot.name : undefined
+    const noticeBot = review === undefined ? this.ctx.bots.get(agentId) : undefined
+    const sessionName = noticeBot?.runtime === 'session' ? noticeBot.name : undefined
     const waiting = sessionName === undefined ? undefined : `Waiting for ${sessionName} to take it.`
     const working = `${sessionName} is working on it.`
     let orderTimer: NodeJS.Timeout | undefined
@@ -4675,6 +4675,7 @@ export class Work extends Service {
         await this.runReview(run, review)
         return
       }
+      const bot = this.ctx.bots.get(agentId)
       const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
