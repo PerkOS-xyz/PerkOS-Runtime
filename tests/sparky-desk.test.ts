@@ -2803,6 +2803,66 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('shows and saves a file wait for an earlier keyless create', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const files = ['src/menu.ts']
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', name: 'Menu', files },
+        { kind: 'create', name: 'Prices', files },
+        { kind: 'create', name: 'Checkout' },
+      ])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]?.card
+      expect(card).toMatchObject({ rows: [{ details: [
+        'Create Menu `src/menu.ts`',
+        'Create Prices `src/menu.ts`\nWaits for Menu: both change `src/menu.ts`.',
+        'Create Checkout',
+      ] }] })
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      expect(board.find(task => task.name === 'Prices')?.parents).toEqual([board.find(task => task.name === 'Menu')?.id])
+      expect(board.find(task => task.name === 'Checkout')).toMatchObject({ name: 'Checkout' })
+      expect(board.find(task => task.name === 'Checkout')?.parents).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Backlog', 'Done'] as const)('checks a file shared with a %s board task', async status => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const files = ['src/menu.ts']
+      const existing = ctx.projects.createTask({ projectId: project.id, name: 'Menu', files, status })
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Prices', files, waits: [task.code] }])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]?.card
+      expect(card).toMatchObject({ rows: [{ details: [
+        `Waits: ${task.code} ${task.name}`,
+        ...(status === 'Done' ? [] : [`Waits for ${existing.code}: both change \`src/menu.ts\`.`]),
+      ] }] })
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id).find(task => task.name === 'Prices')?.parents)
+        .toEqual(status === 'Done' ? [task.id] : [task.id, existing.id])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('skips a file wait that would cycle through a later explicit update', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const files = ['src/menu.ts']
+      const existing = ctx.projects.createTask({ projectId: project.id, name: 'Menu', files })
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', key: 'prices', name: 'Prices', files },
+        { kind: 'update', task: existing.code, waits: ['@prices'] },
+      ])
+      await proposal.decide(true)
+      const prices = ctx.projects.board(project.id).find(task => task.name === 'Prices')
+      expect(prices).toMatchObject({ name: 'Prices' })
+      expect(prices?.parents).toBeUndefined()
+      expect(ctx.projects.task(existing.id)?.parents).toEqual([prices?.id])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each([
     { files: 'src/menu.ts', reason: 'Files must be a list of up to 30 paths.' },
     { files: Array.from({ length: 31 }, (_, index) => `src/file-${index}.ts`), reason: 'Files must be a list of up to 30 paths.' },
