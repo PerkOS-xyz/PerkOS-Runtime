@@ -1,5 +1,6 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
+import { checkGroup, mergeChain } from './merge-group'
 import { MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import type { MergeCheckInput } from './merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
@@ -164,6 +165,8 @@ export interface MergeOptions {
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<boolean>
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
+  groupFollowers?: () => string[]
+  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean }) => void
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
@@ -205,6 +208,7 @@ function errorLine(output: string): { line: string; priority: number } | undefin
 }
 
 class MergeBaseMoved extends Error {}
+class GroupChecksFailed extends Error {}
 
 class CheckedBaseMoved extends Error {}
 
@@ -265,6 +269,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   let limit = options.attempts ?? 3
   let consecutiveBaseMoves = 0
   let checksTried = false
+  let groupChecksFailed = false
   let idleRetry = options.idle === true
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
@@ -311,6 +316,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       const run = (turn?: MergeTurn, precheck = false, recheck = false) => {
         const attemptOptions = {
           ...options,
+          groupFollowers: options.beforeTurn && options.runAttempt && !groupChecksFailed ? options.groupFollowers : undefined,
           mergeTurn: turn,
           reusedChecks: (note: string) => options.reusedChecks?.(
             [recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
@@ -397,6 +403,14 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         continue
       }
       consecutiveBaseMoves = 0
+      if (error instanceof GroupChecksFailed) {
+        groupChecksFailed = true
+        finished('blocked', reason, 0)
+        options.retried?.(reason, attempt)
+        attempt += 1
+        limit += 1
+        continue
+      }
       if (error instanceof MergeSettingsChanged) {
         // Keep the approval and retry budget, but discard comparisons made with the old settings.
         finished('blocked', reason, 0)
@@ -577,8 +591,27 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
     options.reusedChecks?.('')
     await validateChecks()
-    const peerPassed = (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
-    const blocked = peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
+    let groupPassed = false
+    const followers = precheck ? options.groupFollowers?.() : undefined
+    if (followers?.length) {
+      const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
+      if (chain?.heads[0] === head && chain.heads.length > 1) {
+        groupPassed = await checkGroup({
+          folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
+          checkMinutes: project.checkMinutes, cache: options.checkCache,
+          turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
+        })
+        await validateChecks()
+        const { heads, tree } = chain
+        const others = heads.length - 1
+        log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
+        options.groupChecked?.({ base, heads, tree, passed: groupPassed })
+        if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
+        options.reusedChecks?.(`Merge checks ran once for this task and ${others} more approved tasks.`)
+      }
+    }
+    const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
+    const blocked = groupPassed || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
       const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
       await validateChecks()

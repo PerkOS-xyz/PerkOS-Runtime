@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
@@ -248,6 +248,62 @@ it('holds the merge turn for the check rerun when main moves during the initial 
     { base, holder: { code: 'TASK-1', startedAt: expect.any(Number) } },
   ])
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+})
+
+it.each([
+  { outcome: 'passing group', checked: [true], passed: true },
+  { outcome: 'failing group', checked: [true, false], passed: false },
+  { outcome: 'conflicting follower', checked: [false], passed: undefined },
+])('checks a $outcome before taking the merge turn', async ({ checked, passed }) => {
+  sh(repo, 'switch', '-qc', 'follower', 'main')
+  write('follower.txt', 'follower change\n')
+  if (passed === undefined) write('feature', 'conflicting change\n')
+  commit()
+  const follower = head
+  sh(repo, 'switch', '-q', 'task')
+  head = sh(repo, 'rev-parse', 'HEAD')
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+
+  const groupFollowers = vi.fn(() => [follower])
+  const groupChecked = vi.fn()
+  const reusedChecks = vi.fn()
+  const waitingToRetry = vi.fn()
+  const beforeTurn = vi.fn()
+  const peerChecks = vi.fn(async () => false)
+  const writeJournal = vi.fn()
+  const runAttempt = vi.fn()
+  const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    expect(runAttempt).not.toHaveBeenCalled()
+    expect(existsSync(join(cwd, 'feature'))).toBe(true)
+    const hasFollower = existsSync(join(cwd, 'follower.txt'))
+    expect(hasFollower).toBe(checked[check.mock.calls.length - 1])
+    return { code: hasFollower && passed === false ? 1 : 0, signal: null, timedOut: false, output: '' }
+  })
+
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, attempts: 1, beforeTurn, groupFollowers, groupChecked, reusedChecks, waitingToRetry, peerChecks,
+    checkTurn: { code: task.id, log: { write: writeJournal } as never },
+    runAttempt: finish => { runAttempt(); return finish() },
+  })).toContain('Merged by PerkOS Runtime')
+  expect(merged).toBe(true)
+  expect(check).toHaveBeenCalledTimes(checked.length)
+  expect(groupFollowers).toHaveBeenCalledTimes(1)
+  expect(runAttempt).toHaveBeenCalledTimes(1)
+  expect(peerChecks).toHaveBeenCalledTimes(passed === true ? 0 : 1)
+  expect(waitingToRetry).not.toHaveBeenCalled()
+  const events = writeJournal.mock.calls.filter(([, event]) => event === 'merge.group_checked')
+  if (passed === undefined) {
+    expect(groupChecked).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+  } else {
+    expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
+    const [{ tree }] = groupChecked.mock.calls[0]!
+    expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
+  }
+  if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')
+  expect(retries).toEqual(passed === false
+    ? ['Merge checks failed for the approved tasks checked together. Checking this task alone.']
+    : [])
 })
 
 it('lets the next computer take an abandoned turn at expiry and fences off stale releases', async () => {
