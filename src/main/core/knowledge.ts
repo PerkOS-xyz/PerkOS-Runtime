@@ -398,7 +398,50 @@ export class Knowledge extends Service {
         target.backlinks?.push({ scopeId, id })
       }
     }
+    this.relateTasks(scopeId, notes)
     return notes
+  }
+
+  private relateTasks(scopeId: string, notes: KnowledgeNote[]): void {
+    const learned = notes.filter(note => note.category === LEARNED)
+    if (learned.length === 0) return
+
+    const board = scopeId === GLOBAL_SCOPE ? [] : this.ctx.projects.board(scopeId.slice('project:'.length))
+    const byNoteId = new Map<string, Task>()
+    const byCode = new Map<string, string>()
+    for (const task of board) {
+      byNoteId.set(`task-${task.id}`, task)
+      if (task.code !== undefined) byCode.set(task.code.toUpperCase(), task.id)
+    }
+
+    const noteIds = new Map([[scopeId, new Set(notes.map(note => note.id))]])
+    const idsIn = (targetScope: string): Set<string> => {
+      const cached = noteIds.get(targetScope)
+      if (cached !== undefined) return cached
+      const ids = new Set(this.projectOf(targetScope) === undefined ? [] : this.all(targetScope).map(note => note.id))
+      noteIds.set(targetScope, ids)
+      return ids
+    }
+
+    for (const note of learned) {
+      const related: NonNullable<KnowledgeNoteView['related']> = []
+      note.related = related
+      const seen = new Set([note, ...(note.links ?? [])].map(ref => `${ref.scopeId}:${ref.id}`))
+      const add = (targetScope: string, taskId: string): void => {
+        const id = `task-${taskId}`
+        const key = `${targetScope}:${id}`
+        if (seen.has(key) || !idsIn(targetScope).has(id)) return
+        seen.add(key)
+        related.push({ scopeId: targetScope, id })
+      }
+      const task = byNoteId.get(note.id)
+      for (const parent of task?.parents ?? []) add(scopeId, parent)
+      for (const wait of task?.outsideWaits ?? []) add(`project:${wait.projectId}`, wait.taskId)
+      for (const [code] of note.body.matchAll(/\b[A-Z][A-Z0-9]*-\d+\b/gi)) {
+        const taskId = byCode.get(code.toUpperCase())
+        if (taskId !== undefined) add(scopeId, taskId)
+      }
+    }
   }
 
   /**

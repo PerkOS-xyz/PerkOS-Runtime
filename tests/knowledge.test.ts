@@ -132,6 +132,46 @@ describe('project lessons', () => {
 })
 
 describe('note links', () => {
+  it('relates Learned notes by task waits and codes without changing files', () => {
+    const orgId = ctx.orgs.defaultOrg().id
+    const { id: projectId } = ctx.projects.create({ orgId, name: 'Launch' })
+    const { id: otherProjectId } = ctx.projects.create({ orgId, name: 'API' })
+    const scopeId = `project:${projectId}`
+    const otherScopeId = `project:${otherProjectId}`
+    const parent = ctx.projects.createTask({ projectId, name: 'Menu' })
+    const byCode = ctx.projects.createTask({ projectId, name: 'Hours' })
+    const linked = ctx.projects.createTask({ projectId, name: 'Staffing' })
+    const missing = ctx.projects.createTask({ projectId, name: 'No note' })
+    const outside = ctx.projects.createTask({ projectId: otherProjectId, name: 'Endpoint' })
+    const outsideMissing = ctx.projects.createTask({ projectId: otherProjectId, name: 'No endpoint note' })
+    const task = ctx.projects.createTask({
+      projectId,
+      name: 'Opening',
+      parents: [parent.id, linked.id, missing.id],
+      outsideWaits: [outside, outsideMissing].map(task => ({ projectId: task.projectId, task: task.id })),
+    })
+    const body = `${parent.code} ${byCode.code} ${byCode.code} ${missing.code} ${task.code} [[Staffing]]`
+    const learnedNotes = [parent, byCode, linked, outside, task].map(each =>
+      ctx.knowledge.learn({ ...each, result: each.id === task.id ? body : 'Approved work.' })!)
+    const plain = ctx.knowledge.write(scopeId, { title: 'Draft', body })
+    const files = [...learnedNotes, plain].map(note => join(vault, note.path))
+    const before = files.map(path => readFileSync(path, 'utf8'))
+
+    const related = [
+      { scopeId, id: `task-${parent.id}` },
+      { scopeId: otherScopeId, id: `task-${outside.id}` },
+      { scopeId, id: `task-${byCode.id}` },
+    ]
+    const notes = ctx.knowledge.notes(scopeId)
+    expect(notes.find(note => note.id === `task-${task.id}`)).toMatchObject({
+      links: [{ scopeId, id: `task-${linked.id}` }],
+      related,
+    })
+    expect(ctx.knowledge.read(scopeId, `task-${task.id}`).related).toEqual(related)
+    expect(notes.find(note => note.id === plain.id)).not.toHaveProperty('related')
+    expect(files.map(path => readFileSync(path, 'utf8'))).toEqual(before)
+  })
+
   it('resolves titles in scope order and lists backlinks without modifying the body', () => {
     const { id } = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Launch' })
     const scope = `project:${id}`
