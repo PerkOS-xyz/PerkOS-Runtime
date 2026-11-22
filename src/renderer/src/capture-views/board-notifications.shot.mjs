@@ -2,9 +2,10 @@ async function prepare({ contents, view }) {
   await contents.executeJavaScript(`(async () => {
     const button = document.querySelector('.project-notifications-button')
     const tabs = document.querySelector('.desk-center-tabs')
+    const status = document.querySelector('.board-builder-idle')
     const columns = document.querySelector('.board-columns')
-    if (!button || button.textContent !== '37' || tabs?.nextElementSibling !== columns || !columns) {
-      throw new Error('Notifications fixture must show 37 items and the columns directly after the tabs')
+    if (!button || button.textContent !== '37' || !status || !columns || tabs?.nextElementSibling !== status || status.nextElementSibling !== columns) {
+      throw new Error('Notifications fixture must show 37 items and have the status line between the tabs and columns')
     }
     if (${view === 'board-notifications-open'}) button.click()
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
