@@ -386,6 +386,21 @@ export interface MergeGroup {
   nodeId: string
 }
 
+export interface Routine {
+  id: string
+  projectId: string
+  name: string
+  prompt: string
+  acceptance?: string
+  agentId: string
+  ownerNode: string
+  every: { kind: 'hours'; hours: number } | { kind: 'daily'; hour: number; minute: number }
+  enabled: boolean
+  createdAt: number
+  lastRunAt?: number
+  lastTaskId?: string
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string

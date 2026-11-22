@@ -22,7 +22,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Routine, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
@@ -30,7 +31,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -805,6 +806,34 @@ export class Projects extends Service {
    */
   board(projectId: string): Task[] {
     return timed('board.read', () => this.cachedBoard(projectId), { projectId, thresholdMs: 200 })
+  }
+
+  routines(projectId: string): Routine[] {
+    return this.ctx.oplog.list(projectScope(projectId), ROUTINE)
+      .map(({ id, fields }) => readRoutine(projectId, id, fields))
+      .filter(routine => routine !== undefined)
+  }
+
+  saveRoutine(draft: Omit<Routine, 'id' | 'createdAt'> & { id?: string }): Routine {
+    const { projectId } = draft
+    if (!this.items.some(project => project.id === projectId)) throw new Error('That project no longer exists.')
+    const scope = projectScope(projectId)
+    const id = draft.id ?? randomUUID()
+    const current = draft.id === undefined ? undefined : this.ctx.oplog.get(scope, ROUTINE, id)
+    if (draft.id !== undefined && (!current || current.deleted === true)) throw new Error('That routine no longer exists.')
+    const routine = readRoutine(projectId, id, {
+      ...draft, createdAt: current?.createdAt ?? Date.now(),
+      lastRunAt: draft.lastRunAt ?? current?.lastRunAt, lastTaskId: draft.lastTaskId ?? current?.lastTaskId,
+    })
+    if (!routine) throw new Error('Invalid routine.')
+    const { id: _id, projectId: _projectId, ...fields } = routine
+    this.ctx.oplog.write(scope, ROUTINE, id, { ...fields, acceptance: routine.acceptance ?? null })
+    return routine
+  }
+
+  removeRoutine(projectId: string, id: string): void {
+    const scope = projectScope(projectId)
+    if (this.ctx.oplog.has(scope, ROUTINE, id)) this.ctx.oplog.write(scope, ROUTINE, id, { deleted: true })
   }
 
   private cachedBoard(projectId: string): Task[] {
