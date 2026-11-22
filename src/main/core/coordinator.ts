@@ -697,8 +697,8 @@ export class Coordinator extends Service {
     const proposed = decision.tasks.map(each => ({
       ...each, ...keepSplitRequirements(stripGitInstructions(each, changes), requirements, changes),
     }))
-    const reportChanges = (answer: string): void => {
-      if (changes.length > 0) this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
+    const reportChanges = (answer: string, reportDependency = false): void => {
+      if (changes.length > 0 || reportDependency) this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: answer, ok: true, answer })
     }
     const refuse = (reason: string): void => {
       const answer = [`Sparky kept ${task.name} together because ${reason}.`, ...changes].join(' ')
@@ -744,6 +744,11 @@ export class Coordinator extends Service {
     if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
     const first = kept[0]!
     const rest = kept.slice(1)
+    const [second, third] = rest
+    const sharedFile = sizeRepair && second !== undefined && third !== undefined
+      && third.files.some(file =>
+        file.trim() !== '' && second.files.some(earlier => same(earlier, file)))
+    if (sharedFile && third.needs?.includes(2) !== true) third.needs = [...(third.needs ?? []), 2]
     const waiters = this.ctx.projects.board(project.id).filter(each => each.parents?.includes(task.id) === true)
     const partIds = [task.id]
     const codes: string[] = []
@@ -772,7 +777,7 @@ export class Coordinator extends Service {
     const splitNote = [decision.note, ...changes].join(' ')
     const answer = `Sparky split ${task.name}: it goes on as "${first.name}" with the work already done, and the rest moved to ${codes.join(', ')}. ${schedule} ${splitNote}`
     this.ctx.get('log')?.write('info', sizeRepair ? 'repair.size_split' : 'repair.split', { ...taskJournal(task), msg: splitNote, data: { into: codes, keeps: first.name, durationMs: Math.round(performance.now() - started) } })
-    if (sizeRepair) reportChanges(answer)
+    if (sizeRepair) reportChanges(answer, sharedFile)
     return { answer, note: `${note}\n\nSparky split the task: ${decision.note} Do only this part now, in the same folder, keeping what you already did for it: ${first.prompt}\nThe rest moved to ${codes.join(', ')}. Take out of this change what belongs to them, unless it is finished and tested.` }
   }
 
