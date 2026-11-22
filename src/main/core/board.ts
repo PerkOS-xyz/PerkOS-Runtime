@@ -3,6 +3,7 @@ import { readProofShot, validProofImage } from '../../shared/proof'
 import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
 import { isCheckMinutes } from '../../shared/review'
 import { readRuntimeIdentity } from '../../shared/model'
+import { readMergeGroup } from '../../shared/merge-group-line'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -229,6 +230,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   }
   const overruns = readMergeTurnOverruns(fields['mergeTurnOverruns'])
   if (overruns) optional.mergeTurnOverruns = overruns
+  const mergeGroup = readMergeGroup(fields['mergeGroup'])
+  if (mergeGroup) optional.mergeGroup = mergeGroup
   const again = fields['mergeAgain'] as Record<string, unknown> | null | undefined
   if (again && typeof again.tries === 'number' && typeof again.at === 'number') optional.mergeAgain = { tries: again.tries, at: again.at }
   for (const key of ['reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewedAt', 'editedAt', 'firstStartedAt'] as const) {
