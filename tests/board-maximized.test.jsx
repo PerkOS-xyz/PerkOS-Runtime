@@ -127,6 +127,34 @@ it('toggles by shortcut and only restores on Escape once the dialog or menu is c
   expect(button('Maximize')).toBe(toggle)
 })
 
+it('opens another window on the displayed project from the desktop header', async () => {
+  const open = vi.fn().mockResolvedValue(undefined)
+  window.perkos.windows = { open }
+  const shown = { ...project, id: 'another-project' }
+  await act(async () => root.render(<Workspace project={shown} />))
+
+  const newWindow = button('New window')
+  expect(button('Maximize').parentElement.nextElementSibling).toBe(newWindow.parentElement)
+  await click(newWindow)
+  expect(open).toHaveBeenCalledExactlyOnceWith(shown.id)
+  await click(button('Maximize'))
+  expect(button('New window')).toBe(newWindow)
+})
+
+it('shows the window-opening error in the board', async () => {
+  window.perkos.windows = { open: vi.fn().mockRejectedValue(new Error('Could not open the project window.')) }
+  await render()
+  await click(button('New window'))
+  expect(host.querySelector('.board-error[role="alert"]').textContent).toBe('Could not open the project window.')
+})
+
+it('hides New window from paired devices', async () => {
+  await act(async () => root.render(<Workspace paired />))
+  expect(button('New window')).toBeUndefined()
+  await click(button('Maximize'))
+  expect(button('New window')).toBeUndefined()
+})
+
 it('remembers maximize on reload in Compact view', async () => {
   await render()
   await click(button('Compact'))
