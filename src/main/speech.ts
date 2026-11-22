@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { ipcMain, systemPreferences, type BrowserWindow } from 'electron'
 import type { OfflineRecognizer } from 'sherpa-onnx-node'
 import type { SpeechApi } from '../shared/speech'
+import type { AppWindows } from './app-windows'
 import { downloadFromAny } from './core/download'
 import { timed } from './core/perf'
 import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFrame, recognizerConfig, speechLibrary, speechModelFor, speechModelThatFits, vadConfig } from './speech-core'
@@ -14,7 +15,7 @@ import { DETECTOR_FILE, SPEECH_MODELS, SpeechCut, type SpeechFile, microphoneFra
  * @param journal - keeps a step of a conversation by voice. Left out, the steps are not kept.
  * @param memoryGb - this computer's memory, which decides the speech model until the person chooses one.
  */
-export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: () => boolean, journal?: (step: VoiceStep, detail: Record<string, string | number | boolean>) => void, memoryGb = totalmem() / 2 ** 30): () => void {
+export function connectSpeech(windows: AppWindows, dataDir: string, trusted: (window: BrowserWindow, frameUrl: string) => boolean, journal?: (step: VoiceStep, detail: Record<string, string | number | boolean>) => void, memoryGb = totalmem() / 2 ** 30): () => void {
   const dir = join(dataDir, 'speech')
   // What the person chose is kept beside the models, not among them: removing the models does not forget it.
   const choice = join(dataDir, 'speech-model')
@@ -140,7 +141,11 @@ export function connectSpeech(window: BrowserWindow, dataDir: string, trusted: (
     },
   }
   for (const [name, handler] of Object.entries(api)) ipcMain.handle(`perkos:speech.${name}`, (event, ...args) => timed(`window.call.speech.${name}`, () => {
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame || !trusted()) throw new Error('Speech is available only in this computer’s app window.')
+    const window = windows.of(event.sender)
+    const frame = event.senderFrame
+    if (window === undefined || frame == null || frame !== window.webContents.mainFrame || !trusted(window, frame.url)) {
+      throw new Error('Speech is available only in this computer’s app window.')
+    }
     return (handler as (...args: unknown[]) => unknown)(...args)
   }))
   return () => { controller.abort(); recording = undefined; for (const name of Object.keys(api)) ipcMain.removeHandler(`perkos:speech.${name}`) }
