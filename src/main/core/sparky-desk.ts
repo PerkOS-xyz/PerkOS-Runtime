@@ -311,8 +311,18 @@ export class SparkyDesk extends Service {
       for (const timer of this.timers.values()) clearTimeout(timer)
       this.timers.clear()
     })
-    // This computer's tasks, and those of a linked computer while it is linked.
-    ctx.on('task/milestone', event => this.milestone(event))
+    // Daily summaries follow this computer's schedule. Task milestones also arrive from linked computers.
+    ctx.on('task/milestone', event => {
+      if (event.milestone !== 'digest') {
+        this.milestone(event)
+        return
+      }
+      const line = event.digest?.text
+      if (!line?.trim()) return
+      this.queue(event.projectId, {
+        key: `digest:${event.projectId}:${event.at}`, what: 'sparky', name: 'Sparky', line,
+      })
+    })
     ctx.on('nodes/event', (_nodeId, event) => {
       if (event.type !== 'task/milestone') return
       const { taskId, stopKey, projectId } = event
