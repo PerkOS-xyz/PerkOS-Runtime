@@ -22,6 +22,7 @@ import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
 import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Knowledge } from '../src/main/core/knowledge'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -314,6 +315,60 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 }
 
 describe("a project's own chat with Sparky", () => {
+  it.each([true, false])('includes project learning blocks only when populated (%s)', async populated => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      const { project } = stuck(ctx)
+      if (populated) {
+        ctx.knowledge.write(`project:${project.id}`, {
+          category: 'Rules', title: 'Review migrations', body: 'Give migrations their own review.',
+        })
+        ctx.knowledge.addLesson(project.id, { text: 'Split checkout changes by file.', evidence: ['TASK-1'] })
+      }
+      ctx.sparkyDesk.send(project.id, 'What should we do next?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
+      const brief = requests[0]!.bot.instructions
+      const blocks = [
+        'Project rules\n### Rules · Review migrations\nGive migrations their own review.',
+        'Lessons from this project\n\nSplit checkout changes by file.',
+        'Apply them when you write, size, order and assign tasks.',
+      ]
+      for (const block of populated ? blocks : ['Project rules', 'Lessons from this project', blocks[2]!]) {
+        expect(brief.includes(block)).toBe(populated)
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('includes at most three newest lessons per project on Home within a shared 600-character budget', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      const { project } = stuck(ctx)
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bookshop' })
+      for (const text of ['Check menus.', 'Check prices.', 'Check receipts.', 'Check payments.']) {
+        ctx.knowledge.addLesson(project.id, { text, evidence: [] })
+      }
+      const long = ['stock', 'orders', 'returns'].map(area => `Review ${area} ${'carefully '.repeat(20).trim()}.`)
+      for (const text of long) ctx.knowledge.addLesson(other.id, { text, evidence: [] })
+
+      ctx.sparkyDesk.sendHome('What should we do next?')
+      const sparky = sparkyOf(ctx.bots.list())!
+      await until(() => ctx.chats.history(sparky.id).at(-1)?.role === 'assistant')
+      const brief = requests[0]!.bot.instructions
+      const block = brief.match(/Lessons from these projects\n(?:[^\n]+\n?)+/)?.[0].trimEnd()
+      expect(block?.length).toBeLessThanOrEqual(600)
+      expect(block).toContain(`${project.name}: Check payments.`)
+      expect(block).toContain(`${project.name}: Check receipts.`)
+      expect(block).toContain(`${project.name}: Check prices.`)
+      expect(block).toContain(`${other.name}: ${long[2]}`)
+      expect(block).toContain(`${other.name}: ${long[1]}`)
+      expect(brief).not.toContain('Check menus.')
+      expect(brief).not.toContain(long[0])
+      expect(block!.indexOf('Check payments.')).toBeLessThan(block!.indexOf('Check receipts.'))
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('explains a TASK-284-style review stop and creates a diff-check task only after Do it', async () => {
     const ctx = await core(true)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
