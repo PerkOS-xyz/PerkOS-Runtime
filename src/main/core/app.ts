@@ -45,6 +45,7 @@ import { OplogSync } from './oplog-sync'
 import { Coordinator } from './coordinator'
 import { Brakes } from './brakes'
 import { Repair } from './repair'
+import { watchLessons } from './lessons'
 import { Health } from './health'
 import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
@@ -189,6 +190,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
+  watchLessons(ctx, options.dataDir)
   watchRoutines(ctx, options.now)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
