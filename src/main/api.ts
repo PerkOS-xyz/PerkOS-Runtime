@@ -250,6 +250,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
   const ownerNode = field(value, 'ownerNode')
   const parents = field(value, 'parents')
   const acceptance = field(value, 'acceptance')
+  const files = field(value, 'files')
   return {
     ...(typeof name === 'string' ? { name } : {}),
     ...(typeof prompt === 'string' ? { prompt } : {}),
@@ -260,6 +261,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     ...(typeof ownerNode === 'string' && ownerNode !== '' ? { ownerNode } : {}),
     ...(Array.isArray(parents) ? { parents: parents.filter((item): item is string => typeof item === 'string') } : {}),
     ...(typeof acceptance === 'string' ? { acceptance } : {}),
+    ...(Array.isArray(files) ? { files } : {}),
   }
 }
 
