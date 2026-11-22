@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { Activity, ChevronUp, Cpu, Mic, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
+import { Activity, ChevronUp, Cpu, Mic, Palette, Settings, Smartphone, Sparkles, UserRound } from 'lucide-react'
 import { buildNumber, formatBuildVersion } from '../../../shared/build-version'
 import { useComputer } from '../nodes/useComputer'
 import type { Profile } from '../../../shared/contract'
@@ -22,7 +22,7 @@ function hue(name: string): number {
 
 /**
  * The person at the bottom of the left column, with the settings menu above it.
- * The menu opens Settings on a section, opens Health, or runs setup again.
+ * The menu opens Settings on a section, opens Themes or Health, or runs setup again.
  */
 export function UserMenu({ profile, active, onSettings, onRunSetup }: {
   profile: Profile
@@ -68,6 +68,7 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
         <div className="user-pop" role="menu" aria-label="Settings menu">
           <div className="user-pop-title"><Settings aria-hidden="true" />Settings</div>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('general'))}><Settings aria-hidden="true" />General</button>
+          <button type="button" role="menuitem" onClick={() => pick(() => onSettings('themes'))}><Palette aria-hidden="true" />Themes</button>
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('models'))}><Cpu aria-hidden="true" />Models</button>
           {hasVoice() && <button type="button" role="menuitem" onClick={() => pick(() => onSettings('voice'))}><Mic aria-hidden="true" />Voice</button>}
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('devices'))}><Smartphone aria-hidden="true" />Devices</button>

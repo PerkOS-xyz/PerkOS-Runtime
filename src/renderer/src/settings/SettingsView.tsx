@@ -9,7 +9,8 @@ import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
-import { GlobalThemeSetting, ThemesSection } from './ThemesSection'
+import { ThemesPage } from '../ThemesPage'
+import { GlobalThemeSetting } from './ThemesSection'
 import { MicrophoneTest, VoiceSample, type VoiceTestShot } from './VoiceTests'
 import { ComputerLoadSettings } from './ComputerLoadSettings'
 
@@ -93,6 +94,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   useEffect(() => {
     if (tab === 'models') void window.perkos.runtimes.refresh().catch(console.error)
   }, [tab])
+  if (tab === 'themes') return <ThemesPage shot={shot} />
   return <SettingsShell shot={shot} tab={tab} onTab={onTab} summary={ready === 0 ? 'No model can answer yet' : `${ready} ${ready === 1 ? 'model source' : 'model sources'} ready`}
     entries={{
       general: [
@@ -159,7 +161,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         { names: ['Hear the voice', 'English voice', 'Spanish voice'], content: <VoiceSample shot={voiceShot} /> },
       ],
       devices: [{ names: ['Remote access', 'Who can reach it', 'Pair a device', 'Connect your agent', 'MCP client', 'May create and edit agents', 'May delete projects', 'May work on tasks', 'Unpair'], content: <DevicesSection /> }],
-      themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: <ThemesSection /> }],
+      themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: null }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
     }} />
 }

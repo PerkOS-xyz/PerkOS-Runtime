@@ -29,6 +29,7 @@ import { TerminalPanel } from './chat/TerminalPanel'
 import { ActivityView, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
+import { ThemesPage } from './ThemesPage'
 import { AppShell, TABS } from './AppShell'
 import { Embers } from './welcome/Embers'
 import { ModelStep } from './welcome/ModelStep'
@@ -69,7 +70,7 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
-type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'activity' | 'nodes' | 'node-chat' | 'remote-project-chat'
+type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'themes' | 'activity' | 'nodes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -755,6 +756,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (isActivityTab(tab)) {
       setActivityTab(tab)
       setView('activity')
+    } else if (tab === 'themes') {
+      setView('themes')
     } else {
       setSettingsTab(tab)
       setView('settings')
@@ -866,7 +869,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           onSparky={item => openSparky(item.projectId, item.orgId)}
         />
       )}
-      userMenu={<UserMenu profile={profile} active={view === 'settings'} onSettings={openSettings} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
+      userMenu={<UserMenu profile={profile} active={view === 'settings' || view === 'themes'} onSettings={openSettings} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
       overlays={<>
         {(joinedNotice !== undefined || (linkRequests > 0 && !(view === 'settings' && settingsTab === 'devices'))) && (
           <aside className="link-notices" aria-label="Computer link notices">
@@ -954,7 +957,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
           }) } : {})} />)}
         <TopBar
-          place={view === 'remote-project-chat' ? 'projects' : view}
+          place={view === 'remote-project-chat' ? 'projects' : view === 'themes' ? 'settings' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
           orgs={orgs}
           activeOrg={activeOrg}
@@ -1166,10 +1169,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         : view === 'activity'
         ? <ActivityView tab={activityTab} onTab={setActivityTab} bots={bots} />
         : view === 'settings'
-        ? <SettingsView nodes={nodes} tab={settingsTab} onTab={setSettingsTab} runtimes={runtimes} cliComparison={{
+        ? <SettingsView nodes={nodes} tab={settingsTab} onTab={openSettings} runtimes={runtimes} cliComparison={{
           computer: computer.name ?? "this computer",
           peers: nodes.map(node => ({ name: node.name, runtimes: teams[node.id]?.runtimes ?? [] })),
         }} connections={connections} profile={profile} onProfile={setProfile} onRunSetup={() => { setEveryWay(false); setScreen('setup') }} />
+        : view === 'themes'
+        ? <ThemesPage />
         : view === 'chats'
         ? (
           <ChatsView groups={chatList} picked={chatRow?.key} onPick={pickChat}>

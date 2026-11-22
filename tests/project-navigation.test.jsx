@@ -9,6 +9,7 @@ import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcrossNodes'
 import { UserMenu } from '../src/renderer/src/settings/UserMenu'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 
 vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: ({ bot, onSaved }) => <button data-save-agent onClick={() => onSaved(bot ?? { id: 'new', name: 'New' })}>save</button> }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
@@ -16,7 +17,7 @@ vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null })
 vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: vi.fn(({ speaker, history, live }) => <><div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div><output data-live={live?.text} /></>) }))
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
-vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ tab }) => <i data-settings={tab} /> }))
+vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: vi.fn(({ tab }) => <i data-settings={tab} />) }))
 vi.mock('../src/renderer/src/settings/UserMenu', () => ({ UserMenu: vi.fn(() => null) }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
@@ -940,6 +941,46 @@ it('applies the open project palette, restores the global palette on exit, and f
     delete window.runtimeLifecycle
     delete theme.theme
   }
+})
+
+it('opens the same Themes page from the settings menu and Settings list', async () => {
+  const { UserMenu: RealUserMenu } = await vi.importActual('../src/renderer/src/settings/UserMenu')
+  const { SettingsView: RealSettingsView } = await vi.importActual('../src/renderer/src/settings/SettingsView')
+  vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }))
+  await UserMenu.withImplementation(RealUserMenu, () => SettingsView.withImplementation(RealSettingsView, async () => {
+    try {
+      await start()
+      await import('../src/renderer/public/theme-start.js?themes-page')
+      const click = button => act(async () => button.click())
+      const menu = () => container.querySelector('button[aria-haspopup="menu"][aria-label$=" · Settings"]')
+      const item = name => [...container.querySelectorAll('[role="menuitem"]')].find(button => button.textContent === name)
+      const heading = () => container.querySelector('main h1')?.textContent
+      const matrix = () => container.querySelector('.theme-entry[aria-label="Matrix"] .theme-card')
+
+      await click(menu())
+      expect(item('General').nextElementSibling).toBe(item('Themes'))
+      await click(item('Themes'))
+      expect(heading()).toBe('Themes')
+      await click(matrix())
+      expect(document.documentElement.dataset.theme).toBe('matrix')
+
+      await click(menu())
+      await click(item('General'))
+      expect(heading()).toBe('Settings')
+      const sections = container.querySelector('nav[aria-label="Settings sections"]')
+      await click([...sections.querySelectorAll('button')].find(button => button.textContent === 'Themes'))
+      expect(heading()).toBe('Themes')
+      expect(container.querySelector('nav[aria-label="Settings sections"]')).toBeNull()
+      expect(matrix().getAttribute('aria-pressed')).toBe('true')
+    } finally {
+      act(() => root?.unmount())
+      root = undefined
+      delete window.perkosTheme
+      delete document.documentElement.dataset.theme
+      delete document.documentElement.dataset.themeScheme
+      document.documentElement.removeAttribute('style')
+    }
+  }))
 })
 
 it('routes the project menu to the current project’s settings', async () => {
