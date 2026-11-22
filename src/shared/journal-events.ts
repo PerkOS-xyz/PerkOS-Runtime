@@ -65,6 +65,7 @@ export const journalEvents = {
   'merge.checks_outside_test': ['error', 'file', 'repairId'],
   'merge.checks_without': ['key', 'base', 'checks'],
   'merge.group_checked': ['tree', 'heads', 'passed'],
+  'merge.group_reused': ['tree', 'heads'],
   'merge.conflicts_to_builder': ['files', 'round'],
   'merge.conflicts_to_builder_failed': [],
   'merge.dismissed': ['reason'],

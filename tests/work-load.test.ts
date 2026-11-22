@@ -6,6 +6,67 @@ import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { Work } from '../src/main/core/work'
 
+it.each([
+  { scenario: 'first', expected: ['earlier', 'later'] },
+  { scenario: 'queued', expected: [] },
+  { scenario: 'owned elsewhere', expected: [] },
+  { scenario: 'hot', expected: [] },
+  { scenario: 'removed', expected: [] },
+  { scenario: 'missing approval time', expected: [] },
+  { scenario: 'offline reviewer', expected: ['later'] },
+  { scenario: 'offline merger', expected: ['earlier'] },
+  { scenario: 'disposed during checks', expected: ['earlier', 'later'] },
+])('offers merge group followers and records results when $scenario', async ({ scenario, expected }) => {
+  const approved = (id: string, at: number) => ({
+    id, code: id, projectId: 'project', pushRepo: 'a/b', status: 'Review', dispatchState: 'awaiting_merge',
+    approvedHead: id, approvalBy: 'person', reviewedAt: at,
+  }) as Task
+  const task = approved('leader', 10)
+  const earlier = approved('earlier', 20)
+  const later = approved('later', 30)
+  earlier.approvalBy = 'reviewer'
+  earlier.ownerNode = scenario === 'offline reviewer' ? 'offline' : 'online'
+  earlier.reviewNotice = MERGE_TURN_TIMED_OUT
+  if (scenario === 'queued') earlier.reviewedAt = 5
+  if (scenario === 'missing approval time') delete task.reviewedAt
+
+  const board = [later, earlier, task]
+  if (scenario === 'removed') board.pop()
+  const record = vi.fn()
+  let disposed = false
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: {
+        self: () => ({ id: 'here' }),
+        list: () => [{ id: 'offline', state: 'offline' }, { id: 'online', state: 'online' }],
+      },
+      projects: {
+        board: () => board, task: (id: string) => board.find(card => card.id === id),
+        project: () => ({ merger: { nodeId: scenario === 'offline merger' ? 'offline' : 'here' } }),
+        owns: () => scenario !== 'owned elsewhere', record,
+      },
+      get: () => ({ thermalPressure: scenario === 'hot' }),
+    },
+    gone: () => disposed, mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeOptions: () => ({}),
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+
+  await work.inMergeLine(task, async options => {
+    expect(options.groupFollowers!()).toEqual(expected)
+    disposed = scenario === 'disposed during checks'
+    const group = { base: 'base', heads: ['leader', 'earlier'], tree: 'tree', passed: true }
+    const before = Date.now()
+    options.groupChecked!(group)
+    if (scenario === 'owned elsewhere' || scenario === 'removed' || disposed) {
+      expect(record).not.toHaveBeenCalled()
+    } else {
+      expect(record).toHaveBeenCalledExactlyOnceWith(task.id, { mergeGroup: { ...group, nodeId: 'here', at: expect.any(Number) } })
+      const at = record.mock.calls[0]![1].mergeGroup.at
+      expect(at).toBeGreaterThanOrEqual(before)
+      expect(at).toBeLessThanOrEqual(Date.now())
+    }
+  })
+})
+
 it.each([true, false])('keeps merge checks off a hot computer (free linked computer: %s)', async linkedFree => {
   const task = {
     id: 'TASK-343', projectId: 'project', status: 'Review', dispatchState: 'awaiting_merge',
