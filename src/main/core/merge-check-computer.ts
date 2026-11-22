@@ -18,6 +18,7 @@ export interface MergeCheckComputer {
 export interface MergeCheckInput {
   base: string
   head: string
+  heads?: string[]
   tree: string
   full: boolean
 }
