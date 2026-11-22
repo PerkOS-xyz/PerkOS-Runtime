@@ -30,7 +30,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -174,11 +174,13 @@ function cleanName(name: string, what: string): string {
   return trimmed
 }
 
-/** The plan fields of a draft: the tasks it waits for, and what done means. */
-function plan(draft: Partial<Pick<TaskDraft, 'parents' | 'acceptance'>>): Record<string, unknown> {
+/** The plan fields of a draft: dependencies, acceptance criteria, and expected file changes. */
+function plan(draft: Partial<Pick<TaskDraft, 'parents' | 'acceptance' | 'files'>>): Record<string, unknown> {
+  const files = readTaskFiles(draft.files)
   return {
     ...(draft.parents === undefined ? {} : { parents: [...new Set(draft.parents)].slice(0, 50) }),
     ...(draft.acceptance === undefined ? {} : { acceptance: draft.acceptance.trim().slice(0, 4000) }),
+    ...(files === undefined ? {} : { files: files.length === 0 ? null : files }),
   }
 }
 
