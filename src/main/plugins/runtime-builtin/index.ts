@@ -72,12 +72,15 @@ class BuiltinRuntime implements BotRuntime {
 
   private look(): Look {
     const regular = this.known.filter(model => model.section === 'regular')
+    const tested = regular.filter(model => model.proven)
     // A file that is here whole counts whole; otherwise what a download that stopped left.
     const have = Object.fromEntries(this.known.map(model => [model.id, this.engine.has(model) ? model.bytes : this.engine.bytesOf(model)]))
     const computer = { ...this.computer(), have }
-    const offer = offerFor(computer, regular)
+    const offer = offerFor(computer, tested)
     const onDisk = this.engine.onDisk(this.known)
-    return { offer, onDisk, computer, runnable: runsOn(computer, regular), current: currentModel(this.choice.read(), this.known, onDisk, offer) }
+    // Explicit choices may be untested. The on-disk fallback and offer must be tested.
+    const current = currentModel(this.choice.read(), regular, onDisk.filter(model => model.section === 'regular' && model.proven), offer)
+    return { offer, onDisk, computer, runnable: runsOn(computer, regular), current }
   }
 
   /**

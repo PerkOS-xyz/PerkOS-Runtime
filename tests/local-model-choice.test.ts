@@ -285,11 +285,21 @@ describe('the built-in runtime and the model of the computer', () => {
     await new Promise<void>(resolve => server?.listen(0, '127.0.0.1', resolve))
     const url = `http://127.0.0.1:${(server?.address() as AddressInfo).port}/next.gguf`
     // An untested model is available by explicit action.
-    const next: LocalModel = { ...MIDDLE, proven: false, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: createHash('sha256').update(payload).digest('hex') }
+    const next: LocalModel = { ...UNSEEN, id: 'next', label: 'Next', file: 'next.gguf', url, sha256: createHash('sha256').update(payload).digest('hex') }
     const wrong: LocalModel = { ...LARGE, id: 'wrong', label: 'Wrong', file: 'wrong.gguf', url, sha256: '0'.repeat(64) }
+    const computer = mac(96)
+    expect(runsOn(computer, [SMALL, next, wrong])[0]?.id).toBe(next.id)
     putEngine()
+    const { ctx, status, act } = await runtimeOn(computer, [SMALL, next, wrong])
+
+    const first = await status()
+    expect(first).toMatchObject({ state: 'needs-setup', builtin: { busy: false } })
+    expect(first.actions[0]).toMatchObject({ id: 'install', label: expect.stringContaining(wrong.label), primary: true })
+    expect(first.builtin?.models.filter(model => model.recommended).map(({ id, tested }) => ({ id, tested })))
+      .toEqual([{ id: wrong.id, tested: true }])
+    expect(requests).toBe(0)
+
     put(SMALL)
-    const { ctx, status, act } = await runtimeOn(mac(96), [SMALL, next, wrong])
 
     const before = await status()
     expect(before).toMatchObject({ state: 'ready', defaultModel: SMALL.id })
