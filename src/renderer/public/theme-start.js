@@ -216,6 +216,9 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       if (next === 'system' && preference !== 'system') {
         const { scheme } = themes[preference]
         if (!systemThemes[scheme]) saveSystemTheme(scheme, preference)
+        if (!systemThemes.light && systemThemes.dark === 'perkos') {
+          saveSystemTheme('light', 'perkos-light')
+        }
       }
       preference = next
       save(storageKey, preference)
