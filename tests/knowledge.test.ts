@@ -59,6 +59,65 @@ describe('notes as Markdown files', () => {
   })
 })
 
+describe('project lessons', () => {
+  const project = () => ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Release' })
+
+  it('stores Sparky lessons with their full titles and project evidence', () => {
+    const { id } = project()
+    const scope = `project:${id}`
+    const text = 'Keep quasar migrations in their own task when a release requires a separate rollback and verification plan.'
+    const note = ctx.knowledge.addLesson(id, { text, evidence: ['TASK-1', 'TASK-2'] })
+    expect(ctx.knowledge.read(scope, note.id)).toMatchObject({
+      title: text, category: 'Lessons', source: 'sparky', body: `${text}\nSeen in: TASK-1, TASK-2\n`,
+    })
+    expect(ctx.knowledge.lessons(id)).toContain(`${text}\nSeen in: TASK-1, TASK-2`)
+    expect(ctx.knowledge.lessons(ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Other' }).id)).toBe('')
+    expect(ctx.knowledge.search(scope, 'quasar')).toEqual([])
+    expect(ctx.knowledge.brief(scope, 'Project notes')).toBe('')
+  })
+
+  it('merges unique evidence into the original lesson or accepted rule', () => {
+    const { id } = project()
+    const scope = `project:${id}`
+    const lesson = ctx.knowledge.addLesson(id, { text: 'Order dependent tasks.', evidence: ['TASK-1'] })
+    expect(ctx.knowledge.addLesson(id, { text: ' order DEPENDENT tasks! ', evidence: ['TASK-1', 'TASK-2'] }).id).toBe(lesson.id)
+    expect(ctx.knowledge.read(scope, lesson.id).body).toBe('Order dependent tasks.\nSeen in: TASK-1, TASK-2\n')
+    const rule = ctx.knowledge.write(scope, { title: 'Assign a reviewer?', body: 'Assign a reviewer?', category: 'Rules' })
+    for (const code of ['TASK-3', 'TASK-4']) {
+      expect(ctx.knowledge.addLesson(id, { text: 'Assign a reviewer.', evidence: [code] }).id).toBe(rule.id)
+    }
+    expect(ctx.knowledge.read(scope, rule.id)).toMatchObject({ body: 'Assign a reviewer?\nSeen in: TASK-3, TASK-4\n', source: 'person' })
+    expect(ctx.knowledge.notes(scope)).toHaveLength(2)
+    expect(ctx.knowledge.lessons(id)).not.toContain('Assign a reviewer')
+  })
+
+  it('keeps the newest 30 lessons and serves them newest first within 2,000 characters', () => {
+    const { id } = project()
+    const scope = `project:${id}`
+    for (let i = 1; i <= 31; i++) {
+      ctx.knowledge.addLesson(id, { text: `Check item ${i} before applying ${'changes '.repeat(20)}again.`, evidence: [`TASK-${i}`] })
+    }
+    const notes = ctx.knowledge.notes(scope)
+    expect(notes).toHaveLength(30)
+    expect(notes.map(note => note.title.match(/item (\d+)/)?.[1])).toEqual(Array.from({ length: 30 }, (_, i) => String(31 - i)))
+    const lessons = ctx.knowledge.lessons(id)
+    expect(lessons.length).toBeLessThanOrEqual(2000)
+    expect(lessons.match(/Seen in: TASK-\d+/g)?.slice(0, 2)).toEqual(['Seen in: TASK-31', 'Seen in: TASK-30'])
+    expect(lessons).not.toContain('Seen in: TASK-2\n')
+  })
+
+  it('accepts 240 characters and refuses longer text, multiple sentences, and secrets', () => {
+    const { id } = project()
+    const text = `Check ${'a'.repeat(233)}.`
+    expect(text).toHaveLength(240)
+    expect(ctx.knowledge.addLesson(id, { text, evidence: [] }).title).toBe(text)
+    expect(() => ctx.knowledge.addLesson(id, { text: `A${text}`, evidence: [] })).toThrow(/240 characters/)
+    expect(() => ctx.knowledge.addLesson(id, { text: 'Check this. Check that.', evidence: [] })).toThrow(/one sentence/)
+    const fakeKey = ['sk', 'ant', 'a'.repeat(32)].join('-')
+    expect(() => ctx.knowledge.addLesson(id, { text: `Use ${fakeKey}.`, evidence: [] })).toThrow(/looks like it has a key/)
+  })
+})
+
 describe('knowledge scopes', () => {
   it('finds body matches, ranks the closest first, and falls back to the existing brief', () => {
     expect(ctx.knowledge.relevant('quasar')).toBe('')
