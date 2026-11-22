@@ -1946,6 +1946,81 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it.each(['both answer', 'one fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
+    const ctx = await core(true)
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      const request = 'Manage public desks from the admin console.'
+      const parts = [
+        { key: 'console', name: 'Admin console', brief: 'Build the publish form.' },
+        { key: 'api', name: 'Desk API', brief: 'Add the publish endpoint.' },
+      ].map(part => {
+        const project = ctx.projects.create({ name: part.name, orgId: ctx.orgs.active() })
+        ctx.knowledge.write('project:' + project.id, {
+          category: 'Rules', title: part.name + ' rule', body: 'Cover ' + part.key + ' changes in tests.',
+        })
+        ctx.knowledge.addLesson(project.id, { text: 'Test ' + part.key + ' permissions.', evidence: [] })
+        ctx.projects.createTask({ projectId: project.id, name: 'Open ' + part.key + ' work' })
+        return { ...part, project }
+      })
+      const questions: { prompt: string; signal: AbortSignal; answer: (reply: string) => void }[] = []
+      vi.spyOn(ctx.work, 'consult').mockImplementation((prompt, signal) => new Promise(resolve => {
+        questions.push({ prompt, signal: signal!, answer: resolve })
+      }))
+      const offered = offerAtHome(ctx, parts.map(({ project, key, brief }, index) => ({
+        project: project.id, key, brief, kind: 'delegate', ...(index === 0 ? { needs: ['@api'] } : {}),
+      })), request)
+      const chatId = sparkyOf(ctx.bots.list())!.id
+      await until(() => questions.length === 2 || ctx.chats.history(chatId).at(-1)?.role === 'assistant')
+      expect(questions, ctx.chats.history(chatId).at(-1)?.content).toHaveLength(2)
+      for (const [index, { prompt }] of questions.entries()) {
+        const part = parts[index]!
+        const other = parts[1 - index]!
+        for (const line of [part.name + ' rule', 'Test ' + part.key + ' permissions.', 'Open ' + part.key + ' work',
+          'Build availability:', proposalBrief, 'Request: ' + request, 'Your part: ' + part.brief,
+          'Other parts: ' + other.key + ': ' + other.name + ', ' + other.brief]) {
+          expect(prompt).toContain(line)
+        }
+        expect(prompt).not.toContain(other.name + ' rule')
+      }
+      if (outcome === 'stopped') {
+        ctx.chats.stop(chatId)
+        expect(questions.every(question => question.signal.aborted)).toBe(true)
+        expect((await offered).reply).toMatchObject({ content: 'Stopped.' })
+        expect((await offered).reply?.card).toBeUndefined()
+        return
+      }
+      questions[1]!.answer(outcome === 'both fail' ? 'No tasks.' : 'PROPOSE: ' + JSON.stringify([
+        { kind: 'create', key: 'publish', name: 'Add endpoint' },
+        { kind: 'create', name: 'Test endpoint', waits: ['@publish'] },
+        { kind: 'setting', field: 'autoRun', value: true },
+      ]))
+      questions[0]!.answer(outcome === 'both answer' ? 'PROPOSE: [{"kind":"create","key":"publish","name":"Build form"}]' : 'PROPOSE: invalid')
+      const proposal = await offered
+      const failed = 'Admin console: its Sparky PM did not write its part (The action list is not valid JSON.).'
+      if (outcome === 'both fail') {
+        expect(proposal.reply?.content).toBe('No proposal was made.\n\n' + failed
+          + '\n\nDesk API: its Sparky PM did not write its part (no proposal in the reply).')
+        expect(proposal.reply?.card).toBeUndefined()
+        return
+      }
+      const labels = [
+        ...(outcome === 'both answer' ? ['Create Build form in Admin console (My business)'] : []),
+        'Create Add endpoint in Desk API (My business)',
+        'Create Test endpoint in Desk API (My business)',
+      ]
+      expect(proposal.reply?.card).toMatchObject({
+        kind: 'proposal', rows: labels.map(label => ({ label })),
+        ...(outcome === 'one fails' ? { intro: expect.stringContaining(failed) } : {}),
+      })
+      await proposal.decide(true)
+      const board = ctx.projects.board(parts[1]!.project.id)
+      const endpoint = board.find(task => task.name === 'Add endpoint')!
+      expect(board.find(task => task.name === 'Test endpoint')?.parents).toEqual([endpoint.id])
+      expect(ctx.projects.board(parts[0]!.project.id).some(task => task.name === 'Build form')).toBe(outcome === 'both answer')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('uses the same Home proposal for a spoken confirmation and preserves the transcript', async () => {
     const ctx = await core()
     try {
