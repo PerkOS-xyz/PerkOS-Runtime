@@ -1,6 +1,6 @@
 import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
 import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
@@ -15,6 +15,10 @@ import { ComputerLoadSettings } from './ComputerLoadSettings'
 
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { SettingsShell, type SettingsTab } from './SettingsShell'
+
+import { readToastPref, subscribeToastPref, writeToastPref } from '../toast-pref'
+
+const toastLabel = 'Notices inside the app'
 
 export type { SettingsTab } from './SettingsShell'
 
@@ -31,6 +35,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
   onProfile: (profile: Profile) => void
   onRunSetup: () => void
 }) {
+  const toastsOn = useSyncExternalStore(subscribeToastPref, readToastPref)
   const [noticeStatus, setNoticeStatus] = useState('')
   const [dailyStatus, setDailyStatus] = useState('')
   const [dailyHour, setDailyHour] = useState<number | null>()
@@ -92,7 +97,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
     entries={{
       general: [
         { names: ['Global theme'], content: <GlobalThemeSetting /> },
-        { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label)], content:
+        { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label), toastLabel], content:
           <section className="settings-card" aria-labelledby="notifications-title">
             <header><h3 id="notifications-title">Notifications</h3>
               {noticePrefsLoaded && <span className="hint" aria-live="polite">{noticesOn} of {NOTICE_KINDS.length} on</span>}
@@ -102,6 +107,9 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
               <SettingSwitch label={label} checked={noticePrefs[id]} disabled={!noticePrefsLoaded || savingNoticePrefs}
                 onChange={on => void saveNoticePref(id, on)} />
             </SettingRow>)}
+            <SettingRow label={toastLabel} help="Show a short notice in a corner of the app when a task in another project finishes, is sent back, stops or needs you. It fades after a few seconds.">
+              <SettingSwitch label={toastLabel} checked={toastsOn} onChange={writeToastPref} />
+            </SettingRow>
             {noticePrefsError && <p className="hint" role="alert">{noticePrefsError}</p>}
             {noticeStatus && <p className="hint" role="status">{noticeStatus}</p>}
           </section>,

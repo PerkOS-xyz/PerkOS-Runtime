@@ -4,20 +4,22 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Toasts } from '../src/renderer/src/Toasts'
 
+import { writeToastPref } from '../src/renderer/src/toast-pref'
+
 const milestone = {
   type: 'task/milestone', milestone: 'merged', projectId: 'other', taskId: 'task',
   code: 'P-1', name: 'Write the rules', at: 100,
 }
 let host, root, receive, onOpen
 const tick = ms => act(() => vi.advanceTimersByTime(ms))
-const send = (event = milestone) => act(() => receive(event))
+const send = (event = milestone) => act(() => receive?.(event))
 const notice = () => host.querySelector('.toast')
 const pointer = type => act(() => notice().dispatchEvent(new MouseEvent(type, { bubbles: true })))
 
 beforeEach(() => {
   vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  vi.stubGlobal('perkos', { onEvent: listener => { receive = listener; return () => {} } })
+  vi.stubGlobal('perkos', { onEvent: listener => { receive = listener; return () => { receive = undefined } } })
   host = document.body.appendChild(document.createElement('div'))
   root = createRoot(host)
   onOpen = vi.fn()
@@ -27,6 +29,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   host.remove()
+  writeToastPref(true)
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
@@ -77,6 +80,28 @@ it('keeps a sticky notice until dismissed', () => {
   tick(300)
   expect(notice()).toBeNull()
   expect(onOpen).not.toHaveBeenCalled()
+})
+
+it('clears visible notices when switched off and resumes with new events', () => {
+  send()
+  expect(notice()).not.toBeNull()
+  act(() => writeToastPref(false))
+  send()
+  expect(host.childElementCount).toBe(0)
+  act(() => writeToastPref(true))
+  expect(notice()).toBeNull()
+  send()
+  expect(notice()).not.toBeNull()
+})
+
+it('keeps the session choice when storage writes fail', () => {
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('Storage unavailable') })
+  try {
+    act(() => writeToastPref(false))
+    expect(host.childElementCount).toBe(0)
+  } finally {
+    write.mockRestore()
+  }
 })
 
 it('suppresses events for the on-screen project', () => {
