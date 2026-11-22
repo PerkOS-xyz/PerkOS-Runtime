@@ -21,13 +21,14 @@ interface Item {
   category?: string
   noteId?: string
   count?: number
+  relatedCount?: number
   /** How big it draws, when not by its count. */
   weight?: number
   excerpt?: string
 }
 type Node = Item & { x: number; y: number; z: number }
-interface Link { source: string; target: string; kind: 'category' | 'note' | 'hub' }
-const linkDistance = { hub: 140, category: 55, note: 16 }
+interface Link { source: string; target: string; kind: 'category' | 'note' | 'hub' | 'related' }
+const linkDistance = { hub: 140, category: 55, note: 16, related: 30 }
 const labelPriority = { center: 0, hub: 1, category: 2, note: 3 }
 const initialView = { zoom: 1, panX: 0, panY: 0 }
 const initialRotation = { yaw: 0, pitch: 0 }
@@ -39,6 +40,7 @@ const overlaps = (a: LabelBox, b: LabelBox): boolean =>
 
 const radius = (node: Item, depthScale = 1): number => {
   if (node.kind === 'category') return Math.min(9, (4.5 + Math.sqrt(node.weight ?? node.count ?? 1) * 2.1) * depthScale)
+  if (node.kind === 'note' && node.relatedCount) return Math.min(6, 2.4 + 0.6 * Math.sqrt(node.relatedCount))
   return (node.kind === 'center' ? 15 : node.kind === 'hub' ? 8 : 2.4) * depthScale
 }
 
@@ -75,6 +77,25 @@ export function layoutBrain(center: BrainScope, satellites: BrainScope[]): { nod
     spokes(satellite, hub, items, links, true)
   }
 
+  const notesById = new Map(items.filter(item => item.kind === 'note').map(item => [item.id, item]))
+  const related: Link[] = []
+  const pairs = new Set<string>()
+  for (const { scope, notes } of [center, ...satellites]) {
+    for (const note of notes) {
+      const source = notesById.get(`note:${scope.id}:${note.id}`)!
+      for (const ref of [...(note.links ?? []), ...(note.related ?? [])]) {
+        const target = notesById.get(`note:${ref.scopeId}:${ref.id}`)
+        if (target === undefined || target === source) continue
+        const pair = JSON.stringify([source.id, target.id].sort())
+        if (pairs.has(pair)) continue
+        pairs.add(pair)
+        related.push({ source: source.id, target: target.id, kind: 'related' })
+        source.relatedCount = (source.relatedCount ?? 0) + 1
+        target.relatedCount = (target.relatedCount ?? 0) + 1
+      }
+    }
+  }
+
   // In 3D, D3 seeds missing coordinates deterministically from the node index.
   const positions = items.map(({ id, kind }, index) => index === 0
     ? { id, kind, x: 0, y: 0, z: 0, fx: 0, fy: 0, fz: 0 }
@@ -84,6 +105,12 @@ export function layoutBrain(center: BrainScope, satellites: BrainScope[]): { nod
   simulation.force('links', forceLink(links.map(link => ({ ...link })))
     .id((node: Pick<Item, 'id'>) => node.id)
     .distance((link: Link) => linkDistance[link.kind]))
+  if (related.length > 0) {
+    simulation.force('related', forceLink(related.map(link => ({ ...link })))
+      .id((node: Pick<Item, 'id'>) => node.id)
+      .distance(linkDistance.related)
+      .strength(0.15))
+  }
   simulation.force('charge', forceManyBody()
     .strength((node: Pick<Item, 'kind'>) => node.kind === 'note' ? -14 : node.kind === 'center' ? 0 : -60))
   simulation.tick(300)
@@ -92,7 +119,7 @@ export function layoutBrain(center: BrainScope, satellites: BrainScope[]): { nod
   return { nodes: items.map((item, index) => {
     const { x, y, z } = positions[index]!
     return { ...item, x: x / scale, y: y / scale, z: z / scale }
-  }), links }
+  }), links: [...links, ...related] }
 }
 
 /** The scope at the center, with its categories and notes in 3D clusters. */
@@ -132,17 +159,30 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
 
   const parents = useMemo(() => {
     const map = new Map<string, string>()
-    for (const link of data.links) map.set(link.target, link.source)
+    for (const link of data.links) {
+      if (link.kind !== 'related') map.set(link.target, link.source)
+    }
     return map
   }, [data])
-  /** A node is lit when it is on the hovered (or focused) branch: its ancestors and descendants. */
+  const hoveredNeighbors = useMemo(() => {
+    const neighbors = new Set<string>()
+    if (hover === undefined) return neighbors
+    for (const link of data.links) {
+      if (link.kind !== 'related') continue
+      if (link.source === hover) neighbors.add(link.target)
+      if (link.target === hover) neighbors.add(link.source)
+    }
+    return neighbors
+  }, [data, hover])
+
+  /** Light the active branch and the hovered note's direct neighbors. */
   const lit = useCallback((id: string): boolean => {
     const target = hover ?? (focus === undefined ? undefined : `cat:${center.scope.id}:${focus}`)
-    if (target === undefined) return true
+    if (target === undefined || hoveredNeighbors.has(id)) return true
     for (let current: string | undefined = id; current !== undefined; current = parents.get(current)) if (current === target) return true
     for (let current: string | undefined = target; current !== undefined; current = parents.get(current)) if (current === id) return true
     return false
-  }, [hover, focus, parents, center.scope.id])
+  }, [hover, focus, hoveredNeighbors, parents, center.scope.id])
 
   useEffect(() => {
     const element = box.current
@@ -231,10 +271,16 @@ export function BrainGraph({ center, satellites = [], focus, onCategory, onNote,
       ctx.beginPath()
       ctx.moveTo(source.x, source.y)
       ctx.lineTo(target.x, target.y)
-      ctx.strokeStyle = lit(link.target) && (hover !== undefined || focus !== undefined) ? theme('--line-ink-28') : theme('--line-ink-10')
-      ctx.lineWidth = 0.7
+      const related = link.kind === 'related'
+      const highlighted = related
+        ? link.source === hover || link.target === hover
+        : lit(link.target) && (hover !== undefined || focus !== undefined)
+      ctx.strokeStyle = theme(highlighted ? '--line-ink-28' : '--line-ink-10')
+      ctx.lineWidth = related ? 0.5 : 0.7
+      ctx.globalAlpha = related && !highlighted ? 0.75 : 1
       ctx.stroke()
     }
+    ctx.globalAlpha = 1
     for (const node of projected) draw(node, ctx)
 
     ctx.setTransform(pixels, 0, 0, pixels, 0, 0)
