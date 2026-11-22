@@ -8,6 +8,7 @@ import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
 import { workStore } from './work-store'
+import { setBoardOnScreen } from './board-on-screen'
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
@@ -34,7 +35,7 @@ import { BLOCKED_PROOF_NOTICE, isReviewAfterMain, PERSON_STOPPED, personApproval
 import { mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
-import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Check, LoaderCircle, BookOpen, CalendarClock, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
@@ -398,6 +399,14 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const onDevice = useOnDevice()
   // A maximized board is the board: the editor waits until it is restored. A device has no editor.
   const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && !routinesOpen && !maximized && !onDevice
+  const showGit = !editing && !routinesOpen && gitOpen && project.folder !== undefined
+  const drawColumns = !editing && !routinesOpen && !showGit && (!knowledge || maximized)
+  const showSparkyPanel = desk !== undefined && !maximized && layout.sparky
+  const onScreen = (drawColumns && !knowledge) || showSparkyPanel ? project.id : undefined
+  useLayoutEffect(() => {
+    setBoardOnScreen(onScreen)
+    return () => setBoardOnScreen(undefined)
+  }, [onScreen])
   const [terminal, setTerminal] = useState(false)
   // Another project's board starts without a terminal.
   useEffect(() => setTerminal(false), [project.id])
@@ -685,9 +694,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
               </span>)}{idleGroups.length > 0 && '.'}
               {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>{resetFilterLabel}</button></>}</>}
             </p>}
-          {editing || routinesOpen ? null : gitOpen && project.folder !== undefined
-            ? <GitPanel project={project} onChanged={setGit} />
-            : (!knowledge || maximized) && (
+          {showGit && <GitPanel project={project} onChanged={setGit} />}
+          {drawColumns && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
           <div className="board-columns" data-compact={compact} inert={maximized && knowledge}>
             {STATUSES.map(status => {
