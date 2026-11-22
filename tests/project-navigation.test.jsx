@@ -323,6 +323,33 @@ it('opens a project of another business from Home, in its business, and renders 
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
   expect(JSON.parse(localStorage.getItem('perkos.updateProject')).orgId).toBe('perkos')
 })
+it('opens the project in the startup address once', async () => {
+  const address = location.href
+  try {
+    window.history.replaceState(null, '', '?project=p')
+    await start()
+    expect(container.querySelector('[data-board="p"]')).not.toBeNull()
+    expect(setActive).toHaveBeenCalledWith('perkos')
+
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true })))
+    await act(async () => listeners.forEach(fn => fn({ type: 'projects', projects: [...ownProjects] })))
+    expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+    expect(container.querySelector('[data-board]')).toBeNull()
+  } finally {
+    window.history.replaceState(null, '', address)
+  }
+})
+it('starts on Home when the startup address names an unknown project', async () => {
+  const address = location.href
+  try {
+    window.history.replaceState(null, '', '?project=unknown')
+    await start({ id: 'p', orgId: 'perkos' })
+    expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+    expect(container.querySelector('[data-board]')).toBeNull()
+  } finally {
+    window.history.replaceState(null, '', address)
+  }
+})
 it('restores and persists the last project business on startup', async () => {
   await start({ id: 'p', orgId: 'perkos' })
   expect(setActive).toHaveBeenCalledWith('perkos')

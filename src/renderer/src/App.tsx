@@ -102,6 +102,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     else action()
   }, [])
   const openCurrentProject = useRef<(id: string) => void>(() => undefined)
+  const [startupProjectId] = useState(() => new URLSearchParams(location.search).get('project'))
+  const openedStartupProject = useRef(false)
   const [notice, setNotice] = useState<{ chatId: string; text: string } | undefined>()
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
@@ -271,6 +273,10 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       }).catch(() => undefined).finally(() => { chatsWithEvents = undefined }),
     ]).finally(async () => {
       if (!mounted) return
+      if (startupProjectId !== null) {
+        setLoaded(true)
+        return
+      }
       try {
         const saved = JSON.parse(localStorage.getItem('perkos.updateProject') ?? 'null') as { id: string; orgId: string } | null
         const last = localProjects.find(item => item.id === saved?.id)
@@ -405,7 +411,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [liveStore])
+  }, [liveStore, startupProjectId])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.
@@ -644,6 +650,13 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   useEffect(() => {
     if (loaded && view === 'project' && project === undefined) setView('projects')
   }, [view, project, loaded])
+
+  // Open after startup reads and the cleanup for the previously active business.
+  useEffect(() => {
+    if (!loaded || openedStartupProject.current || startupProjectId === null || !projects.some(item => item.id === startupProjectId)) return
+    openedStartupProject.current = true
+    openCurrentProject.current(startupProjectId)
+  }, [loaded, projects, startupProjectId])
 
   useEffect(() => {
     if (!loaded) return
