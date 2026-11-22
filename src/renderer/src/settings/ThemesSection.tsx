@@ -100,6 +100,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
   const [stellarFocused, setStellarFocused] = useState(false)
+  const [filter, setFilter] = useState('')
   const groupId = useId()
   const [openMenu, setOpenMenu] = useState<string>()
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -157,8 +158,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const groups: Record<'PerkOS' | 'Dark' | 'Light' | 'Networks' | 'Your themes', [string, BuiltInTheme][]> = {
     PerkOS: [], Dark: [], Light: [], Networks: [], 'Your themes': [],
   }
+  const query = filter.toLowerCase()
+  let shown = 0
   for (const entry of Object.entries(appearance.themes)) {
-    const [id, { scheme, caption }] = entry
+    const [id, { label, scheme, caption }] = entry
+    if (!label.toLowerCase().includes(query)) continue
+    shown += 1
     if (appearance.getCustomTheme(id)) groups['Your themes'].push(entry)
     else if (id === 'perkos' || id === 'perkos-light') groups.PerkOS.push(entry)
     else if (caption) groups.Networks.push(entry)
@@ -319,6 +324,14 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                   .map(([value, theme]) => ({ value, label: theme.label }))} />
               </SettingRow>
             })}
+          </div>
+          <div className="field">
+            <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
+              onChange={event => {
+                setFilter(event.target.value)
+                setOpenMenu(undefined)
+              }} />
+            <small role="status">Showing {shown} themes</small>
           </div>
           {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
             <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>

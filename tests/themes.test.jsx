@@ -567,6 +567,34 @@ it('groups built-in themes in order and only shows Your themes after saving one'
   expect(groups()).toEqual([...builtInGroups, ['Your themes', ['Shared theme']]])
 })
 
+it('filters all groups by theme name and counts the visible cards', async () => {
+  openThemes()
+  await importFile(JSON.stringify({ ...themeData(), name: 'Shared Ember palette' }))
+  act(() => action('Use').click())
+  const input = document.querySelector('input[placeholder="Filter themes"]')
+  const count = document.querySelector('[role="status"]')
+  const type = value => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const headings = () => [...document.querySelectorAll('.theme-group h4')].map(heading => heading.textContent)
+  const names = () => [...document.querySelectorAll('.theme-entry')].map(entry => entry.getAttribute('aria-label'))
+
+  expect(count.textContent).toBe(`Showing ${11 + networks.length} themes`)
+  type('mBeR')
+  expect(headings()).toEqual(['Dark', 'Light', 'Your themes'])
+  expect(names()).toEqual(['Ember', 'Ember day', 'Shared Ember palette'])
+  expect(count.textContent).toBe('Showing 3 themes')
+
+  type('no matching name')
+  expect(headings()).toEqual([])
+  expect(count.textContent).toBe('Showing 0 themes')
+
+  type('')
+  expect(headings()).toEqual(['PerkOS', 'Dark', 'Light', 'Networks', 'Your themes'])
+  expect(count.textContent).toBe(`Showing ${11 + networks.length} themes`)
+})
+
 it('opens More without applying the card and dismisses it with Escape', () => {
   openThemes()
   const matrix = document.querySelector('.theme-entry[aria-label="Matrix"]')
