@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SparkyModelNotice } from '../src/renderer/src/chat/SparkyRecovery'
 import { App } from '../src/renderer/src/App'
+import { Conversation } from '../src/renderer/src/chat/Conversation'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { useProjectsAcrossNodes } from '../src/renderer/src/work/useProjectsAcrossNodes'
@@ -12,7 +13,7 @@ import { UserMenu } from '../src/renderer/src/settings/UserMenu'
 vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: ({ bot, onSaved }) => <button data-save-agent onClick={() => onSaved(bot ?? { id: 'new', name: 'New' })}>save</button> }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ speaker, history, live }) => <><div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div><output data-live={live?.text} /></> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: vi.fn(({ speaker, history, live }) => <><div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div><output data-live={live?.text} /></>) }))
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: ({ tab }) => <i data-settings={tab} /> }))
@@ -70,7 +71,7 @@ let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 let historyOf = async () => []
 let listeners
 let setActive
-async function start(saved, unknown = false, overrides = {}, welcomeVersion) {
+async function start(saved, unknown = false, overrides = {}, welcomeVersion, onDevice = false) {
   joined.overrides = overrides
   boardRenders = 0
   vi.useFakeTimers()
@@ -102,7 +103,7 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion) {
   }
   container = document.createElement('div')
   root = createRoot(container)
-  await act(async () => { root.render(<App />) })
+  await act(async () => { root.render(onDevice ? <OnDevice.Provider value><App /></OnDevice.Provider> : <App />) })
   if (welcomeVersion === undefined) await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; liveOf = async () => []; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
@@ -594,6 +595,26 @@ it('opens an agent of another business from Home on that agent, before the core 
   expect(container.querySelector('[data-conversation]').dataset.conversation).toBe('mia')
   expect(container.querySelector('.stage h1').textContent).toBe('Mia')
 })
+
+it.each([false, true])('shows Live in the agent chat based on paired-device state %s', async onDevice => {
+  const actual = await vi.importActual('../src/renderer/src/chat/Conversation')
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.stubGlobal('runtimeSpeech', {})
+  team = [agent('mia', 'Mia', { orgId: 'perkos' })]
+  const mock = Conversation.getMockImplementation()
+  Conversation.mockImplementation(actual.Conversation)
+  try {
+    await start(undefined, false, {}, undefined, onDevice)
+    await act(async () => { container.querySelector('[data-home-chat="mia"]').click() })
+    expect(container.querySelector('.stage h1').textContent).toBe('Mia')
+    expect(container.querySelector('.stage button[aria-label="Dictate"]')).not.toBeNull()
+    const live = container.querySelector('.stage button[aria-label="Live conversation"]')
+    expect(live?.getAttribute('aria-pressed')).toBe(onDevice ? undefined : 'false')
+  } finally {
+    Conversation.mockImplementation(mock)
+  }
+})
+
 it('opens an agent whose business this computer does not have in Chat, without switching business', async () => {
   team = [agent('sparky', 'Sparky', { role: '', avatar: 'sparky' }), agent('lost', 'Orphan', { orgId: 'closed' })]
   await start()

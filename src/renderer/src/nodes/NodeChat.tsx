@@ -152,6 +152,7 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
 
       <Conversation
         speaker={bot}
+        liveTalk={!onDevice}
         history={[...withoutActions(bot.avatar === SPARKY_AVATAR, history)]}
         live={bot.avatar === SPARKY_AVATAR && live !== undefined ? { ...live, text: withoutAction(live.text) } : live}
         notice={notice}

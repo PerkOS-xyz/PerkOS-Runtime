@@ -2,6 +2,9 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { NodeChat } from '../src/renderer/src/nodes/NodeChat'
+import { OnDevice } from '../src/renderer/src/remote/device'
+import { RemoteProjectChat } from '../src/renderer/src/work/RemoteProjectChat'
 
 // The microphone and the voice of this computer, as the conversation drives them.
 const mic = { begin: vi.fn(), cancel: vi.fn(), toggle: vi.fn(), keep: vi.fn(), heard: undefined, failed: undefined, supported: true, error: '' }
@@ -47,6 +50,35 @@ const button = (label) => container.querySelector(`button[aria-label="${label}"]
 const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
+
+it.each([
+  ['computer chat', node => <NodeChat node={node} bot={sparky} />],
+  ['remote project chat', node => <RemoteProjectChat node={node} projectId="coffee" projectName="Coffee" />],
+])('offers Live and Mute in the %s only in the app window', async (_name, chat) => {
+  const node = { id: 'studio', name: 'Studio', state: 'online', queued: [] }
+  vi.stubGlobal('perkos', {
+    nodes: { call: async (_id, method) => method === 'chats.folder' ? undefined : [] },
+    onEvent: () => () => {},
+  })
+  const showChat = onDevice => act(async () => {
+    root.render(<OnDevice.Provider key={String(onDevice)} value={onDevice}>{chat(node)}</OnDevice.Provider>)
+  })
+  try {
+    await showChat(false)
+    expect(button('Dictate')).not.toBeNull()
+    const live = button('Live conversation')
+    expect(live.getAttribute('aria-pressed')).toBe('false')
+    await press(live)
+    expect(live.getAttribute('aria-pressed')).toBe('true')
+    expect(container.querySelector('.live-mute')).not.toBeNull()
+    await showChat(true)
+    expect(button('Dictate')).not.toBeNull()
+    expect(button('Live conversation')).toBeNull()
+    expect(container.querySelector('.live-mute')).toBeNull()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 it('restores separate Home and project drafts after the renderer is recreated', async () => {
   const saved = new Map()
