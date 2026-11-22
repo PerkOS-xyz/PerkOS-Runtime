@@ -347,7 +347,8 @@
   --ember-soft-rgb: 118, 67, 123;
   --logo-start-rgb: 235, 27, 105;
   --logo-end-rgb: 239, 91, 87;
-  --home-alert-gradient: linear-gradient(90deg, var(--ember), var(--ember-soft));
+  --accent-fill: var(--ember);
+  --accent-fill-ink: var(--primary-ink);
   --line-ink-rgb: 118, 67, 123;
   --primary-ink: #ffffff;
   --welcome-glow-rgb: 250, 180, 108;
