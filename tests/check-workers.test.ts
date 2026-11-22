@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -16,10 +16,32 @@ it('honors this repository’s test worker limit when PerkOS runs npm test', asy
 
 it('passes Vitest and Jest the worker limit of the slot', async () => {
   scripts({ test: 'vitest run', jest: 'jest', typecheck: 'tsc --noEmit' })
+  mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), '{"version":"3.0.0"}')
   expect(await limitedCommand(dir, 'npm test', 6)).toBe('npm test -- --maxWorkers=6')
   expect(await limitedCommand(dir, 'pnpm test', 4)).toBe('pnpm test --maxWorkers=4')
   expect(await limitedCommand(dir, 'npm run jest', 1)).toBe('npm run jest -- --maxWorkers=1')
   expect(await limitedCommand(dir, 'npx vitest run', 3)).toBe('npx vitest run --maxWorkers=3')
+})
+
+it('sets a minimum for Vitest 2', async () => {
+  scripts({ test: 'vitest run' })
+  mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
+  writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), '{"version":"2.1.9"}')
+  expect(await limitedCommand(dir, 'npm test', 2)).toBe('npm test -- --maxWorkers=2 --minWorkers=1')
+})
+
+it.each([
+  ['missing package file', undefined],
+  ['malformed package file', '{'],
+  ['unparseable version', '{"version":"unknown"}'],
+])('sets only a maximum for Vitest with a %s', async (_description, contents) => {
+  scripts({ test: 'vitest run' })
+  if (contents !== undefined) {
+    mkdirSync(join(dir, 'node_modules', 'vitest'), { recursive: true })
+    writeFileSync(join(dir, 'node_modules', 'vitest', 'package.json'), contents)
+  }
+  expect(await limitedCommand(dir, 'npm test', 2)).toBe('npm test -- --maxWorkers=2')
 })
 
 it('leaves other commands, and a limit the project sets itself, unchanged', async () => {
