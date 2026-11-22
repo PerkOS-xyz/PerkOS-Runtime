@@ -34,6 +34,7 @@ import { retrySource, taskStop } from '../src/main/core/task-stop'
 import { reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
 import type { PullRequests } from '../src/main/core/ship'
+import { setDailyHour, watchDigest } from '../src/main/digest'
 import { Milestones, watchMilestones } from '../src/main/milestones'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -829,6 +830,44 @@ describe("a project's own chat with Sparky", () => {
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')[1]?.content).toBe(`${task.code} Checkout page: Approved by its reviewer.`)
     await ctx.fiber.dispose()
+  })
+
+  it.each([
+    { scenario: 'posts once with the notice text', hour: 18, running: true },
+    { scenario: 'skips an empty board', hour: 18, running: false },
+    { scenario: 'skips a running board when Off', hour: null, running: true },
+  ])('the daily summary $scenario', async ({ hour, running }) => {
+    const ctx = await core(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 10, 21, 17, 59))
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Another project' })
+      if (running) {
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page' })
+        ctx.projects.record(task.id, { status: 'In progress' })
+      }
+      const notices: string[] = []
+      ctx.on('task/milestone', event => {
+        if (event.milestone === 'digest' && event.digest !== undefined) notices.push(event.digest.text)
+      })
+      setDailyHour(dataDir, hour)
+      watchDigest(ctx, dataDir)
+      await vi.advanceTimersByTimeAsync(120_250)
+      const history = ctx.sparkyDesk.history(project.id)
+      if (hour !== null && running) {
+        expect(notices).toEqual([expect.stringContaining('0 merged, 1 running, 0 need you')])
+        expect(history).toEqual([expect.objectContaining({
+          role: 'assistant', source: 'Sparky', content: notices[0], card: { kind: 'news', items: [
+            { what: 'sparky', name: 'Sparky', line: notices[0] },
+          ] },
+        })])
+      } else {
+        expect(notices).toEqual([])
+        expect(history).toEqual([])
+      }
+      expect(ctx.sparkyDesk.history(other.id)).toEqual([])
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('reports a merge stall in its project chat, reminds hourly, and reports its end once', async () => {
