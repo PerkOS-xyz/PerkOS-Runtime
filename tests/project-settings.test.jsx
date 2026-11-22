@@ -45,6 +45,27 @@ it('exports the project audit and reports a saved file', async () => {
   expect(container.textContent).toContain('Audit trail saved.')
 })
 
+it('exports the current project as a desk, reports success and clears it on cancellation', async () => {
+  api.exportDesk = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+  await render({ project: { ...project, id: 'desk-project' } })
+  await click('Audit')
+  await click('Export as desk')
+  expect(api.exportDesk).toHaveBeenCalledExactlyOnceWith('desk-project')
+  const row = field('Export as desk').closest('.project-setting')
+  expect(row.querySelector('[role="status"]').textContent).toBe('Desk file saved.')
+  await click('Export as desk')
+  expect(row.querySelector('[role="status"]')).toBeNull()
+})
+
+it('shows the error sentence when the desk export fails', async () => {
+  api.exportDesk = vi.fn().mockRejectedValue(new Error('The desk file could not be saved.'))
+  await render()
+  await click('Audit')
+  await click('Export as desk')
+  expect(field('Export as desk').closest('.project-setting').querySelector('[role="status"]').textContent)
+    .toBe('The desk file could not be saved.')
+})
+
 it.each([
   ['person', false, 'Agents work, you review, Codex on Mac Studio asks you to merge.'],
   ['person', true, 'Agents work, you review, Codex on Mac Studio merges on its own.'],
@@ -261,6 +282,7 @@ it('shows the selected remote router on a paired device with the control disable
   expect(field('Longest time for one check').disabled).toBe(true)
   expect(buttons('Save')).toHaveLength(0)
   expect(buttons('Cancel')).toHaveLength(0)
+  expect(container.textContent).not.toContain('Export as desk')
   const controls = [...container.querySelectorAll('input, select, textarea')]
   expect(controls.length).toBeGreaterThan(0)
   expect(controls.every(control => control.disabled)).toBe(true)
