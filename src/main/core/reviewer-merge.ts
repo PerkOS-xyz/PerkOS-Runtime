@@ -117,18 +117,22 @@ async function removeCheckWorktree(folder: string, path: string, fields: LogFiel
 export async function checkPeerMerge(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn): Promise<boolean> {
   const folder = project.folder!
   const signal = turn.signal!
-  const { base, head, tree, full } = input
+  const { base, head, heads, tree, full } = input
+  if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
+    || heads.at(-1) !== head || !heads.every(sha => typeof sha === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)))) return false
   return checkLine.run(turn, async ({ workers }) => {
     if (await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal) !== base) return false
+    const chain = heads === undefined ? undefined : await mergeChain(folder, base, heads, { signal })
+    if (heads !== undefined && chain?.tree !== tree) return false
     const temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-peer-'))
     const run = (args: string[], cwd = temporary) => git(cwd, args, undefined, signal)
     try {
-      if ((await run(['worktree', 'add', '--detach', temporary, base], folder)).code !== 0) return false
+      if ((await run(['worktree', 'add', '--detach', temporary, chain?.commit ?? base], folder)).code !== 0) return false
       const checks = await readChecks(temporary, undefined, async name => {
         const result = await run(['show', base + ':' + name])
         return result.code === 0 ? result.stdout : undefined
       })
-      if (!checks.length || (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0) return false
+      if (!checks.length || (!chain && (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0)) return false
       const matches = async () => {
         const indexed = await run(['write-tree'])
         return indexed.code === 0 && indexed.stdout.trim() === tree && (await run(['diff', '--quiet'])).code === 0

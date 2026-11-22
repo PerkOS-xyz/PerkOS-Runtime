@@ -9,12 +9,13 @@ import { CheckCache } from '../src/main/core/check-cache'
 import { checkJournal, runChecks } from '../src/main/core/proof'
 import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
+import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
 import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -71,6 +72,44 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])(
+  'checks a peer request with %s',
+  async scenario => {
+    vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+    const first = head
+    const branch = (name: string, path: string) => {
+      sh(repo, 'switch', '-qc', name, 'main')
+      write(path, name + '\n')
+      commit()
+      return head
+    }
+    const second = branch('second', 'second.txt')
+    const third = branch('third', 'third.txt')
+    const heads = [first, second, third]
+    const chain = await mergeChain(repo, base, heads)
+    expect(chain?.heads).toEqual(heads)
+
+    const single = scenario === 'single head'
+    const singleTree = sh(repo, 'rev-parse', first + '^{tree}')
+    const tree = single || scenario === 'wrong tree' ? singleTree : chain!.tree
+    if (scenario === 'conflict') heads[1] = branch('conflict', 'feature')
+    if (scenario === 'too many heads') heads.unshift(...Array<string>(8).fill(first))
+
+    const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+      expect(existsSync(join(cwd, 'feature'))).toBe(true)
+      expect(existsSync(join(cwd, 'second.txt'))).toBe(!single)
+      expect(existsSync(join(cwd, 'third.txt'))).toBe(!single)
+      expect(sh(cwd, 'rev-parse', 'HEAD^{tree}')).toBe(single ? sh(repo, 'rev-parse', base + '^{tree}') : tree)
+      return { code: 0, signal: null, timedOut: false, output: '' }
+    })
+    const pass = single || scenario === 'combined'
+    expect(await checkPeerMerge({ ...project, folder: repo }, task, {
+      base, head: single ? first : third, tree, full: true, ...(single ? {} : { heads }),
+    }, { code: 'peer-check', signal: AbortSignal.timeout(20_000) })).toBe(pass)
+    expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
+  },
+)
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
   const origin = join(dir, 'origin')
