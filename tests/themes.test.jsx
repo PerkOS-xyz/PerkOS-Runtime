@@ -331,13 +331,16 @@ it('shows a fallback when the startup script is unavailable', () => {
   expect(document.body.textContent).toContain('Theme controls are unavailable.')
 })
 
-function luminance(value) {
+function rgbChannels(value) {
   const hex = /^#([\da-f]{3}|[\da-f]{6})$/i.exec(value)?.[1]
   const channels = hex?.length === 3 ? [...hex].map(digit => digit.repeat(2)) : hex?.match(/../g)
-  const rgb = channels
+  return channels
     ? channels.map(channel => parseInt(channel, 16))
     : value.replace(/^rgb\((.*)\)$/, '$1').split(',').map(Number)
-  const linear = rgb.map(channel => {
+}
+
+function luminance(value) {
+  const linear = rgbChannels(value).map(channel => {
     const srgb = channel / 255
     return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4
   })
@@ -404,10 +407,46 @@ it('keeps both Sparky message tones distinct and readable across built-in themes
   }
 })
 
+function hueAndSaturation(value) {
+  const [red, green, blue] = rgbChannels(value).map(channel => channel / 255)
+  const max = Math.max(red, green, blue)
+  const min = Math.min(red, green, blue)
+  const chroma = max - min
+  if (chroma === 0) return { hue: 0, saturation: 0 }
+
+  const lightness = (max + min) / 2
+  const saturation = chroma / (1 - Math.abs(2 * lightness - 1))
+  let sector = (red - green) / chroma + 4
+  if (max === red) sector = (green - blue) / chroma
+  else if (max === green) sector = (blue - red) / chroma + 2
+  return { hue: (sector * 60 + 360) % 360, saturation }
+}
+
+it('keeps network status colors readable, saturated, and distinct', () => {
+  const themes = Object.entries(window.perkosTheme.themes).filter(([, theme]) => theme.palette)
+  expect(themes.map(([id]) => id)).toEqual(networks.map(([id]) => id))
+  for (const [id, { palette: { tokens } }] of themes) {
+    const hues = []
+    for (const status of ['--ok-rgb', '--warn-rgb', '--danger-rgb']) {
+      const color = tokens[status]
+      for (const surface of ['--bg-rgb', '--surface-rgb']) {
+        expect(contrast(color, tokens[surface]), `${id} ${status} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+      }
+      const { hue, saturation } = hueAndSaturation(color)
+      expect(saturation, `${id} ${status} saturation`).toBeGreaterThanOrEqual(0.4)
+      for (const [otherStatus, otherHue] of hues) {
+        const distance = Math.abs(hue - otherHue)
+        expect(Math.min(distance, 360 - distance), `${id} ${status} and ${otherStatus} hues`).toBeGreaterThanOrEqual(30)
+      }
+      hues.push([status, hue])
+    }
+  }
+})
+
 it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
-  expect(entry.querySelector('.theme-caption').textContent).toBe('Official colors of ' + name + '. Not affiliated with or endorsed by it.')
+  expect(entry.querySelector('.theme-caption').textContent).toBe('Based on the official colors of ' + name + '. Not affiliated with or endorsed by it.')
   const preview = entry.querySelector('.theme-preview')
   expect(preview.dataset.themeScheme).toBe('dark')
   act(() => entry.querySelector('.theme-card').click())

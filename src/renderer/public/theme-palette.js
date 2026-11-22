@@ -5,7 +5,7 @@ function networkTheme(name, {
     label: name,
     scheme: 'dark',
     ...(mark && { mark }),
-    caption: `Official colors of ${name}. Not affiliated with or endorsed by it.`,
+    caption: `Based on the official colors of ${name}. Not affiliated with or endorsed by it.`,
     palette: {
       name, scheme: 'dark', version: 1,
       tokens: {
@@ -57,33 +57,31 @@ export const builtInThemes = {
   base: networkTheme('Base', {
     bg: '#0A0B0D', surface: '#32353D', surface2: '#5B616E', text: '#FFFFFF', muted: '#B1B7C3',
     muted2: '#FFFFFF', border: '#717886', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
-    secondary: '#3C8AFF', success: '#66C800', warning: '#FFD12F', danger: '#FC401F',
+    secondary: '#3C8AFF', success: '#66C800', warning: '#FFD12F', danger: '#FF8A70',
   }),
   solana: networkTheme('Solana', {
     // From black and the neutral white endpoint: derived surface #141414, surface 2 #202020,
-    // text and surface 2 muted #FFFFFF, muted #A6A6A6, border #404040, warning #D9D9D9, danger #F2F2F2.
+    // text and surface 2 muted #FFFFFF, muted #A6A6A6, and border #404040.
     bg: '#000000', surface: '#141414', surface2: '#202020', text: '#FFFFFF', muted: '#A6A6A6', muted2: '#FFFFFF',
-    border: '#404040', primary: '#9945FF', secondary: '#14F195', success: '#14F195', warning: '#D9D9D9', danger: '#F2F2F2',
+    border: '#404040', primary: '#9945FF', secondary: '#14F195', success: '#14F195', warning: '#FFC145', danger: '#FF6B6B',
   }),
   'robinhood-chain': networkTheme('Robinhood Chain', {
     // Derived from #000000 and #FFFFFF: surface #141414, surface 2 #202020, muted #A6A6A6,
-    // border #404040, secondary #E6E6E6, success #BFBFBF, warning #D9D9D9, danger #F2F2F2.
+    // border #404040 and secondary #E6E6E6.
     bg: '#000000', surface: '#141414', surface2: '#202020', text: '#FFFFFF', muted: '#A6A6A6',
     muted2: '#FFFFFF', // Use main text for the lighter muted role on surface 2.
-    border: '#404040', primary: '#CCFF00', secondary: '#E6E6E6', success: '#BFBFBF', warning: '#D9D9D9', danger: '#F2F2F2',
+    border: '#404040', primary: '#CCFF00', secondary: '#E6E6E6', success: '#4ADE80', warning: '#FFC145', danger: '#FF6B5B',
   }),
   stellar: networkTheme('Stellar', {
     mark: 'stellar-logo-white.png',
-    // Derived from #0F0F0F and #F6F7F8: surface 2 #262627, border #454546, danger #CCCDCE.
-    bg: '#0F0F0F', surface: '#002E5D', surface2: '#262627', text: '#F6F7F8', muted: '#D6D2C4',
+    bg: '#0F0F0F', surface: '#002E5D', surface2: '#0D3F73', text: '#F6F7F8', muted: '#D6D2C4',
     muted2: '#F6F7F8', // Use main text for the lighter muted role on surface 2.
-    border: '#454546', primary: '#FDDA24', secondary: '#B7ACE8', success: '#00A7B5', warning: '#FDDA24', danger: '#CCCDCE',
+    border: '#3A6595', primary: '#FDDA24', secondary: '#B7ACE8', success: '#00C2D1', warning: '#FFB020', danger: '#FF7A6B',
   }),
   stacks: networkTheme('Stacks', {
-    // Derived from #141414 and #F3F2F0: success #C6C6C4 and danger #E8E7E5.
     bg: '#141414', surface: '#303030', surface2: '#484747', text: '#F3F2F0', muted: '#B7B4B0',
     muted2: '#F3F2F0', border: '#605D5D', primary: '#FC6432', secondary: '#9985FF',
-    success: '#C6C6C4', warning: '#FD9D41', danger: '#E8E7E5',
+    success: '#5CCB8F', warning: '#FFC145', danger: '#FF7090',
   }),
 }
 export const maxBytes = 32 * 1024
