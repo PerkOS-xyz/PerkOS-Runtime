@@ -5,12 +5,15 @@ const GIB = 1024 ** 3
 const GB = 1e9
 /** An Apple Silicon computer with this much memory and plenty of disk. */
 const mac = (memoryGb: number, over: Partial<Computer> = {}): Computer => ({ platform: 'darwin', arch: 'arm64', memory: memoryGb * GIB, freeDisk: 500 * GB, ...over })
-const offered = (computer: Computer, all = true): string | undefined => offerFor(computer, all ? LOCAL_MODELS : undefined).model?.label
+const provenRegular = LOCAL_MODELS.filter(model => model.section === 'regular').map(model => ({ ...model, proven: true }))
+const offered = (computer: Computer, all = true): string | undefined => offerFor(computer, all ? provenRegular : undefined).model?.label
 
 describe('the pinned models', () => {
   it('are each one file at one commit, with a size and a checksum', () => {
     for (const model of LOCAL_MODELS) {
       expect(model.url, model.id).toMatch(/^https:\/\/huggingface\.co\/[\w.-]+\/[\w.-]+\/resolve\/[0-9a-f]{40}\/[\w.-]+\.gguf$/)
+      expect(['regular', 'heretic', 'uncensored', 'custom']).toContain(model.section)
+      expect(model.url, model.id).toContain(`https://huggingface.co/${model.source}/resolve/`)
       expect(model.url.endsWith(`/${model.file}`), model.id).toBe(true)
       expect(model.sha256, model.id).toMatch(/^[0-9a-f]{64}$/)
       expect(model.bytes, model.id).toBeGreaterThan(1e9)
@@ -20,6 +23,42 @@ describe('the pinned models', () => {
     expect(new Set(LOCAL_MODELS.map(model => model.sha256)).size).toBe(LOCAL_MODELS.length)
     // Smallest first, which is the order the rule and the lists rely on.
     expect(LOCAL_MODELS.map(model => model.bytes)).toEqual([...LOCAL_MODELS.map(model => model.bytes)].sort((a, b) => a - b))
+  })
+
+  it('pins the Heretic and Uncensored variants with their publisher metadata', () => {
+    expect(LOCAL_MODELS.filter(model => model.section === 'regular')).toHaveLength(9)
+    expect(LOCAL_MODELS.filter(model => model.section !== 'regular')).toMatchObject([
+      {
+        id: 'qwen3.8-27b-abliterated', label: 'Qwen3.8 27B abliterated', section: 'heretic', base: 'Qwen3.8 27B', proven: false,
+        source: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+        file: 'Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf',
+        url: 'https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF/resolve/c4b90228246aef7ecc6cb2be9d80575a911a0f3a/Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf',
+        bytes: 16551316384, sha256: '0c7cfe3060493485bb9a6a51195897b0c1d347a49929206adb9a52170183ea03',
+      },
+      {
+        id: 'qwen3.8-27b-uncensored', label: 'Qwen3.8 27B Uncensored', section: 'uncensored', base: 'Qwen3.8 27B', proven: false,
+        source: 'JonathanColetti/Qwen3.8-27B-Uncensored-GGUF',
+        file: 'Qwen3.8-27B-Uncensored-Q4_K_M.gguf',
+        url: 'https://huggingface.co/JonathanColetti/Qwen3.8-27B-Uncensored-GGUF/resolve/45d0fc0ad6cfcf9eeee6008ddaea925536409b18/Qwen3.8-27B-Uncensored-Q4_K_M.gguf',
+        bytes: 16810714528, sha256: '4c5e2db039e9325ac7724c8846c71356a24ad1cdfa28002d73ecb6be645f9675',
+      },
+      {
+        id: 'qwen3.6-35b-a3b-uncensored', label: 'Qwen3.6 35B A3B Uncensored', section: 'uncensored', base: 'Qwen3.6 35B A3B', proven: false,
+        source: 'HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive',
+        file: 'Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+        url: 'https://huggingface.co/HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive/resolve/f12a584fecbeb5f20001130d8ecd66c9327ae685/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf',
+        bytes: 21166758016, sha256: 'bbef58c37ce88820be9d98b6437f1cf4bac890c947bd55fc7b68e22098574231',
+      },
+    ])
+  })
+
+  it('filters explicit candidates by both section and proof before making an offer', () => {
+    const nonRegular = LOCAL_MODELS.filter(model => model.section !== 'regular').map(model => ({ ...model, proven: true }))
+    const custom = { ...SMALLEST_MODEL, section: 'custom' as const }
+    const offer = offerFor(mac(96), [...LOCAL_MODELS, ...nonRegular, custom])
+    expect([offer.model?.id, ...offer.smaller.map(model => model.id)]).toEqual(['qwen3-coder-30b-a3b', 'gpt-oss-20b', 'qwen3.5-4b'])
+    expect(offerFor(mac(96, { freeDisk: 0 }), [...nonRegular, custom])).toEqual({ smaller: [] })
+    expect(offerFor(mac(96, { platform: 'linux', arch: 'x64' }), [custom])).toEqual({ smaller: [] })
   })
 
   it('start with the model every installation already has, under the same id and file name', () => {
@@ -62,7 +101,7 @@ describe('the model a computer is offered', () => {
   })
 
   it('is the largest that fits, with the smaller ones that fit to choose from', () => {
-    const offer = offerFor(mac(24), LOCAL_MODELS)
+    const offer = offerFor(mac(24), provenRegular)
     expect(offer.model?.label).toBe('GPT-OSS 20B')
     expect(offer.smaller.map(model => model.label)).toEqual(['Gemma 4 12B', 'Qwen3.5 9B', 'Qwen3.5 4B'])
     expect(offer.note).toBeUndefined()
@@ -88,13 +127,13 @@ describe('the model a computer is offered', () => {
 
   it('offers nothing under 8 GB, and says why', () => {
     expect(LEAST_MEMORY).toBe(8 * GIB)
-    expect(offerFor(mac(7.5), LOCAL_MODELS)).toEqual({ smaller: [], note: 'A local model needs at least 8 GB of memory; this computer has 7.5 GB.' })
+    expect(offerFor(mac(7.5), provenRegular)).toEqual({ smaller: [], note: 'A local model needs at least 8 GB of memory; this computer has 7.5 GB.' })
     expect(offered(mac(8))).toBe('Qwen3.5 4B')
   })
 
   it('offers only the small model off Apple Silicon, whatever the memory', () => {
     for (const computer of [mac(64, { arch: 'x64' }), mac(64, { platform: 'linux', arch: 'x64' }), mac(64, { platform: 'win32', arch: 'arm64' }), mac(64, { platform: 'linux' })]) {
-      const offer = offerFor(computer, LOCAL_MODELS)
+      const offer = offerFor(computer, provenRegular)
       expect(offer.model?.label, `${computer.platform} ${computer.arch}`).toBe('Qwen3.5 4B')
       expect(offer.smaller).toEqual([])
     }
@@ -106,15 +145,15 @@ describe('the model a computer is offered', () => {
     expect(fitsDisk(gemma, gemma.bytes + 2 * GB - 1)).toBe(false)
     expect(fitsDisk(gemma, undefined)).toBe(true)
 
-    const offer = offerFor(mac(36, { freeDisk: 10 * GB }), LOCAL_MODELS)
+    const offer = offerFor(mac(36, { freeDisk: 10 * GB }), provenRegular)
     expect(offer.model?.label).toBe('Gemma 4 12B')
     expect(offer.smaller.map(model => model.label)).toEqual(['Qwen3.5 9B', 'Qwen3.5 4B'])
     expect(offer.note).toBe('This computer has the memory for Qwen3-Coder 30B A3B (18.6 GB), but not the free disk. Gemma 4 12B fits.')
 
     // No room even for the smallest: nothing is offered, and the reason is the disk.
-    expect(offerFor(mac(36, { freeDisk: 3 * GB }), LOCAL_MODELS)).toEqual({ smaller: [], note: 'There is not enough free disk for a local model: Qwen3-Coder 30B A3B needs 18.6 GB plus 2 GB free.' })
+    expect(offerFor(mac(36, { freeDisk: 3 * GB }), provenRegular)).toEqual({ smaller: [], note: 'There is not enough free disk for a local model: Qwen3-Coder 30B A3B needs 18.6 GB plus 2 GB free.' })
     // Free space that could not be read is not a reason to refuse.
     const unknown = { platform: 'darwin', arch: 'arm64', memory: 36 * GIB }
-    expect(offerFor(unknown, LOCAL_MODELS).model?.label).toBe('Qwen3-Coder 30B A3B')
+    expect(offerFor(unknown, provenRegular).model?.label).toBe('Qwen3-Coder 30B A3B')
   })
 })
