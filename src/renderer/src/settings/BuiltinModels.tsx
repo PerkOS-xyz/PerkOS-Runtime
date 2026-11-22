@@ -11,6 +11,13 @@ const whole = (value: number): string => `${Math.round(value)} GB`
 const clock = (at: number): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
+const modelSections = [
+  { id: 'regular', heading: 'Regular', description: 'As their makers published them.' },
+  { id: 'heretic', heading: 'Heretic', description: 'Open models changed so they do not refuse. Made by the community.' },
+  { id: 'uncensored', heading: 'Uncensored', description: 'Models retrained not to refuse. Made by the community.' },
+  { id: 'custom', heading: 'Your own', description: 'Models you added by address. Not reviewed by PerkOS.' },
+] as const
+
 /** What the strip shows about the computer, as text, so two readings can be compared. */
 export function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
   const chip = computer.chip ?? (computer.appleSilicon ? 'Apple Silicon' : computer.system === 'macOS' ? 'Intel Mac' : `${computer.system}, ${computer.arch}`)
@@ -136,7 +143,11 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
     const name = !again ? `Download ${model.label}, ${gb(model.sizeGb)}` : model.haveGb > 0 ? `Resume download of ${model.label}` : `Try downloading ${model.label} again`
     // The app offers; it only points at one button, and only while nothing is in use.
     const primary = current === undefined && (again || model.recommended)
-    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
+    const warningId = !again && !model.tested ? `${title}-untested-${model.id}` : undefined
+    return <>
+      <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} aria-describedby={warningId} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
+      {warningId !== undefined && <p className="bm-untested" id={warningId}>Not tested by PerkOS on this computer's engine yet. It may not load.</p>}
+    </>
   }
 
   return (
@@ -162,7 +173,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
           <>
             <p className="hint bm-why">
               {view.computer.appleSilicon
-                ? `We list only models we have tested here. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
+                ? `A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
                 : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
             </p>
             {noRoom && (
@@ -172,57 +183,69 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
               </p>
             )}
             <div className="conn-eyebrow bm-title" id={title}>Models for this computer</div>
-            <ul className="bm-list" aria-labelledby={title}>
-              {listed.map(model => {
-                const status = statusOf(model, view, current)
-                const percent = model.download?.percent
-                const progress = model.download === undefined || model.download.state === 'failed' ? undefined
-                  : percent === undefined ? 'Starting download'
-                  : `${percent}% · ${gb(model.haveGb)} of ${gb(model.sizeGb)}${model.download.state === 'paused' ? ' · paused' : ''}`
-                return (
-                  <li
-                    key={model.id}
-                    className="bm-row"
-                    tabIndex={-1}
-                    aria-labelledby={`${title}-${model.id}`}
-                    data-in-use={model.inUse}
-                    data-recommended={model.recommended && !model.inUse}
-                    data-paused={model.download?.state === 'paused'}
-                    ref={node => { if (node === null) rows.current.delete(model.id); else rows.current.set(model.id, node) }}
-                  >
-                    <div className="bm-main">
-                      <div className="option-head">
-                        <strong id={`${title}-${model.id}`}>{model.label}</strong>
-                        {model.recommended && !model.inUse && <span className="option-tag">Recommended</span>}
-                      </div>
-                      <div className="option-where">
-                        {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
-                      </div>
-                      {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
-                      {status !== '' && <p className="bm-status">{status}</p>}
-                      {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
-                    </div>
-                    <div className="bm-acts"><span className="model-state">{stateOf(model, view)}</span>{actionsOf(model)}</div>
-                    {progress !== undefined && (
-                      <>
-                        <div
-                          className="progress"
-                          role="progressbar"
-                          aria-label={`Downloading ${model.label}`}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={percent ?? 0}
-                          aria-valuetext={percent === undefined ? 'Starting' : `${percent} percent, ${gb(model.haveGb)} of ${gb(model.sizeGb)}`}
+            {modelSections.map(({ id, heading, description }) => {
+              const models = listed.filter(model => model.section === id)
+              if (models.length === 0) return null
+              const headingId = `${title}-section-${id}`
+              return (
+                <section key={id} aria-labelledby={headingId}>
+                  <h4 className="bm-section-heading" id={headingId}>{heading}</h4>
+                  <p className="hint bm-section-description">{description}</p>
+                  <ul className="bm-list" aria-labelledby={headingId}>
+                    {models.map(model => {
+                      const status = statusOf(model, view, current)
+                      const percent = model.download?.percent
+                      const progress = model.download === undefined || model.download.state === 'failed' ? undefined
+                        : percent === undefined ? 'Starting download'
+                        : `${percent}% · ${gb(model.haveGb)} of ${gb(model.sizeGb)}${model.download.state === 'paused' ? ' · paused' : ''}`
+                      return (
+                        <li
+                          key={model.id}
+                          className="bm-row"
+                          tabIndex={-1}
+                          aria-labelledby={`${title}-${model.id}`}
+                          data-in-use={model.inUse}
+                          data-recommended={model.recommended && !model.inUse}
+                          data-paused={model.download?.state === 'paused'}
+                          ref={node => { if (node === null) rows.current.delete(model.id); else rows.current.set(model.id, node) }}
                         >
-                          <i style={{ width: `${percent ?? 4}%` }} />
-                        </div>
-                        <div className="progress-label">{progress}</div>
-                      </>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
+                          <div className="bm-main">
+                            <div className="option-head">
+                              <strong id={`${title}-${model.id}`}>{model.label}</strong>
+                              {model.recommended && !model.inUse && <span className="option-tag">Recommended</span>}
+                            </div>
+                            <div className="bm-source">{model.source}{model.base === undefined ? null : ` · Based on ${model.base}`}</div>
+                            <div className="option-where">
+                              {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
+                            </div>
+                            {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
+                            {status !== '' && <p className="bm-status">{status}</p>}
+                            {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
+                          </div>
+                          <div className="bm-acts"><span className="model-state">{stateOf(model, view)}</span>{actionsOf(model)}</div>
+                          {progress !== undefined && (
+                            <>
+                              <div
+                                className="progress"
+                                role="progressbar"
+                                aria-label={`Downloading ${model.label}`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={percent ?? 0}
+                                aria-valuetext={percent === undefined ? 'Starting' : `${percent} percent, ${gb(model.haveGb)} of ${gb(model.sizeGb)}`}
+                              >
+                                <i style={{ width: `${percent ?? 4}%` }} />
+                              </div>
+                              <div className="progress-label">{progress}</div>
+                            </>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </section>
+              )
+            })}
             {current !== undefined && listed.some(model => model.onDisk && !model.inUse) && <p className="hint bm-why">The model in use cannot be deleted. Use another one first.</p>}
             {cannot.length > 0 && (
               <details className="bm-more">
@@ -231,6 +254,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                   {cannot.map(model => (
                     <li key={model.id}>
                       <div>{model.label} · {gb(model.sizeGb)}</div>
+                      <div className="bm-source">{model.source}{model.base === undefined ? null : ` · Based on ${model.base}`}</div>
                       <div>{model.unavailable === 'system' ? 'Needs an Apple Silicon Mac.' : `Needs about ${gb(model.needMemoryGb)} of memory. This computer can use about ${gb(view.computer.budgetGb)}.`}</div>
                     </li>
                   ))}

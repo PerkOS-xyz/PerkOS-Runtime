@@ -22,7 +22,7 @@ afterEach(async () => {
 
 const computer = (over = {}) => ({ chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 96, budgetGb: 57.6, freeDiskGb: 412, ...over })
 const model = (id, label, sizeGb, over = {}) => ({
-  id, label, sizeGb, thinks: false, needMemoryGb: sizeGb + (sizeGb < 16 ? 2 : 3), needDiskGb: sizeGb + 2, haveGb: 0,
+  id, label, section: 'regular', source: 'maker/model', tested: true, sizeGb, thinks: false, needMemoryGb: sizeGb + (sizeGb < 16 ? 2 : 3), needDiskGb: sizeGb + 2, haveGb: 0,
   onDisk: false, inUse: false, recommended: false, fitsMemory: true, fitsDisk: true, ...over,
 })
 const large = (over = {}) => model('qwen3-coder-30b-a3b', 'Qwen3-Coder 30B A3B', 18.6, { usesGb: 20.9, ...over })
@@ -46,9 +46,10 @@ it('says what the computer has and why these models, then lists them largest fir
   expect([...container.querySelectorAll('.bm-facts dt')].map(each => each.textContent)).toEqual(['Chip', 'Memory', 'Free disk'])
   expect([...container.querySelectorAll('.bm-facts dd')].map(each => each.textContent)).toEqual(['Apple M2 Max', '96 GB', '412.0 GB'])
   expect(container.querySelector('.bm-machine').getAttribute('aria-label')).toBe('This computer: Apple M2 Max, 96 GB of memory, 412.0 GB free disk')
-  expect(text()).toContain('We list only models we have tested here. A model may use up to about 57.6 GB of your memory, which is 60%. Your other apps keep the rest.')
+  expect(text()).toContain('A model may use up to about 57.6 GB of your memory, which is 60%. Your other apps keep the rest.')
 
   expect(rows().map(each => each.querySelector('strong').textContent)).toEqual(['Qwen3-Coder 30B A3B', 'GPT-OSS 20B', 'Qwen3.5 4B'])
+  expect([...container.querySelectorAll('h4')].map(heading => heading.textContent)).toEqual(['Regular'])
   const best = row('Qwen3-Coder 30B A3B')
   expect(best.querySelector('.option-tag').textContent).toBe('Recommended')
   expect(best.querySelector('.option-where').textContent).toBe('18.6 GB download · uses about 20.9 GB of memory')
@@ -74,6 +75,25 @@ it('says what the computer has and why these models, then lists them largest fir
   await press(download)
   expect(onAct).toHaveBeenCalledWith('install:qwen3-coder-30b-a3b')
   expect(said()).toBe('Downloading Qwen3-Coder 30B A3B.')
+})
+
+it('groups models in section order and describes untested downloads', async () => {
+  const heretic = model('heretic', 'Heretic variant', 3, { section: 'heretic', source: 'community/variant', base: 'Qwen3.5 4B', tested: false })
+  const uncensored = model('uncensored', 'Uncensored variant', 3, { section: 'uncensored' })
+  const custom = model('custom', 'My model', 3, { section: 'custom' })
+  await render({ computer: computer(), busy: false, models: [custom, uncensored, small(), heretic] })
+
+  const headings = [...container.querySelectorAll('h4')]
+  expect(headings.map(heading => [heading.textContent, heading.parentElement.querySelector('li strong').textContent])).toEqual([
+    ['Regular', 'Qwen3.5 4B'], ['Heretic', 'Heretic variant'], ['Uncensored', 'Uncensored variant'], ['Your own', 'My model'],
+  ])
+  const variant = row(heretic.label)
+  expect(variant.querySelector('.bm-source').textContent).toBe('community/variant · Based on Qwen3.5 4B')
+  const download = buttons(variant)[0]
+  expect(download.textContent).toBe('Download')
+  expect(document.getElementById(download.getAttribute('aria-describedby')).textContent)
+    .toBe("Not tested by PerkOS on this computer's engine yet. It may not load.")
+  expect(row('Qwen3.5 4B').querySelector('.bm-untested')).toBeNull()
 })
 
 it('points at one button only when nothing is in use yet', async () => {
@@ -187,8 +207,8 @@ it('keeps the models this computer cannot run out of the list, with the reason f
   expect(more.open).toBe(false)
   expect(more.querySelector('summary').textContent).toBe('Models this computer cannot run (2)')
   expect([...more.querySelectorAll('li')].map(each => each.textContent)).toEqual([
-    'Qwen3-Coder 30B A3B · 18.6 GBNeeds about 21.6 GB of memory. This computer can use about 9.6 GB.',
-    'GPT-OSS 20B · 11.6 GBNeeds about 13.6 GB of memory. This computer can use about 9.6 GB.',
+    'Qwen3-Coder 30B A3B · 18.6 GBmaker/modelNeeds about 21.6 GB of memory. This computer can use about 9.6 GB.',
+    'GPT-OSS 20B · 11.6 GBmaker/modelNeeds about 13.6 GB of memory. This computer can use about 9.6 GB.',
   ])
   // Nothing smaller to compare the only row with.
   expect(row('Qwen3.5 4B').querySelector('.bm-status').textContent).toBe('Recommended: the biggest this computer has room for.')
@@ -202,7 +222,7 @@ it('says so off Apple Silicon, where only the small model is listed', async () =
   })
   expect([...container.querySelectorAll('.bm-facts dd')].map(each => each.textContent)).toEqual(['Linux, x64', '32 GB', '100.0 GB'])
   expect(text()).toContain('Only Qwen3.5 4B is listed. Bigger models need an Apple Silicon Mac. A model may use up to about 19.2 GB of your memory, which is 60%.')
-  expect(container.querySelector('details li').textContent).toBe('Qwen3-Coder 30B A3B · 18.6 GBNeeds an Apple Silicon Mac.')
+  expect(container.querySelector('details li').textContent).toBe('Qwen3-Coder 30B A3B · 18.6 GBmaker/modelNeeds an Apple Silicon Mac.')
 })
 
 it('says how much room to free when the disk is full, and offers no button that cannot work', async () => {
