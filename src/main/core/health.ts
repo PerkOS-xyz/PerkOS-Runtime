@@ -710,8 +710,15 @@ export class Health extends Service {
         if (!covered.notes?.some(note => note.id === noteId)) this.ctx.oplog.write(scope, TASK, covered.id, { notes: [...(covered.notes ?? []), { id: noteId, text: `Seen again on ${self.name} in ${new Set(recent.map(each => each.taskId).filter(Boolean)).size} tasks.${originalEvidence}`, author: 'Sparky', at: Date.now(), state: 'queued' }] })
       }
       const last = Math.max(typeof before?.['at'] === 'number' ? before['at'] : 0, typeof before?.['seenAt'] === 'number' ? before['seenAt'] : 0)
+      const lastClosed = covered === undefined ? board.filter(task => task.status === 'Done' && task.healthCause === cause)
+        .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0] : undefined
+      const seenAt = recent.at(-1)?.at
+      const followUpId = lastClosed === undefined ? undefined
+        : createHash('sha256').update(JSON.stringify(['health-follow-up', project.id, lastClosed.id])).digest('hex').slice(0, 32)
+      const followUp = followUpId !== undefined && lastClosed?.statusAt !== undefined && seenAt !== undefined
+        && seenAt > lastClosed.statusAt && !this.ctx.oplog.has(scope, TASK, followUpId)
       const freshFlakyFix = flaky && appTask && covered === undefined && Date.now() - last >= this.window(rule)
-      if (before !== undefined && before['quiet'] !== true && !freshFlakyFix) {
+      if (before !== undefined && before['quiet'] !== true && !freshFlakyFix && !followUp) {
         // Already told: only note, now and then, that it still happens, so the Health view does not call it over.
         const now = Date.now()
         const stillHappening = now - last >= STILL_MS
@@ -724,6 +731,7 @@ export class Health extends Service {
         }
         continue
       }
+      if (lastClosed !== undefined && !followUp) continue
       const verify = flaky && cause !== MANY_TESTS && appTask && covered === undefined
       if (verify && main === undefined) {
         const key = `${project.id}\0${signature}`
@@ -756,20 +764,20 @@ export class Health extends Service {
       }
       if (appTask) {
         // One open task per cause: a new version must not file the same fix again.
-        const name = `Fix a repeated failure: ${cause.slice(0, 70)}`.trim()
         if (covered !== undefined) continue
+        const followUpName = followUp ? `The fix did not hold: ${cause.slice(0, 70)}`.trim() : undefined
+        const recurrence = followUp && lastClosed !== undefined && seenAt !== undefined
+          ? `After ${lastClosed.code ?? lastClosed.id} was done, the failure was seen again at ${new Date(seenAt).toISOString()}. Find why the earlier fix did not hold.\n\n` : ''
         if (flaky) {
           // Computers that reach the limit before syncing publish the same task.
-          const lastClosed = board.filter(task => task.status === 'Done' && task.healthCause === cause)
-            .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0]
-          const id = createHash('sha256').update(JSON.stringify([rule.id, project.id, cause, lastClosed?.id])).digest('hex').slice(0, 32)
+          const id = followUpId ?? createHash('sha256').update(JSON.stringify([rule.id, project.id, cause, null])).digest('hex').slice(0, 32)
           const task = this.ctx.projects.createTask({
             projectId: project.id,
             ownerNode: self.id,
             priority: 'High',
             healthCause: cause,
-            name: cause === MANY_TESTS ? 'Investigate why many test files failed at once' : `Fix a test that fails in tasks that did not change it: ${cause}`,
-            prompt: `${rule.text(self.name, cause, count)}\n\n${rule.fix(cause)}\n${evidence}`,
+            name: followUpName ?? (cause === MANY_TESTS ? 'Investigate why many test files failed at once' : `Fix a test that fails in tasks that did not change it: ${cause}`),
+            prompt: `${recurrence}${rule.text(self.name, cause, count)}\n\n${rule.fix(cause)}\n${evidence}`,
             acceptance: cause === MANY_TESTS ? 'The check folder runs successfully while other checks run.' : '20 passing runs in a row while other checks run.',
           }, undefined, id)
           this.noteFixWaiting(task, project)
@@ -781,10 +789,10 @@ export class Health extends Service {
           ownerNode: self.id,
           priority: 'High',
           healthCause: cause,
-          name,
-          prompt: `Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.not_started or review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
+          name: followUpName ?? `Fix a repeated failure: ${cause.slice(0, 70)}`.trim(),
+          prompt: `${recurrence}Sparky found this on ${self.name} (version ${version}): ${text}\nTasks: ${tasks.join(', ') || 'none recorded'}.\nFind why it happens in the app, fix it, and add a test that fails before the fix. Look in the event log for ${(rule.id === 'repeated' || rule.id === 'looping') ? 'review.failed' : rule.id === 'signed-out' ? 'review.not_started or review.failed with a sign-in reason' : 'reviewer.none_reachable'} entries.`,
           acceptance: 'A test reproduces the failure and passes with the fix; `npm run typecheck` and `npm test` pass.',
-        })
+        }, undefined, followUpId)
         this.noteFixWaiting(task, project)
       } else {
         const coordinator = this.ctx.get('coordinator')
