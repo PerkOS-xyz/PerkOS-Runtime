@@ -14,7 +14,7 @@ beforeEach(() => {
   container = document.createElement('div')
   root = createRoot(container)
   close = vi.fn()
-  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit', 'setReviewRoundLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
+  api = Object.fromEntries(['setRebalanceWaiting', 'setAccess', 'setSelfRepair', 'setLearnAlone', 'setReview', 'setMerger', 'setRouter', 'setMergeAfterApproval', 'setMergePolicy', 'setAllowed', 'update', 'clearFolder', 'pickFolder', 'setFolderPath', 'setReviewLimit', 'setReviewRoundLimit'].map(name => [name, vi.fn().mockResolvedValue(project)]))
   window.perkos = { projects: api, folders: { info: vi.fn().mockResolvedValue({ picker: true }) } }
   HTMLDialogElement.prototype.showModal = function () { this.open = true }
 })
@@ -68,6 +68,8 @@ it('sends edited settings once through their existing APIs and confirms before c
   expect(buttons('Cancel')).toHaveLength(2)
   await change(field('Access'), 'full')
   await change(field('Stuck work'), 'ask')
+  expect(field('Automatic rule acceptance').value).toBe('auto')
+  await change(field('Automatic rule acceptance'), 'ask')
   await change(field('Review'), 'reviewer')
   await change(field('Who merges'), 'mac:codex')
   await change(field('After you approve'), 'auto')
@@ -96,6 +98,7 @@ it('sends edited settings once through their existing APIs and confirms before c
   const calls = {
     setAccess: ['p', 'full'],
     setSelfRepair: ['p', false],
+    setLearnAlone: ['p', false],
     setReview: ['p', 'reviewer'],
     setMerger: ['p', { nodeId: 'mac', agentId: 'codex', name: 'Codex on Mac Studio' }],
     setMergeAfterApproval: ['p', true],

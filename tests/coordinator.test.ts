@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -353,6 +354,48 @@ describe('the lead of a project', () => {
 })
 
 describe('project rules', () => {
+  it.each([
+    { learnAlone: undefined, distinct: true, accepted: true },
+    { learnAlone: undefined, distinct: false, accepted: false },
+    { learnAlone: false, distinct: true, accepted: false },
+  ])('accepts repeated rules only with three different tasks and learning on ($learnAlone, $distinct)', async ({ learnAlone, distinct, accepted }) => {
+    const { ctx } = await machine()
+    await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Learning rules' })
+    if (learnAlone === false) ctx.projects.setLearnAlone(project.id, false)
+    const rule = 'Run the type check before handing in.'
+    vi.spyOn(ctx.work, 'consult').mockResolvedValue(rule)
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First task' })
+    for (let index = 0; index < 3; index++) {
+      const task = index === 0 || !distinct ? first : ctx.projects.createTask({ projectId: project.id, name: 'Next task' })
+      ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'] })
+      ctx.coordinator.proposeRule(ctx.projects.task(task.id)!)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
+      expect(ctx.knowledge.ruleNotes(project.id).map(note => note.body.trim())).toEqual(accepted && index === 2 ? [rule] : [])
+    }
+    const proposals = ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')
+    expect(proposals).toHaveLength(1)
+    expect(proposals[0]?.ok === true).toBe(accepted)
+    expect(ctx.chats.history(sparkyChatId(project.id)).map(message => message.content)).toEqual(accepted
+      ? ['Sparky accepted a rule that three tasks led to: Run the type check before handing in. You can remove it in Knowledge, Rules.'] : [])
+  })
+
+  it('silently dismisses expired proposals while automatic acceptance is off', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Expired rules' })
+    ctx.projects.setLearnAlone(project.id, false)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
+    const old = ctx.coordinator.ask(task, 'Old rule', { kind: 'accept-rule', label: 'Accept', rule: 'Old rule' })
+    const fresh = ctx.coordinator.ask(task, 'Fresh rule', { kind: 'accept-rule', label: 'Accept', rule: 'Fresh rule' })
+    const scope = 'project:' + project.id
+    ctx.oplog.write(scope, 'coordination', old, { ts: Date.now() - 15 * 24 * 60 * 60_000 })
+    ctx.coordinator.settle(project.id)
+    const messages = ctx.coordinator.messages(project.id)
+    expect(messages.find(message => message.id === old)).toMatchObject({ ok: true, answer: 'Rule proposal dismissed.' })
+    expect(messages.find(message => message.id === fresh)?.ok).toBeUndefined()
+    expect(ctx.chats.history(sparkyChatId(project.id))).toEqual([])
+  })
+
   it('retains only the eight most recent bounded send-back notes', async () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Recent feedback' })
@@ -386,6 +429,7 @@ describe('project rules', () => {
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rules project' })
     ctx.projects.setReview(project.id, 'person')
+    ctx.projects.setLearnAlone(project.id, false)
     answers = {}
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
     const consult = vi.spyOn(ctx.work, 'consult')

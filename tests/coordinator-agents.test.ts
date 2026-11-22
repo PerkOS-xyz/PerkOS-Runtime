@@ -257,13 +257,13 @@ describe('coordinator project settings and cycles', () => {
       project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
       router: null, routerMoves: false, merger: null, mergeAfterApproval: false, autoRun: false,
       excludedBuildAgents: [],
-      mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true,
+      mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true, learnAlone: true,
     })
 
     const changes = {
       review: 'person', reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
       merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
-      checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, autoRun: true,
+      checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
       excludedBuildAgents: [nodeId + ':' + agent.id],
     }
     for (const [field, value] of Object.entries(changes)) {

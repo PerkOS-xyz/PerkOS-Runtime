@@ -7,18 +7,18 @@ export const personOnlySettings = 'Only you can change access, allowed commands,
 
 export const settingFields = [
   'review', 'reviewLimit', 'reviewRoundLimit', 'router', 'routerMoves', 'merger', 'mergeAfterApproval',
-  'autoRun', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes', 'selfRepair', 'rebalanceWaiting', 'excludedBuildAgents',
+  'autoRun', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes', 'selfRepair', 'rebalanceWaiting', 'learnAlone', 'excludedBuildAgents',
 ] as const satisfies readonly SettingAction['field'][]
 
 export const settingsBrief = [
   'For a project setting, use {"kind":"setting","field":"...","value":...}. Use one action per field.',
-  'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair and rebalanceWaiting (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
+  'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair, rebalanceWaiting and learnAlone (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
   'For excludedBuildAgents, give the full list of "computerId:agentId" strings for agents kept out of builds. Use [] to clear it.',
   'For theme, use a built-in ID (' + Object.keys(builtInThemes).join(', ') + '), null to clear, or {"name":"...","scheme":"dark","version":1,"tokens":{"--bg-rgb":"#141022","--surface-rgb":"#251E37","--bg-raised-rgb":"#302644","--text":"#FAF4FF","--ember-rgb":"#D99CFF"}} for a custom palette. Scheme can be dark or light. Use supported theme tokens and CSS hex colors.',
   'The card shows current and proposed values. Ask for clarification if the requested value or assignment is unclear. When proposing to enable automation, propose related assignments and limits first.',
 ].join('\n')
 
-type SwitchField = 'routerMoves' | 'mergeAfterApproval' | 'autoRun' | 'selfRepair' | 'rebalanceWaiting'
+type SwitchField = 'routerMoves' | 'mergeAfterApproval' | 'autoRun' | 'selfRepair' | 'rebalanceWaiting' | 'learnAlone'
 type NumberField = 'reviewLimit' | 'reviewRoundLimit' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes'
 type Merger = { nodeId: string; agentId: string }
 
@@ -75,6 +75,7 @@ export function parseSetting(field: unknown, value: unknown): SettingAction {
     case 'autoRun':
     case 'selfRepair':
     case 'rebalanceWaiting':
+    case 'learnAlone':
       if (typeof value === 'boolean') return { kind, field, value }
       break
     default:
