@@ -92,6 +92,81 @@ describe('sse', () => {
 })
 
 describe('runtime-builtin', () => {
+  const address = 'https://huggingface.co/owner/repo/resolve/main/example.gguf'
+  const commit = 'a'.repeat(40)
+  const headers = { 'x-repo-commit': commit, 'x-linked-size': String(PAYLOAD.length), 'x-linked-etag': '"' + SHA + '"' }
+
+  async function customRuntime() {
+    const ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(builtin, { dataDir: dir, computer: () => ({ platform: 'darwin', arch: 'arm64', memory: 16 * 1024 ** 3 }) })
+    return { ctx, runtime: ctx.runtimes.get('builtin')! }
+  }
+
+  it('pins a custom model from HEAD redirects, reloads it, and removes it through the model delete path', async () => {
+    const cdn = 'https://cdn-lfs.huggingface.co/example'
+    const head = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 302, headers: { ...headers, location: cdn } }))
+      .mockResolvedValueOnce(new Response(null))
+    vi.stubGlobal('fetch', head)
+    const first = await customRuntime()
+    const id = 'custom-example-' + SHA.slice(0, 8)
+    const store = join(dir, 'local', 'custom-models.json')
+    try {
+      await first.runtime.act!('custom:add:' + address)
+      expect(head.mock.calls.map(([url, options]) => [String(url), options.method])).toEqual([[address, 'HEAD'], [cdn, 'HEAD']])
+      expect(JSON.parse(readFileSync(store, 'utf8'))).toEqual([expect.objectContaining({
+        id, label: 'example.gguf', section: 'custom', source: 'owner/repo', proven: false,
+        url: address.replace('/main/', '/' + commit + '/'), bytes: PAYLOAD.length, sha256: SHA,
+      })])
+    } finally {
+      vi.unstubAllGlobals()
+      await first.ctx.fiber.dispose()
+    }
+    const second = await customRuntime()
+    try {
+      expect((await second.runtime.status()).builtin?.models).toContainEqual(expect.objectContaining({ id, section: 'custom', tested: false }))
+      const file = join(dir, 'local', 'models', id + '.gguf')
+      mkdirSync(join(dir, 'local', 'models'))
+      writeFileSync(file, PAYLOAD)
+      await second.runtime.act!('custom:remove:' + id)
+      expect(existsSync(file)).toBe(false)
+      expect(JSON.parse(readFileSync(store, 'utf8'))).toEqual([])
+      expect((await second.runtime.status()).builtin?.models.some(model => model.id === id)).toBe(false)
+    } finally {
+      await second.ctx.fiber.dispose()
+    }
+  })
+
+  it('explains address and header refusals', async () => {
+    const head = vi.fn()
+    vi.stubGlobal('fetch', head)
+    const { ctx, runtime } = await customRuntime()
+    try {
+      for (const [bad, reason] of [
+        [address.replace('https:', 'http:'), 'must use HTTPS.'],
+        [address.replace('huggingface.co', 'huggingface.co.example.com'), 'must be on huggingface.co'],
+        [address.replace('/resolve/', '/blob/'), 'path must have the form'],
+        [address.replace('.gguf', '.bin'), 'filename must end in .gguf.'],
+      ]) {
+        await expect(runtime.act!('custom:add:' + bad)).rejects.toThrow(reason)
+      }
+      expect(head).not.toHaveBeenCalled()
+      for (const missing of Object.keys(headers)) {
+        const incomplete = new Headers(headers)
+        incomplete.delete(missing)
+        head.mockResolvedValueOnce(new Response(null, { headers: incomplete }))
+        await expect(runtime.act!('custom:add:' + address)).rejects.toThrow(missing)
+      }
+      head.mockResolvedValueOnce(new Response(null, { headers: { ...headers, 'x-linked-size': '80000000001' } }))
+      await expect(runtime.act!('custom:add:' + address)).rejects.toThrow('80 GB size limit.')
+      expect(existsSync(join(dir, 'local', 'custom-models.json'))).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('names the reason when the machine cannot run it', () => {
     expect(unsupportedReason('plan9', 'mips', 64 * 1024 ** 3)).toMatch(/no engine for plan9/)
     expect(unsupportedReason('darwin', 'arm64', 4 * 1024 ** 3)).toMatch(/at least 8 GB/)

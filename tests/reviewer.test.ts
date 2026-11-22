@@ -2352,6 +2352,33 @@ it('tells builders where proof goes and how to bring in main', async () => {
   expect(review).toContain('go by the proof and do not send back for that alone')
 })
 
+it('asks the reviewer to quote a missing prerequisite only for an empty diff', () => {
+  const t = { name: 'Change', prompt: 'Update the handler' } as import('../src/shared/contract').Task
+  const rule = 'The builder changed no file. If its result says the task needs something it was not given (a file outside the named ones, a decision, access), do not approve: answer that the task needs the person and quote what is missing. Approve an empty change only when the task itself allows finishing with no change.'
+  expect(reviewPrompt(t, '', 4096)).toContain(rule)
+  expect(reviewPrompt(t, 'diff')).not.toContain(rule)
+})
+
+it('keeps an empty change waiting for the person when the builder reports a missing file', async () => {
+  const ctx = await machine(); const { task: t, project } = task(ctx); reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const folder = machines.at(-1)!.dir
+  const missing = 'Completing the change requires adding src/main/api.ts to the allowed files.'
+  const notice = 'The builder stopped: ' + missing
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue('')
+  const ship = vi.spyOn(shipping, 'shipTask')
+  answer = async () => missing + '\nVERDICT: ask the person'
+  ctx.projects.record(t.id, { status: 'Review', result: 'I left the files unchanged. ' + missing, worktree: folder })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(notice)
+  expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review', reviews: [{ state: 'asked the person' }] })
+  expect(ctx.projects.task(t.id)?.reviewAttempt).toBeUndefined()
+  expect(reviewExit(notice).kind).toBe('person')
+  expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({ kind: 'question', taskId: t.id, detail: missing }))
+  await ctx.work.reviewTasks()
+  expect(asked).toHaveLength(1)
+  expect(ship).not.toHaveBeenCalled()
+})
+
 it('stops the task for a decision only a person makes, without running the builder again', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx); reviewer(ctx)
   await ctx.plugin(Coordinator)

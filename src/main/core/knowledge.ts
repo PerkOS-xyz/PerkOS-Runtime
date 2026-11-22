@@ -709,15 +709,23 @@ export class Knowledge extends Service {
 
   /** Accepted rules have their own fixed context budget. */
   rules(projectId: string): string {
+    return this.rulesWithOverflow(projectId).text
+  }
+
+  rulesWithOverflow(projectId: string): { text: string; omitted: number } {
+    const heading = 'Project rules'
+    // ruleNotes inherits newest-first ordering from all().
+    const notes = this.ruleNotes(projectId)
     const lines: string[] = []
-    let size = 0
-    for (const note of this.ruleNotes(projectId)) {
+    let size = heading.length
+    for (const note of notes) {
       const line = `### Rules · ${note.title}\n${note.body.trim()}`
-      if (size + line.length > 2000) continue
+      const added = (lines.length === 0 ? 1 : 2) + line.length
+      if (size + added > 2000) continue
       lines.push(line)
-      size += line.length + 2
+      size += added
     }
-    return lines.length ? `Project rules\n${lines.join('\n\n')}` : ''
+    return { text: lines.length ? `${heading}\n${lines.join('\n\n')}` : '', omitted: notes.length - lines.length }
   }
 
   /** Project matches, global matches, then the remaining familiar lists. */

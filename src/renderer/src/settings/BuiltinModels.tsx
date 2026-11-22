@@ -11,6 +11,82 @@ const whole = (value: number): string => `${Math.round(value)} GB`
 const clock = (at: number): string => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
 
+const modelSections = [
+  { id: 'regular', heading: 'Regular', description: 'As their makers published them.' },
+  { id: 'heretic', heading: 'Heretic', description: 'Open models changed so they do not refuse. Made by the community.' },
+  { id: 'uncensored', heading: 'Uncensored', description: 'Models retrained not to refuse. Made by the community.' },
+  { id: 'custom', heading: 'Your own', description: 'Models you added by address.' },
+] as const
+
+function CustomModelForm() {
+  const [address, setAddress] = useState('')
+  const [reading, setReading] = useState(false)
+  const [error, setError] = useState<string>()
+  const errorId = useId()
+
+  const add = async (): Promise<void> => {
+    if (reading || address.trim() === '') return
+    setReading(true)
+    setError(undefined)
+    try {
+      await window.perkos.runtimes.act('builtin', `custom:add:${address.trim()}`)
+      setAddress('')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+    } finally {
+      setReading(false)
+    }
+  }
+
+  return (
+    <form className="bm-row" onSubmit={event => { event.preventDefault(); void add() }}>
+      <div className="bm-main">
+        <label className="field">Address of a .gguf file on Hugging Face
+          <input value={address} readOnly={reading} aria-describedby={error === undefined ? undefined : errorId}
+            onChange={event => { setAddress(event.target.value); setError(undefined) }} />
+        </label>
+        {reading && <p className="bm-status" role="status">Reading the file's details…</p>}
+        {error !== undefined && <p className="error-line" id={errorId} role="alert">{error}</p>}
+      </div>
+      <button type="submit" className="ghost" disabled={reading || address.trim() === ''}>Add</button>
+    </form>
+  )
+}
+
+function HiddenModelSection({ section, heading, onAccept }: {
+  section: BuiltinView['sections'][number]
+  heading: string
+  onAccept: () => void
+}) {
+  const warningId = useId()
+  const [confirming, setConfirming] = useState(false)
+  const verb = section.id === 'heretic' ? 'changed' : 'retrained'
+  return (
+    <div className="bm-row">
+      <div className="bm-main">
+        <div>{section.models} {section.models === 1 ? 'model' : 'models'}, hidden.</div>
+        {confirming && <p id={warningId} className="bm-status" role="status">
+          These models were {verb} by people in the community so they do not refuse requests. PerkOS did not make or review them. You are responsible for how you use them.
+        </p>}
+      </div>
+      <button type="button" className="ghost" aria-describedby={confirming ? warningId : undefined}
+        onBlur={() => setConfirming(false)}
+        onKeyDown={event => { if (event.key === 'Escape') setConfirming(false) }}
+        onClick={event => {
+          if (confirming) {
+            setConfirming(false)
+            onAccept()
+          } else {
+            event.currentTarget.focus()
+            setConfirming(true)
+          }
+        }}>
+        {confirming ? `Yes, show ${heading} models` : `Show ${heading} models`}
+      </button>
+    </div>
+  )
+}
+
 /** What the strip shows about the computer, as text, so two readings can be compared. */
 export function facts(computer: BuiltinView['computer']): { chip: string; memory: string; disk: string | undefined } {
   const chip = computer.chip ?? (computer.appleSilicon ? 'Apple Silicon' : computer.system === 'macOS' ? 'Intel Mac' : `${computer.system}, ${computer.arch}`)
@@ -75,8 +151,9 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
 
   const now = facts(view.computer)
   const current = view.models.find(model => model.inUse)
-  const listed = view.models.filter(model => model.unavailable === undefined)
-  const cannot = view.models.filter(model => model.unavailable !== undefined)
+  const visible = view.models.filter(model => !view.sections.some(section => section.id === model.section && !section.accepted))
+  const listed = visible.filter(model => model.unavailable === undefined)
+  const cannot = visible.filter(model => model.unavailable !== undefined && model.section !== 'custom')
   const smallest = listed.at(-1)
   // Nothing here to use and no room to get anything: say how much room the smallest needs.
   const noRoom = listed.length > 0 && listed.every(model => !model.onDisk && !model.fitsDisk) && view.computer.freeDiskGb !== undefined && smallest !== undefined
@@ -110,7 +187,8 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
     if (focusRow) rows.current.get(model.id)?.focus()
   }
 
-  const actionsOf = (model: BuiltinModelView): ReactNode => {
+  const actionsOf = (model: BuiltinModelView, warningId: string | undefined): ReactNode => {
+    if (model.unavailable !== undefined) return null
     const { download } = model
     if (download?.state === 'running') {
       return <button key="main" type="button" className="ghost" aria-label={`Cancel download of ${model.label}`} onClick={() => void run(model, 'cancel', `Download of ${model.label} paused.`)}>Cancel</button>
@@ -136,7 +214,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
     const name = !again ? `Download ${model.label}, ${gb(model.sizeGb)}` : model.haveGb > 0 ? `Resume download of ${model.label}` : `Try downloading ${model.label} again`
     // The app offers; it only points at one button, and only while nothing is in use.
     const primary = current === undefined && (again || model.recommended)
-    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
+    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} aria-describedby={warningId} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
   }
 
   return (
@@ -156,13 +234,14 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
       </div>
       {now.disk === undefined && <p className="hint bm-why">Free disk could not be read. Downloads are still allowed.</p>}
 
-      {view.computer.blocked !== undefined
+      <>
+        {view.computer.blocked !== undefined
         ? <p>{view.computer.blocked} Free online models and subscriptions are still available.</p>
         : (
           <>
             <p className="hint bm-why">
               {view.computer.appleSilicon
-                ? `We list only models we have tested here. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
+                ? `A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
                 : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
             </p>
             {noRoom && (
@@ -172,57 +251,92 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
               </p>
             )}
             <div className="conn-eyebrow bm-title" id={title}>Models for this computer</div>
-            <ul className="bm-list" aria-labelledby={title}>
-              {listed.map(model => {
-                const status = statusOf(model, view, current)
-                const percent = model.download?.percent
-                const progress = model.download === undefined || model.download.state === 'failed' ? undefined
-                  : percent === undefined ? 'Starting download'
-                  : `${percent}% · ${gb(model.haveGb)} of ${gb(model.sizeGb)}${model.download.state === 'paused' ? ' · paused' : ''}`
-                return (
-                  <li
-                    key={model.id}
-                    className="bm-row"
-                    tabIndex={-1}
-                    aria-labelledby={`${title}-${model.id}`}
-                    data-in-use={model.inUse}
-                    data-recommended={model.recommended && !model.inUse}
-                    data-paused={model.download?.state === 'paused'}
-                    ref={node => { if (node === null) rows.current.delete(model.id); else rows.current.set(model.id, node) }}
-                  >
-                    <div className="bm-main">
-                      <div className="option-head">
-                        <strong id={`${title}-${model.id}`}>{model.label}</strong>
-                        {model.recommended && !model.inUse && <span className="option-tag">Recommended</span>}
-                      </div>
-                      <div className="option-where">
-                        {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
-                      </div>
-                      {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
-                      {status !== '' && <p className="bm-status">{status}</p>}
-                      {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
-                    </div>
-                    <div className="bm-acts"><span className="model-state">{stateOf(model, view)}</span>{actionsOf(model)}</div>
-                    {progress !== undefined && (
-                      <>
-                        <div
-                          className="progress"
-                          role="progressbar"
-                          aria-label={`Downloading ${model.label}`}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={percent ?? 0}
-                          aria-valuetext={percent === undefined ? 'Starting' : `${percent} percent, ${gb(model.haveGb)} of ${gb(model.sizeGb)}`}
+          </>
+        )}
+            {modelSections.map(({ id, heading, description }) => {
+              const section = view.sections.find(section => section.id === id)
+              const models = (id === 'custom' ? visible : listed).filter(model => model.section === id)
+              if (id !== 'custom' && (view.computer.blocked !== undefined || (section === undefined && models.length === 0))) return null
+              const headingId = `${title}-section-${id}`
+              return (
+                <section key={id} aria-labelledby={headingId}>
+                  <div className="option-head">
+                    <h4 className="bm-section-heading" id={headingId}>{heading}</h4>
+                    {section?.accepted && <button type="button" className="ghost" aria-label={`Hide ${heading} models`}
+                      onClick={() => void onAct(`section:hide:${id}`)}>Hide</button>}
+                  </div>
+                  {section?.accepted === false ? (
+                    <HiddenModelSection section={section} heading={heading} onAccept={() => void onAct(`section:accept:${id}`)} />
+                  ) : <p className="hint bm-section-description">{description}</p>}
+                  {id === 'custom' && <CustomModelForm />}
+                  {models.length > 0 && <ul className="bm-list" aria-labelledby={headingId}>
+                    {models.map(model => {
+                      const status = model.unavailable === 'system' ? 'Needs an Apple Silicon Mac.'
+                        : model.unavailable === 'memory' ? `Needs about ${gb(model.needMemoryGb)} of memory.` : statusOf(model, view, current)
+                      const warningId = model.unavailable === undefined && !model.onDisk && model.download === undefined && !model.tested ? `${title}-untested-${model.id}` : undefined
+                      const removeId = `custom:remove:${model.id}`
+                      const percent = model.download?.percent
+                      const progress = model.download === undefined || model.download.state === 'failed' ? undefined
+                        : percent === undefined ? 'Starting download'
+                        : `${percent}% · ${gb(model.haveGb)} of ${gb(model.sizeGb)}${model.download.state === 'paused' ? ' · paused' : ''}`
+                      return (
+                        <li
+                          key={model.id}
+                          className="bm-row"
+                          tabIndex={-1}
+                          aria-labelledby={`${title}-${model.id}`}
+                          data-in-use={model.inUse}
+                          data-recommended={model.recommended && !model.inUse}
+                          data-paused={model.download?.state === 'paused'}
+                          ref={node => { if (node === null) rows.current.delete(model.id); else rows.current.set(model.id, node) }}
                         >
-                          <i style={{ width: `${percent ?? 4}%` }} />
-                        </div>
-                        <div className="progress-label">{progress}</div>
-                      </>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
+                          <div className="bm-main">
+                            <div className="option-head">
+                              <strong id={`${title}-${model.id}`}>{model.label}</strong>
+                              {model.recommended && !model.inUse && <span className="option-tag">Recommended</span>}
+                            </div>
+                            <div className="bm-source">{model.source}{model.base === undefined ? null : ` · Based on ${model.base}`}</div>
+                            <div className="option-where">
+                              {gb(model.sizeGb)} {model.onDisk ? 'on disk' : 'download'}{model.usesGb === undefined ? '' : ` · uses about ${gb(model.usesGb)} of memory`}
+                            </div>
+                            {model.download?.state === 'failed' && <p className="error-line" role="alert">Download stopped. {model.download.failure}</p>}
+                            {status !== '' && <p className="bm-status">{status}</p>}
+                            {id === 'custom' && <p className="bm-note">Not reviewed by PerkOS. Check its license and who made it.</p>}
+                            {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
+                          </div>
+                          <div className="bm-acts">
+                            {model.unavailable === undefined && <span className="model-state">{stateOf(model, view)}</span>}
+                            {actionsOf(model, warningId)}
+                            {id === 'custom' && <RuntimeActionButton key={removeId}
+                              action={{ id: removeId, label: 'Remove from the list', confirm: `Yes, remove ${model.label} from the list` }}
+                              name={`Remove ${model.label} from the list`}
+                              onRun={() => void run(model, removeId, `${model.label} removed from the list.`)}
+                            />}
+                            {warningId !== undefined && <p className="bm-untested" id={warningId}>Not tested by PerkOS on this computer's engine yet. It may not load.</p>}
+                          </div>
+                          {progress !== undefined && (
+                            <>
+                              <div
+                                className="progress"
+                                role="progressbar"
+                                aria-label={`Downloading ${model.label}`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={percent ?? 0}
+                                aria-valuetext={percent === undefined ? 'Starting' : `${percent} percent, ${gb(model.haveGb)} of ${gb(model.sizeGb)}`}
+                              >
+                                <i style={{ width: `${percent ?? 4}%` }} />
+                              </div>
+                              <div className="progress-label">{progress}</div>
+                            </>
+                          )}
+                        </li>
+                      )
+                    })}
+                  </ul>}
+                </section>
+              )
+            })}
             {current !== undefined && listed.some(model => model.onDisk && !model.inUse) && <p className="hint bm-why">The model in use cannot be deleted. Use another one first.</p>}
             {cannot.length > 0 && (
               <details className="bm-more">
@@ -231,14 +345,14 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                   {cannot.map(model => (
                     <li key={model.id}>
                       <div>{model.label} · {gb(model.sizeGb)}</div>
+                      <div className="bm-source">{model.source}{model.base === undefined ? null : ` · Based on ${model.base}`}</div>
                       <div>{model.unavailable === 'system' ? 'Needs an Apple Silicon Mac.' : `Needs about ${gb(model.needMemoryGb)} of memory. This computer can use about ${gb(view.computer.budgetGb)}.`}</div>
                     </li>
                   ))}
                 </ul>
               </details>
             )}
-          </>
-        )}
+      </>
       <p className="bm-sr" role="status">{said}</p>
     </>
   )

@@ -899,6 +899,9 @@ button { cursor: pointer; }
 
 .card .bm-why { margin: 10px 0 0; }
 .bm-title { margin-top: 14px; }
+.bm-section-heading { margin: 12px 0 2px; }
+.card .bm-section-description { margin: 0; }
+.bm-source { overflow-wrap: anywhere; }
 .bm-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .bm-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-60); }
 .bm-row[data-recommended='true'] { border-color: var(--ember-soft-40); }
@@ -909,6 +912,8 @@ button { cursor: pointer; }
 .card .bm-note { margin: 4px 0 0; font-size: 12px; font-style: italic; color: var(--text-faint); }
 .bm-main .error-line { margin: 6px 0 0; }
 .bm-acts { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
+.bm-acts:has(.bm-untested) { max-width: min(100%, 16rem); }
+.card .bm-untested { flex-basis: 100%; margin: 0; font-size: 12px; }
 .bm-row .progress { flex: 1 1 100%; margin-top: 0; }
 .bm-row .progress-label { flex: 1 1 100%; margin-top: -6px; }
 .bm-row[data-paused='true'] .progress i { background: var(--off); }

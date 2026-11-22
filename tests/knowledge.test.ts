@@ -59,6 +59,19 @@ describe('notes as Markdown files', () => {
   })
 })
 
+it('sends the newest project rules first and counts rules over the budget', () => {
+  const { id } = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Rules' })
+  const scope = `project:${id}`
+  for (const [title, updatedAt] of [['Alpha', 3], ['Beta', 1], ['Gamma', 4], ['Delta', 2]] as const) {
+    ctx.knowledge.write(scope, { title, body: 'Check the output. '.repeat(50), category: 'Rules' }, 'person', updatedAt)
+  }
+  const { text, omitted } = ctx.knowledge.rulesWithOverflow(id)
+  expect(text.match(/^### Rules · .+$/gm)).toEqual(['### Rules · Gamma', '### Rules · Alpha'])
+  expect(text.length).toBeLessThanOrEqual(2000)
+  expect(omitted).toBe(2)
+  expect(ctx.knowledge.rules(id)).toBe(text)
+})
+
 describe('project lessons', () => {
   const project = () => ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Release' })
 

@@ -1003,7 +1003,8 @@ export interface BuiltinView {
   }
   /** A download is running. One runs at a time. */
   busy: boolean
-  /** The Regular catalog models, largest first. */
+  sections: { id: 'heretic' | 'uncensored'; accepted: boolean; acceptedAt?: number; models: number }[]
+  /** The visible catalog models, largest first. */
   models: BuiltinModelView[]
 }
 

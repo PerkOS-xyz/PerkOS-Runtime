@@ -56,6 +56,45 @@ it('names both lists for a mixed failure without retrying', async () => {
   expect(runShell).toHaveBeenCalledTimes(1)
 })
 
+it.each([
+  {
+    output: ['FAIL tests/scan.test.ts > finds a violation', 'AssertionError: src/main/core/x.ts:12: missing reason'],
+    own: ['tests/scan.test.ts'],
+    untouched: [],
+  },
+  {
+    output: ['FAIL tests/scan.test.ts > finds a violation', 'AssertionError: src/main/core/y.ts:12: missing reason'],
+    own: [],
+    untouched: ['tests/scan.test.ts'],
+  },
+  {
+    output: ['FAIL tests/scan.test.ts', 'FAIL tests/other.test.ts', '  "src/main/core/x.ts:12: missing reason",'],
+    own: ['tests/other.test.ts'],
+    untouched: ['tests/scan.test.ts'],
+  },
+])('attributes diagnostic paths to their failure heading ($own / $untouched)', async ({ output, own, untouched }) => {
+  setup(output.join('\n'), 'src/main/core/x.ts\0')
+  const [proof] = await runChecks({
+    folder: '/task', full: false, retryUntouchedInPlace: false, checks: [{ label: 'Tests', command: 'npx vitest run' }],
+  })
+  expect(proof).toMatchObject({ status: 'failed', ownFailedFiles: own, untouchedFailedFiles: untouched })
+})
+
+it('keeps at most 50 diagnostic paths per file when replaying truncated output', async () => {
+  setup('', 'src/main/core/x.ts\0')
+  vi.mocked(runShell).mockReset().mockImplementation(streamed([
+    'FAIL tests/scan.test.ts',
+    ...Array.from({ length: 50 }, (_, i) => `src/main/core/file${i}.ts:12`),
+    'src/main/core/x.ts:12',
+    'FAIL tests/other.test.ts',
+    'src/main/core/y.ts:12',
+  ].join('\n')))
+  const [proof] = await runChecks({
+    folder: '/task', full: false, retryUntouchedInPlace: false, checks: [{ label: 'Tests', command: 'npx vitest run' }],
+  })
+  expect(proof).toMatchObject({ ownFailedFiles: [], untouchedFailedFiles: ['tests/scan.test.ts', 'tests/other.test.ts'] })
+})
+
 it('puts added test results before long suite output and preserves the suite summary after an untouched retry', async () => {
   setup('FAIL tests/quiet.test.ts\n' + 'long output '.repeat(400) + '\nTest Files 1 failed | 20 passed', '', 'tests/x.test.ts\0')
   vi.mocked(existsSync).mockReturnValue(true)

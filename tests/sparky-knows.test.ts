@@ -3,7 +3,7 @@ import type { BuiltinView, RuntimeStatus } from '../src/shared/contract'
 import { NO_NAME, personAndComputer } from '../src/shared/sparky-knows'
 
 const status = (id: string, label: string, more: Partial<RuntimeStatus> = {}): RuntimeStatus => ({ id, label, where: '', local: false, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [], ...more })
-const computer = (more: Partial<BuiltinView['computer']> = {}): BuiltinView => ({ computer: { chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 31.6, budgetGb: 20, ...more }, busy: false, models: [] })
+const computer = (more: Partial<BuiltinView['computer']> = {}): BuiltinView => ({ computer: { chip: 'Apple M2 Max', system: 'macOS', arch: 'arm64', appleSilicon: true, memoryGb: 31.6, budgetGb: 20, ...more }, busy: false, sections: [], models: [] })
 const cli = (signedIn: boolean, connected: boolean, installed = true): Pick<RuntimeStatus, 'subscription' | 'cli'> => ({ subscription: true, cli: { installed, signedIn, connected, login: 'tool login' } })
 
 describe('what Sparky is told about the person and the computer', () => {

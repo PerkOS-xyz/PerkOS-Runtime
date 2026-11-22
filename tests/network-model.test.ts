@@ -6,7 +6,7 @@ import type { AgentActivity } from '../src/renderer/src/agents/agentActivity'
 const bot = (id: string, extra: Partial<Bot> = {}): Bot => ({ id, name: id, role: 'builder', runtime: 'codex', model: '', instructions: '', createdAt: 0, ...extra })
 const runtime = (system: string, extra: Partial<RuntimeStatus> = {}): RuntimeStatus => ({
   id: 'codex', label: 'Codex', where: '', local: true, state: 'ready', detail: '', models: [], defaultModel: '', actions: [],
-  builtin: { computer: { chip: 'Apple M2 Ultra', system, arch: 'arm64', appleSilicon: true, memoryGb: 64, budgetGb: 32 }, busy: false, models: [] },
+  builtin: { computer: { chip: 'Apple M2 Ultra', system, arch: 'arm64', appleSilicon: true, memoryGb: 64, budgetGb: 32 }, busy: false, sections: [], models: [] },
   ...extra,
 })
 const node = (id: string, name: string, extra: Partial<NodeView> = {}): NodeView => ({ id, name, url: `http://${id}:3170`, state: 'online', linkedAt: 0, queued: [], ...extra })
