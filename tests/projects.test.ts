@@ -9,7 +9,7 @@ import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { waitingLabel } from '../src/shared/tasks'
+import { waitingFor, waitingLabel } from '../src/shared/tasks'
 import { sharedData } from './shared-data'
 
 let dataDir: string
@@ -364,6 +364,57 @@ describe('task codes', () => {
 
 it('waiting label lists each code with its status', () => {
   expect(waitingLabel([{ name: 'First', code: 'PRT-31', status: 'Review' }, { name: 'Second', code: 'PRT-4', status: 'In progress' }])).toBe('Waiting: PRT-31 (Review), PRT-4 (In progress)')
+})
+
+it('sets, replaces and clears waits for another project', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Console' })
+    const api = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'API' })
+    const endpoint = ctx.projects.createTask({ projectId: api.id, name: 'Endpoint', status: 'Review' })
+    const ready = ctx.projects.createTask({ projectId: api.id, name: 'Ready', status: 'Done' })
+    const task = ctx.projects.createTask({
+      projectId: project.id, name: 'Connect', outsideWaits: [{ projectId: api.id, task: endpoint.code! }],
+    })
+    expect(task.outsideWaits).toEqual([{ projectId: api.id, taskId: endpoint.id, label: 'API TASK-1', status: 'Review' }])
+    expect(waitingLabel(waitingFor(ctx.projects.board(project.id)).get(task.id)!)).toBe('Waiting: API TASK-1 (Review)')
+    const replaced = ctx.projects.updateTask(task.id, { outsideWaits: [{ projectId: api.id, task: ready.id }] })
+    expect(replaced.outsideWaits).toEqual([{ projectId: api.id, taskId: ready.id, label: 'API TASK-2', status: 'Done' }])
+    expect(waitingFor(ctx.projects.board(project.id)).get(task.id)).toEqual([])
+    expect(ctx.projects.updateTask(task.id, { name: 'Connect API' }).outsideWaits).toEqual(replaced.outsideWaits)
+    expect(ctx.projects.updateTask(task.id, { outsideWaits: [] }).outsideWaits).toBeUndefined()
+    expect(ctx.oplog.get(`project:${project.id}`, 'task', task.id)?.outsideWaits).toEqual([])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('refuses invalid outside waits and cycles through local and outside waits', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Console' })
+    const api = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'API' })
+    const draft = { projectId: project.id, name: 'Connect' }
+    const task = ctx.projects.createTask(draft)
+    const endpoint = ctx.projects.createTask({
+      projectId: api.id, name: 'Endpoint', outsideWaits: [{ projectId: project.id, task: task.id }],
+    })
+    const wrapper = ctx.projects.createTask({ projectId: api.id, name: 'Wrapper', parents: [endpoint.id] })
+    const wait = { projectId: api.id, task: wrapper.id }
+    const cases = [
+      [[{ projectId: 'missing', task: endpoint.id }], 'This computer does not have the project of that wait.'],
+      [[{ projectId: api.id, task: task.id }], `Task ${task.id} was not found in this project.`],
+      [[{ projectId: project.id, task: task.id }], 'Use a normal wait for a task of the same project.'],
+      [Array.from({ length: 21 }, () => wait), 'A task can have at most 20 waits for other projects.'],
+      [[wait], 'Those waits would create a cycle.'],
+    ] as const
+    for (const [waits, message] of cases) {
+      const outsideWaits = [...waits]
+      expect(() => ctx.projects.updateTask(task.id, { outsideWaits })).toThrow(message)
+      if (message !== 'Those waits would create a cycle.') {
+        expect(() => ctx.projects.createTask({ ...draft, outsideWaits })).toThrow(message)
+      }
+    }
+    expect(ctx.projects.task(task.id)?.outsideWaits).toBeUndefined()
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('bounds stored acceptance when creating or updating a task', async () => {

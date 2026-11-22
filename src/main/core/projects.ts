@@ -919,6 +919,29 @@ export class Projects extends Service {
     return task
   }
 
+  private resolveOutsideWaits(projectId: string, taskId: string, waits: NonNullable<TaskDraft['outsideWaits']>): NonNullable<Task['outsideWaits']> {
+    if (waits.length > 20) throw new Error('A task can have at most 20 waits for other projects.')
+    const seen = new Set<string>()
+    return waits.map(wait => {
+      if (wait.projectId === projectId) throw new Error('Use a normal wait for a task of the same project.')
+      const project = this.items.find(item => item.id === wait.projectId)
+      if (project === undefined) throw new Error('This computer does not have the project of that wait.')
+      const task = this.resolveTask(project.id, wait.task)
+      const pending = [{ projectId: project.id, taskId: task.id }]
+      while (pending.length > 0) {
+        const next = pending.pop()!
+        if (next.projectId === projectId && next.taskId === taskId) throw new Error('Those waits would create a cycle.')
+        const key = JSON.stringify([next.projectId, next.taskId])
+        if (seen.has(key)) continue
+        seen.add(key)
+        const dependency = this.task(next.taskId, next.projectId)
+        for (const parent of dependency?.parents ?? []) pending.push({ projectId: next.projectId, taskId: parent })
+        for (const outside of dependency?.outsideWaits ?? []) pending.push(outside)
+      }
+      return { projectId: project.id, taskId: task.id, label: `${project.name} ${task.code ?? task.name}`, status: task.status }
+    })
+  }
+
   private warnRepeatedCodes(task: Task, references: string[], by?: Initiator): void {
     const log = this.ctx.get('log')
     if (log === undefined || references.length === 0) return
@@ -982,6 +1005,7 @@ export class Projects extends Service {
     const numbers = this.ctx.oplog.list(projectScope(project.id), TASK).map(row => Number(String(row.fields['code'] ?? '').split('-').pop()) || 0)
     const allocation = `${this.project(project.id)!.key}-${Math.max(0, ...numbers) + 1}`
     const id = sharedId ?? randomUUID()
+    const outsideWaits = draft.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, draft.outsideWaits)
     const now = Date.now()
     const unassigned = (draft.agentId ?? '') === '' && draft.ownerNode === undefined
     const place = unassigned && this.router(project.id)?.moves === true
@@ -997,6 +1021,7 @@ export class Projects extends Service {
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan({ ...draft, parents }),
+      ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
       createdAt: now,
@@ -1176,6 +1201,7 @@ export class Projects extends Service {
     const scope = projectScope(project.id)
     const id = current.id
     const codeReferences = reference === id ? [] : [reference]
+    const outsideWaits = patch.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, patch.outsideWaits)
     const parents = patch.parents?.map(parent => {
       // An existing dependency can outlive its task.
       if (current.parents?.includes(parent) && this.ctx.oplog.has(scope, TASK, parent)) return parent
@@ -1214,6 +1240,7 @@ export class Projects extends Service {
       ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
+      ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...(reassigned || place ? assignment : {}),
       ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
       ...(current.connectionRetry !== undefined && patch.status !== undefined && patch.status !== 'In progress' ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
