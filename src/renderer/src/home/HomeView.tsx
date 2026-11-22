@@ -7,6 +7,7 @@ import { agoText } from '../../../shared/recap'
 import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
+import { SPARKY_ADMIN } from '../../../shared/sparky-roles'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -310,6 +311,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
             </>
           )}
           <div className="home-sparky-words">
+            {sparky !== undefined && <strong>{SPARKY_ADMIN}</strong>}
             <h1>{greeting}, {profile.name}.</h1>
             {sparky !== undefined && <p className="home-sparky-reply">{headline.line || openingQuestion}</p>}
             {sparky !== undefined && headlineAnswer !== undefined && <p className="home-empty">Answered {agoText(headlineAnswer.at, now)}</p>}
@@ -331,7 +333,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               live={arriving}
               completed={completed}
               notice={alone ? undefined : decisionError ?? notice}
-              placeholder="Ask Sparky anything, about any project or none"
+              placeholder={`Ask ${SPARKY_ADMIN} anything, about any project or none`}
               startAtTop
               empty={null}
               liveTalk={!onDevice}

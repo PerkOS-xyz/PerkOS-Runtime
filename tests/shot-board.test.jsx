@@ -115,7 +115,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     if (view.startsWith('desk-')) {
       const panel = host.querySelector('.desk-right[data-open="true"]')
       const projectChat = view === 'desk-project-chat'
-      expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky')
+      expect(panel.querySelector('.desk-chat-switch [aria-pressed="true"]').textContent).toBe(projectChat ? 'Project chat' : 'Sparky PM')
       expect(panel.querySelector('.room') !== null).toBe(projectChat)
       expect(panel.querySelector('.sparky-panel') !== null).toBe(!projectChat)
       if (composerWidth) {

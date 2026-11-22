@@ -47,7 +47,10 @@ const buttons = () => [...container.querySelectorAll('.home-start')].map(each =>
 
 it('shows the dashboard beside Sparky and opens the talk with the first word', async () => {
   await home(said('It is two tasks from done.\nACTION: open Cafe site'))
-  expect(container.querySelector('.home-dashboard').nextElementSibling.className).toBe('home-sparky')
+  const chat = container.querySelector('.home-dashboard').nextElementSibling
+  expect(chat.className).toBe('home-sparky')
+  expect(chat.getAttribute('aria-label')).toBe('Sparky on Home')
+  expect(chat.querySelector('.home-sparky-words strong').textContent).toBe('Sparky Admin')
   expect(alone()).toBe('true')
   expect(container.querySelector('[data-history]').textContent).toBe('')
   expect(container.querySelector('.home-map')).toBeNull()

@@ -1,5 +1,6 @@
 import type { Routine, RoutineDraft, TaskPriority } from './contract'
 import { sayable } from './initiator'
+import { sparkyAdminSentence } from './sparky-roles'
 import { hasUnseen } from './unseen'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
 
@@ -87,6 +88,7 @@ export const proposalBrief = [
 ].join('\n')
 
 export const homeProposalBrief = [
+  sparkyAdminSentence,
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
   'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',

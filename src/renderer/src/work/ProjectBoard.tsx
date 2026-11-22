@@ -14,6 +14,7 @@ import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
 import { CompactTask, compactTaskState, TaskStatePill } from './CompactTask'
+import { SPARKY_PM } from '../../../shared/sparky-roles'
 import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
 import { BoardMotion, BoardCardMotion } from './BoardMotion'
@@ -237,7 +238,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const legacyChat = desk === undefined && showChat
   const chatView = chat === undefined ? 'sparky' : layout.conversation
   const chatChoices = [
-    { view: 'sparky', label: 'Sparky', unread: desk?.unread ?? 0 },
+    { view: 'sparky', label: SPARKY_PM, unread: desk?.unread ?? 0 },
     { view: 'chat', label: 'Project chat', unread: desk?.chatUnread ?? 0 },
   ] as const
   const unread = (desk?.unread ?? 0) + (desk?.chatUnread ?? 0)

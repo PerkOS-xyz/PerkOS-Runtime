@@ -137,6 +137,7 @@ it('shows the same model notice on Home and in project chat, with one action on 
     <SparkyPanel project={project} sparky={sparky} runtime={runtime} tasks={tasks} computers={1}
       modelProblem={modelProblem} sparkyRecovery={sparkyRecovery} onRead={() => {}} onNotice={() => {}} />
   </>))
+  expect(container.querySelector('.home-sparky textarea').placeholder).toBe('Ask Sparky Admin anything, about any project or none')
   expect([...container.querySelectorAll('.home-model')].map(element => element.textContent))
     .toEqual(Array(2).fill('I am signed out of Codex on this computer. Sign in under Settings, Models'))
   expect(container.querySelector('.msg.user small').textContent).toBe('Waiting for Sparky')

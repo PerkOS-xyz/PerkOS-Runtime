@@ -26,6 +26,7 @@ import { mergeCardState } from '../../shared/merges'
 import { builtInStatusReply as STATUS_REPLY, sparkyProblem, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
 import { answers, canAnswer, sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
+import { sparkyPmSentence } from '../../shared/sparky-roles'
 import { FINISH_REVIEW, homeProposalBrief, InvalidTaskName, parseHomeProposal, parseProposal, type ProposedAction, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, routineSchedule, splitProposal, taskNameRule } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
@@ -128,7 +129,7 @@ const UNSHOWN: Readonly<Record<DeskAction, string>> = {
 export function deskBrief(input: { project: Project; business: string; status: SparkyStatus; knowledge?: string; tasks?: string; actions?: string; crew?: string; evidence?: string; canShowWorkload?: boolean }): string {
   const { project, business, status } = input
   return [
-    `You are Sparky, one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
+    `${sparkyPmSentence(project.name)} You are one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
     builderBrief,
