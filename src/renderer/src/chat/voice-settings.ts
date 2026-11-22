@@ -10,7 +10,24 @@ function saveChoice(key: string, value: string): void {
 }
 
 const MICROPHONE = 'perkos.voice.microphone'
+const LIVE = 'perkos.voice.live'
 const voiceKey = (language: SpokenLanguage) => `perkos.voice.output.${language}`
+export const voiceLive = (): boolean => readChoice(LIVE) !== '0'
+export function setVoiceLive(on: boolean): void {
+  saveChoice(LIVE, on ? '1' : '0')
+  window.dispatchEvent(new Event(LIVE))
+}
+
+export function watchVoiceLive(update: () => void): () => void {
+  const changed = (event: StorageEvent): void => { if (event.key === LIVE || event.key === null) update() }
+  window.addEventListener(LIVE, update)
+  window.addEventListener('storage', changed)
+  return () => {
+    window.removeEventListener(LIVE, update)
+    window.removeEventListener('storage', changed)
+  }
+}
+
 export const microphoneChoice = (): string => readChoice(MICROPHONE) ?? ''
 export const setMicrophoneChoice = (id: string): void => saveChoice(MICROPHONE, id)
 export const savedVoice = (language: SpokenLanguage): string | null => readChoice(voiceKey(language))

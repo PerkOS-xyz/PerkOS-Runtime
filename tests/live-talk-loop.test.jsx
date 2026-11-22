@@ -43,13 +43,58 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers() })
 
-async function show(history, live, more = {}) {
-  await act(async () => { root.render(<Conversation speaker={sparky} history={history} live={live} notice={more.notice} placeholder="Ask" empty={null} liveTalk onTalk={phase => phases.push(phase)} onSend={sent} onStop={() => {}} {...more} />) })
+async function show(history, live, { key, ...more } = {}) {
+  await act(async () => { root.render(<Conversation key={key} speaker={sparky} history={history} live={live} notice={more.notice} placeholder="Ask" empty={null} liveTalk onTalk={phase => phases.push(phase)} onSend={sent} onStop={() => {}} {...more} />) })
 }
 const button = (label) => container.querySelector(`button[aria-label="${label}"]`)
 const line = () => container.querySelector('.live-line')?.textContent ?? ''
 const press = async (element) => { await act(async () => { element.click() }) }
 const hear = async (text) => { await act(async () => { mic.heard(text) }) }
+
+it('starts Live by default and hands listening to a newly opened chat', async () => {
+  vi.stubGlobal('runtimeSpeech', { microphonePermission: vi.fn(async () => 'granted') })
+  const other = createRoot(document.createElement('div'))
+  try {
+    await show([])
+    expect(button('Live conversation').getAttribute('aria-pressed')).toBe('true')
+    expect(mic.begin).toHaveBeenCalled()
+    await act(async () => {
+      other.render(<Conversation speaker={sparky} history={[]} placeholder="Ask" empty={null} liveTalk onSend={sent} onStop={() => {}} />)
+    })
+    expect(mic.cancel).toHaveBeenCalled()
+    expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+    expect(window.localStorage.getItem('perkos.voice.live')).toBeNull()
+  } finally {
+    act(() => other.unmount())
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(['not-determined', 'denied', 'unknown'])('checks %s permission without asking for the microphone', async permission => {
+  const check = vi.fn(async () => permission)
+  vi.stubGlobal('runtimeSpeech', { microphonePermission: check })
+  try {
+    await show([])
+    expect(check).toHaveBeenCalledOnce()
+    expect(mic.begin).not.toHaveBeenCalled()
+    expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+  } finally { vi.unstubAllGlobals() }
+})
+
+it('remembers turning Live off and on across chats', async () => {
+  const check = vi.fn(async () => 'granted')
+  vi.stubGlobal('runtimeSpeech', { microphonePermission: check })
+  try {
+    await show([], undefined, { key: 'first' })
+    await press(button('Live conversation'))
+    expect(window.localStorage.getItem('perkos.voice.live')).toBe('0')
+    await show([], undefined, { key: 'next' })
+    expect(check).toHaveBeenCalledOnce()
+    expect(button('Live conversation').getAttribute('aria-pressed')).toBe('false')
+    await press(button('Live conversation'))
+    expect(window.localStorage.getItem('perkos.voice.live')).toBe('1')
+  } finally { vi.unstubAllGlobals() }
+})
 
 it.each([
   ['computer chat', node => <NodeChat node={node} bot={sparky} />],

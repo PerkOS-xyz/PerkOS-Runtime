@@ -3,6 +3,7 @@ import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SpeechSetting } from '../src/renderer/src/settings/SpeechSetting'
+import { setVoiceLive } from '../src/renderer/src/chat/voice-settings'
 
 // What is on the disk of each model: all of one that is installed, else what a test says arrived of it.
 const models = (installed, kept = {}) => [
@@ -21,6 +22,7 @@ const button = name => [...container.querySelectorAll('button')].find(each => ea
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.localStorage.clear()
   state = { model: 'large', chosen: false, fits: 'large', installed: [] }
   api = {
     status: vi.fn(async () => ({ installed: state.installed.includes(state.model), bytes: 1, model: state.model, chosen: state.chosen, fits: state.fits, models: models(state.installed, state.kept), ...(state.progress === undefined ? {} : { progress: state.progress }) })),
@@ -34,6 +36,17 @@ beforeEach(() => {
   root = createRoot(container)
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.runtimeSpeech; vi.unstubAllGlobals() })
+
+it('shows and saves the shared preference for starting chats in Live', async () => {
+  await show()
+  const toggle = container.querySelector('[role="switch"][aria-label="Start chats in live conversation"]')
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  await act(async () => { toggle.click() })
+  expect(window.localStorage.getItem('perkos.voice.live')).toBe('0')
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  await act(async () => { setVoiceLive(true) })
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+})
 
 it('shows the model this computer hears with, what it downloads and who made it', async () => {
   await show()

@@ -52,6 +52,7 @@ import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
+import { watchRoutines } from './routines'
 import { Scheduler } from './scheduler'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
@@ -188,6 +189,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
+  watchRoutines(ctx, options.now)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
   return { ctx, remote }

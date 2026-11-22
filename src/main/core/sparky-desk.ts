@@ -152,6 +152,29 @@ export function deskBrief(input: { project: Project; business: string; status: S
   ].filter(part => part !== '').join('\n\n')
 }
 
+function homeLessons(projects: readonly Project[], read: (id: string) => string): string {
+  const lessons = projects.map(project => ({
+    name: project.name,
+    entries: read(project.id).split('\n\n').slice(1, 4),
+  }))
+  const heading = 'Lessons from these projects'
+  let block = heading
+  // Give each project a chance to contribute its newest lesson before reading older ones.
+  for (let index = 0; index < 3; index++) {
+    for (const { name, entries } of lessons) {
+      const lesson = entries[index]
+      if (lesson === undefined) continue
+      const line = '\n' + name + ': ' + lesson.replace(/\nSeen in:[^\n]*$/, '')
+      if (block.length + line.length > 600) {
+        entries.length = index
+        continue
+      }
+      block += line
+    }
+  }
+  return block === heading ? '' : block
+}
+
 function namedTasks(board: readonly Task[], text: string): Task[] {
   const words = (value: string): string[] => value.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []
   const requested = words(text)
@@ -665,7 +688,15 @@ export class SparkyDesk extends Service {
         const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         signal?.throwIfAborted()
         snapshot = status
-        const knowledge = this.ctx.get('knowledge')?.relevant(text, projectId, 'What this project knows (its knowledge notes):') ?? ''
+        const notes = this.ctx.get('knowledge')
+        const rules = notes?.rules(projectId) ?? ''
+        const lessons = (notes?.lessons(projectId) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
+        const knowledge = [
+          rules,
+          lessons,
+          rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
+          notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):'),
+        ].filter(Boolean).join('\n\n')
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(current, board, namedTasks(board, text))
         const recent = this.recentProposals(projectId)
@@ -770,13 +801,15 @@ export class SparkyDesk extends Service {
             tasks.open.slice(0, 2_000),
           ].filter(Boolean).join('\n')
         })
+        const knowledge = this.ctx.get('knowledge')
         return [
           homeProposalBrief,
           mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
+          knowledge ? homeLessons(projects, id => knowledge.lessons(id)) : '',
           ...context,
-        ].join('\n\n')
+        ].filter(Boolean).join('\n\n')
       },
     })
   }
