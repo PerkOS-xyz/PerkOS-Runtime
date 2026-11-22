@@ -630,10 +630,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (followers?.length) {
       const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {
+        const { heads, tree } = chain
         const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
         let waited = false
         startGroup?.()
-        groupPassed = await checkGroup({
+        const peerGroupPassed = await options.peerChecks?.({ base, head: heads.at(-1)!, tree, full, heads }, options.mergeTurn, options.checkTurn?.ready)
+        groupPassed = peerGroupPassed || await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
           turn: {
@@ -648,7 +650,6 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           },
         })
         await validateChecks()
-        const { heads, tree } = chain
         const others = heads.length - 1
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
         options.groupChecked?.({ base, heads, tree, passed: groupPassed })

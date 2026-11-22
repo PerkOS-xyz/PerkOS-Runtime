@@ -10,7 +10,7 @@ export const taskNameRule = `Use a non-empty task name of at most ${TASK_NAME_LI
 export const taskScopeRules = [
   'Keep each task to one small change: propose one task for each problem in the request and one task for each part of a problem when its parts change different files.',
   'In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.',
-  'End each prompt with: "Change only the files named here and their tests. If the task needs another file or grows past what it asks, stop and say what is missing in the result."',
+  'End each prompt with: "Change only the files named here and their tests. One exception: when the typecheck fails in another file only because of a type or name this task changed, make the smallest edit there that makes it pass (at most 10 lines in each such file and three such files) and list those files in the result. If the task needs anything more than that, stop and say what is missing in the result."',
   'List in "files" the paths each task changes, when you know them.',
   'When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.',
 ].join('\n')
