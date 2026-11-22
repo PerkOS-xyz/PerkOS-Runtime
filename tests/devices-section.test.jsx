@@ -166,6 +166,42 @@ it('shows project deletion permission only for coordinators and saves both switc
   }
 })
 
+it('shows task work permission only for coordinators and saves both switch values', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const devices = [
+    { id: 'helper', name: 'Helper', scope: 'coordinate', mcp: true },
+    { id: 'phone', name: 'Phone', scope: 'act' },
+    { id: 'viewer', name: 'Viewer', scope: 'view' },
+    { id: 'studio', name: 'Studio', computer: true },
+  ].map(device => ({ pairedAt: 1, online: false, ...device }))
+  const status = { enabled: false, urls: [], devices }
+  const setBuildTasks = vi.fn(async (id, on) => ({
+    ...status,
+    devices: devices.map(device => device.id === id && on ? { ...device, buildTasks: true } : device),
+  }))
+  window.perkos = { remote: { status: async () => status, setBuildTasks }, onEvent: () => () => {} }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const switches = [...container.querySelectorAll('[role="switch"][aria-label="May work on tasks"]')]
+    expect(switches.map(button => button.closest('li').querySelector('b').textContent)).toEqual(['Helper'])
+    const [permission] = switches
+    expect(permission.getAttribute('aria-checked')).toBe('false')
+    await act(async () => permission.click())
+    expect(setBuildTasks).toHaveBeenNthCalledWith(1, 'helper', true)
+    expect(permission.getAttribute('aria-checked')).toBe('true')
+    await act(async () => permission.click())
+    expect(setBuildTasks).toHaveBeenNthCalledWith(2, 'helper', false)
+    expect(permission.getAttribute('aria-checked')).toBe('false')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('defaults reachability to the network and saves Only this computer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '07C5-A6F2-D320-1B4F'
