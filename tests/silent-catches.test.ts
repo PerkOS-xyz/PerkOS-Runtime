@@ -1,8 +1,9 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, it } from 'vitest'
 
-const ROOT = join(__dirname, '..', 'src', 'main')
+const REPO = join(__dirname, '..')
+const ROOT = join(REPO, 'src', 'main')
 
 function sources(folder: string): string[] {
   return readdirSync(folder).flatMap(name => {
@@ -24,9 +25,14 @@ describe('silent catches', () => {
       lines.forEach((line, index) => {
         if (!/\.catch\(\s*(async\s*)?\(\s*\)(\s*:\s*\w+)?\s*=>/.test(line)) return
         const near = lines.slice(Math.max(0, index - 3), index + 1).join('\n')
-        if (!near.includes('Silent:')) unexplained.push(`${relative(ROOT, file)}:${index + 1}: ${line.trim()}`)
+        if (!near.includes('Silent:')) unexplained.push(`${relative(REPO, file)}:${index + 1}: ${line.trim()}`)
       })
     }
-    expect(unexplained).toEqual([])
+    if (unexplained.length) {
+      throw new Error([
+        'Add a Silent: reason on the catch line or within the three lines above it.',
+        ...unexplained.sort(),
+      ].join('\n'))
+    }
   })
 })
