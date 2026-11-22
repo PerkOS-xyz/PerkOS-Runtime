@@ -1,6 +1,6 @@
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
-import { checkGroup, mergeChain } from './merge-group'
+import { checkGroup, groupCovers, mergeChain } from './merge-group'
 import { MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import type { MergeCheckInput } from './merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
@@ -167,6 +167,7 @@ export interface MergeOptions {
   beforeTurn?: () => void
   groupFollowers?: () => string[]
   groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean }) => void
+  groupProof?: (head: string) => { heads: string[]; tree: string; note: string } | undefined
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
@@ -325,9 +326,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           groupFollowers: options.beforeTurn && options.runAttempt && !groupChecksFailed && (precheck || !retriedTogether)
             ? options.groupFollowers : undefined,
           mergeTurn: turn,
-          reusedChecks: (note: string) => options.reusedChecks?.(
-            [recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
-          ),
+          recheckedMain,
           observedBase: (sha: string) => { base = sha },
           checkTurn: options.checkTurn || turn ? {
             code: task.code ?? task.id, ...options.checkTurn,
@@ -494,7 +493,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, recheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge }> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions & { recheckedMain: boolean }, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, recheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -606,12 +605,23 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const tree = await command(['write-tree'], temporary)
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
     const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
-    options.reusedChecks?.('')
+    const reportChecks = (note: string) => options.reusedChecks?.(
+      [options.recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
+    )
     await validateChecks()
     let groupPassed = false
-    const followers = precheck || options.mergeTurn ? options.groupFollowers?.() : undefined
+    const record = options.groupProof?.(head)
+    if (record && await groupCovers(folder, record, base, head, signal)) {
+      await validateChecks()
+      groupPassed = true
+      options.reusedChecks?.(record.note)
+      log?.write('info', 'merge.group_reused', { ...fields, data: { tree: record.tree, heads: record.heads.length } })
+    } else {
+      reportChecks('')
+    }
+    const followers = !groupPassed && (precheck || options.mergeTurn) ? options.groupFollowers?.() : undefined
     if (!precheck && options.mergeTurn && followers?.length) throw new RecheckTogether()
-    if (recheck) options.waitingToRetry?.(MERGE_BASE_MOVED)
+    if (recheck && !groupPassed) options.waitingToRetry?.(MERGE_BASE_MOVED)
     if (followers?.length) {
       const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {
@@ -626,7 +636,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
         options.groupChecked?.({ base, heads, tree, passed: groupPassed })
         if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
-        options.reusedChecks?.(`Merge checks ran once for this task and ${others} more approved tasks.`)
+        reportChecks(`Merge checks ran once for this task and ${others} more approved tasks.`)
       }
     }
     const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
@@ -644,7 +654,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         },
       })
       await validateChecks()
-      options.reusedChecks?.(checks.flatMap(check => check.reusedFrom === undefined ? [] : [`${check.label} · ${check.note}`]).join('\n'))
+      reportChecks(checks.flatMap(check => check.reusedFrom === undefined ? [] : [`${check.label} · ${check.note}`]).join('\n'))
       retryTimedOutCheck(checks, 'Merge checks')
       const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
       if (failed.length === 0) return undefined
