@@ -354,6 +354,27 @@ describe('the lead of a project', () => {
 })
 
 describe('project rules', () => {
+  it.each([true, false])('posts an overflow notice once only when rules do not fit (%s)', async overflow => {
+    const { ctx } = await machine()
+    await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rule budget' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Check output' })
+    const scope = `project:${project.id}`
+    const body = 'Check the output. '.repeat(overflow ? 54 : 1)
+    for (const title of ['Alpha', 'Beta']) ctx.knowledge.write(scope, { title, body, category: 'Rules' })
+    expect(ctx.knowledge.rulesWithOverflow(project.id).omitted).toBe(0)
+
+    const rule = 'Verify every result before handing it in. '.repeat(4).trim()
+    const id = ctx.coordinator.ask(task, rule, { kind: 'accept-rule', label: 'Accept', rule })
+    ctx.coordinator.act(project.id, id)
+    ctx.coordinator.act(project.id, id)
+
+    expect(ctx.knowledge.ruleNotes(project.id)[0]?.body.trim()).toBe(rule)
+    expect(ctx.chats.history(sparkyChatId(project.id)).map(message => message.content)).toEqual(overflow
+      ? ['1 older rules no longer fit in what agents are sent. Open Knowledge, Rules, and merge or delete some.']
+      : [])
+  })
+
   it.each([
     { learnAlone: undefined, distinct: true, accepted: true },
     { learnAlone: undefined, distinct: false, accepted: false },
