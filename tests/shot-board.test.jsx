@@ -79,11 +79,14 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       return
     }
     if (view === 'editor') await act(async () => { await vi.dynamicImportSettled() })
-    const idleNotice = host.querySelector('.project-head .builder-idle-notice')
+    expect(host.querySelector('.project-head .builder-idle-notice')).toBeNull()
     if (idleBuilders) {
-      expect(idleNotice?.textContent).toBe('Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.')
+      const header = host.querySelector('.project-head')
+      expect(header.hasAttribute('data-builder-idle')).toBe(false)
+      expect(header.textContent).not.toContain('Nothing is ready to build.')
+      expect(host.querySelector('.board-builder-idle')?.title).toBe('Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.')
       return
-    } else expect(idleNotice).toBeNull()
+    }
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
     expect(host.querySelector('.app > .frame')).toBeTruthy()
     expect(host.querySelector('.rail-toggle').getAttribute('aria-expanded')).toBe(String(team === 'open' || team === 'closed'))

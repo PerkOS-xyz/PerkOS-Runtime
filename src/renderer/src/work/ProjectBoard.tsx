@@ -632,7 +632,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
 
   const board = (
     <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
-      <header className="stage-head project-head" data-builder-idle={idleNotice !== undefined || undefined} style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
+      <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
         <div className="project-head-row project-head-secondary">{renderControls(secondaryControls)}
           <div className="project-control project-control-more"><button ref={moreButton} type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>
@@ -643,7 +643,6 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           }
           <button type="button" className="ghost" onClick={() => showSettings(moreButton.current)}>Project settings</button>
         </section>
-        {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
       </header>
       <div className={desk === undefined ? 'workspace' : 'workspace desk-workspace'} data-chat={legacyChat} {...(desk === undefined ? {} : { 'data-files': editing && layout.files, 'data-sparky': !maximized && layout.sparky, style: { '--sparky-width': `${layout.width}px` } as React.CSSProperties })}>
         {legacyChat && <div className="project-chat-panel" ref={chatRef}>
@@ -677,7 +676,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           {routinesOpen && <ProjectRoutines key={project.id} projectId={project.id} crews={crews} tasks={tasks}
             onOpenTask={task => { showBoard(); openTask(task) }} />}
           {!routinesOpen && !editing && !gitOpen && (!knowledge || maximized) &&
-            <p className="board-builder-idle" title={selectedGroup !== undefined && idleGroups !== undefined ? `${statusLine} ${resetFilterLabel}` : statusLine}>
+            <p className="board-builder-idle" title={idleNotice ?? (selectedGroup !== undefined && idleGroups !== undefined ? `${statusLine} ${resetFilterLabel}` : statusLine)}>
               {idleGroups === undefined ? statusLine : <>{idleReason}{idleGroups.map(({ group, label }, index) => <span key={group.taskIds[0]}>
                 {index === 0 ? ' ' : ', '}<button type="button" className="link-button" aria-pressed={selectedGroup === group}
                   onClick={() => setWaitingFilter(selectedGroup === group ? undefined : { projectId: project.id, taskId: group.taskIds[0]! })}>
