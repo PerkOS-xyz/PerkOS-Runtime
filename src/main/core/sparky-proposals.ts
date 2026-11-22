@@ -345,7 +345,7 @@ export function checkActions(
         }
         case 'create':
         case 'update': {
-          const { name, prompt, acceptance, priority, agent, computer, waits } = action
+          const { name, prompt, acceptance, priority, agent, computer, waits, files } = action
           const approved = shown?.[index]?.call
           const confirmedCreate = action.kind === 'create' && approved?.[0] === 'tasks.create' ? approved[1] : undefined
           const patch: Patch = {}
@@ -365,6 +365,7 @@ export function checkActions(
             patch.parents = [...new Set(parents.map(parent => parent.id))]
             details.push('Waits: ' + (parents.map(taskLabel).join(', ') || 'None'))
           }
+          if (files !== undefined) patch.files = files
           let group: string | undefined
           let assignmentReason: string | undefined
           let moveLabel: string | undefined
@@ -457,10 +458,12 @@ export function checkActions(
               board.push({ ...draft, id: creates, status: 'Backlog' })
             }
             return {
-              label: 'Create ' + action.name, details, ...explanation, ...(group === undefined ? {} : { group }),
+              label: ['Create ' + action.name, ...(files ?? []).map(file => '`' + file + '`')].join(' '),
+              details, ...explanation, ...(group === undefined ? {} : { group }),
               call: ['tasks.create', draft], ...(creates === undefined ? {} : { creates }),
             }
           }
+          if (files !== undefined) details.push('Files: ' + (files.map(file => '`' + file + '`').join(', ') || 'Clear'))
           Object.assign(task!, patch)
           return { label: moveLabel ?? 'Change ' + label, details, ...explanation, taskId: task!.id, call: ['tasks.update', task!.id, patch, project.id] }
         }

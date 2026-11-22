@@ -457,6 +457,40 @@ it.each([false, true])("adds a board task with the evidence in the app's own pro
   expect(ctx.projects.board(made.id).filter(task => task.name.startsWith('Fix a repeated failure'))).toHaveLength(1)
 })
 
+it.each([-1000, 0, 1000])('follows up on a repeated failure seen %i ms from the fix being done', async offset => {
+  const { ctx } = await machine()
+  ctx.nodes.updateOrigin = `https://github.com/${APP_REPO}.git`
+  const { project: made, tasks } = project(ctx, APP_REPO)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const cause = 'the reviewer gave no clear verdict'
+  const fail = (taskId: string) => ctx.log.write('warn', 'review.failed', {
+    projectId: made.id, taskId, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.',
+  })
+  const fixes = () => ctx.projects.board(made.id).filter(task => task.healthCause === cause)
+  for (const task of tasks) fail(task.id)
+  expect(fixes()).toHaveLength(1)
+  const fix = fixes()[0]!
+  const doneAt = start + 10_000
+  vi.setSystemTime(doneAt)
+  ctx.projects.updateTask(fix.id, { status: 'Done' })
+  vi.setSystemTime(doneAt + offset)
+  fail(tasks[0]!.id)
+  if (offset <= 0) {
+    expect(fixes()).toHaveLength(1)
+    return
+  }
+  expect(fixes()).toHaveLength(2)
+  const followUp = fixes().find(task => task.id !== fix.id)
+  expect(followUp?.name).toBe(`The fix did not hold: ${cause}`)
+  for (const fact of [fix.code!, cause, new Date(doneAt + offset).toISOString(), 'Find why the earlier fix did not hold']) {
+    expect(followUp?.prompt).toContain(fact)
+  }
+  vi.setSystemTime(doneAt + 2000)
+  fail(tasks[1]!.id)
+  expect(fixes()).toHaveLength(2)
+})
+
 it('settles its notice when the cause stays away for an hour, and tells again when it comes back', async () => {
   const { ctx } = await machine(); const { project: made } = project(ctx)
   const start = Date.now()

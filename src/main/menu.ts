@@ -17,11 +17,13 @@ export const MENU_NAME = 'PerkOS'
 /**
  * @param platform - the system, as `process.platform` names it.
  * @param go - show the window on a place.
+ * @param openWindow - open another window on Home.
  * @returns the menu bar's template.
  */
-export function applicationMenu(platform: NodeJS.Platform, go: (place: MenuPlace) => void): MenuItemConstructorOptions[] {
+export function applicationMenu(platform: NodeJS.Platform, go: (place: MenuPlace) => void, openWindow: () => void): MenuItemConstructorOptions[] {
   const mac = platform === 'darwin'
   const settings: MenuItemConstructorOptions = { label: 'Settings…', accelerator: 'CmdOrCtrl+,', click: () => go('settings') }
+  const newWindow: MenuItemConstructorOptions = { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => openWindow() }
   return [
     ...(mac
       ? [{
@@ -44,8 +46,8 @@ export function applicationMenu(platform: NodeJS.Platform, go: (place: MenuPlace
     {
       label: 'File',
       submenu: mac
-        ? [{ role: 'close' }]
-        : [settings, { type: 'separator' }, { role: 'quit' }],
+        ? [newWindow, { role: 'close' }]
+        : [newWindow, settings, { type: 'separator' }, { role: 'quit' }],
     },
     { role: 'editMenu' },
     { role: 'viewMenu' },

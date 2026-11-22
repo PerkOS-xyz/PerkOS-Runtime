@@ -831,6 +831,49 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it('announces an all-Done board again only after a new task is added and the board is Done again', async () => {
+    const ctx = await core()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    vi.setSystemTime(new Date(2026, 10, 20, 12))
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    const checkout = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page' })
+    const prices = ctx.projects.createTask({ projectId: project.id, name: 'Price list' })
+    const menu = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+    const completions = () => cards(ctx.sparkyDesk.history(project.id), 'news')
+      .flatMap(message => message.content.split('\n').filter(line => line.startsWith('Everything in ')))
+    try {
+      ctx.projects.record(checkout.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      vi.setSystemTime(new Date(2026, 10, 21, 12))
+      ctx.projects.record(prices.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(completions()).toEqual([])
+
+      ctx.projects.record(menu.id, { status: 'Done' })
+      await vi.advanceTimersByTimeAsync(10)
+      const first = 'Everything in Coffee shop is done: 3 tasks, 1 merged today.'
+      expect(completions()).toEqual([first])
+
+      ctx.projects.record(menu.id, { status: 'Review' })
+      ctx.projects.record(menu.id, { status: 'Done' })
+      ctx.emit('task/milestone', {
+        type: 'task/milestone', projectId: project.id, taskId: prices.id, name: prices.name,
+        milestone: 'merged', at: Date.now(),
+      })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
+      expect(completions()).toEqual([first])
+
+      const labels = ctx.projects.createTask({ projectId: project.id, name: 'Labels' })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(completions()).toEqual([first])
+      ctx.projects.record(labels.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(completions()).toEqual([first, 'Everything in Coffee shop is done: 4 tasks, 2 merged today.'])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('says a cancelled review once, though without Sparky repairs it also needs the person', async () => {
     const ctx = await core()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
@@ -898,8 +941,13 @@ describe("a project's own chat with Sparky", () => {
     expect(reports[1]).toContain(`${other.code} merged: `)
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
-    expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['merged', task.id], ['merged', other.id]])
-    expect(news.content).toBe(`${task.code} Checkout page: Merged (PR #12).\n${other.code} Price list: Merged (PR #13).`)
+    expect(news.card.items.filter(item => item.what === 'merged').map(item => item.taskId)).toEqual([task.id, other.id])
+    expect(news.content.split('\n')).toHaveLength(3)
+    expect(news.content.split('\n')).toEqual(expect.arrayContaining([
+      `${task.code} Checkout page: Merged (PR #12).`,
+      `${other.code} Price list: Merged (PR #13).`,
+      'Everything in Coffee shop is done: 2 tasks, 2 merged today.',
+    ]))
     // The reports do not come as a message of their own later either.
     await wait(400)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
@@ -2726,6 +2774,44 @@ describe('Sparky proposals', () => {
     const proposal = (text: string): string => JSON.stringify([{ kind: 'create', name: 'Menu', acceptance: text }])
     expect(parseProposal(proposal(' ' + acceptance + ' '))).toMatchObject([{ acceptance }])
     expect(() => parseProposal(proposal(acceptance + 'B'))).toThrow('The acceptance is too long. Use at most 4000 characters.')
+  })
+
+  it('shows proposed files beside the new task name and saves them on confirmation', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const files = ['src/menu.ts', 'tests/menu.test.ts']
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', files }])
+      const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]?.card
+      expect(card).toMatchObject({ rows: [{ label: 'Create Menu `src/menu.ts` `tests/menu.test.ts`' }] })
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id).find(task => task.name === 'Menu')?.files).toEqual(files)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('replaces the task file list when an update proposal is confirmed', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const created = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', files: ['src/old.ts'] }])
+      await created.decide(true)
+      const task = ctx.projects.board(project.id).find(task => task.name === 'Menu')!
+      const files = ['src/menu.ts']
+      const updated = await offer(ctx, project.id, [{ kind: 'update', task: task.code, files }])
+      await updated.decide(true)
+      expect(ctx.projects.task(task.id)?.files).toEqual(files)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    { files: 'src/menu.ts', reason: 'Files must be a list of up to 30 paths.' },
+    { files: Array.from({ length: 31 }, (_, index) => `src/file-${index}.ts`), reason: 'Files must be a list of up to 30 paths.' },
+    { files: [42], reason: 'Each file path must be text.' },
+    { files: [' '], reason: 'A file path is blank.' },
+    { files: ['a'.repeat(301)], reason: 'A file path is too long. Use at most 300 characters.' },
+  ])('refuses malformed proposal files with the reason $reason', ({ files, reason }) => {
+    expect(() => parseProposal(JSON.stringify([{ kind: 'create', name: 'Menu', files }]))).toThrow(reason)
+    expect(() => parseProposal(JSON.stringify([{ kind: 'update', task: 'TASK-1', files }]))).toThrow(reason)
   })
 
   const approvalSentence = 'Do not open a pull request: the app opens it when the person approves.'
