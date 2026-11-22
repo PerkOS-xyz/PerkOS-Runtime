@@ -9,6 +9,7 @@ import { CheckCache } from '../src/main/core/check-cache'
 import { checkJournal, runChecks } from '../src/main/core/proof'
 import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
+import { mergeChain } from '../src/main/core/merge-group'
 import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
@@ -358,6 +359,65 @@ it.each([
   expect(retries).toEqual(passed === false
     ? ['Merge checks failed for the approved tasks checked together. Checking this task alone.']
     : [])
+})
+
+it.each([
+  { scenario: 'the first task before its turn', first: true, firstMerged: false, precheck: true },
+  { scenario: 'the follower before the first task merges', first: false, firstMerged: false, precheck: true },
+  { scenario: 'the follower after the first task merges', first: false, firstMerged: true, precheck: true },
+  { scenario: 'the follower inside its turn', first: false, firstMerged: true, precheck: false },
+])('uses a passing group proof when it covers $scenario', async ({ first, firstMerged, precheck }) => {
+  const leader = head
+  sh(repo, 'switch', '-qc', 'follower', 'main')
+  write('follower.txt', 'follower change\n')
+  commit()
+  const follower = head
+  const chain = await mergeChain(repo, base, [leader, follower])
+  expect(chain?.heads).toEqual([leader, follower])
+  const record = { heads: chain!.heads, tree: chain!.tree, note: 'Merge checks passed for both tasks.' }
+  if (firstMerged) {
+    sh(repo, 'switch', '-q', 'main')
+    sh(repo, 'merge', '--no-ff', '-m', 'Merge first pull request', leader)
+    sh(repo, 'push', '-q', 'origin', 'main')
+    base = sh(repo, 'rev-parse', 'HEAD')
+  }
+  task.branch = first ? 'task' : 'follower'
+  sh(repo, 'switch', '-q', task.branch)
+  head = sh(repo, 'rev-parse', 'HEAD')
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  response = (route, value) => /\/pulls\/\d+$/.test(route)
+    ? { ...value, head: { ...value.head, ref: task.branch } } : value
+
+  const reusedChecks = vi.fn()
+  const groupProof = vi.fn(() => record)
+  const groupFollowers = vi.fn(() => first ? [follower] : [])
+  const peerChecks = vi.fn(async () => false)
+  const writeJournal = vi.fn()
+  const check = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
+  scratchPush(dir, join(dir, 'origin'))
+  const store = gitMergeTurnStore(task.pushRepo!, project.id)
+  const stop = AbortSignal.timeout(20_000)
+
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, attempts: 1, beforeTurn: precheck ? vi.fn() : undefined, groupProof, groupFollowers, reusedChecks, peerChecks,
+    checkTurn: { code: task.id, log: { write: writeJournal } as never },
+    runAttempt: (finish, validate, notice) => withMergeTurn(store, stop, validate, notice!, vi.fn(), finish, { pollMs: 10 }),
+  })).toContain('Merged by PerkOS Runtime')
+  expect(merged).toBe(true)
+  expect(groupProof).toHaveBeenCalledExactlyOnceWith(head)
+  const events = writeJournal.mock.calls.filter(([, event]) => event === 'merge.group_reused')
+  if (first || firstMerged) {
+    expect(check).not.toHaveBeenCalled()
+    expect(groupFollowers).not.toHaveBeenCalled()
+    expect(peerChecks).not.toHaveBeenCalled()
+    expect(reusedChecks).toHaveBeenCalledExactlyOnceWith(record.note)
+    expect(events).toEqual([['info', 'merge.group_reused', expect.objectContaining({ data: { tree: record.tree, heads: 2 } })]])
+  } else {
+    expect(check).toHaveBeenCalledTimes(1)
+    expect(peerChecks).toHaveBeenCalledTimes(1)
+    expect(reusedChecks).not.toHaveBeenCalledWith(record.note)
+    expect(events).toEqual([])
+  }
 })
 
 it('lets the next computer take an abandoned turn at expiry and fences off stale releases', async () => {
