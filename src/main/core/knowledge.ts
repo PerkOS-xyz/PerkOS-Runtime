@@ -67,6 +67,10 @@ function isSeparateKnowledge(note: KnowledgeNote): boolean {
   return note.category === 'Rules' || note.category === LESSONS
 }
 
+function taskWaits(task: Task): Array<{ projectId: string; taskId: string }> {
+  return [...(task.parents ?? []).map(taskId => ({ projectId: task.projectId, taskId })), ...(task.outsideWaits ?? [])]
+}
+
 function requireSafeText(text: string): void {
   if (looksSecret(text)) {
     throw new Error('This note looks like it has a key, a token or a password in it. Keep those in Settings, under Models, where they stay encrypted: notes are plain files that can travel to your other computers.')
@@ -365,6 +369,28 @@ export class Knowledge extends Service {
     }).sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  private learnedWaitNotes(task: Task, notesIn: (scopeId: string) => KnowledgeNote[], doneOnly = false): KnowledgeNote[] {
+    const found = new Set<KnowledgeNote>()
+    for (const { projectId, taskId } of taskWaits(task)) {
+      if (taskId === task.id && projectId === task.projectId) continue
+      if (doneOnly && this.ctx.projects.task(taskId, projectId)?.status !== 'Done') continue
+      const note = notesIn(`project:${projectId}`).find(note => note.id === `task-${taskId}` && note.category === LEARNED)
+      if (note !== undefined) found.add(note)
+    }
+    return [...found]
+  }
+
+  private noteLookup(scopeId: string, notes: KnowledgeNote[]): (scopeId: string) => KnowledgeNote[] {
+    const cached = new Map([[scopeId, notes]])
+    return scope => {
+      const known = cached.get(scope)
+      if (known !== undefined) return known
+      const found = this.projectOf(scope) === undefined ? [] : this.all(scope)
+      cached.set(scope, found)
+      return found
+    }
+  }
+
   private linkedNotes(scopeId: string): KnowledgeNote[] {
     const notes = this.all(scopeId)
     if (notes.length === 0) return notes
@@ -379,23 +405,36 @@ export class Knowledge extends Service {
     }
     const local = byTitle(notes)
     const global = scopeId === GLOBAL_SCOPE ? local : byTitle(this.all(GLOBAL_SCOPE))
+    const notesIn = this.noteLookup(scopeId, notes)
     for (const note of notes) note.backlinks = []
 
     for (const note of notes) {
       const { scopeId, id } = note
       const seen = new Set<string>()
-      note.links = []
-      for (const [, title] of note.body.matchAll(/\[\[([^\[\]|\r\n]+)(?:\|[^\[\]\r\n]*)?\]\]/g)) {
+      const links: NonNullable<KnowledgeNote['links']> = []
+      note.links = links
+      const add = (target: KnowledgeNote | undefined): void => {
+        if (target === undefined || (target.scopeId === scopeId && target.id === id)) return
+        const targetKey = `${target.scopeId}:${target.id}`
+        if (seen.has(targetKey)) return
+        seen.add(targetKey)
+        links.push({ scopeId: target.scopeId, id: target.id })
+        if (target.scopeId === scopeId) target.backlinks?.push({ scopeId, id })
+      }
+
+      // The Related footer can name notes in the projects this task waited on.
+      const footer = note.category === LEARNED && id.startsWith('task-') && scopeId.startsWith('project:')
+        ? /\nRelated: \[\[[^\r\n]+\]\]\r?\n?$/.exec(note.body)
+        : null
+      const task = footer === null ? undefined : this.ctx.projects.task(id.slice(5), scopeId.slice('project:'.length))
+      const waits = task === undefined ? [] : this.learnedWaitNotes(task, notesIn)
+      const footerStart = footer?.index ?? note.body.length
+      for (const { 1: title, index } of note.body.matchAll(/\[\[([^\[\]|\r\n]+)(?:\|[^\[\]\r\n]*)?\]\]/g)) {
         if (title === undefined) continue
         const key = title.trim().toLowerCase()
-        const target = local.get(key) ?? global.get(key)
-        if (target === undefined || (target.scopeId === scopeId && target.id === id)) continue
-        const targetKey = `${target.scopeId}:${target.id}`
-        if (seen.has(targetKey)) continue
-        seen.add(targetKey)
-        note.links.push({ scopeId: target.scopeId, id: target.id })
-        // Global links resolve within Global, so only local sources can link back here.
-        target.backlinks?.push({ scopeId, id })
+        const targets = index > footerStart ? waits.filter(wait => wait.title.toLowerCase() === key) : []
+        if (targets.length === 0) add(local.get(key) ?? global.get(key))
+        else for (const target of targets) add(target)
       }
     }
     this.relateTasks(scopeId, notes)
@@ -656,11 +695,20 @@ export class Knowledge extends Service {
   learn(task: Task): KnowledgeNoteView | undefined {
     if (task.result === undefined || task.result.trim() === '') return undefined
     const approved = new Date().toISOString().slice(0, 10)
-    return this.write(`project:${task.projectId}`, {
+    const scopeId = `project:${task.projectId}`
+    const body = `${task.result.trim()}\n\n---\nApproved on ${approved}${task.prompt.trim() === '' ? '' : `. The task: ${task.prompt.trim().slice(0, 400)}`}\n`
+    let related = ''
+    if (task.parents?.length || task.outsideWaits?.length) {
+      requireSafeText(`${task.name}\n${body}`)
+      this.ensure(scopeId)
+      const waits = this.learnedWaitNotes(task, this.noteLookup(scopeId, this.all(scopeId)), true)
+      if (waits.length > 0) related = `Related: ${waits.map(note => `[[${note.title}]]`).join(', ')}\n`
+    }
+    return this.write(scopeId, {
       id: `task-${task.id}`,
       title: task.name,
       category: LEARNED,
-      body: `${task.result.trim()}\n\n---\nApproved on ${approved}${task.prompt.trim() === '' ? '' : `. The task: ${task.prompt.trim().slice(0, 400)}`}\n`,
+      body: body + related,
     }, `task:${task.id}`)
   }
 

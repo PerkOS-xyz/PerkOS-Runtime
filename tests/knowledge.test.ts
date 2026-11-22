@@ -132,6 +132,45 @@ describe('project lessons', () => {
 })
 
 describe('note links', () => {
+  it('writes and resolves links to Done waits with Learned notes', () => {
+    const orgId = ctx.orgs.defaultOrg().id
+    const { id: projectId } = ctx.projects.create({ orgId, name: 'Launch' })
+    const { id: otherProjectId } = ctx.projects.create({ orgId, name: 'API' })
+    const scopeId = `project:${projectId}`
+    const otherScopeId = `project:${otherProjectId}`
+    const parent = ctx.projects.createTask({ projectId, name: 'Menu: draft' })
+    const outside = ctx.projects.createTask({ projectId: otherProjectId, name: 'Endpoint' })
+    const missing = ctx.projects.createTask({ projectId, name: 'No note' })
+    const pending = ctx.projects.createTask({ projectId, name: 'Pending' })
+    const plain = ctx.projects.createTask({ projectId, name: 'Plain note' })
+    const approved = new Date().toISOString().slice(0, 10)
+    const parentNote = ctx.knowledge.learn(ctx.projects.record(parent.id, { status: 'Done', result: ' Menu ready. ' }))!
+    const outsideNote = ctx.knowledge.learn(ctx.projects.record(outside.id, { status: 'Done', result: 'Endpoint ready.' }))!
+    ctx.projects.record(missing.id, { status: 'Done' })
+    ctx.knowledge.learn({ ...pending, result: 'Still pending.' })
+    ctx.projects.record(plain.id, { status: 'Done' })
+    ctx.knowledge.write(scopeId, { id: `task-${plain.id}`, title: plain.name, body: 'Plain note.' })
+    const parentPath = join(vault, parentNote.path)
+    const original = readFileSync(parentPath, 'utf8')
+    expect(parseNote(original).body).toBe(`Menu ready.\n\n---\nApproved on ${approved}\n`)
+
+    const task = ctx.projects.createTask({
+      projectId,
+      name: 'Opening',
+      prompt: ' Pick opening day.\nConfirm the date. ',
+      parents: [parent.id, missing.id, pending.id, plain.id],
+      outsideWaits: [{ projectId: otherProjectId, task: outside.id }],
+    })
+    const learned = ctx.knowledge.learn({ ...task, result: ' Opening ready. ' })!
+    const body = `Opening ready.\n\n---\nApproved on ${approved}. The task: Pick opening day.\nConfirm the date.\nRelated: [[Menu draft]], [[Endpoint]]\n`
+    expect(parseNote(readFileSync(join(vault, learned.path), 'utf8')).body).toBe(body)
+    expect(ctx.knowledge.read(scopeId, learned.id)).toMatchObject({
+      body,
+      links: [{ scopeId, id: parentNote.id }, { scopeId: otherScopeId, id: outsideNote.id }],
+    })
+    expect(readFileSync(parentPath, 'utf8')).toBe(original)
+  })
+
   it('relates Learned notes by task waits and codes without changing files', () => {
     const orgId = ctx.orgs.defaultOrg().id
     const { id: projectId } = ctx.projects.create({ orgId, name: 'Launch' })
