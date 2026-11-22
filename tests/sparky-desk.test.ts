@@ -831,6 +831,49 @@ describe("a project's own chat with Sparky", () => {
     await ctx.fiber.dispose()
   })
 
+  it('announces an all-Done board again only after a new task is added and the board is Done again', async () => {
+    const ctx = await core()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    vi.setSystemTime(new Date(2026, 10, 20, 12))
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+    const checkout = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page' })
+    const prices = ctx.projects.createTask({ projectId: project.id, name: 'Price list' })
+    const menu = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+    const completions = () => cards(ctx.sparkyDesk.history(project.id), 'news')
+      .flatMap(message => message.content.split('\n').filter(line => line.startsWith('Everything in ')))
+    try {
+      ctx.projects.record(checkout.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      vi.setSystemTime(new Date(2026, 10, 21, 12))
+      ctx.projects.record(prices.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(completions()).toEqual([])
+
+      ctx.projects.record(menu.id, { status: 'Done' })
+      await vi.advanceTimersByTimeAsync(10)
+      const first = 'Everything in Coffee shop is done: 3 tasks, 1 merged today.'
+      expect(completions()).toEqual([first])
+
+      ctx.projects.record(menu.id, { status: 'Review' })
+      ctx.projects.record(menu.id, { status: 'Done' })
+      ctx.emit('task/milestone', {
+        type: 'task/milestone', projectId: project.id, taskId: prices.id, name: prices.name,
+        milestone: 'merged', at: Date.now(),
+      })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(2)
+      expect(completions()).toEqual([first])
+
+      const labels = ctx.projects.createTask({ projectId: project.id, name: 'Labels' })
+      await vi.advanceTimersByTimeAsync(10)
+      expect(completions()).toEqual([first])
+      ctx.projects.record(labels.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
+      await vi.advanceTimersByTimeAsync(250)
+      expect(completions()).toEqual([first, 'Everything in Coffee shop is done: 4 tasks, 2 merged today.'])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('says a cancelled review once, though without Sparky repairs it also needs the person', async () => {
     const ctx = await core()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
@@ -898,8 +941,13 @@ describe("a project's own chat with Sparky", () => {
     expect(reports[1]).toContain(`${other.code} merged: `)
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
-    expect(news.card.items.map(item => [item.what, item.taskId])).toEqual([['merged', task.id], ['merged', other.id]])
-    expect(news.content).toBe(`${task.code} Checkout page: Merged (PR #12).\n${other.code} Price list: Merged (PR #13).`)
+    expect(news.card.items.filter(item => item.what === 'merged').map(item => item.taskId)).toEqual([task.id, other.id])
+    expect(news.content.split('\n')).toHaveLength(3)
+    expect(news.content.split('\n')).toEqual(expect.arrayContaining([
+      `${task.code} Checkout page: Merged (PR #12).`,
+      `${other.code} Price list: Merged (PR #13).`,
+      'Everything in Coffee shop is done: 2 tasks, 2 merged today.',
+    ]))
     // The reports do not come as a message of their own later either.
     await wait(400)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
