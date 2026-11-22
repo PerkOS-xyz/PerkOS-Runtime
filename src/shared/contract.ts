@@ -626,6 +626,7 @@ export interface KnowledgeNoteView {
   excerpt: string
   links?: { scopeId: string; id: string }[]
   backlinks?: { scopeId: string; id: string }[]
+  related?: { scopeId: string; id: string }[]
 }
 
 /** One note with its text. */
