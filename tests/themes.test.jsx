@@ -204,6 +204,34 @@ it('shows only the original Stellar mark, inside the Stellar tile on its dark sw
   expect(document.querySelector('img')).toBeNull()
 })
 
+it('shows a miniature board and Sparky chat using the network theme’s state colors', () => {
+  openThemes()
+  const preview = document.querySelector('.theme-preview[data-theme="base"]')
+  expect(preview.querySelector('.theme-preview-rail')).not.toBeNull()
+  expect(preview.querySelector('.theme-preview-topbar .theme-preview-logo')).not.toBeNull()
+  expect([...preview.querySelectorAll('.theme-preview-column')].map(column =>
+    column.querySelectorAll('.theme-preview-task').length,
+  )).toEqual([2, 3, 2])
+  expect(preview.querySelector('.theme-preview-chat .theme-preview-bubble')).not.toBeNull()
+  expect(preview.querySelector('.theme-preview-chat .theme-preview-button')).not.toBeNull()
+
+  const style = document.head.appendChild(document.createElement('style'))
+  style.textContent = css
+  try {
+    for (const [state, color] of [
+      ['done', 'rgb(102, 200, 0)'],
+      ['waiting', 'rgb(255, 209, 47)'],
+      ['failed', 'rgb(255, 138, 112)'],
+    ]) {
+      const marks = preview.querySelectorAll(`.theme-preview-task .theme-preview-status[data-state="${state}"]`)
+      expect(marks).toHaveLength(1)
+      expect(getComputedStyle(marks[0]).backgroundColor).toBe(color)
+    }
+  } finally {
+    style.remove()
+  }
+})
+
 it('shows the verbatim notices under the focused or selected tile and keeps the fallback credits visible', () => {
   openThemes()
   const notices = [
