@@ -2394,7 +2394,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   animation: toast-countdown linear both;
 }
 @keyframes toast-countdown {
-  from { width: var(--toast-countdown-width); }
+  from { width: var(--toast-countdown-width, 100%); }
   to { width: 0; }
 }
 @keyframes toast-in { from { opacity: 0; } }
