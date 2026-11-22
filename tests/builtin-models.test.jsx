@@ -96,6 +96,31 @@ it('groups models in section order and describes untested downloads', async () =
   expect(row('Qwen3.5 4B').querySelector('.bm-untested')).toBeNull()
 })
 
+it.each([true, false])('keeps focus on Cancel when a download starts (tested: %s)', async tested => {
+  const candidate = small({ tested })
+  const view = { computer: computer(), busy: false, models: [candidate] }
+  onAct.mockImplementation(async () => {
+    root.render(<BuiltinModels
+      view={{ ...view, busy: true, models: [{ ...candidate, download: { state: 'running' } }] }}
+      onAct={onAct}
+      onCheck={onCheck}
+    />)
+    return true
+  })
+  await render(view)
+
+  const download = buttons(row(candidate.label))[0]
+  download.focus()
+  expect(document.activeElement).toBe(download)
+  await press(download)
+
+  const modelRow = row(candidate.label)
+  const cancel = buttons(modelRow)[0]
+  expect(cancel.textContent).toBe('Cancel')
+  expect(document.activeElement).toBe(cancel)
+  expect(modelRow.querySelector('.bm-untested')).toBeNull()
+})
+
 it('points at one button only when nothing is in use yet', async () => {
   await render({ computer: computer(), busy: false, models: [large({ recommended: true }), middle(), small()] })
   expect([...container.querySelectorAll('button.primary')].map(each => each.getAttribute('aria-label'))).toEqual(['Download Qwen3-Coder 30B A3B, 18.6 GB'])

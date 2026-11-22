@@ -117,7 +117,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
     if (focusRow) rows.current.get(model.id)?.focus()
   }
 
-  const actionsOf = (model: BuiltinModelView): ReactNode => {
+  const actionsOf = (model: BuiltinModelView, warningId: string | undefined): ReactNode => {
     const { download } = model
     if (download?.state === 'running') {
       return <button key="main" type="button" className="ghost" aria-label={`Cancel download of ${model.label}`} onClick={() => void run(model, 'cancel', `Download of ${model.label} paused.`)}>Cancel</button>
@@ -143,11 +143,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
     const name = !again ? `Download ${model.label}, ${gb(model.sizeGb)}` : model.haveGb > 0 ? `Resume download of ${model.label}` : `Try downloading ${model.label} again`
     // The app offers; it only points at one button, and only while nothing is in use.
     const primary = current === undefined && (again || model.recommended)
-    const warningId = !again && !model.tested ? `${title}-untested-${model.id}` : undefined
-    return <>
-      <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} aria-describedby={warningId} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
-      {warningId !== undefined && <p className="bm-untested" id={warningId}>Not tested by PerkOS on this computer's engine yet. It may not load.</p>}
-    </>
+    return <button key="main" type="button" className={primary ? 'primary' : 'ghost'} aria-label={name} aria-describedby={warningId} disabled={!model.fitsDisk || view.busy} onClick={() => void run(model, `install:${model.id}`, `Downloading ${model.label}.`)}>{label}</button>
   }
 
   return (
@@ -194,6 +190,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                   <ul className="bm-list" aria-labelledby={headingId}>
                     {models.map(model => {
                       const status = statusOf(model, view, current)
+                      const warningId = !model.onDisk && model.download === undefined && !model.tested ? `${title}-untested-${model.id}` : undefined
                       const percent = model.download?.percent
                       const progress = model.download === undefined || model.download.state === 'failed' ? undefined
                         : percent === undefined ? 'Starting download'
@@ -222,7 +219,11 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                             {status !== '' && <p className="bm-status">{status}</p>}
                             {model.thinks && <p className="bm-note">Thinks before it answers, so replies start a little later.</p>}
                           </div>
-                          <div className="bm-acts"><span className="model-state">{stateOf(model, view)}</span>{actionsOf(model)}</div>
+                          <div className="bm-acts">
+                            <span className="model-state">{stateOf(model, view)}</span>
+                            {actionsOf(model, warningId)}
+                            {warningId !== undefined && <p className="bm-untested" id={warningId}>Not tested by PerkOS on this computer's engine yet. It may not load.</p>}
+                          </div>
                           {progress !== undefined && (
                             <>
                               <div
