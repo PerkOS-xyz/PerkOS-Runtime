@@ -124,19 +124,19 @@ it('shares one live global preference between General and Themes and restores it
 
 it('shows system matching in General and keeps the saved dark and light pair', async () => {
   const appearance = window.perkosTheme
-  appearance.chooseSystemTheme('dark', 'copper')
+  appearance.chooseSystemTheme('dark', 'perkos')
   appearance.chooseSystemTheme('light', 'golden-hour')
   appearance.choose('system')
   await openGeneralAndThemes()
   expect(globalTheme().textContent).toBe('Match the system')
-  expect(document.documentElement.dataset.theme).toBe('copper')
+  expect(document.documentElement.dataset.theme).toBe('perkos')
 
   chooseGlobalTheme('Matrix')
   const system = document.querySelector('button[aria-label="Match the system"]')
   expect(system.getAttribute('aria-checked')).toBe('false')
   chooseGlobalTheme('Match the system')
   expect(system.getAttribute('aria-checked')).toBe('true')
-  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('perkos')
   expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
   media.matches = false
   act(() => media.dispatchEvent(new Event('change')))
@@ -147,7 +147,7 @@ it('shows system matching in General and keeps the saved dark and light pair', a
   expect(globalTheme().textContent).toBe('Golden hour')
   act(() => system.click())
   expect(globalTheme().textContent).toBe('Match the system')
-  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('perkos')
   expect(localStorage.getItem('perkos.theme.light')).toBe('golden-hour')
 })
 
@@ -237,6 +237,7 @@ it.each([
   ['rosewood', true, 'rosewood'],
   ['system', false, 'ember-day'],
   ['system', true, 'ember-night'],
+  ['system', false, 'ember-day', { dark: 'perkos' }],
   ['system', false, 'golden-hour', { dark: 'copper', light: 'golden-hour' }],
   ['system', true, 'copper', { dark: 'copper', light: 'golden-hour' }],
   ['system', true, 'ember-night', { dark: 'golden-hour', light: 'missing' }],
@@ -285,7 +286,8 @@ it('updates both ways when matching the system and stops following when a card i
     media.dispatchEvent(new Event('change'))
   }
   setDark(false)
-  expect(document.documentElement.dataset.theme).toBe('ember-day')
+  expect(document.documentElement.dataset.theme).toBe('perkos-light')
+  expect(localStorage.getItem('perkos.theme.light')).toBe('perkos-light')
   setDark(true)
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
@@ -312,12 +314,15 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('copper')
 })
 
-it('uses the current theme for its scheme when enabling system matching for the first time', () => {
-  window.perkosTheme.choose('rosewood')
+it('keeps Ember Day as the light fallback when enabling system matching from Copper', () => {
+  window.perkosTheme.choose('copper')
   openThemes()
   act(() => document.querySelector('button[aria-label="Match the system"]').click())
-  expect(document.documentElement.dataset.theme).toBe('rosewood')
-  expect(localStorage.getItem('perkos.theme.dark')).toBe('rosewood')
+  expect(document.documentElement.dataset.theme).toBe('copper')
+  expect(localStorage.getItem('perkos.theme.dark')).toBe('copper')
+  media.matches = false
+  act(() => media.dispatchEvent(new Event('change')))
+  expect(document.documentElement.dataset.theme).toBe('ember-day')
 })
 
 it('shows a fallback when the startup script is unavailable', () => {
