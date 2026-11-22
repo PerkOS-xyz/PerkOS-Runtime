@@ -29,6 +29,7 @@ import { Orgs } from './orgs'
 import { ProfileService } from './profile'
 import { ProjectChat } from './project-chat'
 import { SparkyDesk } from './sparky-desk'
+import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -194,6 +195,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   watchLessons(ctx, options.dataDir)
   watchRoutines(ctx, options.now)
   watchOutsideWaits(ctx)
+  watchRequests(ctx, options.dataDir)
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
   return { ctx, remote }
