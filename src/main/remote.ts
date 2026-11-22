@@ -22,7 +22,7 @@ import { BOARD_VERSION } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import type { AgentPairing } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
-import { type ApiHost, createApi, type Handler } from './api'
+import { type ApiHost, createApi, type Handler, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
@@ -464,7 +464,7 @@ export class RemoteAccess {
         local: false,
         ...(nodeId === undefined ? {
           scope: paired?.scope ?? 'act',
-          ...(paired === undefined ? {} : { device: paired.name }),
+          ...(paired === undefined ? {} : { device: paired.name, deviceId: paired.id }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
@@ -1477,6 +1477,7 @@ export class RemoteAccess {
   }
 
   private authorizeLink(deviceId: string, peerNodeId: string, method: string, args: unknown[]): { error?: string; filter?: (result: unknown) => unknown } {
+    if (WORK_CALLS.has(method)) return { error: WORK_PERMISSION }
     const permission = this.devices().find(device => device.id === deviceId)?.permission
     if (permission === undefined) return { error: 'That computer is no longer linked.' }
     const ended = permissionEnd(permission)

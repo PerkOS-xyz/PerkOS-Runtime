@@ -134,6 +134,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       done: (projectId, messageId) => call('coordination.done', projectId, messageId),
       act: (projectId, messageId) => call('coordination.act', projectId, messageId),
     },
+    work: {
+      next: () => call('work.next'),
+      handIn: summary => call('work.handIn', summary),
+      release: reason => call('work.release', reason),
+    },
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     tasks: {
       buildWaits: projectId => call('tasks.buildWaits', projectId),
