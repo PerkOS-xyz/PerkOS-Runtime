@@ -267,15 +267,15 @@ it('opens Settings on Voice from the menu under the person\'s name, at the compu
     return [...container.querySelectorAll('[role="menuitem"]')]
   }
   const items = await menu()
-  expect(items.map(item => item.textContent)).toEqual(['General', 'Models', 'Voice', 'Devices', 'Account', 'Run setup again', 'Health'])
-  await act(async () => { items[2].click() })
+  expect(items.map(item => item.textContent)).toEqual(['General', 'Themes', 'Models', 'Voice', 'Devices', 'Account', 'Run setup again', 'Health'])
+  await click(items.find(item => item.textContent === 'Voice'))
   expect(onSettings).toHaveBeenCalledExactlyOnceWith('voice')
   await click(container.querySelector('.user-row'))
   await click([...container.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === 'Health'))
   expect(onSettings).toHaveBeenLastCalledWith('health')
   act(() => root.unmount()); root = createRoot(container)
   delete window.runtimeSpeech
-  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Models', 'Devices', 'Account', 'Run setup again', 'Health'])
+  expect((await menu()).map(item => item.textContent)).toEqual(['General', 'Themes', 'Models', 'Devices', 'Account', 'Run setup again', 'Health'])
 })
 
 it('shows the saved daily hour and lets the person turn the summary off', async () => {

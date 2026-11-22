@@ -7,6 +7,7 @@ it.each([
   ['updates-waiting', 'General', '.settings-update-status .hint', '59 builds behind main'],
   ['updates-current', 'General', '.settings-update-status .hint', 'Up to date'],
   ['general', 'General', '[aria-labelledby="notifications-title"] [aria-live]', '4 of 5 on'],
+  ['themes', 'Themes', '.theme-entry[aria-label="Matrix"] .theme-card-label', 'Matrix'],
   ['models', 'Models', '.models li', 'qwen2.5:7b'],
   ['voice-listening', 'Voice', '.voice-listening', 'Listening on Studio Display Microphone  2.4 s'],
   ['voice-silent', 'Voice', '.voice-silence', 'Nothing was heard. Used Studio Display Microphone. Microphone access is allowed.'],
@@ -15,7 +16,9 @@ it.each([
   ['computer', 'This computer', '.computer-load-card dd', '38% free'],
   ['computer-held', 'This computer', '.computer-pressure-notice', 'New builder runs are held at zero. Memory pressure · 7% memory free, 89% swap used.'],
 ])('renders the %s settings fixture', async (view, label, selector, sample) => {
-  history.replaceState({}, '', `/?shot=${view === 'general' ? 'settings' : 'settings-' + view}`)
+  const shot = view === 'general' ? 'settings' : view === 'themes' ? 'themes' : 'settings-' + view
+  const usesTheme = view === 'general' || view === 'themes'
+  history.replaceState({}, '', `/?shot=${shot}`)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('perkos', undefined)
   vi.stubGlobal('runtimeSpeech', undefined)
@@ -23,14 +26,19 @@ it.each([
   const root = createRoot(host)
   try {
     vi.resetModules()
-    if (view === 'general') {
+    if (usesTheme) {
       vi.stubGlobal('matchMedia', () => Object.assign(new EventTarget(), { matches: false }))
       await import('../src/renderer/public/theme-start.js')
     }
     const { ShotSettings, shotSettingsTab } = await import('../src/renderer/src/ShotSettings')
     expect(shotSettingsTab).toBe(view.startsWith('updates-') ? 'general' : view.startsWith('voice-') ? 'voice' : view === 'computer-held' ? 'computer' : view)
     await act(async () => { root.render(<ShotSettings tab={shotSettingsTab} />) })
-    expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
+    if (view === 'themes') {
+      expect(host.querySelector('main h1').textContent).toBe(label)
+      expect(host.querySelector('nav[aria-label="Settings sections"]')).toBeNull()
+    } else {
+      expect(host.querySelector('.settings-tab[aria-current="true"]').textContent).toBe(label)
+    }
     const field = host.querySelector(`[data-shot-ready] ${selector}`)
     expect(field instanceof HTMLInputElement ? field.value : field.textContent).toBe(sample)
     if (view === 'general') {
@@ -53,7 +61,7 @@ it.each([
     act(() => root.unmount())
     host.remove()
     history.replaceState({}, '', '/')
-    if (view === 'general') {
+    if (usesTheme) {
       delete window.perkosTheme
       delete document.documentElement.dataset.theme
       delete document.documentElement.dataset.themeScheme
