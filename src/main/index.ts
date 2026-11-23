@@ -21,7 +21,7 @@ import { sparkyChatProject } from '../shared/chats'
 import { sparkyOf } from '../shared/setup'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
-import { stellarNotices } from '../shared/trademarks'
+import { themeNotices } from '../shared/trademarks'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
@@ -360,7 +360,7 @@ async function main(): Promise<void> {
   // About says this app's own name and version, not those of the bundle it runs from.
   app.setAboutPanelOptions({
     applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__,
-    credits: ['Trademarks', ...stellarNotices].join('\n\n'),
+    credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\n\n'),
   })
 
   keepRunning(window, {
