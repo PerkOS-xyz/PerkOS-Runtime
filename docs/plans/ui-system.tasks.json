@@ -7,31 +7,43 @@
     "waits": []
   },
   {
+    "key": "home-composer",
+    "name": "Keep the Home composer visible in a short window.",
+    "prompt": "Give the conversation on Home a stable composer and let the transcript scroll independently. At short heights reduce space used by the greeting and Sparky artwork so the text field and send control are visible without scrolling the whole pane. Keep the Home review actions, first-day tools, model recovery and accessible voice controls. Exact files allowed to change are src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, src/renderer/src/capture-views/home-composer.shot.mjs, src/renderer/src/capture-views/home-composer.test.mjs. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Home captures at 1440×900 and 1024×700 show the entire composer with a populated transcript. The composer capture check verifies that scrolling the transcript leaves its bounds unchanged and that long content and model recovery still have room.",
+    "waits": [
+      "rail-focus"
+    ]
+  },
+  {
     "key": "chat-layout",
     "name": "Give the active conversation room in narrow windows.",
     "prompt": "Keep the directory beside the conversation at wide widths. At narrow widths, let the person return to the agent list with one obvious control and restore focus to the selected agent. Keep search, selection, drafts and offline send behavior. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/chat/ChatsView.tsx, src/renderer/src/styles.css, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Chat tests cover opening the list and restoring focus without losing the selected conversation. Live Chat captures at 1440×900 and 1024×700 and a narrow resize show an unobstructed composer and a reachable agent list.",
     "waits": [
-      "rail-focus"
+      "rail-focus",
+      "home-composer"
     ]
   },
   {
     "key": "notice-placement",
     "name": "Keep floating notices clear of the controls people are using.",
     "prompt": "Anchor the notice stack in the shared frame clear of composer controls and scrollable content actions. Bound the stack on short windows and make dismissing a focused notice return focus to a sensible visible control. Preserve task opening, sticky notices, hover and focus pause, the preference and five-second dwell. Exact files allowed to change are src/renderer/src/AppShell.tsx, src/renderer/src/Toasts.tsx, src/renderer/src/styles.css, tests/toasts.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Toast tests cover opening, timed dismissal, pause and dismissing with focus. Live 1024×700 captures show multiple notices with regular chat and project chat composers fully usable.",
+    "acceptance": "Toast tests cover opening, timed dismissal, pause and dismissing with focus. Live 1024×700 captures show multiple notices with Home, regular chat and project chat composers fully usable.",
     "waits": [
       "rail-focus",
+      "home-composer",
       "chat-layout"
     ]
   },
   {
     "key": "project-status",
     "name": "Keep the project status strip readable with long waiting labels.",
-    "prompt": "Give the status strip and its existing waiting filters room to wrap and use a restrained vertical allowance at narrow sizes. Preserve work counts, filter actions and reset, and leave task columns and cards intact. Exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/styles.css, tests/shot-board.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Reserve room for the project title. Let status and its existing waiting filters wrap within a restrained vertical allowance and put lower-priority actions in the existing overflow at narrow sizes. Preserve work counts, filter actions and reset, and leave task columns and cards intact. Exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/styles.css, tests/shot-board.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Board fixture checks and idle builder captures at 1440×900 and 1024×700 show readable labels and a keyboard-reachable filter and reset. Compare the default and maximized board with the editor and chat still taking their assigned space.",
     "waits": [
       "rail-focus",
+      "home-composer",
       "chat-layout",
       "notice-placement"
     ]
@@ -43,6 +55,7 @@
     "acceptance": "Rail tests check labels and current state for expanded and compact navigation. Home, Computers and Settings captures show clear entry points and consistent names. Verify numbers still open their original destinations.",
     "waits": [
       "rail-focus",
+      "home-composer",
       "chat-layout",
       "notice-placement",
       "project-status"
@@ -55,6 +68,7 @@
     "acceptance": "Settings and Chat checks preserve search behavior. Measure actual text and focus contrast on default, PerkOS Light and Ethereum surfaces and verify long labels at both window sizes.",
     "waits": [
       "rail-focus",
+      "home-composer",
       "chat-layout",
       "notice-placement",
       "project-status",
@@ -80,6 +94,7 @@
     "acceptance": "Toast checks cover normal and reduced motion. In Electron toggle reduced motion and trigger notices and Welcome transitions repeatedly, confirming that controls stay put and focus is visible.",
     "waits": [
       "rail-focus",
+      "home-composer",
       "chat-layout",
       "notice-placement",
       "project-status",
