@@ -5,6 +5,7 @@ import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { networkTheme } from '../src/renderer/public/theme-palette.js'
 import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
 import { ThemePreview } from '../src/renderer/src/ThemePreview'
 import stellarLogo from '../src/renderer/src/assets/theme-marks/stellar-logo-white.png'
@@ -27,6 +28,29 @@ const networks = [
   ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
+
+it.each([
+  [['#112233', '#667788'], 'linear-gradient(90deg, #112233, #667788)'],
+  [['#112233', '#445566', '#667788'], 'linear-gradient(90deg, #112233, #445566, #667788)'],
+])('builds a light network palette with gradient %j and a bar fill', (gradient, brandGradient) => {
+  const theme = networkTheme('Test network', {
+    scheme: 'light', gradient, bar: '#ffffff',
+    bg: '#ffffff', surface: '#eeeeee', surface2: '#dddddd', text: '#222222', muted: '#555555',
+    muted2: '#444444', border: '#aaaaaa', primary: '#333333', secondary: '#444444',
+    success: '#006600', warning: '#663300', danger: '#880000',
+  })
+  expect(theme.scheme).toBe('light')
+  expect(theme.palette.scheme).toBe('light')
+  expect(theme.palette.tokens).toMatchObject({
+    '--logo-start-rgb': '#112233',
+    '--logo-end-rgb': '#667788',
+    '--brand-gradient': brandGradient,
+    '--bar-fill': '#ffffff',
+  })
+  const json = JSON.stringify(theme.palette)
+  expect(window.perkosTheme.parseTheme(json, json.length)).toEqual(theme.palette)
+})
+
 const css = readFileSync('src/renderer/src/styles.css', 'utf8')
 let media
 let reducedMotion
@@ -433,6 +457,17 @@ function themeTokens(id) {
     ?.style.getPropertyValue(name).trim().replace(/var\((--[\w-]+)\)/g, (_, alias) => token(alias))
   return token
 }
+
+it('keeps built-in bar text and muted text at 4.5:1 or more', () => {
+  for (const [id, { palette }] of Object.entries(window.perkosTheme.themes)) {
+    const token = palette ? name => palette.tokens[name] : themeTokens(id)
+    const bar = token('--bar-fill')
+    if (!bar) continue
+    for (const ink of ['--text', '--text-muted']) {
+      expect(contrast(token(ink), bar), `${id} ${ink} on --bar-fill`).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+})
 
 it('keeps all body text and the filled button gradient stops at 4.5:1 or more', () => {
   for (const [id, { scheme }] of Object.entries(window.perkosTheme.themes)) {
