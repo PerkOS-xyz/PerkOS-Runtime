@@ -6,7 +6,6 @@ import type { Bot, RuntimeStatus } from './contract'
 import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers, PowerTarget, SeatAnswer } from './desks'
 import { supportsReview } from './review'
 import { sparkyOf } from './setup'
-import type { ProjectSeed } from './sparky-actions'
 
 /** A question about what the team may do, in the app's own words: the same ones Project settings uses. */
 export const POWER_WORDS: Readonly<Record<PowerTarget, { label: string; hint: string }>> = {
@@ -63,46 +62,8 @@ export function firstRuntime(seat: DeskSeat, runtimes: readonly RuntimeStatus[])
  */
 export function seatCandidates(seat: DeskSeat, bots: readonly Bot[], orgId: string, state: WizardState): Bot[] {
   const sparky = sparkyOf(bots)
-  return availableForSeat(seat, bots, orgId, state.seats, sparky?.id)
-}
-
-function availableForSeat(seat: DeskSeat, bots: readonly Bot[], orgId: string, seats: WizardState['seats'], sparkyId: string | undefined): Bot[] {
-  const taken = new Set(Object.entries(seats).flatMap(([id, choice]) => (id !== seat.id && choice.kind === 'agent' ? [choice.agentId] : [])))
-  return bots.filter(bot => bot.id !== sparkyId && (bot.orgId === undefined || bot.orgId === orgId) && !taken.has(bot.id) && (isReviewer(seat.role) ? isReviewer(bot.role) && supportsReview(bot.runtime) : !isReviewer(bot.role)))
-}
-
-/** Resolve explicit choices before the wizard fills its remaining seats. */
-export function proposedSeats(desk: Desk, bots: readonly Bot[], orgId: string, written: ProjectSeed['seats'] = {}): {
-  seats: WizardState['seats']
-  problems: string[]
-} {
-  const seats: WizardState['seats'] = {}
-  const assignments = new Map<string, string[]>()
-  const problems: string[] = []
-  for (const [label, agent] of Object.entries(written)) {
-    const wanted = label.trim().toLowerCase()
-    const matches = desk.seats.filter(seat => seat.id.toLowerCase() === wanted || seat.name.toLowerCase() === wanted)
-    if (matches.length !== 1) {
-      problems.push(`Could not find a unique seat named “${label}”.`)
-      continue
-    }
-    const id = matches[0]!.id
-    assignments.set(id, [...(assignments.get(id) ?? []), agent.trim()])
-  }
-  const sparkyId = sparkyOf(bots)?.id
-  for (const seat of desk.seats) {
-    const choices = assignments.get(seat.id) ?? []
-    if (choices.length !== 1) {
-      problems.push(choices.length === 0 ? `Choose an agent for ${seat.name}.` : `Choose one agent for ${seat.name}.`)
-      continue
-    }
-    const agent = choices[0]!
-    const matches = availableForSeat(seat, bots, orgId, seats, sparkyId)
-      .filter(bot => bot.id === agent || bot.name.toLowerCase() === agent.toLowerCase())
-    if (matches.length === 1) seats[seat.id] = { kind: 'agent', agentId: matches[0]!.id }
-    else problems.push(`“${agent}” could not be matched to an available agent for ${seat.name}.`)
-  }
-  return { seats, problems }
+  const taken = new Set(Object.entries(state.seats).flatMap(([id, choice]) => (id !== seat.id && choice.kind === 'agent' ? [choice.agentId] : [])))
+  return bots.filter(bot => bot.id !== sparky?.id && (bot.orgId === undefined || bot.orgId === orgId) && !taken.has(bot.id) && (isReviewer(seat.role) ? isReviewer(bot.role) && supportsReview(bot.runtime) : !isReviewer(bot.role)))
 }
 
 /**
@@ -110,8 +71,8 @@ export function proposedSeats(desk: Desk, bots: readonly Bot[], orgId: string, w
  * except who reviews, which starts at the person until someone sits in a reviewer's seat.
  * @param seed - a name and a goal already talked through, for example with Sparky.
  */
-export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly RuntimeStatus[], orgId: string, seed: ProjectSeed = {}, seats = proposedSeats(desk, bots, orgId, seed.seats).seats): WizardState {
-  const state: WizardState = { values: {}, seats: { ...seats }, power: { access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false } }
+export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly RuntimeStatus[], orgId: string, seed: { name?: string; goal?: string } = {}): WizardState {
+  const state: WizardState = { values: {}, seats: {}, power: { access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false } }
   for (const question of questionsOf(desk)) {
     if (question.kind !== 'text' && question.kind !== 'long-text') continue
     const seeded = question.fills === 'project.name' ? seed.name : seed.goal
@@ -119,7 +80,6 @@ export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly 
     if (value !== undefined && value !== '') state.values[question.id] = value
   }
   for (const seat of desk.seats) {
-    if (state.seats[seat.id] !== undefined) continue
     // A seat that may stay empty is offered only to the business's own agents: an agent of no business is nobody's
     // to hand out, so it waits in the list until the person picks it.
     const able = seatCandidates(seat, bots, orgId, state)

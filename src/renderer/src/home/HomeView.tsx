@@ -2,7 +2,7 @@ import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useStat
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import { checkAnswers, type Desk, type DeskAnswers, type DeskCard, type DeskLook } from '../../../shared/desks'
-import { answersOf, proposedSeats, startState, withLook } from '../../../shared/desk-wizard'
+import { answersOf, reviewerSeated, seatCandidates, startState, withLook, type WizardState } from '../../../shared/desk-wizard'
 import type { LivePhase } from '../../../shared/live-talk'
 import { agoText } from '../../../shared/recap'
 import { actionLabel, readAction, withoutAction, type ProjectSeed, type SparkyAction } from '../../../shared/sparky-actions'
@@ -93,7 +93,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
-  onStartDesk: (deskId: string | undefined, seed: ProjectSeed) => void
+  onStartDesk: (deskId: string | undefined, seed: Omit<ProjectSeed, 'seats'>) => void
 }) {
   // What Sparky may propose is read against what this computer really has.
   const [deskList, setDesks] = useState<DeskCard[]>()
@@ -386,6 +386,39 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   )
 }
 
+/** Resolve the seat assignments proposed on Home. */
+function proposedSeats(desk: Desk, bots: readonly Bot[], orgId: string, state: WizardState, written: ProjectSeed['seats'] = {}): {
+  seats: WizardState['seats']
+  problems: string[]
+} {
+  const seats = state.seats
+  const assignments = new Map<string, string[]>()
+  const problems: string[] = []
+  for (const [label, agent] of Object.entries(written)) {
+    const wanted = label.trim().toLowerCase()
+    const matches = desk.seats.filter(seat => seat.id.toLowerCase() === wanted || seat.name.toLowerCase() === wanted)
+    if (matches.length !== 1) {
+      problems.push(`Could not find a unique seat named “${label}”.`)
+      continue
+    }
+    const id = matches[0]!.id
+    assignments.set(id, [...(assignments.get(id) ?? []), agent.trim()])
+  }
+  for (const seat of desk.seats) {
+    const choices = assignments.get(seat.id) ?? []
+    if (choices.length !== 1) {
+      problems.push(choices.length === 0 ? `Choose an agent for ${seat.name}.` : `Choose one agent for ${seat.name}.`)
+      continue
+    }
+    const agent = choices[0]!
+    const matches = seatCandidates(seat, bots, orgId, state)
+      .filter(bot => bot.id === agent || bot.name.toLowerCase() === agent.toLowerCase())
+    if (matches.length === 1) seats[seat.id] = { kind: 'agent', agentId: matches[0]!.id }
+    else problems.push(`“${agent}” could not be matched to an available agent for ${seat.name}.`)
+  }
+  return { seats, problems }
+}
+
 function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirmed, onConfirmed, onOpenProject, onStartDesk }: {
   action: Extract<SparkyAction, { kind: 'create' }>
   at: number
@@ -396,7 +429,7 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
   confirmed: boolean
   onConfirmed: () => void
   onOpenProject: (projectId: string, orgId: string) => void
-  onStartDesk: (deskId: string | undefined, seed: ProjectSeed) => void
+  onStartDesk: (deskId: string | undefined, seed: Omit<ProjectSeed, 'seats'>) => void
 }) {
   const { deskId, deskName, seed } = action
   const [lookup, setLookup] = useState<{ desk?: Desk; look?: DeskLook; problems: string[] }>()
@@ -430,7 +463,12 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
   if (seed.folder === undefined) problems.push('Enter an absolute folder path.')
   if (org === undefined) problems.push('Choose a business.')
   if (action.seatProblem !== undefined) problems.push(action.seatProblem)
-  const assignments = desk === undefined || org === undefined ? undefined : proposedSeats(desk, bots, org.id, seed.seats)
+  const state = desk === undefined || org === undefined
+    ? undefined
+    : { ...startState(desk, bots, runtimes, org.id, seed), seats: {} }
+  const assignments = desk === undefined || org === undefined || state === undefined
+    ? undefined
+    : proposedSeats(desk, bots, org.id, state, seed.seats)
   problems.push(...(assignments?.problems ?? []))
   let answers: DeskAnswers | undefined
   if (desk !== undefined) {
@@ -438,10 +476,11 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
     if (!targets.includes('project.name') || !targets.includes('project.goal') || !targets.includes('project.folder')) {
       problems.push('Open this desk in the wizard to review which project details it accepts.')
     }
-    if (look !== undefined && org !== undefined && assignments !== undefined && problems.length === 0) {
-      const state = withLook(desk, startState(desk, bots, runtimes, org.id, seed, assignments.seats), look, true)
+    if (look !== undefined && state !== undefined && problems.length === 0) {
+      state.power.review = reviewerSeated(desk, state) ? 'reviewer' : 'person'
+      const checked = withLook(desk, state, look, true)
       try {
-        const given = answersOf(desk, state, true)
+        const given = answersOf(desk, checked, true)
         checkAnswers(desk, given)
         answers = given
       } catch (error) {
@@ -464,7 +503,10 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
   ]
   const decide = (create: boolean): void => {
     if (creating.current || created) return
-    if (!create) return onStartDesk(deskId, seed)
+    if (!create) {
+      const { seats: _seats, ...wizardSeed } = seed
+      return onStartDesk(deskId, wizardSeed)
+    }
     if (desk === undefined || answers === undefined || org === undefined || failure !== undefined) return
     creating.current = true
     setBusy(true)

@@ -4,7 +4,6 @@ import { Check, FolderOpen, TriangleAlert } from 'lucide-react'
 import type { Bot, Org, Project, RuntimeStatus } from '../../../shared/contract'
 import { POWER_WORDS, type SeatChoice, type WizardState, answersOf, firstProblem, newAgent, repositoryLines, reviewerSeated, seatCandidates, startState, stepProblem, summary, withLook } from '../../../shared/desk-wizard'
 import type { Desk, DeskCard, DeskLook, DeskPickerCatalogue, DeskQuestion, DeskSeat } from '../../../shared/desks'
-import type { ProjectSeed } from '../../../shared/sparky-actions'
 import { supportsReview } from '../../../shared/review'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder } from '../chat/FolderPath'
@@ -147,7 +146,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   org: Org
   bots: Bot[]
   runtimes: RuntimeStatus[]
-  seed?: ProjectSeed | undefined
+  seed?: { name?: string; goal?: string; folder?: string } | undefined
   onCreated: (project: Project) => void
   onClose: () => void
 }) {

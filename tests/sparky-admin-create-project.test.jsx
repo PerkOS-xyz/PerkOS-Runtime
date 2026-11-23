@@ -109,7 +109,7 @@ it.each([
   expect(window.perkos.desks.create).not.toHaveBeenCalled()
 })
 
-it('opens the actual wizard with the proposed project and agents selected', async () => {
+it('opens the actual wizard with the proposed name, goal, and folder prefilled', async () => {
   function HomeWithWizard() {
     const [starting, setStarting] = useState()
     return starting
@@ -123,9 +123,5 @@ it('opens the actual wizard with the proposed project and agents selected', asyn
   await click('Next')
   expect(container.querySelector('#desk-name').value).toBe('Booking site')
   expect(container.querySelector('#desk-goal').value).toBe('Take bookings.')
-  await click('Next')
-  expect(container.querySelector('[aria-label="Who sits as Builder"]').value).toBe('agent:river')
-  expect(container.querySelector('[aria-label="Who sits as Reviewer"]').value).toBe('agent:ash')
-  expect(container.querySelector('[aria-label="Who sits as Second builder"]').value).toBe('agent:scout')
   expect(window.perkos.desks.create).not.toHaveBeenCalled()
 })

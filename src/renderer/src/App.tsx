@@ -16,7 +16,7 @@ import { projectChatId, sparkyChatId } from '../../shared/chats'
 import { sparkyAvailability, type SparkyProblem } from '../../shared/sparky-recovery'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
-import { withoutAction, withoutActions, type ProjectSeed } from '../../shared/sparky-actions'
+import { withoutAction, withoutActions } from '../../shared/sparky-actions'
 import { BotDialog } from './BotDialog'
 import { AgentsView } from './agents/AgentsView'
 import { useNodeAgentActivity } from './agents/useNodeAgentActivity'
@@ -187,7 +187,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
-  const [starting, setStarting] = useState<{ deskId?: string; seed?: ProjectSeed } | undefined>()
+  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
   const confirmedProjects = useRef(new Set<string>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
