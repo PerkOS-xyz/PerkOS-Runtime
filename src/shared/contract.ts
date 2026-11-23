@@ -660,6 +660,8 @@ export interface WorkState {
   phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
+  /** When the current run began working, in milliseconds since the Unix epoch. */
+  startedAt?: number
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */
   activityAt?: number
   /** Sanitized latest tool action, or Thinking between tools. */
