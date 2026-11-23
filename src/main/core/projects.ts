@@ -1,5 +1,7 @@
 import { taskScope } from './task-scope'
-import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
+import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
+import { readThemeTemplate } from '../../shared/theme-template-file'
+import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
@@ -211,6 +213,13 @@ interface ReviewIndex {
   summaries?: { sorted: TaskReview[]; byTask: Map<string, TaskReview[]> }
 }
 
+const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
+const THEME_IMAGE_PART_COUNT = 4 // A 128 KiB image needs at most four parts.
+
+function themeImageHash(image: ThemeTemplateImage): string {
+  return createHash('sha256').update(Buffer.from(image.base64, 'base64')).digest('hex')
+}
+
 export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
@@ -394,9 +403,54 @@ export class Projects extends Service {
     return { ...project, ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
+  private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>): void {
+    const records = new Map<string, Record<string, unknown>>()
+    const reference = mapThemeImages(template, image => {
+      const hash = themeImageHash(image)
+      if (!records.has(hash)) {
+        const parts: Record<string, unknown> = { mime: image.mime }
+        for (let offset = 0; offset < image.base64.length; offset += THEME_IMAGE_PART_SIZE) {
+          parts['part-' + offset / THEME_IMAGE_PART_SIZE] = image.base64.slice(offset, offset + THEME_IMAGE_PART_SIZE)
+        }
+        records.set(hash, parts)
+      }
+      return hash
+    })
+    this.ctx.oplog.writeBatch(projectScope(id), [
+      ...Array.from(records, ([hash, fields]) => ({ entity: 'theme-image', id: hash, fields })),
+      { entity: PROJECT, id, fields: fields(reference) },
+    ])
+  }
+
+  private restoreTheme(id: string, stored: StoredThemeTemplate): ThemeTemplate {
+    const images = new Map<string, ThemeTemplateImage>()
+    return mapThemeImages(stored, hash => {
+      if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid theme image reference.')
+      const cached = images.get(hash)
+      if (cached !== undefined) return cached
+      const record = this.ctx.oplog.get(projectScope(id), 'theme-image', hash)
+      const mime = record?.mime
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp' && mime !== 'image/svg+xml') {
+        throw new Error('Theme image is unavailable.')
+      }
+      const base64 = Array.from({ length: THEME_IMAGE_PART_COUNT }, (_, index) => {
+        const part = record?.['part-' + index]
+        if (part === undefined) return ''
+        if (typeof part !== 'string' || part.length > THEME_IMAGE_PART_SIZE) throw new Error('Invalid theme image part.')
+        return part
+      }).join('')
+      const image: ThemeTemplateImage = { mime, base64 }
+      if (themeImageHash(image) !== hash) throw new Error('Theme image is incomplete or damaged.')
+      images.set(hash, image)
+      return image
+    })
+  }
+
   private projectTheme(id: string): Project['theme'] {
     try {
-      return validateProjectTheme(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['theme']) ?? undefined
+      const stored = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['theme']
+      if (field(stored, 'version') === 2) return this.restoreTheme(id, stored as StoredThemeTemplate)
+      return validateProjectTheme(stored) ?? undefined
     } catch {
       // A peer can relay a palette this version does not support.
       return undefined
@@ -417,7 +471,10 @@ export class Projects extends Service {
     const descriptor = field(desk, 'descriptor')
     if (origin !== undefined && descriptor !== undefined) {
       try {
-        const checked = readDesk(descriptor)
+        const stored = field(descriptor, 'theme')
+        const checked = field(stored, 'version') === 2
+          ? readDesk({ ...descriptor as object, theme: this.restoreTheme(id, stored as StoredThemeTemplate) })
+          : readDesk(descriptor)
         if (checked.id === origin.id && checked.version === origin.version) origin.descriptor = checked
       } catch {
         // A project with an unreadable descriptor can still use its original catalogue version.
@@ -495,11 +552,19 @@ export class Projects extends Service {
       }
       if (owners.get('build') === owners.get('review')) throw new Error('Build and Review require different agents.')
     }
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
-      desk: { id: origin.id, version: origin.version, name: origin.name, ...(descriptor === undefined ? {} : { descriptor }) },
-      team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })),
+    const desk = { id: origin.id, version: origin.version, name: origin.name, ...(descriptor === undefined ? {} : { descriptor }) }
+    const fields = {
+      team: team.map(({ seat, role, agentId, agentName, nodeId }) => ({ seat, role, agentId, agentName, nodeId })),
       ...(columns === undefined ? {} : { boardColumnsEnabled: true }),
-    })
+    }
+    if (descriptor?.theme?.version === 2) {
+      this.storeTheme(id, readThemeTemplate(descriptor.theme), theme => ({
+        ...fields,
+        desk: { ...desk, descriptor: { ...descriptor, theme } },
+      }))
+    } else {
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { ...fields, desk })
+    }
     return this.project(id)!
   }
 
@@ -802,8 +867,8 @@ export class Projects extends Service {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
-    const theme = validateProjectTheme(patch.theme)
-    const shared: Record<string, unknown> = theme === undefined ? {} : { theme }
+    const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
+    const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
     if (patch.excludedBuildNodes !== undefined) {
       const ids = patch.excludedBuildNodes
@@ -831,7 +896,12 @@ export class Projects extends Service {
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
       updatedAt: Date.now(),
     }
-    if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
+    if (typeof theme === 'object' && theme?.version === 2) {
+      this.storeTheme(id, theme, reference => ({ ...shared, theme: reference }))
+    } else {
+      if (theme !== undefined) shared.theme = theme
+      if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
+    }
     this.items[index] = next
     this.saveProjects()
     return this.withBoard(next)

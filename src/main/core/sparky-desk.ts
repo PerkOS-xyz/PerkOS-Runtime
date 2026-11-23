@@ -30,7 +30,7 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { sparkyPmSentence } from '../../shared/sparky-roles'
 import { FINISH_REVIEW, homeProposalBrief, InvalidTaskName, parseHomeProposal, parseProposal, type ProposedAction, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, routineSchedule, splitProposal, taskNameRule } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
-import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, REPLACED_PROPOSAL, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls } from '../merge-stall'
@@ -280,7 +280,7 @@ function approved(task: Task | undefined): boolean {
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart; outsideWaits?: number[] }
-type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
+type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
 
 function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, used: Set<string>): void {
   const keys = new Map<string, string>()
@@ -327,6 +327,21 @@ function rememberActions(actions: readonly ProposedAction[], checked: readonly C
 
 function taskSnapshot(task: Task | undefined): string | null {
   return task === undefined ? null : createHash('sha256').update(JSON.stringify(task)).digest('hex')
+}
+
+function homeActionTargets(proposal: PendingProposal): string {
+  const names = new Map<string, string>()
+  const targets = proposal.actions.map((action, index) => {
+    const projectId = proposal.targets?.[index]?.projectId
+    if (action.kind === 'create') {
+      const name = action.name.toLowerCase()
+      if (action.key !== undefined) names.set(JSON.stringify([projectId, '@' + action.key]), name)
+      return JSON.stringify([projectId, action.kind, name])
+    }
+    const id = proposal.checked[index]?.taskId
+    return JSON.stringify([projectId, action.kind, names.get(JSON.stringify([projectId, id])) ?? id ?? action])
+  })
+  return JSON.stringify(targets.sort())
 }
 type ProposalWindow = {
   by: Initiator
@@ -500,10 +515,55 @@ export class SparkyDesk extends Service {
     const history = this.ctx.chats.history(chatId)
     if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
 
-    const pending = this.activeProposal('home:' + chatId, history)
-    const latest = history.findLast(message => message.role === 'assistant')
-    const resultExists = pending !== undefined && history.some(message => message.id === 'result-' + pending.id)
-    return this.withProposalAvailability(history, id => canConfirm && id === pending?.id && id === latest?.id && !resultExists)
+    const proposals = this.homeProposals('home:' + chatId, history)
+    return history.map(message => {
+      if (message.card?.kind !== 'proposal' || message.id === undefined) return message
+      const state = proposals.get(message.id)
+      return { ...message, card: { ...message.card, available: canConfirm && state?.proposal !== undefined,
+        ...(state?.reason === undefined ? {} : { unavailableReason: state.reason }) } }
+    })
+  }
+
+  private homeProposals(scope: string, history: ChatMessage[]) {
+    const stored = this.proposals()
+    const replaced = new Set<string>()
+    const results = new Set(history.map(message => message.id))
+    const states = new Map<string, { proposal?: PendingProposal; reason?: string }>()
+    let retired = false
+    for (const message of history.toReversed()) {
+      if (message.card?.kind !== 'proposal' || message.id === undefined) continue
+      const { id } = message
+      message.card.replaces?.forEach(earlier => replaced.add(earlier))
+      const slot = stored[scope]?.id === id ? scope : scope + ':' + id
+      const proposal = stored[slot]
+      if (replaced.has(id)) {
+        states.set(id, { reason: REPLACED_PROPOSAL })
+        if (proposal !== undefined) {
+          delete stored[slot]
+          retired = true
+        }
+      } else if (proposal !== undefined) {
+        const reason = this.homeTaskChange(proposal, message.at)
+        if (reason !== undefined) states.set(id, { reason })
+        else if (!results.has('result-' + id)) states.set(id, { proposal })
+      }
+    }
+    if (retired) writeJson(this.proposalsFile, stored)
+    return states
+  }
+
+  private homeTaskChange(proposal: PendingProposal, at: number): string | undefined {
+    for (const [index, { taskId }] of proposal.checked.entries()) {
+      if (taskId === undefined || taskId.startsWith('@')) continue
+      const task = this.ctx.projects.task(taskId, proposal.targets?.[index]?.projectId)
+      const snapshot = proposal.taskSnapshots?.[index]
+      if (task === undefined || (typeof snapshot === 'string' ? taskSnapshot(task) !== snapshot : task.updatedAt > at)) {
+        const action = proposal.actions[index]
+        const reference = action !== undefined && 'task' in action ? action.task : taskId
+        return (task?.code ?? proposal.taskCodes?.[index] ?? reference) + ' changed since; ask Sparky again'
+      }
+    }
+    return undefined
   }
 
   private withProposalAvailability(history: ChatMessage[], canDecide: (id: string) => boolean): ChatMessage[] {
@@ -705,7 +765,7 @@ export class SparkyDesk extends Service {
       if (reply === undefined) throw new Error('Sparky’s turn ended without a reply.')
       if (reply.card?.kind !== 'proposal') return { text: reply.content }
       const pending = projectId === undefined
-        ? this.activeProposal('home:' + sparky.id, history)
+        ? this.homeProposals('home:' + sparky.id, history).get(turnId)?.proposal
         : this.projectProposals(projectId, history).get(turnId)
       const actions = pending?.id === turnId ? pending.checked : reply.card.rows
       return {
@@ -891,16 +951,14 @@ export class SparkyDesk extends Service {
       const projects = this.ctx.projects.list()
       const question = text.toLowerCase()
       const named = projects.filter(project => question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
-      return this.answerFromPullRequestRecords(sparky.id, scope, sparky, text, named.length ? named : projects, retry, onSettled)
+      return this.answerFromPullRequestRecords(sparky.id, undefined, sparky, text, named.length ? named : projects, retry, onSettled)
     }
-    const previous = this.proposals()[scope]?.id
     let peers = new Map<string, PeerStatus>()
     return this.ctx.chats.send(sparky.id, onSettled === undefined ? text : COORDINATOR_MESSAGE + text, undefined, {
       readOnly: true,
       sparky: this.sparkyTurn(sparky, canPropose, retry, onSettled),
       finish: async (message, id, signal, followUp) => {
         const result = await this.propose(scope, message, id, canPropose, peers, text, signal, followUp, true, asking, window?.fix)
-        this.closeAnsweredProposal(scope, previous)
         return withLocalUpdate(
           result,
           aboutRuntime.test(text) || builderQuestion.test(text) || generalStatus.test(text.trim()) ? this.localUpdate() : undefined,
@@ -946,7 +1004,7 @@ export class SparkyDesk extends Service {
   }
 
   private answerFromPullRequestRecords(
-    chatId: string, scope: string, sparky: Bot, text: string, projects: readonly Project[], retry?: SparkyRetry, onSettled?: () => void,
+    chatId: string, scope: string | undefined, sparky: Bot, text: string, projects: readonly Project[], retry?: SparkyRetry, onSettled?: () => void,
   ): { turnId: string } {
     if (this.ctx.chats.answeringIn(id => id === chatId)) throw new Error(`${sparky.name} is still answering. Stop it first or wait.`)
     const turnId = randomUUID()
@@ -960,7 +1018,7 @@ export class SparkyDesk extends Service {
       const message = this.ctx.chats.recordUserMessage(chatId, onSettled === undefined ? text : COORDINATOR_MESSAGE + text, requestId)
       this.ctx.emit('turn/event', { type: 'turn/message', botId: sparky.id, chatId, turnId, message })
     }
-    this.closeAnsweredProposal(scope, this.proposals()[scope]?.id)
+    if (scope !== undefined) this.closeAnsweredProposal(scope, this.proposals()[scope]?.id)
     const source = 'PerkOS Runtime'
     this.ctx.emit('turn/event', { type: 'turn/start', botId: sparky.id, chatId, turnId, source })
     this.ctx.chats.postOnce(chatId, { id: turnId, botId: sparky.id, role: 'assistant', content, at: Date.now(), replyTo: requestId, source })
@@ -1477,9 +1535,21 @@ export class SparkyDesk extends Service {
         : checked
       const rows = home ? displayed.flatMap(action => proposalRows([action])) : proposalRows(checked)
       const { cycleId, ...rest } = plan
-      const taskSnapshots = checked.map(({ taskId }, index) => taskId === undefined || taskId.startsWith('@') ? null
-        : taskSnapshot(this.ctx.projects.task(taskId, plan.targets?.[index]?.projectId ?? scope)))
-      this.saveProposal(scope, { ...rest, id, checked, taskSnapshots, ...(cycleId === undefined ? {} : { cycleId }) })
+      const tasks = checked.map(({ taskId }, index) => taskId === undefined || taskId.startsWith('@') ? undefined
+        : this.ctx.projects.task(taskId, plan.targets?.[index]?.projectId ?? scope))
+      const pending: PendingProposal = { ...rest, id, checked, taskSnapshots: tasks.map(taskSnapshot),
+        ...(cycleId === undefined ? {} : { cycleId }) }
+      let replaces: string[] = []
+      let slot = scope
+      if (home && scope.startsWith('home:')) {
+        slot = scope + ':' + id
+        const history = this.ctx.chats.history(scope.slice('home:'.length))
+        const targets = homeActionTargets(pending)
+        replaces = [...this.homeProposals(scope, history)].flatMap(([earlier, { proposal }]) =>
+          proposal !== undefined && homeActionTargets(proposal) === targets ? [earlier] : [])
+        pending.taskCodes = tasks.map(task => task?.code ?? null)
+      }
+      this.saveProposal(slot, pending)
       const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
       const buttonOnly = checked.some(action => action.call[0] === FINISH_REVIEW)
       const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'
@@ -1491,7 +1561,7 @@ export class SparkyDesk extends Service {
       ].filter(Boolean).join('\n\n')
       return {
         ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'),
-        card: { kind: 'proposal', intro, rows, available: true, ...(buttonOnly ? { buttonOnly: true } : {}) },
+        card: { kind: 'proposal', intro, rows, available: true, ...(replaces.length === 0 ? {} : { replaces }), ...(buttonOnly ? { buttonOnly: true } : {}) },
         ...(!home && { sparkyProposal: rememberActions(actions, checked) }),
       }
     } catch (error) {
@@ -1563,8 +1633,8 @@ export class SparkyDesk extends Service {
     const accept = proposalDecision(text)
     if (accept === undefined || this.ctx.chats.answeringIn(id => id === chatId)) return undefined
     const history = this.ctx.chats.history(chatId)
-    const last = history.at(-1)
-    const pending = home ? this.activeProposal(scope, history)
+    const last = home && spokenProposalId !== undefined ? history.find(message => message.id === spokenProposalId) : history.at(-1)
+    const pending = home ? this.homeProposals(scope, history).get(last?.id ?? '')?.proposal
       : last?.id === undefined ? undefined : this.projectProposals(scope, history).get(last.id)
     const id = last?.role === 'assistant' && last.card?.kind === 'proposal' && !last.card.buttonOnly && last.card.available
       && pending?.id === last.id ? last.id : undefined
@@ -1630,9 +1700,12 @@ export class SparkyDesk extends Service {
     invoke: (...call: CheckedAction['call']) => unknown, home = false,
   ): Promise<void> {
     const history = this.ctx.chats.history(chatId)
-    const slot = !home && isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
-    const proposal = home ? this.activeProposal(slot, history) : this.projectProposals(scope, history).get(id)
-    if (proposal?.id !== id || (home && history.findLast(message => message.role === 'assistant')?.id !== id)) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    const homeState = home ? this.homeProposals(scope, history).get(id) : undefined
+    const proposal = home ? homeState?.proposal : this.projectProposals(scope, history).get(id)
+    if (proposal?.id !== id) throw new Error(homeState?.reason ?? 'That proposal is no longer available. Ask Sparky again.')
+    if (home && this.ctx.chats.answeringIn(chat => chat === chatId)) throw new Error('Wait for Sparky to finish answering.')
+    const slot = home ? (this.proposals()[scope]?.id === id ? scope : scope + ':' + id)
+      : isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
     if (by.kind === 'coordinator' && proposal.checked.some(({ call: [method] }) =>
       method === FINISH_REVIEW || /\.(?:approve|delete|remove|merge|windowMergeDecision)\w*$/i.test(method))) {
       throw new Error('Choose Do it or Cancel in the window for proposals with approval, merge or deletion actions.')
@@ -1640,7 +1713,7 @@ export class SparkyDesk extends Service {
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     if (via === 'voice' && (proposal.stop || proposal.checked.some(action => action.call[0] === FINISH_REVIEW))) throw new Error('Choose Do it on the proposal card.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
-    this.saveProposal(slot)
+    if (!home) this.saveProposal(slot)
     this.executing.add(scope)
     try {
       const placesWork = proposal.actions.some(action => (home && action.kind === 'start') || ((action.kind === 'create' || action.kind === 'update')
@@ -1652,6 +1725,11 @@ export class SparkyDesk extends Service {
         if (shown.call[0] !== 'tasks.create' && JSON.stringify(now) !== JSON.stringify(shown)) {
           throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
         }
+      }
+      if (home) {
+        const change = accept ? this.homeTaskChange(proposal, history.find(message => message.id === id)!.at) : undefined
+        if (change !== undefined) throw new Error(change)
+        this.saveProposal(slot)
       }
       const projectFor = (index: number): string => proposal.targets?.[index]?.projectId ?? scope
       let actionIndex = 0
