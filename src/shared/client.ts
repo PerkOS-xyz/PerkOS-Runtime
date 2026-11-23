@@ -154,6 +154,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
       create: draft => call('tasks.create', draft),
+      confirmSplit: (id, attemptId, revision) => call('tasks.confirmSplit', id, attemptId, revision),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: id => call('tasks.remove', id),
       work: () => call('tasks.work'),

@@ -1965,6 +1965,7 @@ export interface PerkosApi {
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
+    confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
     /** The tasks agents are on now. */

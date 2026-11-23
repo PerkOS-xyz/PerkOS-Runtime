@@ -968,6 +968,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
+    'tasks.confirmSplit': (id, attemptId, revision) => {
+      if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
+    },
     'tasks.buildWaits': id => {
       const project = ctx.projects.project(text(id, 'project'))
       return project === undefined ? {} : buildWaits(ctx, project)
