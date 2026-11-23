@@ -1,0 +1,101 @@
+[
+  {
+    "key": "proposal-result",
+    "name": "Keep Home proposal decisions recoverable.",
+    "prompt": "Show a pending decision on the Home card while the request runs and block duplicate clicks. On rejection reconcile with existing chat history, show an error at the card and restore focus if the proposal remains open. Keep spoken confirmations and completed results intact. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/chat/ProposalCard.tsx, tests/home-proposal.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Exercise delayed success, rejected requests, retry, focus return, and already resolved proposals.",
+    "waits": []
+  },
+  {
+    "key": "admin-chat-link",
+    "name": "Show where Sparky Admin proposals are reviewed.",
+    "prompt": "Add an Admin-only Open Sparky Admin on Home control in the Chat stage. Explain where to confirm proposals. Use the existing navigation path and open the Home conversation or focus its composer from that entry. Keep the ordinary agent stage and project chat behavior. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, tests/admin-chat-home.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "A keyboard activation reaches Home chat in one step, including with existing history. The control is absent for other agents.",
+    "waits": [
+      "proposal-result"
+    ]
+  },
+  {
+    "key": "overview-states",
+    "name": "Show which Home information is still being checked.",
+    "prompt": "Pass summary read state to Home and distinguish waiting, unavailable and confirmed empty work. Keep the last good summary on refresh errors. In Project focus, distinguish absent problem counts from zero counts. Keep Needs you first and preserve one-step routes to a task, question or pull request. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, src/renderer/src/home/HomeDataPanel.tsx, tests/home-overview-states.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test initial loading, empty success, initial failure, refresh failure with retained data, and missing, zero and nonzero problem counts.",
+    "waits": [
+      "proposal-result",
+      "admin-chat-link"
+    ]
+  },
+  {
+    "key": "voice-controls",
+    "name": "Explain what each Sparky Admin voice control does.",
+    "prompt": "For Home and the Admin Chat stage, show that Dictate adds to the draft, Live conversation can send speech and listen again, and voice replies can be on or off. Use the existing voice state and protect the typed path and keyboard stop action. Keep ordinary agent and project composer behavior. Allowed files: src/renderer/src/App.tsx, src/renderer/src/chat/Conversation.tsx, src/renderer/src/chat/DictationButton.tsx, src/renderer/src/styles.css, tests/live-talk-loop.test.jsx, tests/dictation.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Keyboard tests cover idle, recording and stop, live on and off, mute, and microphone failure. Captures show wrapping and readable statuses at 1024×700 and 1440×900.",
+    "waits": [
+      "admin-chat-link",
+      "overview-states"
+    ]
+  },
+  {
+    "key": "knowledge-navigation",
+    "name": "Keep Home navigation reachable while browsing knowledge.",
+    "prompt": "Keep an Overview and Map and notes switch in the dashboard shell. Browse knowledge opens Notes and focuses its heading. Restore overview scroll and focus on return. Preserve the persisted preference, graph, map, notes and Maximize internals. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, tests/home-knowledge-navigation.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Keyboard checks cover both directions, Browse knowledge, opening and closing Maximize, and retaining the overview scroll position. Capture both dashboard panels and the graph dialog.",
+    "waits": [
+      "proposal-result",
+      "admin-chat-link",
+      "overview-states",
+      "voice-controls"
+    ]
+  },
+  {
+    "key": "proposal-scope",
+    "name": "Make Home proposal scope clear before confirmation.",
+    "prompt": "Give Home proposal cards a readable heading and a visible count and scope from existing rows. Use Confirm proposal, retain expandable details and add a visible keyboard focus indicator. Keep project card and notification labels and theme comparisons intact. Allowed files: src/renderer/src/chat/ProposalCard.tsx, src/renderer/src/styles.css, tests/home-proposal.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test single and multiple actions, accessible labels and keyboard disclosure. Capture a long proposal in all three themes and verify contrast and focus.",
+    "waits": [
+      "proposal-result",
+      "voice-controls",
+      "knowledge-navigation"
+    ]
+  },
+  {
+    "key": "computer-load",
+    "name": "Distinguish computer load from available build slots.",
+    "prompt": "Label the one-minute load reading and build slots separately. Show reading, offline, no sample and failed states in words. Keep hold reasons and the computer link, and preserve the underlying metrics. Allowed files: src/renderer/src/home/HomeDataPanel.tsx, src/renderer/src/styles.css, tests/home-computer-load.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test missing and zero readings, an offline computer and a builder hold. Capture long computer names at both sizes.",
+    "waits": [
+      "overview-states",
+      "voice-controls",
+      "knowledge-navigation",
+      "proposal-scope"
+    ]
+  },
+  {
+    "key": "recent-conversations",
+    "name": "Keep recent conversations easy to resume from Home.",
+    "prompt": "Keep a quiet Conversations section when loaded and empty. Describe the capped number as the number shown. Keep Resume latest conversation as the quick action when available and the other rows in the existing Maximize dialog. Preserve business and agent routing. Allowed files: src/renderer/src/home/HomeView.tsx, tests/home-conversations.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test empty, one and more than three eligible chats, direct resume, and keyboard open, dismiss and focus return for Maximize.",
+    "waits": [
+      "proposal-result",
+      "admin-chat-link",
+      "overview-states",
+      "knowledge-navigation"
+    ]
+  },
+  {
+    "key": "home-layout",
+    "name": "Keep focus and the composer in view as Home changes.",
+    "prompt": "Stabilize the Home composer and start controls from idle into conversation. Align visual and keyboard order in the single-column layout and keep Home status and the composer reachable while streaming. Use existing tokens and reduced-motion rules. Limit shared composer changes to Home behavior. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/chat/Conversation.tsx, src/renderer/src/styles.css, tests/home-layout.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Check focus after opening history or sending, scroll while reading older messages, and tab order at the single-column breakpoint. Capture idle and active Home at both requested sizes and verify reduced motion.",
+    "waits": [
+      "proposal-result",
+      "admin-chat-link",
+      "overview-states",
+      "voice-controls",
+      "knowledge-navigation",
+      "proposal-scope",
+      "computer-load",
+      "recent-conversations"
+    ]
+  }
+]
