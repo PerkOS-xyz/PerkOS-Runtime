@@ -3,6 +3,7 @@
 exports[`exports every built-in palette and re-imports representative themes > existing built-in palette values 1`] = `
 {
   "Base": "a6a51c02cf4faba9e899dd8256b73c8d188ab0a4c8109de6617a5ec41d84eefb",
+  "Base Light": "c79dd38723f17cba1a3672dcd47ec9c815abbb28ffa090029e27c96fc5849f22",
   "Copper": "204578d5c50b8d743423a94846973726d12ccb0667b7c052fce090969e202ade",
   "Ember": "dbbe318ef65efb052c0df35c1d7341406c74c028b79bb378e42484c9bc3f494f",
   "Ember day": "b78eec41a7d22dcf522137f9b831546f12df375784a45de685233a09fad2c969",
