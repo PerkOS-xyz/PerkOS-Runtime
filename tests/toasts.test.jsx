@@ -10,7 +10,7 @@ const milestone = {
   type: 'task/milestone', milestone: 'merged', projectId: 'other', taskId: 'task',
   code: 'P-1', name: 'Write the rules', at: 100,
 }
-let host, root, receive, onOpen
+let host, root, receive, onOpen, onOpenWaiting
 const tick = ms => act(() => vi.advanceTimersByTime(ms))
 const send = (event = milestone) => act(() => receive?.(event))
 const notice = () => host.querySelector('.toast')
@@ -24,7 +24,8 @@ beforeEach(() => {
   host = document.body.appendChild(document.createElement('div'))
   root = createRoot(host)
   onOpen = vi.fn()
-  act(() => root.render(<Toasts onScreen="current" onOpen={onOpen} />))
+  onOpenWaiting = vi.fn()
+  act(() => root.render(<Toasts onScreen="current" onOpen={onOpen} onOpenWaiting={onOpenWaiting} />))
 })
 
 afterEach(() => {
@@ -88,7 +89,9 @@ it('restarts the bar and timer when a notice is replaced', () => {
   send()
   const previousBar = countdown()
   tick(2000)
-  send({ ...milestone, at: 200 })
+  send({ ...milestone, milestone: 'done', at: 200 })
+  expect(host.querySelectorAll('.toast')).toHaveLength(1)
+  expect(notice().querySelector('strong').textContent).toBe('P-1 is done')
   expect(countdown()).not.toBe(previousBar)
   expect(countdown().style.animationDuration).toBe('5000ms')
   tick(4999)
@@ -97,14 +100,60 @@ it('restarts the bar and timer when a notice is replaced', () => {
   expect(notice().dataset.leaving).toBe('true')
 })
 
-it('keeps a sticky notice until dismissed', () => {
+it('closes a needs-you notice after fifteen seconds of unpaused time', () => {
   send({ ...milestone, milestone: 'question' })
+  expect(countdown().style.animationDuration).toBe('15000ms')
+  tick(5000)
+  pointer('pointerover')
+  tick(15000)
+  expect(countdown().style.animationPlayState).toBe('paused')
+  expect(notice().dataset.leaving).toBe('false')
+  pointer('pointerout')
+  expect(countdown().style.animationDuration).toBe('10000ms')
+  tick(9999)
+  expect(notice().dataset.leaving).toBe('false')
+  tick(1)
+  expect(notice().dataset.leaving).toBe('true')
+  tick(300)
+  expect(notice()).toBeNull()
+})
+
+it('keeps a failed notice until dismissed', () => {
+  send({ ...milestone, milestone: 'failed' })
   expect(countdown()).toBeNull()
   tick(10000)
   expect(notice().dataset.sticky).toBe('true')
   act(() => notice().querySelector('[aria-label="Dismiss notice"]').click())
   tick(300)
   expect(notice()).toBeNull()
+  expect(onOpen).not.toHaveBeenCalled()
+})
+
+it('evicts the oldest notices and opens waiting work from the overflow button', () => {
+  send({ ...milestone, milestone: 'failed' })
+  for (const index of [2, 3, 4, 5]) {
+    send({ ...milestone, taskId: `task-${index}`, code: `P-${index}` })
+  }
+  expect([...host.querySelectorAll('.toast strong')].map(title => title.textContent))
+    .toEqual(['P-3 merged', 'P-4 merged', 'P-5 merged'])
+  const overflow = host.querySelector('.toast-overflow')
+  expect(overflow.textContent).toBe('2 more waiting')
+  act(() => overflow.click())
+  expect(onOpenWaiting).toHaveBeenCalledOnce()
+  expect(host.querySelector('.toast-overflow')).toBeNull()
+})
+
+it('dismisses only the focused notice on Escape', () => {
+  send()
+  send({ ...milestone, taskId: 'second', code: 'P-2' })
+  const second = host.querySelectorAll('.toast')[1]
+  const button = second.querySelector('button')
+  act(() => button.focus())
+  act(() => button.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(second.dataset.leaving).toBe('true')
+  expect(notice().dataset.leaving).toBe('false')
+  tick(300)
+  expect(host.querySelectorAll('.toast')).toHaveLength(1)
   expect(onOpen).not.toHaveBeenCalled()
 })
 
@@ -115,8 +164,6 @@ it('omits the countdown and closes without a fade under reduced motion', () => {
   tick(4999)
   expect(notice().dataset.leaving).toBe('false')
   tick(1)
-  expect(notice().dataset.leaving).toBe('true')
-  tick(0)
   expect(notice()).toBeNull()
 })
 

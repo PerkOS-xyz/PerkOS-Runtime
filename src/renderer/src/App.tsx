@@ -121,6 +121,20 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [view, setView] = useState<View>('home')
   // Going Home from the sidebar lands on its first view, with Sparky alone, even when Home is already open.
   const [homeVisit, setHomeVisit] = useState(0)
+  const [showHomeWaiting, setShowHomeWaiting] = useState(false)
+  useLayoutEffect(() => {
+    if (view !== 'home' || !showHomeWaiting) return
+    document.querySelector<HTMLButtonElement>('.home-map-fold')?.click()
+    const frame = requestAnimationFrame(() => {
+      const waiting = document.querySelector<HTMLElement>('.home section[aria-label="Needs you"]')
+      if (waiting) {
+        waiting.tabIndex = -1
+        waiting.focus()
+      }
+      setShowHomeWaiting(false)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [view, showHomeWaiting])
   // A desk asks for a folder on this computer and makes agents, so it starts at the computer itself; a paired phone or browser starts a blank project.
   const onDevice = useOnDevice()
   const localBusiness = startupProjectId !== null && !onDevice
@@ -1196,7 +1210,12 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         ? <main className="stage"><div className="transcript"><div className="empty"><h2>No agent selected</h2><p>Create an agent to start.</p></div></div></main>
         : stageOf(bot)}
       </ViewBoundary>
-      <Toasts onScreen={boardOnScreen} onOpen={(id, taskId) => openNotice(id, [taskId])} />
+      <Toasts onScreen={boardOnScreen} onOpen={(id, taskId) => openNotice(id, [taskId])}
+        onOpenWaiting={() => navigate(() => {
+          setNodeFocus(undefined)
+          setView('home')
+          setShowHomeWaiting(true)
+        })} />
     </AppShell>
   )
 }

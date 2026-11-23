@@ -2409,7 +2409,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   pointer-events: auto;
   animation: toast-in 150ms ease-out;
 }
-.toast[data-sticky='true'] { border-color: var(--ember-soft-40); }
+.toast[data-sticky='true'], .toast[data-attention='true'] { border-color: var(--ember-soft-40); }
+.toast-overflow {
+  justify-self: start;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-raised);
+  color: var(--text-muted);
+  font-size: 12px;
+  pointer-events: auto;
+}
 .toast[data-leaving='true'] { pointer-events: none; animation: toast-out 300ms ease-in both; }
 .toast > :first-child { display: grid; gap: 4px; padding: 12px 14px; text-align: start; overflow-wrap: anywhere; }
 .toast > button:first-child { border: 0; border-radius: inherit; background: var(--transparent); color: inherit; font: inherit; }
