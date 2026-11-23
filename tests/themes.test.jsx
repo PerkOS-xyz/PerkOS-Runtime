@@ -24,10 +24,11 @@ ${palette}
 ${startup}
 })()`
 const networks = [
-  ['ethereum', 'Ethereum'], ['base', 'Base'], ['solana', 'Solana'],
+  ['ethereum', 'Ethereum'], ['base', 'Base'], ['base-light', 'Base Light', 'light'], ['solana', 'Solana'],
   ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
+const darkNetworkNames = networks.filter(([, , scheme]) => scheme !== 'light').map(([, name]) => name)
 
 it.each([
   [['#112233', '#667788'], 'linear-gradient(90deg, #112233, #667788)'],
@@ -378,8 +379,8 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   for (const [label, names, chosen] of [
-    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...networkNames], 'Copper'],
-    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...darkNetworkNames], 'Copper'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Base Light'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -540,16 +541,16 @@ it('keeps network status colors readable, saturated, and distinct', () => {
   }
 })
 
-it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
+it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name, scheme = 'dark') => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
   expect(entry.querySelector('.theme-caption').textContent).toBe('Based on the official colors of ' + name + '. Not affiliated with or endorsed by it.')
   const preview = entry.querySelector('.theme-preview')
-  expect(preview.dataset.themeScheme).toBe('dark')
+  expect(preview.dataset.themeScheme).toBe(scheme)
   act(() => entry.querySelector('.theme-card').click())
   const root = document.documentElement
   expect(root.dataset.theme).toBe(id)
-  expect(root.dataset.themeScheme).toBe('dark')
+  expect(root.dataset.themeScheme).toBe(scheme)
   const token = name => root.style.getPropertyValue(name)
   for (const [ink, fill] of [
     ['--text', '--bg-rgb'], ['--text-muted', '--bg-rgb'],
@@ -764,6 +765,7 @@ it('exports every built-in palette and re-imports representative themes', async 
       ['Ember day', 'ember-day', 'light', '255, 248, 239'],
       ['Retro Pop', 'retro-pop', 'light', '228, 213, 250'],
       ['Base', 'base', 'dark', '10, 11, 13'],
+      ['Base Light', 'base-light', 'light', '255, 255, 255'],
     ]) {
       const index = palettes.findIndex(palette => palette.name === name)
       expect(click.mock.contexts[index].download).toBe(slug + '.perkos-theme.json')
