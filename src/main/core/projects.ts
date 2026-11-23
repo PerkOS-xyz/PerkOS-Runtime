@@ -17,10 +17,9 @@ import { type DeskOrigin, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
-import { reviewSource } from './work'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -64,6 +63,13 @@ export interface ProjectsConfig {
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+/** Match the source format used by work.ts when it records a review. */
+function reviewSource(task: Task): string {
+  const work = createHash('sha256').update(JSON.stringify([task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
+  const text = createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.splitFrom])).digest('hex')
+  return `${work}:${text}`
+}
 
 function readProject(value: unknown): Project | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
