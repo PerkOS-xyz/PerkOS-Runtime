@@ -48,11 +48,12 @@ const TURN_STARTS_MS = 20_000
 let stopListeningChat: (() => void) | undefined
 
 /**
+ * @param input.enabled - whether the chat offers Live. Omit for a standalone control that starts and stops listening.
  * @param input.notice - what went wrong in this conversation, when something did.
  * @param input.onSend - sends what the person said.
  * @param input.onDraft - what was dictated while no live conversation is on: it goes in the box, never sent.
  */
-export function useLiveTalk(input: { enabled: boolean; name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onSpokenSend?: ((text: string, proposalId: string) => string | undefined) | undefined; onDraft: (text: string) => void }): LiveTalk {
+export function useLiveTalk(input: { enabled?: boolean; name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onSpokenSend?: ((text: string, proposalId: string) => string | undefined) | undefined; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
   const [muted, setMutedState] = useState(voiceMuted)
   const [enabled, setEnabled] = useState(voiceLive)
@@ -127,6 +128,7 @@ export function useLiveTalk(input: { enabled: boolean; name: string; history: Ch
   dictation.current = held
 
   const start = (): void => {
+    directAnswerId.current = undefined
     stopListeningChat?.()
     stopListeningChat = releaseChat.current = () => {
       if (now.current.phase !== 'off') dispatch({ type: 'off' })
@@ -142,7 +144,7 @@ export function useLiveTalk(input: { enabled: boolean; name: string; history: Ch
   }), [])
 
   useEffect(() => {
-    if (!input.enabled && now.current.phase !== 'off') dispatch({ type: 'off' })
+    if (input.enabled === false && now.current.phase !== 'off') dispatch({ type: 'off' })
   }, [input.enabled])
 
   const answer = (message: ChatMessage): void => {
@@ -225,7 +227,11 @@ export function useLiveTalk(input: { enabled: boolean; name: string; history: Ch
     on: state.phase !== 'off',
     muted,
     voice: canSpeak(),
-    toggle: () => setVoiceLive(!voiceLive()),
+    toggle: () => {
+      if (input.enabled !== undefined) return setVoiceLive(!voiceLive())
+      if (now.current.phase !== 'off') return dispatch({ type: 'off' })
+      if (!answering(latest.current.live) && held.state === '') start()
+    },
     setMuted: next => {
       quiet.current = next
       setMutedState(next)
@@ -241,8 +247,7 @@ export function useLiveTalk(input: { enabled: boolean; name: string; history: Ch
       ...held,
       toggle: () => {
         if (now.current.phase !== 'off') return dispatch({ type: 'off' })
-        if (!input.enabled || !voiceLive() || answering(latest.current.live) || held.state !== '') return held.toggle()
-        directAnswerId.current = undefined
+        if (input.enabled === false || !voiceLive() || answering(latest.current.live) || held.state !== '') return held.toggle()
         start()
       },
     },
