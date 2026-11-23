@@ -24,7 +24,7 @@ ${palette}
 ${startup}
 })()`
 const networks = [
-  ['ethereum', 'Ethereum'], ['base', 'Base'], ['base-light', 'Base Light', 'light'], ['solana', 'Solana'],
+  ['ethereum', 'Ethereum'], ['base', 'Base'], ['solana', 'Solana'],
   ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
@@ -378,9 +378,8 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   for (const [label, names, chosen] of [
-    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood',
-      ...networks.filter(([, , scheme]) => !scheme).map(([, name]) => name)], 'Copper'],
-    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Base Light'], 'Golden Hour'],
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...networkNames], 'Copper'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -541,16 +540,16 @@ it('keeps network status colors readable, saturated, and distinct', () => {
   }
 })
 
-it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name, scheme = 'dark') => {
+it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
   expect(entry.querySelector('.theme-caption').textContent).toBe('Based on the official colors of ' + name + '. Not affiliated with or endorsed by it.')
   const preview = entry.querySelector('.theme-preview')
-  expect(preview.dataset.themeScheme).toBe(scheme)
+  expect(preview.dataset.themeScheme).toBe('dark')
   act(() => entry.querySelector('.theme-card').click())
   const root = document.documentElement
   expect(root.dataset.theme).toBe(id)
-  expect(root.dataset.themeScheme).toBe(scheme)
+  expect(root.dataset.themeScheme).toBe('dark')
   const token = name => root.style.getPropertyValue(name)
   for (const [ink, fill] of [
     ['--text', '--bg-rgb'], ['--text-muted', '--bg-rgb'],
