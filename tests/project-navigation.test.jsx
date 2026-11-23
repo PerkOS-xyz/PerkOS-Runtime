@@ -597,10 +597,12 @@ it('opens an agent of another business from Home on that agent, before the core 
   expect(container.querySelector('.stage h1').textContent).toBe('Mia')
 })
 
-it.each([false, true])('shows Live in the agent chat based on paired-device state %s', async onDevice => {
+it.each([false, true])('keeps the agent chat microphone idle and shows the default Live preference on desktop (paired: %s)', async onDevice => {
   const actual = await vi.importActual('../src/renderer/src/chat/Conversation')
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
-  vi.stubGlobal('runtimeSpeech', {})
+  const ready = vi.fn(async () => {})
+  const startRecording = vi.fn(async () => 'recording')
+  vi.stubGlobal('runtimeSpeech', { ready, start: startRecording })
   team = [agent('mia', 'Mia', { orgId: 'perkos' })]
   const mock = Conversation.getMockImplementation()
   Conversation.mockImplementation(actual.Conversation)
@@ -612,6 +614,8 @@ it.each([false, true])('shows Live in the agent chat based on paired-device stat
     expect(dictate?.getAttribute('aria-pressed')).toBe('false')
     const live = container.querySelector('.stage button[aria-label="Live conversation"]')
     expect(live?.getAttribute('aria-pressed')).toBe(onDevice ? undefined : 'true')
+    expect(ready).not.toHaveBeenCalled()
+    expect(startRecording).not.toHaveBeenCalled()
   } finally {
     Conversation.mockImplementation(mock)
   }
