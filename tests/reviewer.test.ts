@@ -28,7 +28,7 @@ import * as mergePolicy from '../src/main/core/reviewer-merge'
 import * as git from '../src/main/core/git'
 import * as shipping from '../src/main/core/ship'
 import { Usage } from '../src/main/core/usage'
-import { reviewArgs, CLAUDE_CODE, GROK, CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { reviewArgs, CLAUDE_CODE, GROK } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
@@ -375,7 +375,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   const remote = reviewer(c, 'Studio reviewer')
   c.runtimes.get('builtin')!.contextWindow = () => 262_144
   await c.roster.announce()
-  reviewer(b, 'Codex reviewer', 'codex')
+  reviewer(b, 'Hermes reviewer', 'hermes')
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
@@ -933,7 +933,7 @@ it('a pre-aborted review never reaches the runtime', async () => {
   expect(pick).not.toHaveBeenCalled()
 })
 it('unsupported command-capable reviewers explain why', async () => {
-  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Codex reviewer', 'codex')
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Hermes reviewer', 'hermes')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('cannot guarantee')
@@ -1144,7 +1144,6 @@ it('pins read-only vendor review arguments', () => {
   const input = { system: 'system', prompt: 'prompt', model: 'model', cwd: '/tmp' }
   expect(reviewArgs(CLAUDE_CODE, input)).toEqual({ args: ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt=system', '--model', 'model'], stdin: 'prompt' })
   expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--include-partial-messages', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
-  expect(() => reviewArgs(CODEX, input)).toThrow('cannot guarantee')
 })
 it('verdict must occupy the last nonempty line', () => {
   expect(readVerdict('VERDICT: approve\nextra')).toBeUndefined()
@@ -1302,8 +1301,8 @@ it('waits for a reviewer with a growing pause instead of trying at every change 
 })
 it.each(['local', 'linked'])('ends the reviewer pause when a %s reviewer changes runtime', async location => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const reader = reviewer(ctx, 'Reviewer', 'codex')
-  let remoteRuntime = 'codex'
+  const reader = reviewer(ctx, 'Reviewer', 'hermes')
+  let remoteRuntime = 'hermes'
   if (location === 'linked') {
     ctx.bots.remove(reader.id)
     vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))
