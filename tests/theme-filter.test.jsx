@@ -28,8 +28,8 @@ afterEach(() => {
 })
 
 it.each([
-  ['NeTwOrK', ['Ethereum', 'Base', 'Solana', 'Robinhood Chain', 'Stellar', 'Stacks']],
-  ['LiGhT', ['PerkOS Light', 'Retro Pop', 'Ember day', 'Golden hour']],
+  ['NeTwOrK', ['Ethereum', 'Base', 'Base Light', 'Solana', 'Robinhood Chain', 'Stellar', 'Stacks']],
+  ['LiGhT', ['PerkOS Light', 'Retro Pop', 'Ember day', 'Golden hour', 'Base Light']],
   ['DaRk', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood',
     'Ethereum', 'Base', 'Solana', 'Robinhood Chain', 'Stellar', 'Stacks']],
   ['mBeR', ['Ember', 'Ember day']],

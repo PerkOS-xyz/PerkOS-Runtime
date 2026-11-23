@@ -117,6 +117,8 @@ export interface NewsItem {
   pr?: string
 }
 
+export const REPLACED_PROPOSAL = 'Replaced by the newer proposal below'
+
 /** What the app drew as cards in a Sparky chat. The model never reads these. */
 export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }
@@ -126,7 +128,7 @@ export type SparkyCard =
   | { kind: 'proposal'; intro: string; rows: Array<{
     label: string; details: string[]; setting?: true
     theme?: { current: ProjectTheme | null; proposed: ProjectTheme | null }
-  }>; available: boolean; buttonOnly?: true }
+  }>; available: boolean; buttonOnly?: true; unavailableReason?: string; replaces?: string[] }
 
 /** Whether a message completes the running turn. */
 export function isSparkyAnswer(card: SparkyCard | undefined): boolean {

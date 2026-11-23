@@ -154,7 +154,7 @@ export interface CliResult {
   stderr: string
 }
 
-const cliRuntimes = new Map([['claude', 'claude-code'], ['codex', 'codex'], ['grok', 'grok']])
+const cliRuntimes = new Map([['claude', 'claude-code'], ['codex', 'codex'], ['grok', 'grok'], ['dsh', 'dsh']])
 const cliCommands = new Map([
   ['--version', 'version'], ['--help', 'help'], ['auth status', 'auth.status'], ['auth logout', 'logout'],
   ['login status', 'login.status'], ['debug models', 'debug.models'], ['models', 'models'], ['logout', 'logout'], ['update', 'update'],

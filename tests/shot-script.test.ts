@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,75 @@ import { expect, it, vi } from 'vitest'
 const require = createRequire(import.meta.url)
 const registry = require('../scripts/shot-views.cjs')
 const { discoverViews } = registry as { discoverViews: (folder?: string) => Map<string, { name: string; component: string }> }
+
+async function launchShot(args: string[], buildError?: Error) {
+  const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter() })
+  const spawn = vi.fn(() => child)
+  const rmSync = vi.fn()
+  const stderr = { write: vi.fn() }
+  const process = { argv: ['node', 'shot-launch.cjs', ...args], env: {}, platform: 'darwin', stderr, exitCode: 0 }
+  const console = { log: vi.fn(), error: vi.fn() }
+  const modules = {
+    'node:child_process': { spawn },
+    'node:fs': {
+      accessSync: vi.fn(() => { if (buildError) throw buildError }),
+      constants: { R_OK: 4 },
+      mkdtempSync: vi.fn(() => '/tmp/perkos-shot-fixture'),
+      rmSync,
+    },
+    './shot-views.cjs': registry,
+    electron: '/electron',
+  }
+  runInNewContext(await readFile(new URL('../scripts/shot-launch.cjs', import.meta.url), 'utf8'), {
+    require: (name: keyof typeof modules) => modules[name] ?? require(name),
+    __dirname: '/scripts',
+    process,
+    console,
+  })
+  return { child, spawn, rmSync, process, console, stderr }
+}
+
+it('lists every registered view without starting Electron or requiring a build', async () => {
+  const missing = Object.assign(new Error('missing'), { code: 'ENOENT' })
+  const listed = await launchShot(['--list'], missing)
+  expect(listed.console.log.mock.calls).toEqual([[[...discoverViews().keys()].join('\n')]])
+  expect(listed.process.exitCode).toBe(0)
+  expect(listed.spawn).not.toHaveBeenCalled()
+  const usage = await launchShot([], missing)
+  expect(usage.console.error).toHaveBeenCalledWith(expect.stringContaining([...discoverViews().keys()].join('|')))
+  expect(usage.process.exitCode).toBe(1)
+  expect(usage.spawn).not.toHaveBeenCalled()
+})
+
+const captureArgs = ['--size', '1280x800', '--view', 'board', '--out', 'fixture.png']
+
+it('reports a missing renderer build before starting Electron', async () => {
+  const shot = await launchShot(captureArgs, Object.assign(new Error('missing'), { code: 'ENOENT' }))
+  expect(shot.spawn).not.toHaveBeenCalled()
+  expect(shot.process.exitCode).toBe(1)
+  expect(shot.console.error.mock.calls).toEqual([['Capture tool: Renderer build missing (out/renderer/index.html). Run npm run build first.']])
+})
+
+it('reports an Electron abort once and removes the temporary profile', async () => {
+  const shot = await launchShot(captureArgs)
+  expect(shot.spawn).toHaveBeenCalledWith('/electron', [join('/scripts', 'shot.cjs'), ...captureArgs], expect.any(Object))
+  shot.child.stderr.emit('data', Buffer.from('Native crash output\n'))
+  shot.child.emit('close', null, 'SIGABRT')
+  expect(shot.process.exitCode).toBe(1)
+  expect(shot.console.error.mock.calls).toEqual([['Capture tool: Electron terminated by SIGABRT. Run the capture in an unrestricted desktop session.']])
+  expect(shot.stderr.write).not.toHaveBeenCalled()
+  expect(shot.rmSync).toHaveBeenCalledWith('/tmp/perkos-shot-fixture', expect.any(Object))
+})
+
+it('preserves capture diagnostics when Electron exits normally', async () => {
+  const shot = await launchShot(captureArgs)
+  const diagnostic = Buffer.from('Capture check: fixture failed\n')
+  shot.child.stderr.emit('data', diagnostic)
+  shot.child.emit('close', 1, null)
+  expect(shot.stderr.write.mock.calls).toEqual([[diagnostic]])
+  expect(shot.process.exitCode).toBe(1)
+  expect(shot.console.error).not.toHaveBeenCalled()
+})
 
 it('discovers independently added views without overlapping files', async () => {
   const folders: string[] = []

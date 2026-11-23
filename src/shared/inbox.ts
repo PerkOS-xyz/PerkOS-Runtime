@@ -1,9 +1,10 @@
-import type { CoordinationMessage, Project, ProjectPlan, Task } from './contract'
+import type { ApprovalView, ChatMessage, CoordinationMessage, LiveTurnView, Project, ProjectPlan, Task } from './contract'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
 import { manualMergeLine } from './review'
 import { personApprovalLine, repairsToday } from './review-exits'
 import { settledBy } from './sparky-notes'
+import type { SparkyCard } from './sparky-status'
 
 type InboxProject = Pick<Project, 'id' | 'name' | 'orgId' | 'sharedBusiness' | 'selfRepair' | 'merger' | 'mergeAfterApproval' | 'review'>
 
@@ -23,19 +24,66 @@ export type InboxTaskAction =
   | { kind: 'merge' | 'decline-merge' | 'retry-merge' | 'ask-again'; requestId: string }
   | { kind: 'open-pull-request'; pr: string }
 
+export interface InboxConversationSnapshot {
+  sourceNode: string
+  sourceName?: string
+  chatId: string
+  project?: InboxProject
+  turn?: LiveTurnView
+  /** Sparky history with proposal availability resolved by the source. */
+  history?: readonly ChatMessage[]
+}
+
 interface InboxRowBase {
   id: string
-  project: InboxProject
   sourceNode: string
   since: number
   sourceName?: string
 }
 
-type TaskRow = InboxRowBase & { kind: 'task'; task: Task; reason: string; actions: InboxTaskAction[]; reminders: CoordinationMessage[] }
-type QuestionRow = InboxRowBase & { kind: 'question' | 'rule'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
-export type InboxRow = TaskRow | QuestionRow | (InboxRowBase & { kind: 'plan'; plan: ProjectPlan })
+type ProjectRowBase = InboxRowBase & { project: InboxProject }
+type TaskRow = ProjectRowBase & { kind: 'task'; task: Task; reason: string; actions: InboxTaskAction[]; reminders: CoordinationMessage[] }
+type QuestionRow = ProjectRowBase & { kind: 'question' | 'rule'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
+type ProjectRow = TaskRow | QuestionRow | (ProjectRowBase & { kind: 'plan'; plan: ProjectPlan })
+type ConversationRowBase = InboxRowBase & { chatId: string; project?: InboxProject }
+type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; botId: string; approval: ApprovalView }
+type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal: Extract<SparkyCard, { kind: 'proposal' }> }
+export type InboxRow = ProjectRow | ApprovalRow | ProposalRow
 
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
+
+export function compareInboxRows(a: InboxRow, b: InboxRow): number {
+  return b.since - a.since || compareIds(a.id, b.id)
+}
+
+export function projectConversationInbox(conversations: readonly InboxConversationSnapshot[]): (ApprovalRow | ProposalRow)[] {
+  const rows: (ApprovalRow | ProposalRow)[] = []
+  for (const { sourceNode, sourceName, chatId, project, turn, history = [] } of conversations) {
+    const base = { sourceNode, sourceName, chatId, project }
+    if (turn?.chatId === chatId) {
+      for (const approval of turn.approvals) {
+        if (approval.state !== 'asking') continue
+        rows.push({
+          ...base, kind: 'approval', turnId: turn.turnId, botId: turn.botId, approval,
+          id: 'chat:' + JSON.stringify(['approval', sourceNode, chatId, turn.turnId, approval.id]),
+          since: approval.askedAt ?? 0,
+        })
+      }
+    }
+
+    const messageIds = new Set(history.map(message => message.id))
+    const completed = new Set(history.map(message => message.sparkyProposalResult?.proposalId))
+    for (const { id, at, role, card } of history) {
+      if (role !== 'assistant' || id === undefined || card?.kind !== 'proposal' || !card.available
+        || completed.has(id) || messageIds.has('result-' + id)) continue
+      rows.push({
+        ...base, kind: 'proposal', proposalId: id, proposal: card, since: at,
+        id: 'chat:' + JSON.stringify(['proposal', sourceNode, chatId, id]),
+      })
+    }
+  }
+  return rows.sort(compareInboxRows)
+}
 
 function taskActions(project: InboxProject, task: Task, item: NeedsYouItem, today: number): InboxTaskAction[] {
   const actions: InboxTaskAction[] = []
@@ -73,7 +121,7 @@ function isReviewReminder(message: CoordinationMessage, row: TaskRow): boolean {
 }
 
 /** Project a current board snapshot. The caller supplies the clock used for the repair budget. */
-export function projectInbox({ project, sourceNode, tasks, messages = [], plan, activeIds, waitingIds }: InboxProjectSnapshot, now: number): InboxRow[] {
+export function projectInbox({ project, sourceNode, tasks, messages = [], plan, activeIds, waitingIds }: InboxProjectSnapshot, now: number): ProjectRow[] {
   const base = { project, sourceNode }
   const id = (kind: string, ...key: (string | undefined)[]): string => JSON.stringify([project.id, kind, ...key])
   const byId = new Map(tasks.map(task => [task.id, task]))
@@ -117,9 +165,9 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
     })
   }
 
-  const rows: InboxRow[] = [...taskRows.values(), ...questions.values()]
+  const rows: ProjectRow[] = [...taskRows.values(), ...questions.values()]
   if (plan?.state === 'plan_proposed' && plan.projectId === project.id) {
     rows.push({ ...base, id: id('plan', plan.id), kind: 'plan', plan, since: plan.createdAt, sourceName: plan.byName })
   }
-  return rows.sort((a, b) => b.since - a.since || compareIds(a.id, b.id))
+  return rows.sort(compareInboxRows)
 }

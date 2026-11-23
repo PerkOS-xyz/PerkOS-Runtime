@@ -82,6 +82,7 @@ async function prepareWaiting({ contents }) {
 
 export default [
   { name: 'nodes', component: 'ShotNodes' },
+  { name: 'nodes-builder-room', component: 'ShotNodes', query: { shot: 'nodes', builderRoom: 'true' } },
   { name: 'node-link-join', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, ready: '#link-invitation' },
   { name: 'node-link-waiting', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, prepare: prepareWaiting, paint: true },
   { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Activity, House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users } from 'lucide-react'
+import { Activity, ClipboardList, House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users, Workflow } from 'lucide-react'
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
@@ -7,6 +7,8 @@ import logoName from './assets/logo-name.png'
 /** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 export const TABS = [
   { id: 'home', label: 'Home', Icon: House, key: '1' },
+  { id: 'my-tasks', label: 'My tasks', Icon: ClipboardList, key: '7' },
+  { id: 'my-agents-work', label: 'My agents’ work', Icon: Workflow, key: '8' },
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
   { id: 'agents', label: 'Agents', Icon: Users, key: '3' },
   { id: 'nodes', label: 'Nodes', Icon: MonitorSmartphone, key: '4' },
@@ -15,7 +17,7 @@ export const TABS = [
   { id: 'chats', label: 'Chat', Icon: MessagesSquare, key: '5' },
 ] as const
 /** Sections that span every business, above the open business's sections. */
-const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'nodes', 'activity'])
+const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'my-tasks', 'my-agents-work', 'nodes', 'activity'])
 /** Sections that span every business too, shown under the open business's own: Chat lists the agents of all of them. */
 const AFTER_TABS: ReadonlySet<string> = new Set(['chats'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
@@ -47,7 +49,9 @@ type ShellProps = {
 /** Shared visual shell; callers own navigation, data and sidebar state. */
 export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
-    <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
+    <button key={id} type="button" className="rail-tab"
+      aria-label={id === 'my-tasks' || id === 'my-agents-work' ? label : undefined}
+      aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
       <span>{label}</span>
       {id === 'agents' && <span className="rail-count">{agentCount}</span>}
