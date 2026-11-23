@@ -9,6 +9,12 @@ import { buildersFor } from '../../../shared/setup'
 import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
+import { ThemePreview } from '../ThemePreview'
+import { builtInThemes } from '../../public/theme-palette.js'
+
+const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
+  eager: true, query: '?url', import: 'default',
+})
 
 export function reviewMergeSummary(review: Project['review'], automatic: boolean, merger?: string): string {
   const reviewer = review === 'reviewer' ? 'the Reviewer agent reviews' : 'you review'
@@ -371,9 +377,19 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
       <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>
-        <select id={id} aria-describedby={id + '-hint'} value={values.theme}
+        <select id={id} className="project-theme-picker" aria-describedby={id + '-hint'} value={values.theme}
           disabled={disabled || readOnly} onChange={event => edit('theme', event.target.value)}>
-          {[...themeOptions].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          {[...themeOptions].map(([value, label]) => {
+            const theme = JSON.parse(value) as Project['theme']
+            const themeId = typeof theme === 'string' ? theme : undefined
+            const mark = themeId && builtInThemes[themeId]?.mark
+            const markUrl = mark && themeMarks[`../assets/theme-marks/${mark}`]
+            return <option key={value} value={value}>
+              {theme && <ThemePreview id={themeId} theme={typeof theme === 'object' ? theme : undefined}
+                mark={markUrl ? <img className="theme-preview-mark" src={markUrl} alt="" /> : undefined} />}
+              {label}
+            </option>
+          })}
         </select>
       }</Setting>
     </section>

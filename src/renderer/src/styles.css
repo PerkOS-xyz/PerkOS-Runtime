@@ -3689,6 +3689,21 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .project-setting-control > small { display: block; margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-faint); }
 .project-settings input, .project-settings select, .project-settings textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12px; }
 .project-settings textarea { display: block; line-height: 1.6; resize: vertical; field-sizing: content; }
+.project-theme-picker, .project-theme-picker::picker(select) { appearance: base-select; }
+.project-theme-picker::picker(select) {
+  max-height: min(60dvh, 480px);
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+.project-theme-picker option { gap: 10px; padding: 6px 8px; border-radius: 4px; }
+.project-theme-picker option:is(:hover, :focus-visible) { background: var(--surface-hover); }
+.project-theme-picker .theme-preview { flex: none; width: 160px; }
+.project-theme-picker .theme-preview-column { padding: 3px; }
+.project-theme-picker .theme-preview-task { height: 8px; }
+.project-theme-picker .theme-preview-mark { height: 12px; }
 .project-settings :is(input, select, textarea, button, summary):focus-visible { outline: 2px solid var(--ember-soft); outline-offset: 2px; }
 .project-settings .folder-chip { display: flex; width: 100%; flex-wrap: wrap; }
 .project-settings .folder-chip code { flex: 1 1 140px; }
