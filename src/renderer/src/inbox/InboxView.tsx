@@ -2,14 +2,9 @@ import React, { useId, useLayoutEffect, useRef, useState } from 'react'
 import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import { ProposalCard } from '../chat/ProposalCard'
+import { InboxFollowUpError, type InboxDecisionInput, type InboxViewAction } from './inboxActions'
 
-export type InboxViewAction = {
-  id: string
-  label: string
-  requiresFeedback?: boolean
-  offersAutoRun?: boolean
-  disabledReason?: string
-}
+export type { InboxViewAction } from './inboxActions'
 
 export type InboxViewRow = {
   id: string
@@ -33,16 +28,24 @@ export type InboxViewSnapshot = {
   unavailableComputers?: readonly string[]
 }
 
-type DecisionInput = { feedback?: string; autoRun?: boolean }
-
 export type InboxViewProps = {
   snapshot: InboxViewSnapshot
-  onAction: (row: InboxViewRow, action: InboxViewAction, input: DecisionInput) => void | Promise<void>
+  onAction: (row: InboxViewRow, action: InboxViewAction, input: InboxDecisionInput) => void | Promise<void>
   onNavigate: (row: InboxViewRow, destinationId: string) => void
   onRetry: () => void
 }
 
-function InboxItem({ row, onAction, onNavigate }: Pick<InboxViewProps, 'onAction' | 'onNavigate'> & { row: InboxViewRow }) {
+const needsFeedback = (action: InboxViewAction): boolean => action.decision
+  ? action.decision.kind === 'task' && action.decision.choice === 'send-back'
+  : action.requiresFeedback === true
+const canAutoRun = (action: InboxViewAction): boolean => action.decision
+  ? action.decision.kind === 'plan'
+  : action.offersAutoRun === true
+
+function InboxItem({ row, onAction, onNavigate, followUpPending }: Pick<InboxViewProps, 'onAction' | 'onNavigate'> & {
+  row: InboxViewRow
+  followUpPending: boolean
+}) {
   const titleId = useId()
   const feedbackId = useId()
   const [feedback, setFeedback] = useState('')
@@ -52,19 +55,25 @@ function InboxItem({ row, onAction, onNavigate }: Pick<InboxViewProps, 'onAction
   const [error, setError] = useState('')
   const actions = row.actions ?? []
   const destinations = row.destinations ?? []
-  const requiresFeedback = actions.some(action => action.requiresFeedback && !action.disabledReason)
-  const offersAutoRun = actions.some(action => action.offersAutoRun && !action.disabledReason)
+  const requiresFeedback = actions.some(action => needsFeedback(action) && !action.disabledReason)
+  const offersAutoRun = actions.some(action => canAutoRun(action) && !action.disabledReason)
+  const decisionIdentity = JSON.stringify(actions.map(action => action.decision))
+
+  useLayoutEffect(() => {
+    setFeedback('')
+    setAutoRun(false)
+  }, [decisionIdentity])
 
   async function decide(action: InboxViewAction) {
     const note = feedback.trim()
-    if (submitting.current || action.disabledReason || (action.requiresFeedback && !note)) return
+    if (submitting.current || followUpPending || action.disabledReason || (needsFeedback(action) && !note)) return
     submitting.current = true
     setBusy(true)
     setError('')
     try {
       await onAction(row, action, {
-        ...(action.requiresFeedback ? { feedback: note } : {}),
-        ...(action.offersAutoRun ? { autoRun } : {}),
+        ...(needsFeedback(action) ? { feedback: note } : {}),
+        ...(canAutoRun(action) ? { autoRun } : {}),
       })
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -110,14 +119,40 @@ function InboxItem({ row, onAction, onNavigate }: Pick<InboxViewProps, 'onAction
       Start work automatically after approval
     </label>}
     {actions.length + destinations.length > 0 && <div className="inbox-controls">
-      {actions.map(action => <InboxActionButton key={action.id} action={action} busy={busy}
-        feedbackMissing={Boolean(action.requiresFeedback && !feedback.trim())} onClick={() => void decide(action)} />)}
+      {actions.map(action => <InboxActionButton key={action.id} action={action} busy={busy || followUpPending}
+        feedbackMissing={needsFeedback(action) && !feedback.trim()} onClick={() => void decide(action)} />)}
       {destinations.map(destination => <button key={destination.id} type="button" className="ghost"
         onClick={() => onNavigate(row, destination.id)}>{destination.label}</button>)}
     </div>}
     {busy && <p role="status">Submitting decision…</p>}
     {error && <p className="inbox-error" role="alert">{error}</p>}
   </li>
+}
+
+function InboxFollowUp({ failure, onComplete }: { failure: InboxFollowUpError; onComplete: () => void }) {
+  const submitting = useRef(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(failure.message)
+
+  async function retry() {
+    if (submitting.current) return
+    submitting.current = true
+    setBusy(true)
+    try {
+      await failure.retry()
+      onComplete()
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error))
+    } finally {
+      submitting.current = false
+      setBusy(false)
+    }
+  }
+
+  return <div className="inbox-incomplete">
+    <p role="alert">{error}</p>
+    <button type="button" className="ghost" disabled={busy} onClick={() => void retry()}>Retry follow-up</button>
+  </div>
 }
 
 function InboxActionButton({ action, busy, feedbackMissing, onClick }: {
@@ -140,8 +175,17 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxView
   const list = useRef<HTMLOListElement>(null)
   const previousRows = useRef(snapshot.rows)
   const focusedRow = useRef<string | undefined>(undefined)
+  const [followUps, setFollowUps] = useState<ReadonlyMap<string, InboxFollowUpError>>(new Map())
   const { rows, loading, unavailableComputers } = snapshot
   const incomplete = Boolean(unavailableComputers?.length)
+
+  const submit: InboxViewProps['onAction'] = async (row, action, input) => {
+    try { await onAction(row, action, input) }
+    catch (error) {
+      if (!(error instanceof InboxFollowUpError)) throw error
+      setFollowUps(previous => new Map(previous).set(row.id, error))
+    }
+  }
 
   useLayoutEffect(() => {
     const id = focusedRow.current
@@ -174,7 +218,15 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxView
       onBlur={event => {
         if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusedRow.current = undefined
       }}>
-      {rows.map(row => <InboxItem key={row.id} row={row} onAction={onAction} onNavigate={onNavigate} />)}
+      {rows.map(row => <InboxItem key={row.id} row={row} onAction={submit} onNavigate={onNavigate}
+        followUpPending={followUps.has(row.id)} />)}
     </ol>
+    {[...followUps].map(([id, failure]) => <InboxFollowUp key={id} failure={failure} onComplete={() => {
+      setFollowUps(previous => {
+        const next = new Map(previous)
+        next.delete(id)
+        return next
+      })
+    }} />)}
   </section>
 }
