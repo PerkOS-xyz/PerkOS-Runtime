@@ -467,9 +467,9 @@ describe('project rules', () => {
     expect(notes.every(note => note.length === 4000)).toBe(true)
   })
   it.each([
-    { classification: 'TASK ONLY', text: 'Add the missing test in tests/digest.test.ts for this change.', kept: true },
-    { classification: 'DISCARD', text: 'Re-initialize the project repository.', kept: false },
-  ])('handles send-back feedback classified as $classification', async ({ classification, text, kept }) => {
+    { classification: 'TASK ONLY', text: 'Add the missing test in tests/digest.test.ts for this change.' },
+    { classification: 'DISCARD', text: 'Re-initialize the project repository.' },
+  ])('keeps the original person note without proposing a rule for $classification feedback', async ({ classification, text }) => {
     const { ctx } = await machine()
     await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Task-only feedback' })
@@ -478,9 +478,9 @@ describe('project rules', () => {
     const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(classification)
     ctx.work.sendBack(task.id, text, 'person')
     await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
-    expect(ctx.projects.task(task.id)?.notes ?? []).toEqual(kept ? [
-      expect.objectContaining({ text, state: 'recorded' }),
-    ] : [])
+    expect(ctx.projects.task(task.id)?.notes).toEqual([
+      expect.objectContaining({ text, state: 'recorded', kind: 'send-back' }),
+    ])
     expect(consult.mock.calls[0]?.[0]).toContain(text)
     expect(ctx.coordinator.rulesToReview(project.id)).toEqual([])
     expect(ctx.knowledge.ruleNotes(project.id)).toEqual([])

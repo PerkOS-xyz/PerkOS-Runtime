@@ -105,7 +105,7 @@ if (shotOptions.has('idleBuilders')) {
 const recovery = shot === 'home-sparky-recovery'
 const timeout = shot === 'home-sparky-timeout'
 
-if (shot === 'home' || recovery || timeout) {
+if (shot === 'home' || rulesToReview || recovery || timeout) {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {

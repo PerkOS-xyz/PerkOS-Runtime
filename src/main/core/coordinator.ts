@@ -641,7 +641,7 @@ export class Coordinator extends Service {
   }
 
   private keepTaskRule(task: Task, text: string, id: string): void {
-    if (task.notes?.some(note => note.id === id)) return
+    if (task.notes?.some(note => note.id === id || (note.kind === 'send-back' && note.text === text))) return
     this.ctx.projects.record(task.id, { notes: [...(task.notes ?? []), {
       id, text, author: 'Sparky', at: Date.now(), state: 'recorded',
     }] })
