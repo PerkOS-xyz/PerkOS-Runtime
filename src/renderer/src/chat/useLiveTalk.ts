@@ -4,16 +4,16 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChatMessage } from '../../../shared/contract'
 import { LIVE_OFF, type LiveEvent, type LiveState, liveStep, spokenLanguage } from '../../../shared/live-talk'
 import type { VoiceStep } from '../../../shared/speech'
-import { useOnDevice } from '../remote/device'
 import { canSpeak, speak } from './speak'
 import { type Dictation, useDictation } from './useDictation'
-import { microphonePermission, setVoiceLive, setVoiceMuted, voiceLive, voiceMuted } from './voice-settings'
+import { setVoiceLive, setVoiceMuted, voiceLive, voiceMuted, watchVoiceLive } from './voice-settings'
 
 /** A live conversation in a window: the rules of `live-talk`, with this computer's microphone and voice. */
 export interface LiveTalk {
   /** False where this computer cannot listen. */
   supported: boolean
   state: LiveState
+  enabled: boolean
   on: boolean
   /** The agent answers in text only. */
   muted: boolean
@@ -46,17 +46,16 @@ const note = (step: VoiceStep, detail: Record<string, string | number | boolean>
 const ANSWER_SHOWS_MS = 3000
 const TURN_STARTS_MS = 20_000
 let stopListeningChat: (() => void) | undefined
-let latestStart = 0
 
 /**
  * @param input.notice - what went wrong in this conversation, when something did.
  * @param input.onSend - sends what the person said.
  * @param input.onDraft - what was dictated while no live conversation is on: it goes in the box, never sent.
  */
-export function useLiveTalk(input: { name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onSpokenSend?: ((text: string, proposalId: string) => string | undefined) | undefined; onDraft: (text: string) => void }): LiveTalk {
+export function useLiveTalk(input: { enabled: boolean; name: string; history: ChatMessage[]; live: unknown; completed?: ChatMessage | undefined; notice?: string | undefined; onSend: (text: string) => void; onSpokenSend?: ((text: string, proposalId: string) => string | undefined) | undefined; onDraft: (text: string) => void }): LiveTalk {
   const [state, setState] = useState<LiveState>(LIVE_OFF)
   const [muted, setMutedState] = useState(voiceMuted)
-  const onDevice = useOnDevice()
+  const [enabled, setEnabled] = useState(voiceLive)
   const releaseChat = useRef<(() => void) | undefined>(undefined)
   const now = useRef<LiveState>(LIVE_OFF)
   const quiet = useRef(muted)
@@ -136,16 +135,15 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
     dispatch({ type: 'on' })
   }
 
+  useEffect(() => watchVoiceLive(() => {
+    const enabled = voiceLive()
+    setEnabled(enabled)
+    if (!enabled && now.current.phase !== 'off') dispatch({ type: 'off' })
+  }), [])
+
   useEffect(() => {
-    if (onDevice || !held.supported || window.runtimeSpeech === undefined || !voiceLive()) return
-    const request = ++latestStart
-    let left = false
-    void microphonePermission().then(permission => {
-      if (!left && request === latestStart && permission === 'granted' && voiceLive()
-        && now.current.phase === 'off' && !answering(latest.current.live)) start()
-    })
-    return () => { left = true }
-  }, [onDevice, held.supported])
+    if (!input.enabled && now.current.phase !== 'off') dispatch({ type: 'off' })
+  }, [input.enabled])
 
   const answer = (message: ChatMessage): void => {
     const card = message.card
@@ -216,37 +214,37 @@ export function useLiveTalk(input: { name: string; history: ChatMessage[]; live:
   useEffect(() => () => {
     if (stopListeningChat === releaseChat.current) stopListeningChat = undefined
     if (now.current.phase !== 'off') note('off', { from: now.current.phase, to: 'off', left: true })
+    now.current = LIVE_OFF
     hush.current?.(); hush.current = undefined
   }, [])
 
   return {
     supported: held.supported,
     state,
+    enabled,
     on: state.phase !== 'off',
     muted,
     voice: canSpeak(),
-    toggle: () => {
-      // Not turned on in the middle of an answer: he would hear words meant for a turn he did not start.
-      if (now.current.phase === 'off' && answering(latest.current.live)) return
-      latestStart += 1
-      directAnswerId.current = undefined
-      const on = now.current.phase === 'off'
-      setVoiceLive(on)
-      if (on) start()
-      else dispatch({ type: 'off' })
-    },
+    toggle: () => setVoiceLive(!voiceLive()),
     setMuted: next => {
       quiet.current = next
       setMutedState(next)
       setVoiceMuted(next)
-      if (next && proposalId.current !== undefined) return dispatch({ type: 'off' })
-      if (next && now.current.phase === 'speaking') { hush.current?.(); hush.current = undefined; dispatch({ type: 'spoken' }) }
+      if (next && now.current.phase !== 'off') dispatch({ type: 'off' })
     },
     asked: () => {
       if (now.current.phase === 'off') return
       asked.current = { length: latest.current.history.length, began: false }
       dispatch({ type: 'asked' })
     },
-    dictation: held,
+    dictation: {
+      ...held,
+      toggle: () => {
+        if (now.current.phase !== 'off') return dispatch({ type: 'off' })
+        if (!input.enabled || !voiceLive() || answering(latest.current.live) || held.state !== '') return held.toggle()
+        directAnswerId.current = undefined
+        start()
+      },
+    },
   }
 }

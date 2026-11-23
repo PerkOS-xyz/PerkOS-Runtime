@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { MicrophoneTest } from '../src/renderer/src/settings/VoiceTests'
 import { useLiveTalk } from '../src/renderer/src/chat/useLiveTalk'
 import { setMicrophoneChoice } from '../src/renderer/src/chat/voice-settings'
-import { DictationButton } from '../src/renderer/src/chat/DictationButton'
+import { DictationButton, DictationControl } from '../src/renderer/src/chat/DictationButton'
 
 it('delivers queued PCM before manual stop and inserts text without sending', async () => {
   const calls = []
@@ -66,8 +66,8 @@ it.each(['test', 'dictation', 'live conversation'])('opens the selected micropho
   const { getUserMedia } = bridge()
   setMicrophoneChoice('usb-mic')
   const Live = () => {
-    const talk = useLiveTalk({ name: 'Sparky', history: [], live: undefined, onDraft: vi.fn(), onSend: vi.fn() })
-    return createElement('button', { onClick: talk.toggle }, 'Live')
+    const talk = useLiveTalk({ enabled: true, name: 'Sparky', history: [], live: undefined, onDraft: vi.fn(), onSend: vi.fn() })
+    return createElement(DictationControl, { dictation: talk.dictation })
   }
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
