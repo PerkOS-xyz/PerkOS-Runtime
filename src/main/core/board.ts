@@ -134,7 +134,6 @@ export function readTaskFiles(value: unknown): string[] | undefined {
   for (const path of value) {
     if (typeof path !== 'string' || path.length > 300 || path.trim() === '') continue
     files.add(path)
-    if (files.size === 30) break
   }
   return [...files]
 }
@@ -336,6 +335,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (size && typeof size.chars === 'number' && typeof size.lines === 'number' && typeof size.files === 'number') {
     optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
   }
+  if (fields['scopeRetried'] === true) optional.scopeRetried = true
   const sizeRepair = fields['sizeRepair']
   if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed' || sizeRepair === 'sized') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']

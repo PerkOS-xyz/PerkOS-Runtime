@@ -45,12 +45,14 @@ function ThemeSwatches({ label, theme, personalTheme }: { label: string; theme: 
   </div>
 }
 
-export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at, active, blockedReason, onDecision, pinned = false, notification = false }: {
+export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at, active, blockedReason, onDecision, pinned = false, notification = false, project = false, busy = false }: {
   proposal: Extract<SparkyCard, { kind: 'proposal' }>
   at: number
   active: boolean
   pinned?: boolean
   notification?: boolean
+  project?: boolean
+  busy?: boolean
   blockedReason: string | undefined
   onDecision: (accept: boolean) => void
 }) {
@@ -70,7 +72,7 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
       </details>}
     </li>)}
   </ul>
-  const label = pinned ? 'Pinned proposal' : 'Proposed actions'
+  const label = project ? 'Proposed project' : pinned ? 'Pinned proposal' : 'Proposed actions'
   const reason = active ? blockedReason : unavailableReason
   return <>
     {!pinned && introduction}
@@ -79,8 +81,8 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
       {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
       {reason !== undefined && <p className="sparky-proposal-blocked" role="status">{reason}</p>}
       {active && <div className="sparky-proposal-buttons">
-        <button type="button" className="primary" disabled={blockedReason !== undefined} onClick={() => onDecision(true)}>Do it</button>
-        <button type="button" className="ghost" disabled={blockedReason !== undefined} onClick={() => onDecision(false)}>{notification ? 'Dismiss' : 'Cancel'}</button>
+        {(!project || blockedReason === undefined) && <button type="button" className="primary" disabled={busy || blockedReason !== undefined} onClick={() => onDecision(true)}>{project ? busy ? 'Creating…' : 'Create' : 'Do it'}</button>}
+        <button type="button" className="ghost" disabled={busy || (!project && blockedReason !== undefined)} onClick={() => onDecision(false)}>{project ? 'Open in wizard' : notification ? 'Dismiss' : 'Cancel'}</button>
       </div>}
     </section>
   </>
