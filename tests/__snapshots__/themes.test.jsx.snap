@@ -17,7 +17,6 @@ exports[`exports every built-in palette and re-imports representative themes > e
   "Solana": "6dbb07c6ace7525d0c3fa0592e89317caf18a399f766863dad99ffb3af771c4e",
   "Stacks": "8adcea0434958c6a41acd8c9aeff47a13e07d719c6e455207726b298d307d932",
   "Stellar": "7dd1e3b5d80810eaa5e59d836d5743b147ff693c2e72fbc38c448526872f1fc6",
-  "Stellar Light": "b7ce39e745342bf720633bd773c50a08eff9b3d6e4578e2404f2011dcafc9179",
 }
 `;
 

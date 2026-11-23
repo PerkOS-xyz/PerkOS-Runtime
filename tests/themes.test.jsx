@@ -25,8 +25,7 @@ ${startup}
 })()`
 const networks = [
   ['ethereum', 'Ethereum'], ['base', 'Base'], ['base-light', 'Base Light', 'light'], ['solana', 'Solana'],
-  ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'],
-  ['stellar-light', 'Stellar Light', 'light'], ['stacks', 'Stacks'],
+  ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
 const darkNetworkNames = networks.filter(([, , scheme]) => scheme !== 'light').map(([, name]) => name)
@@ -381,7 +380,7 @@ it('updates both ways when matching the system and stops following when a card i
 
   for (const [label, names, chosen] of [
     ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...darkNetworkNames], 'Copper'],
-    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Base Light', 'Stellar Light'], 'Golden Hour'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Base Light'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
