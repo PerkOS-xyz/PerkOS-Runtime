@@ -1,0 +1,105 @@
+[
+  {
+    "key": "rail-focus",
+    "name": "Keep keyboard focus inside the open sidebar.",
+    "prompt": "At widths where the sidebar overlays the page, make the covered content inert and keep Tab and Shift+Tab within the open navigation. Close it on successful navigation and return focus to the opener on dismissal or to the destination after navigation. Give compact rail buttons stable accessible names. Preserve number shortcuts and the settings save guard. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, src/renderer/src/styles.css, tests/app-shell-focus.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "The focused interaction test covers Escape, tab wrapping, icon names and a blocked navigation. Exercise both sides of the 1100 px breakpoint in Electron and verify focus stays visible.",
+    "waits": []
+  },
+  {
+    "key": "home-composer",
+    "name": "Keep the Home composer visible in a short window.",
+    "prompt": "Give the conversation on Home a stable composer and let the transcript scroll independently. At short heights reduce space used by the greeting and Sparky artwork so the text field and send control are visible without scrolling the whole pane. Keep the Home review actions, first-day tools, model recovery and accessible voice controls. Exact files allowed to change are src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, src/renderer/src/capture-views/home-composer.shot.mjs, src/renderer/src/capture-views/home-composer.test.mjs. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Home captures at 1440×900 and 1024×700 show the entire composer with a populated transcript. The composer capture check verifies that scrolling the transcript leaves its bounds unchanged and that long content and model recovery still have room.",
+    "waits": [
+      "rail-focus"
+    ]
+  },
+  {
+    "key": "chat-layout",
+    "name": "Give the active conversation room in narrow windows.",
+    "prompt": "Keep the directory beside the conversation at wide widths. At narrow widths, let the person return to the agent list with one obvious control and restore focus to the selected agent. Keep search, selection, drafts and offline send behavior. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/chat/ChatsView.tsx, src/renderer/src/styles.css, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Chat tests cover opening the list and restoring focus without losing the selected conversation. Live Chat captures at 1440×900 and 1024×700 and a narrow resize show an unobstructed composer and a reachable agent list.",
+    "waits": [
+      "rail-focus",
+      "home-composer"
+    ]
+  },
+  {
+    "key": "notice-placement",
+    "name": "Keep floating notices clear of the controls people are using.",
+    "prompt": "Anchor the notice stack in the shared frame clear of composer controls and scrollable content actions. Bound the stack on short windows and make dismissing a focused notice return focus to a sensible visible control. Preserve task opening, sticky notices, hover and focus pause, the preference and five-second dwell. Exact files allowed to change are src/renderer/src/AppShell.tsx, src/renderer/src/Toasts.tsx, src/renderer/src/styles.css, tests/toasts.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Toast tests cover opening, timed dismissal, pause and dismissing with focus. Live 1024×700 captures show multiple notices with Home, regular chat and project chat composers fully usable.",
+    "waits": [
+      "rail-focus",
+      "home-composer",
+      "chat-layout"
+    ]
+  },
+  {
+    "key": "project-status",
+    "name": "Keep the project status strip readable with long waiting labels.",
+    "prompt": "Reserve room for the project title. Let status and its existing waiting filters wrap within a restrained vertical allowance and put lower-priority actions in the existing overflow at narrow sizes. Preserve work counts, filter actions and reset, and leave task columns and cards intact. Exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/styles.css, tests/shot-board.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Board fixture checks and idle builder captures at 1440×900 and 1024×700 show readable labels and a keyboard-reachable filter and reset. Compare the default and maximized board with the editor and chat still taking their assigned space.",
+    "waits": [
+      "rail-focus",
+      "home-composer",
+      "chat-layout",
+      "notice-placement"
+    ]
+  },
+  {
+    "key": "rail-labels",
+    "name": "Make Settings and the active business easy to find.",
+    "prompt": "Label the profile entrance Settings in the expanded rail and keep its accessible name in the compact rail. Clarify which destinations belong to the current business and use Computers consistently for the Nodes destination and heading. Keep link and device settings actions, project shortcuts and business switching. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, src/renderer/src/settings/UserMenu.tsx, src/renderer/src/nav/TopBar.tsx, src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/app-shell-focus.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Rail tests check labels and current state for expanded and compact navigation. Home, Computers and Settings captures show clear entry points and consistent names. Verify numbers still open their original destinations.",
+    "waits": [
+      "rail-focus",
+      "home-composer",
+      "chat-layout",
+      "notice-placement",
+      "project-status"
+    ]
+  },
+  {
+    "key": "shared-controls",
+    "name": "Use one readable control and text scale across the shell.",
+    "prompt": "Align scoped shell, chat-directory and settings styles for headers, search fields, compact labels, buttons and visible focus. Use 14 px for common control and body text and at least 12 px for essential metadata. Keep offline row text readable and preserve theme accents and the existing fonts. Leave board cards and map styles alone. Exact files allowed to change are src/renderer/src/styles.css, tests/shot-settings.test.jsx, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Settings and Chat checks preserve search behavior. Measure actual text and focus contrast on default, PerkOS Light and Ethereum surfaces and verify long labels at both window sizes.",
+    "waits": [
+      "rail-focus",
+      "home-composer",
+      "chat-layout",
+      "notice-placement",
+      "project-status",
+      "rail-labels"
+    ]
+  },
+  {
+    "key": "chat-recovery",
+    "name": "Make it possible to recover directly from an empty or unavailable chat.",
+    "prompt": "Offer one permitted action for an empty directory, a search with no results and a missing or unreachable selection. Focus the appropriate list, search or destination control and keep the state copy plain and specific. Preserve the ability to queue messages for linked agents that remain listed but are offline. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/chat/ChatsView.tsx, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Interaction tests distinguish empty, no matches and unavailable states and check their recovery actions with local and linked permissions. Verify offline queueing independently in the live app.",
+    "waits": [
+      "rail-focus",
+      "chat-layout",
+      "rail-labels",
+      "shared-controls"
+    ]
+  },
+  {
+    "key": "shell-motion",
+    "name": "Keep shell updates steady and honor reduced motion.",
+    "prompt": "Keep notice countdown motion off the layout path and avoid displacement of focused controls during shell transitions. Use brief opacity changes where a transition helps, and stop decorative welcome motion and notice animation under reduced motion. Preserve timing, sticky behavior and task links. Exact files allowed to change are src/renderer/src/Toasts.tsx, src/renderer/src/decorative-motion.ts, src/renderer/src/welcome/Embers.tsx, src/renderer/src/styles.css, tests/toasts.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Toast checks cover normal and reduced motion. In Electron toggle reduced motion and trigger notices and Welcome transitions repeatedly, confirming that controls stay put and focus is visible.",
+    "waits": [
+      "rail-focus",
+      "home-composer",
+      "chat-layout",
+      "notice-placement",
+      "project-status",
+      "rail-labels",
+      "shared-controls"
+    ]
+  }
+]
