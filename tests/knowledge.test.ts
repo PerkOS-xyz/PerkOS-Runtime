@@ -448,6 +448,7 @@ describe('knowledge scopes', () => {
 
       writeFileSync(join(vault, notePath), 'Written outside the app.\n')
       watcher.emit('change', 'rename', notePath)
+      expect(changed).not.toHaveBeenCalled()
       vi.runOnlyPendingTimers()
       expect(changed).toHaveBeenCalledWith('global')
       expect(search.all('outside')).toEqual([{ title: 'From Obsidian' }])
@@ -455,6 +456,7 @@ describe('knowledge scopes', () => {
       changed.mockClear()
       writeFileSync(join(vault, notePath), 'Updated to mention galaxies.\n')
       watcher.emit('change', 'change', notePath)
+      expect(changed).not.toHaveBeenCalled()
       vi.runOnlyPendingTimers()
       expect(changed).toHaveBeenCalledWith('global')
       expect(search.all('galaxies')).toEqual([{ title: 'From Obsidian' }])
