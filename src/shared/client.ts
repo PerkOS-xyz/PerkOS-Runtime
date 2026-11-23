@@ -63,6 +63,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       test: (projectId, id, sample) => call('listeners.test', projectId, id, sample),
       log: (projectId, id) => call('listeners.log', projectId, id),
       remove: (projectId, id) => call('listeners.remove', projectId, id),
+      endpoint: (projectId, id) => call('listeners.endpoint', projectId, id),
+      rotateKey: (projectId, id) => call('listeners.rotateKey', projectId, id),
     },
     routines: {
       list: projectId => call('routines.list', projectId),
