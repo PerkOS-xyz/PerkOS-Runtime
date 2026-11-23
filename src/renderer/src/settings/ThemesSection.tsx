@@ -1,9 +1,10 @@
 import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
+import { themeDraft, ThemeStudio } from './ThemeStudio'
 import { themeNotices } from '../../../shared/trademarks'
 
 import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
@@ -16,7 +17,6 @@ const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}',
 
 type Appearance = NonNullable<Window['perkosTheme']>
 type Form = { kind: 'import'; theme: PortableThemeFile }
-  | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
   | { kind: 'rename'; id: string; name: string }
 
 declare global {
@@ -73,11 +73,11 @@ export function GlobalThemeSetting() {
   </SettingRow>
 }
 
-function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, preview: Element): ThemeFile {
+function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, preview: Element, fallback?: ThemeFile): ThemeFile {
   const style = getComputedStyle(preview)
   const read = (token: string): string => style.getPropertyValue(token).trim()
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
-  const tokens: Record<string, string> = {}
+  const tokens: Record<string, string> = { ...fallback?.tokens }
   for (const token of [...appearance.colorTokens, ...styleTokens]) {
     const value = read(token)
     if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
@@ -121,11 +121,33 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const [error, setError] = useState('')
   const [reading, setReading] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
-  const editing = form?.kind === 'duplicate'
+  const darkDefaults = useRef<HTMLSpanElement>(null)
+  const lightDefaults = useRef<HTMLSpanElement>(null)
+  const [defaults, setDefaults] = useState<Record<ThemeScheme, ThemeTemplate>>()
+  const [studio, setStudio] = useState<{ theme: ThemeTemplate; revision: number; fresh: boolean }>()
+  const [studioOpen, setStudioOpen] = useState(true)
 
-  useEffect(() => {
-    if (editing) return () => appearance.preview()
-  }, [appearance, editing])
+  useLayoutEffect(() => {
+    if (!appearance.colorTokens?.length) return
+    const readDefault = (scheme: ThemeScheme, preview: Element) => {
+      const name = 'Untitled theme'
+      return themeDraft(readPalette(appearance, name, scheme, preview), name, appearance.pickerColor)
+    }
+    try {
+      setDefaults({
+        dark: readDefault('dark', darkDefaults.current!),
+        light: readDefault('light', lightDefaults.current!),
+      })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The PerkOS defaults could not be read.')
+    }
+  }, [appearance])
+
+  const openStudio = (theme: ThemeTemplate, fresh = false): void => {
+    setError('')
+    setStudio(current => ({ theme, revision: (current?.revision ?? 0) + 1, fresh }))
+    setStudioOpen(true)
+  }
 
   const reportError = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : 'The theme could not be opened.')
@@ -167,11 +189,6 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     } catch (reason) {
       reportError(reason)
     }
-  }
-
-  const edit = (theme: ThemeFile, original: ThemeFile): void => {
-    appearance.preview(theme)
-    setForm({ kind: 'duplicate', theme, original })
   }
 
   const groups: Record<'PerkOS' | 'Dark' | 'Light' | 'Networks' | 'Your themes', [string, BuiltInTheme][]> = {
@@ -233,13 +250,10 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                   try {
                     const preview = event.currentTarget.closest('.theme-entry')!.querySelector('.theme-preview')!
                     if (action === 'Export') downloadTheme(theme ?? readPalette(appearance, label, scheme, preview))
-                    else if (theme?.version === 2) setForm({
-                      kind: 'import', theme: { ...theme, name: `${theme.name.slice(0, 75)} copy` },
-                    })
                     else {
-                      const source = readPalette(appearance, label, scheme, preview)
-                      const copy = { ...source, name: `${source.name.slice(0, 75)} copy` }
-                      edit(copy, copy)
+                      const source = theme?.version === 2 ? theme
+                        : readPalette(appearance, label, scheme, preview, theme ?? appearance.themes[id]?.palette)
+                      openStudio(themeDraft(source, source.name.slice(0, 75) + ' copy', appearance.pickerColor))
                     }
                   } catch (reason) {
                     reportError(reason)
@@ -273,7 +287,10 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     <section className="settings-section" aria-labelledby="themes-title">
       <div className="conn-section-head">
         <h3 id="themes-title">Themes</h3>
-        {!form && <button type="button" className="ghost" disabled={reading} onClick={() => fileInput.current?.click()}>Import theme</button>}
+        {!form && <div className="theme-actions">
+          <button type="button" className="ghost" disabled={reading || !defaults} onClick={() => defaults && openStudio(defaults.dark, true)}>New theme</button>
+          <button type="button" className="ghost" disabled={reading} onClick={() => fileInput.current?.click()}>Import theme</button>
+        </div>}
         <input hidden ref={fileInput} type="file" accept=".perkos-theme.json,application/json" onChange={event => {
           const file = event.currentTarget.files?.[0]
           event.currentTarget.value = ''
@@ -291,39 +308,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           ) : (
             <label className="field">
               Theme name
-              <input required maxLength={80} value={form.kind === 'rename' ? form.name : form.theme.name} onChange={event => {
-                const name = event.target.value
-                setForm(form.kind === 'rename' ? { ...form, name } : { ...form, theme: { ...form.theme, name } })
+              <input required maxLength={80} value={form.name} onChange={event => {
+                setForm({ ...form, name: event.target.value })
               }} />
             </label>
           )}
-          {form.kind === 'duplicate' && (
-            <div className="theme-colors">
-              {appearance.colorTokens.map(token => {
-                const color = form.theme.tokens[token]
-                if (color === undefined) return null
-                return (
-                  <label key={token} className="theme-color">
-                    <input type="color" value={appearance.pickerColor(color)} onChange={event => {
-                      const value = appearance.editColor(color, event.target.value)
-                      const theme = { ...form.theme, tokens: { ...form.theme.tokens, [token]: value } }
-                      // Keep the editable name separate from palette validation until Save.
-                      appearance.preview({ ...theme, name: form.original.name })
-                      setForm({ ...form, theme })
-                    }} />
-                    {token.slice(2)}
-                  </label>
-                )
-              })}
-            </div>
-          )}
           <div className="theme-actions">
             <button type="submit" className="primary" disabled={reading}>{form.kind === 'import' ? 'Use' : 'Save'}</button>
-            {form.kind === 'duplicate' && <button type="button" className="ghost" onClick={() => {
-              const theme = { ...form.theme, tokens: form.original.tokens }
-              appearance.preview({ ...theme, name: form.original.name })
-              setForm({ ...form, theme })
-            }}>Reset</button>}
             <button type="button" className="ghost" disabled={reading} onClick={cancel}>Cancel</button>
           </div>
         </form>
@@ -349,20 +340,35 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
               </SettingRow>
             })}
           </div>
-          <div className="field">
-            <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
-              onChange={event => {
-                setFilter(event.target.value)
-                setOpenMenu(undefined)
-              }} />
-            <small role="status">Showing {shown} themes</small>
+          <div className="theme-studio-workspace">
+            <div className="theme-studio-panel theme-studio-templates">
+              <div className="field">
+                <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
+                  onChange={event => {
+                    setFilter(event.target.value)
+                    setOpenMenu(undefined)
+                  }} />
+                <small role="status">Showing {shown} themes</small>
+              </div>
+              {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
+                <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
+                  <h4 id={`${groupId}-${index}`}>{label}</h4>
+                  <div className="theme-grid">{themes.map(renderTheme)}</div>
+                </section>
+              ))}
+            </div>
+            {studioOpen && defaults && <ThemeStudio key={studio?.revision ?? 0} initial={studio?.theme ?? defaults.dark}
+              defaults={defaults} fresh={studio?.fresh ?? true} focusName={Boolean(studio)}
+              onSave={async theme => {
+                setReading(true)
+                try {
+                  await appearance.saveTheme(theme, prepareSavedTemplate)
+                  setStudioOpen(false)
+                } finally {
+                  setReading(false)
+                }
+              }} onExport={downloadTheme} onCancel={() => setStudioOpen(false)} />}
           </div>
-          {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
-            <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
-              <h4 id={`${groupId}-${index}`}>{label}</h4>
-              <div className="theme-grid">{themes.map(renderTheme)}</div>
-            </section>
-          ))}
         </>
       )}
       {!hasNativeAbout && (
@@ -371,6 +377,10 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           <ThemeNotices notices={Object.values(themeNotices).flat()} />
         </section>
       )}
+      <div hidden>
+        <span ref={darkDefaults} className="theme-preview" data-theme="perkos" />
+        <span ref={lightDefaults} className="theme-preview" data-theme="perkos-light" />
+      </div>
     </section>
   )
 }
