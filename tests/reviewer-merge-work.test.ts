@@ -968,7 +968,7 @@ it('records each task and keeps one project question for a shared base failure',
 })
 
 it.each(['passes', 'fails', 'person'] as const)('rechecks a shared base failure when the check line is idle (%s)', async outcome => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-base-recheck-'))
+  dir = mkdtempSync(join(tmpdir(), 'perkos-test-base-recheck-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), runs = join(dir, 'runs')
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)

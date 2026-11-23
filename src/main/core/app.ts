@@ -18,6 +18,7 @@ import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
+import { sweepMergeTemps } from './run-temp'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -129,6 +130,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   const remote = new RemoteAccess(ctx, { ...options.remote, dataDir: options.dataDir })
   await ctx.plugin(Log, { dataDir: options.dataDir })
   ctx.effect(() => journalPerformance(ctx.log))
+  await sweepMergeTemps(ctx.log)
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
