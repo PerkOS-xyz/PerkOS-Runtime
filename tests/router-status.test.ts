@@ -142,7 +142,7 @@ it('reports only the CPU measurement and timestamp from the latest load sample',
 it('reports update and emergency stop state', async () => {
   await core()
   const updater = new AutoUpdate({
-    port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: 0, enabled: true,
+    port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', batchMinutes: 12, enabled: true,
     busy: () => true, changed: () => {}, relaunch: () => {},
     run: async (_cwd, _command, args) => {
       if (args[0] === 'branch') return 'main'
@@ -156,8 +156,13 @@ it('reports update and emergency stop state', async () => {
   expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: true, stopped: false })
   ctx.nodes.version = updater.status
   await updater.beforeWork()
-  expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: false, stopped: false })
+  expect(ctx.router.status()).toMatchObject({ updating: false, updatePending: true, stopped: false })
   expect(ctx.router.status()).not.toHaveProperty('hold')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(updater.status.updatePlannedAt!)
+  try {
+    await updater.beforeWork()
+    expect(ctx.router.status()).toMatchObject({ updating: true, updatePending: false, stopped: false })
+  } finally { clock.mockRestore() }
   vi.spyOn(updater, 'applying', 'get').mockReturnValue(true)
   expect(ctx.router.status()).toMatchObject({ updating: true, hold: { kind: 'installing' } })
   ctx.brakes.stop()

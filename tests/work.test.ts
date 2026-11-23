@@ -1308,7 +1308,7 @@ it('lets a builder choose the files when the task names none', async () => {
   }
 })
 
-it('uses free builder slots until a forced turn and resumes held starts in request order after a newer update', async () => {
+it('uses free builder slots until the scheduled update and resumes held starts in request order', async () => {
   const updaterRoot = join(dataDir, 'runtime')
   mkdirSync(join(updaterRoot, 'out'), { recursive: true })
   let ctx = await core(undefined, undefined, undefined, true)
@@ -1331,9 +1331,9 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
     const updater = new AutoUpdate({
       port: 0, recoveryLog: join(updaterRoot, 'recovery.log'), root: updaterRoot, version: 'old', enabled: true,
+      batchMinutes: 12,
       busy: () => ctx.work.computerBusy(true),
       changed: () => ctx.nodes.publishVersion(),
-      drainForUpdate: pause => ctx.work.drainForUpdate(pause),
       relaunch, log,
       run: async (cwd, command, args) => {
         if (command === 'npm') mkdirSync(join(cwd, 'out'))
@@ -1352,13 +1352,14 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     clock.mockReturnValue(now)
     await updater.check(true)
     clock.mockReturnValue(now + 10 * 60_000)
+    target = 'batched-target'
     expect(await updater.beforeWork()).toBe(false)
-    expect(updater.updating).toBe(true)
+    expect(updater.updating).toBe(false)
     ctx.work.start(duringWait.id)
     await until(() => ctx.projects.task(duringWait.id)?.dispatchState === 'working')
     expect(ctx.work.builderStatus().running).toBe(2)
 
-    clock.mockReturnValue(now + 40 * 60_000)
+    clock.mockReturnValue(now + 12 * 60_000)
     await updater.check(true)
     expect(await updater.beforeWork()).toBe(true)
     ctx.work.start(first.id)
@@ -1366,12 +1367,13 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     expect([first, second].map(item => ctx.projects.task(item.id)?.dispatchState)).toEqual(['after_update', 'after_update'])
     expect(relaunch).not.toHaveBeenCalled()
 
+    const drainingTarget = target
     target = 'newer-target'
     await updater.check(true, true)
     release()
     await until(() => !ctx.work.computerBusy(true))
     await updater.workFinished()
-    expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target, heldStarts: 2 }))
+    expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: drainingTarget, heldStarts: 2 }))
     expect(log.mock.calls.filter(([event]) => event === 'update.starts_allowed')).toHaveLength(1)
     ctx.work.start(late.id)
     expect(ctx.projects.task(late.id)?.dispatchState).toBe('after_update')
@@ -1383,7 +1385,7 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     const starts = (await ctx.log.query({ eventPrefix: 'task.started' })).entries.reverse()
     expect(starts.filter(entry => [first.id, second.id, late.id].includes(entry.taskId!)).map(entry => entry.taskId)).toEqual([first.id, second.id, late.id])
     expect((await ctx.log.query({ eventPrefix: 'update.relaunched' })).entries).toEqual([
-      expect.objectContaining({ data: { target, waitedMs: expect.any(Number), heldStarts: 3, heldReviews: 0, beganStarts: 3 } }),
+      expect.objectContaining({ data: { target: drainingTarget, waitedMs: expect.any(Number), heldStarts: 3, heldReviews: 0, beganStarts: 3 } }),
     ])
   } finally {
     release()
