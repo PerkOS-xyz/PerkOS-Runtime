@@ -1,0 +1,160 @@
+import { Context } from '@deepseek-ai/cordis'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Coordinator } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
+import { createApi, type ApiHost, WORK_PERMISSION } from '../src/main/api'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat } from '../src/main/core/project-chat'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { sparkyChatId } from '../src/shared/chats'
+import { sparkyOf } from '../src/shared/setup'
+import { FINISH_REVIEW } from '../src/shared/sparky-proposal'
+import { sharedData } from './shared-data'
+
+const host: ApiHost = {
+  local: false, deviceId: 'paired', device: 'Test coordinator', scope: 'coordinate', buildTasks: true,
+  pickFolder: async () => undefined, openExternal: async () => undefined,
+}
+
+describe('coordinator Sparky chat', () => {
+  let ctx: Context
+  let dataDir: string
+  let projectId: string
+  let sparkyId: string
+  let answer: () => string | Promise<string>
+
+  beforeEach(async () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'perkos-coordinator-sparky-'))
+    ctx = new Context()
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(ProjectChat)
+    await ctx.plugin(SparkyDesk, { dataDir })
+    ctx.effect(() => ctx.runtimes.add({
+      id: 'echo',
+      status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat() { yield { type: 'text', delta: await answer() } },
+    }))
+    sparkyId = sparkyOf(ctx.bots.list())!.id
+    ctx.bots.update(sparkyId, { runtime: 'echo' })
+    projectId = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' }).id
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  function connect(permissions: Partial<ApiHost> = {}) {
+    const client = new Coordinator()
+    const handlers = createApi(ctx, { ...host, ...permissions }).handlers
+    const transport = vi.spyOn(client, 'call').mockImplementation(async (method, args = []) =>
+      handlers[method]!(...JSON.parse(JSON.stringify(args))))
+    return { transport, call: (name: string, args: Record<string, unknown>) => callTool(client, name, args) }
+  }
+
+  function offer(home = false) {
+    const actions = ['Write tests', 'Check the result'].map(name => ({
+      kind: 'create', name, ...(home ? { project: projectId } : {}),
+    }))
+    answer = () => 'Here are the changes.\nPROPOSE: ' + JSON.stringify(actions)
+  }
+
+  it.each(['admin', 'project'])('returns the %s reply and applies the proposal once', async target => {
+    const home = target === 'admin'
+    const args = home ? {} : { project: projectId }
+    const chatId = home ? sparkyId : sparkyChatId(projectId)
+    const { call, transport } = connect()
+    offer(home)
+    const reply = await call('sparky_chat', { ...args, message: 'Add two tasks.' }) as {
+      text: string; proposal: { id: string; actions: string[]; needsConfirmation: boolean }
+    }
+    expect(transport).toHaveBeenCalledWith('sparky.chat', [args.project, 'Add two tasks.', 120], 125000)
+    expect(reply.text).toContain(home ? 'Create Write tests' : 'Here are the changes.')
+    expect(reply.proposal).toMatchObject({
+      needsConfirmation: true,
+      actions: [expect.stringContaining('Write tests'), expect.stringContaining('Check the result')],
+    })
+    expect(reply.proposal.actions.every(action => !action.includes('\n'))).toBe(true)
+    expect(ctx.chats.history(chatId)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: 'user', content: '[Sent from the coordinator]\nAdd two tasks.' }),
+      expect.objectContaining({ id: reply.proposal.id, content: reply.text }),
+    ]))
+    expect(ctx.projects.board(projectId)).toHaveLength(0)
+    const decision = { ...args, proposal: reply.proposal.id, choice: 'do' }
+    await call('sparky_confirm', decision)
+    expect(ctx.projects.board(projectId).map(task => task.name)).toEqual(expect.arrayContaining(['Write tests', 'Check the result']))
+    await expect(call('sparky_confirm', decision)).rejects.toThrow('no longer available')
+  })
+
+  it('stops waiting at the requested limit and leaves the turn to finish in chat', async () => {
+    let finish!: (text: string) => void
+    const reply = new Promise<string>(resolve => { finish = resolve })
+    answer = () => reply
+    const { call, transport } = connect()
+    try {
+      await expect(call('sparky_chat', { message: 'Wait.', wait_seconds: 601 })).rejects.toThrow('wait_seconds')
+      expect(transport).not.toHaveBeenCalled()
+      await expect(call('sparky_chat', { message: 'Wait.', wait_seconds: 1 })).resolves.toMatchObject({ timedOut: true })
+      expect(transport).toHaveBeenCalledWith('sparky.chat', [undefined, 'Wait.', 1], 6000)
+    } finally {
+      finish('Finished.')
+    }
+    await vi.waitFor(() => expect(ctx.chats.history(sparkyId).at(-1)?.content).toBe('Finished.'))
+  })
+
+  it.each([{ buildTasks: false }, { scope: 'view' }, { scope: 'act' }, { peer: 'linked' }] as const)(
+    'requires a coordinator device with May work on tasks (%j)', async permissions => {
+      const { call } = connect(permissions)
+      await expect(call('sparky_chat', { message: 'Hello.' })).rejects.toThrow(WORK_PERMISSION)
+      await expect(call('sparky_confirm', { proposal: 'card', choice: 'do' })).rejects.toThrow(WORK_PERMISSION)
+      expect(ctx.chats.history(sparkyId)).toEqual([])
+    },
+  )
+
+  it('cancels an ordinary proposal through the chat', async () => {
+    const { call } = connect()
+    offer(true)
+    const { proposal } = await call('sparky_chat', { message: 'Add two tasks.' }) as { proposal: { id: string } }
+    await call('sparky_confirm', { proposal: proposal.id, choice: 'cancel' })
+    expect(ctx.chats.history(sparkyId).at(-1)?.content).toBe('Cancelled')
+    expect(ctx.projects.board(projectId)).toHaveLength(0)
+  })
+
+  it('applies a checked setting that is also available through the coordinator settings tool', async () => {
+    const { call } = connect()
+    answer = () => 'I can change who reviews.\nPROPOSE: [{"kind":"setting","field":"review","value":"reviewer"}]'
+    const { proposal } = await call('sparky_chat', { project: projectId, message: 'Use a reviewer.' }) as { proposal: { id: string } }
+    await call('sparky_confirm', { project: projectId, proposal: proposal.id, choice: 'do' })
+    expect(ctx.projects.project(projectId)?.review).toBe('reviewer')
+  })
+
+  it.each([FINISH_REVIEW, 'tasks.approve', 'tasks.mergeDecision', 'routines.remove', 'tasks.delete'])(
+    'refuses the entire proposal containing %s and leaves it at the window', async method => {
+      const { call } = connect()
+      offer()
+      const { proposal } = await call('sparky_chat', { project: projectId, message: 'Add two tasks.' }) as { proposal: { id: string } }
+      // Seed a checked card because the model parser already rejects approval and merge verbs.
+      const file = join(dataDir, 'sparky-proposals.json')
+      const stored = JSON.parse(readFileSync(file, 'utf8'))
+      stored[projectId].checked[1].call[0] = method
+      writeFileSync(file, JSON.stringify(stored))
+      for (const choice of ['do', 'cancel']) {
+        await expect(call('sparky_confirm', { project: projectId, proposal: proposal.id, choice })).rejects.toThrow('in the window')
+      }
+      expect(ctx.projects.board(projectId)).toHaveLength(0)
+      expect(ctx.sparkyDesk.history(projectId).find(message => message.id === proposal.id)?.card).toMatchObject({ available: true })
+    },
+  )
+})
