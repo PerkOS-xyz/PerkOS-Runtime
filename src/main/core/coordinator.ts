@@ -33,7 +33,7 @@ import { settledBy } from '../../shared/sparky-notes'
 import { initiatorText, type Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
-import { PROJECT, projectScope, readTaskFiles, scopeProject } from './board'
+import { PROJECT, projectScope, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
 import type {} from './nodes'
@@ -154,7 +154,9 @@ export function readRethink(reply: string): Rethink | undefined {
     const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance'), needs: field(part, 'needs'), files: field(part, 'files') }))
     if (!tasks.every(part => typeof part.name === 'string' && part.name.trim() !== '' && typeof part.prompt === 'string' && typeof part.acceptance === 'string')) return undefined
     return { action, tasks: tasks.map((part, index) => ({
-      files: readTaskFiles(part.files) ?? [],
+      files: Array.isArray(part.files)
+        ? part.files.filter((path): path is string => typeof path === 'string' && path.trim() !== '').slice(0, 20).map(path => path.slice(0, 200))
+        : [],
       name: (part.name as string).trim(),
       prompt: (part.prompt as string).trim(),
       acceptance: (part.acceptance as string).trim(),
