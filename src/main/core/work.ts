@@ -93,6 +93,8 @@ declare module '@deepseek-ai/cordis' {
 /** How often streamed work is pushed to the window. */
 const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
+const BUILDER_MAX_LOAD_PER_CORE = 2
+const BUILDER_MIN_FREE_MEMORY = 15
 const REVIEW_SPACING_MS = 2_000
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
@@ -127,8 +129,8 @@ function personDirected(by: Initiator | undefined): boolean {
 export function builderCapacity(setting: BuilderLimit, cores: number, load: number, pressure = false): { limit: number; loadPerCore: number } {
   const processors = Math.max(1, cores)
   const loadPerCore = load / processors
-  const limit = setting === 'auto' ? Math.max(1, Math.round(processors / 5) - Number(loadPerCore > 2.5)) : setting
-  return { limit: pressure ? 0 : limit, loadPerCore }
+  const limit = setting === 'auto' ? Math.max(1, Math.round(processors / 5)) : setting
+  return { limit: pressure || loadPerCore > BUILDER_MAX_LOAD_PER_CORE ? 0 : limit, loadPerCore }
 }
 
 function manualStart(by: Initiator | undefined): boolean {
@@ -1622,31 +1624,34 @@ export class Work extends Service {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
   }
 
+  private builderHold(cores: number, load: number): BuilderStatus['hold'] {
+    const nodeLoad = this.ctx.get('nodeLoad')
+    if (nodeLoad?.thermalPressure) return { kind: 'pressure', reason: 'temperature' }
+    const latest = nodeLoad?.latest
+    if (nodeLoad?.pressure) return {
+      kind: 'pressure',
+      ...(latest == null ? {} : { memoryFreePercent: latest.memoryFreePercent }),
+      ...(latest?.swapUsedPercent === undefined ? {} : { swapUsedPercent: latest.swapUsedPercent }),
+    }
+    if (latest !== undefined && latest.memoryFreePercent < BUILDER_MIN_FREE_MEMORY) return { kind: 'memory', freePercent: latest.memoryFreePercent }
+    if (load / Math.max(1, cores) > BUILDER_MAX_LOAD_PER_CORE) return { kind: 'load', load, cores }
+    if (checkLine.mergeWaitingOrRunning || this.peerMergeRunning
+      || [...this.mergeCheckStops.keys()].some(id => !this.mergeTurnParked(id))) return { kind: 'merge' }
+    if (this.builderLimit === 0) return { kind: 'limit', limit: 0 }
+    return undefined
+  }
+
   builderStatus(): BuilderStatus {
     const cores = cpus().length
     const { agents: running, queued } = this.load()
-    const nodeLoad = this.ctx.get('nodeLoad')
-    const { limit } = builderCapacity(this.builderLimit, cores, loadavg()[0] ?? 0, nodeLoad?.pressure)
-    let hold: BuilderStatus['hold']
-    if (this.ctx.nodes.updater?.applying) {
-      hold = { kind: 'installing' }
-    } else if (nodeLoad?.thermalPressure) {
-      hold = { kind: 'pressure', reason: 'temperature' }
-    } else if (nodeLoad?.pressure) {
-      const latest = nodeLoad.read(Date.now()).latest
-      hold = {
-        kind: 'pressure',
-        ...(latest == null ? {} : { memoryFreePercent: latest.memoryFreePercent }),
-        ...(latest?.swapUsedPercent === undefined ? {} : { swapUsedPercent: latest.swapUsedPercent }),
-      }
-    } else if (limit === 0 && this.builderLimit === 0) {
-      hold = { kind: 'limit', limit: this.builderLimit }
-    }
+    const load = loadavg()[0] ?? 0
+    const hold = this.ctx.nodes.updater?.applying ? { kind: 'installing' as const } : this.builderHold(cores, load)
+    const limit = builderCapacity(this.builderLimit, cores, load, hold !== undefined && hold.kind !== 'installing').limit
     return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
-    return builderCapacity(this.builderLimit, cores, load, this.ctx.get('nodeLoad')?.pressure).limit
+    return builderCapacity(this.builderLimit, cores, load, this.builderHold(cores, load) !== undefined).limit
   }
 
   canRebalance(task: Task, commandRetry = false): boolean {
@@ -5018,8 +5023,9 @@ export class Work extends Service {
     }
 
     const cores = builders.length === 0 ? 0 : cpus().length
-    const nodeLoad = this.ctx.get('nodeLoad')
-    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, builders.length === 0 ? 0 : loadavg()[0] ?? 0, nodeLoad?.pressure)
+    const load = builders.length === 0 ? 0 : loadavg()[0] ?? 0
+    const hold = builders.length === 0 ? undefined : this.builderHold(cores, load)
+    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, load, hold !== undefined)
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
     builders.sort((a, b) => Number(b.run === nextHeld) - Number(a.run === nextHeld)
       || Number(b.run.manual === true) - Number(a.run.manual === true)
@@ -5080,7 +5086,7 @@ export class Work extends Service {
       if (run === first?.run) continue
       const blocker = active.get(run.state.agentId)?.started
       refreshWait ||= blocker !== undefined
-      const text = nodeLoad?.thermalPressure ? 'Waits for this computer to cool. It is too hot.'
+      const text = hold?.kind === 'pressure' && hold.reason === 'temperature' ? 'Waits for this computer to cool. It is too hot.'
         : blocker === undefined
         ? planners.has(run.state.agentId) ? 'Waits for its agent to finish planning.' : slotNotice
         : `${AGENT_WAIT}${blocker.name.replace(/\s+/g, ' ').trim()} (running for ${duration(Date.now() - blocker.at)})`
@@ -5105,8 +5111,8 @@ export class Work extends Service {
     let retry = Math.min(refreshWait ? 30_000 : Infinity, Math.max(0, nextConnectionTry - Date.now()))
     if (builders.some(entry => (!entry.run.resumedAfterUpdate || entry.run === nextHeld)
       && entry.run.state.state === 'queued' && !agentBusy(entry.run.state.agentId))) {
-      const autoCanFreeSlot = this.builderLimit === 'auto' && working < builderCapacity('auto', cores, 0).limit
-      retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : autoCanFreeSlot ? BUILDER_SPACING_MS : Infinity)
+      const roomRetry = hold !== undefined && hold.kind !== 'limit' ? BUILDER_SPACING_MS : Infinity
+      retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : roomRetry)
     }
     if (Number.isFinite(retry)) {
       this.builderTimer = setTimeout(() => this.next(), retry)

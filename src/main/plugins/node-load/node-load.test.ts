@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
 import { nodeLoadEvents } from './events'
 import { checkLine } from '../../core/check-line'
-import { builderCapacity } from '../../core/work'
+import { Work } from '../../core/work'
 
 vi.mock('node:child_process', () => ({ execFile: vi.fn() }))
 vi.mock('node:fs/promises', async importOriginal => ({
@@ -20,6 +20,7 @@ vi.mock('node:os', async importOriginal => ({
   ...await importOriginal<typeof import('node:os')>(),
   freemem: () => 200,
   totalmem: () => 1000,
+  loadavg: () => [0, 0, 0],
   cpus: () => [{ times: { user: ticks.at += 40, nice: 0, sys: 0, idle: ticks.at * 1.5, irq: 0 } }],
 }))
 
@@ -226,10 +227,10 @@ it('requires full three-minute windows for pressure and recovery with strict bou
 it.each([
   { memory: 76, used: 8900, growth: 0, slots: 4 },
   { memory: 76, used: 0, growth: 128, slots: 4 },
-  { memory: 7, used: 0, growth: 0, slots: 0 },
-  { memory: 12, used: 0, growth: 128, slots: 0 },
-  { memory: 12, used: 0, growth: 16, slots: 4 },
-])('reports $slots builder slots at $memory% free with $used MiB swapped and $growth MiB growth per read', async ({ memory, used, growth, slots }) => {
+  { memory: 7, used: 0, growth: 0, slots: 0, escalated: true },
+  { memory: 12, used: 0, growth: 128, slots: 0, escalated: true },
+  { memory: 12, used: 0, growth: 16, slots: 0 },
+])('reports $slots builder slots at $memory% free with $used MiB swapped and $growth MiB growth per read', async ({ memory, used, growth, slots, escalated = false }) => {
   vi.useFakeTimers()
   vi.setSystemTime(0)
   vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin')
@@ -245,19 +246,19 @@ it.each([
   const ctx = new Context()
   const publishVersion = vi.fn()
   ctx.provide('nodes', { self: () => ({ id: 'self', name: 'Studio' }), publishVersion })
-  ctx.provide('work', {
+  ctx.provide('work', Object.assign(Object.create(Work.prototype), {
+    ctx, builderLimit: 4, mergeCheckStops: new Map(), peerMergeJobs: new Map(),
     getBuilderLimit: () => 4,
-    builderSlots: (cores: number, load: number) => builderCapacity(4, cores, load, ctx.nodeLoad.pressure).limit,
     load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
-  })
+  }))
   await ctx.plugin(NodeLoadSampler, { appLoad: undefined })
   try {
     await vi.advanceTimersByTimeAsync(210_000)
     const { latest, memoryPressure } = ctx.nodeLoad.read()
     expect(latest).toMatchObject({ memoryFreePercent: memory, limits: { builders: slots } })
     if (used === 8900) expect(latest?.swapUsedPercent).toBe(89)
-    expect(memoryPressure).toBe(slots === 0)
-    expect(publishVersion).toHaveBeenCalledTimes(slots === 0 ? 1 : 0)
+    expect(memoryPressure).toBe(escalated)
+    expect(publishVersion).toHaveBeenCalledTimes(escalated ? 1 : 0)
   } finally { await ctx.fiber.dispose() }
 })
 
