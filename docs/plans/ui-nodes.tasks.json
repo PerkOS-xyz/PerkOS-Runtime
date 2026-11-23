@@ -7,6 +7,13 @@
     "waits": []
   },
   {
+    "key": "join-approval-focus",
+    "name": "Keep keyboard focus with the current computer linking step.",
+    "prompt": "Move focus to the approval status after Join succeeds and return it to the form after cancellation, denial or expiry. Keep the verification number, fingerprint and approval behavior. Allowed files are src/renderer/src/nodes/JoinComputer.tsx, tests/link-form.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test focus on the approval status after keyboard submission and return to the form after cancellation, denial and expiry. Check that the verification number and Cancel remain reachable at 1024×700 and 1440×900.",
+    "waits": []
+  },
+  {
     "key": "agent-model-action",
     "name": "Put model recovery beside the warning in the Agents directory.",
     "prompt": "Move the Edit action next to the unavailable-model warning and explain restrictions when editing is disabled. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
@@ -14,6 +21,13 @@
     "waits": [
       "startup-status"
     ]
+  },
+  {
+    "key": "linked-agent-model-status",
+    "name": "Explain why the model picker is empty when creating or editing a linked agent.",
+    "prompt": "Show distinct loading, empty and failure states beside the model picker in the linked agent dialog. Preserve entered details, save gating and runtime selection behavior. Allowed files are src/renderer/src/BotDialog.tsx, tests/agents-remote-edit.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test pending, empty, failed and successful model discovery, including retention of entered details and unchanged local create and edit behavior. Check that status and save controls remain reachable by keyboard at 1024×700 and 1440×900.",
+    "waits": []
   },
   {
     "key": "computer-summary",
