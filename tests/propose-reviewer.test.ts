@@ -6,7 +6,7 @@ const runtime = (id: string, state: RuntimeStatus['state'] = 'ready'): RuntimeSt
   id, label: id, state, defaultModel: `${id}-default`, local: true, where: 'Here', detail: '', models: [], actions: [],
 })
 const reviewer: Bot = {
-  id: 'reader', name: 'Reviewer', role: 'Reviewer', orgId: 'business', runtime: 'codex', model: '', instructions: '', createdAt: 0,
+  id: 'reader', name: 'Reviewer', role: 'Reviewer', orgId: 'business', runtime: 'hermes', model: '', instructions: '', createdAt: 0,
 }
 
 const orgs = [{ id: 'business', name: 'Business' }, { id: 'other', name: 'Other' }]
@@ -16,7 +16,7 @@ it('prefers a ready review runtime different from the author and uses an availab
   expect(proposeReviewer([{ ...reviewer, role: 'Builder' }], [
     runtime('builtin'), runtime('claude-code', 'needs-setup'), runtime('codex'), runtime('ollama'),
   ], 'builtin', project, orgs)).toEqual({
-    name: 'Reviewer 2', role: 'Reviewer', orgId: 'business', runtime: 'ollama', model: 'ollama-default',
+    name: 'Reviewer 2', role: 'Reviewer', orgId: 'business', runtime: 'codex', model: 'codex-default',
   })
 })
 
@@ -30,7 +30,7 @@ it('changes the business reviewer that cannot review and never chooses the autho
 })
 
 it('returns nothing without a ready runtime that can review', () => {
-  expect(proposeReviewer([reviewer], [runtime('codex'), runtime('ollama', 'busy')], 'builtin', project, orgs)).toBeUndefined()
+  expect(proposeReviewer([reviewer], [runtime('hermes'), runtime('ollama', 'busy')], 'builtin', project, orgs)).toBeUndefined()
 })
 
 it('uses the shared business name to find a reviewer or proposes an unscoped agent', () => {
