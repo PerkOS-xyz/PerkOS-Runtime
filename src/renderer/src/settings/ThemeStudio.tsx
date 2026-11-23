@@ -1,6 +1,10 @@
 import { useId, useMemo, useState } from 'react'
 import { compileThemeTemplate } from '../../public/theme-palette.js'
-import type { PortableThemeFile, ThemeScheme, ThemeTemplate, ThemeTemplateColors } from '../../../shared/themes'
+import type { PortableThemeFile, ThemeScheme, ThemeTemplate, ThemeTemplateColors, ThemeTemplateImage } from '../../../shared/themes'
+import { MAX_THEME_IMAGE_BYTES, validateThemeTemplateImage } from '../../../shared/theme-template-images'
+import { MAX_THEME_TEMPLATE_BYTES } from '../../../shared/theme-template-file'
+import { networkNotices } from '../../../shared/trademarks'
+import type { NetworkHeaderDraft } from '../ThemeBranding'
 import { ThemeStudioPreview } from './ThemeStudioPreview'
 
 const roles = {
@@ -81,6 +85,63 @@ function contrastIssue(message: string, role: ColorRole | 'bar'): string | undef
   return prefix.test(message) ? message : undefined
 }
 
+const networkFields = [
+  ['name', 'Network name'],
+  ['source', 'Logo source'],
+  ['terms', 'Logo terms'],
+  ['reviewedAt', 'Review date'],
+] as const
+
+async function readBrandImage(file: File): Promise<ThemeTemplateImage> {
+  if (file.size > MAX_THEME_IMAGE_BYTES) throw new Error('Image exceeds 128 KiB.')
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const base64 = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
+  const extension = file.name.split('.').pop()?.toLowerCase()
+  const inferred: Record<string, ThemeTemplateImage['mime']> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', svg: 'image/svg+xml',
+  }
+  const mime = file.type || (extension && Object.hasOwn(inferred, extension) ? inferred[extension] : undefined)
+  return validateThemeTemplateImage({ mime, base64 })
+}
+
+function ImagePicker({ label, image, onChange, onReading }: {
+  label: string
+  image: ThemeTemplateImage | undefined
+  onChange: (image: ThemeTemplateImage | undefined) => void
+  onReading: (change: number) => void
+}) {
+  const [reading, setReading] = useState(false)
+  const [error, setError] = useState('')
+  return <div className="theme-image-picker">
+    <label className="field">{label}
+      <input type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" disabled={reading}
+        onChange={async event => {
+          const file = event.currentTarget.files?.[0]
+          event.currentTarget.value = ''
+          if (!file) return
+          setError('')
+          setReading(true)
+          onReading(1)
+          try {
+            onChange(await readBrandImage(file))
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : 'The image could not be opened.')
+          } finally {
+            setReading(false)
+            onReading(-1)
+          }
+        }} />
+    </label>
+    {image && <button type="button" className="ghost" aria-label={`Remove ${label.toLowerCase()}`} disabled={reading}
+      onClick={() => { setError(''); onChange(undefined) }}>Remove</button>}
+    {error && <p className="theme-studio-issue" role="alert">{error}</p>}
+  </div>
+}
+
+function networkDraft(header: ThemeTemplate['networkHeader']): NetworkHeaderDraft {
+  return header ?? { name: '', notices: [], source: '', terms: '', reviewedAt: '' }
+}
+
 export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExport, onCancel }: {
   initial: ThemeTemplate
   defaults: Record<ThemeScheme, ThemeTemplate>
@@ -91,6 +152,12 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
   onCancel: () => void
 }) {
   const [draft, setDraft] = useState(initial)
+  const [showNetwork, setShowNetwork] = useState(Boolean(initial.networkHeader))
+  const [network, setNetwork] = useState(() => networkDraft(initial.networkHeader))
+  const [noticeText, setNoticeText] = useState(() => network.notices.join('\n'))
+  const [pendingImages, setPendingImages] = useState(0)
+  const [pickerRevision, setPickerRevision] = useState(0)
+  const trackReading = (change: number) => setPendingImages(count => count + change)
   const [edited, setEdited] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
@@ -105,7 +172,33 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
     }
   }, [colors, scheme])
   const name = draft.name.trim()
-  const valid = Boolean(result.palette && name)
+  const networkIncomplete = showNetwork && (!network.logo || !network.notices.length ||
+    networkFields.some(([field]) => !network[field].trim()))
+  const { output, tooLarge } = useMemo(() => {
+    const output = { ...draft, name }
+    delete output.networkHeader
+    if (showNetwork && network.logo) {
+      const { name, source, terms, reviewedAt, logo } = network
+      output.networkHeader = {
+        name: name.trim(), source: source.trim(), terms: terms.trim(), reviewedAt: reviewedAt.trim(),
+        logo, notices: [...networkNotices(network)],
+      }
+    }
+    const tooLarge = new TextEncoder().encode(JSON.stringify(output)).length > MAX_THEME_TEMPLATE_BYTES
+    return { output, tooLarge }
+  }, [draft, name, network, showNetwork])
+  const brandingIssue = networkIncomplete ? 'Complete all network header fields.'
+    : tooLarge ? 'Theme files must be 544 KiB or smaller.' : ''
+  const valid = Boolean(result.palette && name && !brandingIssue && !pendingImages)
+  const changeImage = (field: 'logo' | 'sparky', image: ThemeTemplateImage | undefined) => {
+    setDraft(current => {
+      const next = { ...current }
+      if (image) next[field] = image
+      else delete next[field]
+      return next
+    })
+    setSaveError('')
+  }
   const stops = colors.gradient
   const changeColors = (patch: Partial<ThemeTemplateColors>) => {
     setEdited(true)
@@ -125,7 +218,7 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
       setSaving(true)
       setSaveError('')
       try {
-        await onSave({ ...draft, name })
+        await onSave(output)
       } catch (error) {
         setSaveError(error instanceof Error ? error.message : 'The theme could not be saved.')
         setSaving(false)
@@ -183,6 +276,33 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
           {stops.length === 3 && <Swatch label="Gradient middle" color={stops[1]} onChange={color => changeStop(1, color)} />}
         </>}
       </fieldset>
+      <fieldset key={pickerRevision} disabled={saving}>
+        <legend>Images</legend>
+        <ImagePicker label="Logo image" image={draft.logo} onChange={image => changeImage('logo', image)} onReading={trackReading} />
+        <ImagePicker label="Sparky image" image={draft.sparky} onChange={image => changeImage('sparky', image)} onReading={trackReading} />
+        <label className="theme-studio-toggle">
+          <input type="checkbox" checked={showNetwork} onChange={event => setShowNetwork(event.target.checked)} /> Show network header
+        </label>
+        <div hidden={!showNetwork}>
+          <div className="theme-studio-fields">
+            {networkFields.map(([field, label]) => <label className="field" key={field}>{label}
+              <input type={field === 'reviewedAt' && /^([0-9]{4}-[0-9]{2}-[0-9]{2})?$/.test(network.reviewedAt) ? 'date' : 'text'}
+                value={network[field]} required={showNetwork}
+                onChange={event => setNetwork({ ...network, [field]: event.target.value })} />
+            </label>)}
+          </div>
+          <ImagePicker label="Network logo" image={network.logo} onReading={trackReading}
+            onChange={logo => setNetwork(current => ({ ...current, logo }))} />
+          <label className="field">Trademark notices
+            <textarea value={noticeText} required={showNetwork} placeholder="One notice per line" onChange={event => {
+              const text = event.target.value
+              setNoticeText(text)
+              setNetwork({ ...network, notices: text.split('\n').map(line => line.trim()).filter(Boolean) })
+            }} />
+          </label>
+        </div>
+        {brandingIssue && <p className="theme-studio-issue" aria-live="polite">{brandingIssue}</p>}
+      </fieldset>
       <p aria-live="polite" className={result.issue ? 'theme-studio-issue' : undefined}>
         {result.issue || 'Preview contrast passes.'}
       </p>
@@ -190,8 +310,12 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
       <div className="theme-actions">
         <button type="submit" className="primary" disabled={!valid || saving}>Save as local theme</button>
         <button type="button" className="ghost" disabled={!valid || saving}
-          onClick={() => onExport({ ...draft, name })}>Export theme</button>
-        <button type="button" className="ghost" disabled={saving} onClick={() => {
+          onClick={() => onExport(output)}>Export theme</button>
+        <button type="button" className="ghost" disabled={saving || pendingImages > 0} onClick={() => {
+          setShowNetwork(Boolean(initial.networkHeader))
+          setNetwork(networkDraft(initial.networkHeader))
+          setNoticeText(initial.networkHeader?.notices.join('\n') ?? '')
+          setPickerRevision(revision => revision + 1)
           setDraft(initial)
           setEdited(false)
           setSaveError('')
@@ -199,6 +323,6 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
         <button type="button" className="ghost" disabled={saving} onClick={onCancel}>Cancel</button>
       </div>
     </form>
-    <ThemeStudioPreview draft={draft} palette={result.palette} />
+    <ThemeStudioPreview draft={draft} network={showNetwork ? network : undefined} palette={result.palette} />
   </>
 }

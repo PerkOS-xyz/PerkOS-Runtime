@@ -16,7 +16,7 @@ import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { isSparkyAnswer, type NewsItem, runningTasks } from '../../../shared/sparky-status'
 import { splitWorkload } from '../../../shared/sparky-workload'
 import { taskLabel } from '../../../shared/tasks'
-import sparkyHead from '../avatars/sparky-head.webp'
+import { ThemeSparkyAvatar, useActiveTemplate } from '../ThemeBranding'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { ProposalCard } from '../chat/ProposalCard'
 import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
@@ -40,6 +40,7 @@ const plural = (count: number, one: string, many: string): string => `${count} $
  * @param progress - how far a job is, from 0 to 1; undefined when none runs, and an open arc for one of no known length.
  */
 export function SparkyOrb({ phase, progress, ripple, size = 80 }: { phase: SparkyPhase; progress?: number | 'open'; ripple: number; size?: number }) {
+  const template = useActiveTemplate()
   const circumference = 2 * Math.PI * 46
   const filled = progress === undefined ? 0 : progress === 'open' ? 0.28 : Math.max(0.02, Math.min(1, progress))
   return (
@@ -60,7 +61,7 @@ export function SparkyOrb({ phase, progress, ripple, size = 80 }: { phase: Spark
           </svg>
         </span>
       )}
-      <img className="sparky-orb-head" src={sparkyHead} alt="" draggable={false} />
+      <ThemeSparkyAvatar className="sparky-orb-head" image={template?.sparky} />
       {ripple > 0 && <span key={ripple} className="sparky-orb-ripple" />}
     </div>
   )

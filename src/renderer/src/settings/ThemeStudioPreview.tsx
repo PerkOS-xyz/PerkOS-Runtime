@@ -1,9 +1,8 @@
 import type { CSSProperties } from 'react'
 import { Circle, House, PanelsTopLeft } from 'lucide-react'
 import type { ThemeFile, ThemeTemplate } from '../../../shared/themes'
-import sparkyHead from '../avatars/sparky-head.webp'
+import { ThemeLogo, ThemeNetworkHeader, ThemeSparkyAvatar, type NetworkHeaderDraft } from '../ThemeBranding'
 import { themePreviewScope } from '../ThemePreview'
-import { useThemeImage } from '../theme'
 
 const cards = [
   { status: 'Done', icon: '✓', task: 'Review copy' },
@@ -11,12 +10,8 @@ const cards = [
   { status: 'Failed', icon: '!', task: 'Check preview' },
 ]
 
-export function ThemeStudioPreview({ draft, palette }: { draft: ThemeTemplate; palette?: ThemeFile }) {
+export function ThemeStudioPreview({ draft, network, palette }: { draft: ThemeTemplate; network?: NetworkHeaderDraft; palette?: ThemeFile }) {
   const { colors } = draft
-  const logo = useThemeImage(draft.logo)
-  const avatar = useThemeImage(draft.sparky)
-  const network = draft.networkHeader
-  const mark = useThemeImage(network?.logo)
   const scope = themePreviewScope(palette)
   const stops = colors.gradient ?? [colors.primary, colors.primary]
   // Keep showing the current swatches while a contrast failure prevents compilation.
@@ -36,14 +31,10 @@ export function ThemeStudioPreview({ draft, palette }: { draft: ThemeTemplate; p
     <h4>Live preview</h4>
     <div className="theme-preview theme-studio-sample" data-theme-scheme={draft.scheme} style={style}>
       <header className="theme-studio-bar">
-        {logo ? <img src={logo} alt="" /> : <span className="theme-studio-mark" aria-hidden="true" />}
+        <ThemeLogo image={draft.logo} fallback />
         <strong>Launch board</strong>
       </header>
-      {network && <div className="theme-studio-network">
-        {mark && <img src={mark} alt="" />}
-        <strong>{network.name}</strong>
-        {network.notices.map((notice, index) => <p key={index}>{notice}</p>)}
-      </div>}
+      <ThemeNetworkHeader network={network} />
       <div className="theme-studio-scene">
         <div className="theme-studio-rail" aria-hidden="true">
           <House size={15} /><PanelsTopLeft size={15} /><Circle size={15} />
@@ -58,7 +49,7 @@ export function ThemeStudioPreview({ draft, palette }: { draft: ThemeTemplate; p
           <div className="theme-studio-chat">
             <h5>Chat with Sparky</h5>
             <div className="theme-studio-message">
-              <img src={avatar ?? sparkyHead} alt="" />
+              <ThemeSparkyAvatar image={draft.sparky} />
               <div className="theme-studio-card"><strong>Sparky</strong><p>The board is ready for review.</p></div>
             </div>
             <p className="theme-studio-card theme-studio-reply">I’ll check the assets first.</p>

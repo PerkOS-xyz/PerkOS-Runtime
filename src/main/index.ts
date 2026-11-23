@@ -21,7 +21,7 @@ import { sparkyChatProject } from '../shared/chats'
 import { sparkyOf } from '../shared/setup'
 import { pathToFileURL } from 'node:url'
 import { keepRunning } from './lifecycle'
-import { themeNotices } from '../shared/trademarks'
+import { networkNotices, themeNotices } from '../shared/trademarks'
 import { applicationMenu, MENU_NAME, type MenuPlace, trayPlaces } from './menu'
 import { acquireInstanceLock } from './instance-lock'
 import { restartAfterUpdate } from './update-restart'
@@ -356,12 +356,43 @@ async function main(): Promise<void> {
     showPrimary()
     window.webContents.send('perkos:go', place)
   }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu(process.platform, go, openWindow)))
   // About says this app's own name and version, not those of the bundle it runs from.
-  app.setAboutPanelOptions({
+  const about = {
     applicationName: MENU_NAME, applicationVersion: __PERKOS_VERSION__, version: __PERKOS_COMMIT__,
     credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\n\n'),
-  })
+  }
+  app.setAboutPanelOptions(about)
+  const showAbout = async (focused: BrowserWindow | undefined): Promise<void> => {
+    let notices: readonly string[] = []
+    const owner = focused && !focused.isDestroyed() ? windows.of(focused.webContents) : undefined
+    if (owner && owner.webContents.getURL().split('#')[0] === pageForWindow(owner)) {
+      try {
+        const header: unknown = await owner.webContents.executeJavaScript(`(() => {
+          const header = window.perkosTheme?.getActiveTemplate()?.networkHeader
+          return header && { name: header.name, notices: header.notices }
+        })()`)
+        if (header && typeof header === 'object' && 'name' in header && typeof header.name === 'string' &&
+          'notices' in header && Array.isArray(header.notices) && header.notices.every(notice => typeof notice === 'string')) {
+          notices = networkNotices({ name: header.name, notices: header.notices })
+        }
+      } catch {
+        // A window can close or reload while About is opening.
+      }
+    }
+    app.setAboutPanelOptions({
+      ...about,
+      credits: ['Trademarks', ...new Set([...Object.values(themeNotices).flat(), ...notices])].join('\n\n'),
+    })
+    app.showAboutPanel()
+  }
+  const menu = applicationMenu(process.platform, go, openWindow)
+  const appMenu = menu[0]
+  if (process.platform === 'darwin' && Array.isArray(appMenu?.submenu)) {
+    appMenu.submenu = appMenu.submenu.map(item => item.role === 'about'
+      ? { label: item.label ?? `About ${MENU_NAME}`, click: () => void showAbout(BrowserWindow.getFocusedWindow() ?? primaryWindow) }
+      : item)
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menu))
 
   keepRunning(window, {
     icon,
