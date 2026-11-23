@@ -51,7 +51,7 @@ function homeAuthorLabel(message?: ChatMessage): string {
   return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
 }
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -74,6 +74,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   modelProblem?: SparkyProblem | undefined
   sparkyRecovery?: SparkyRecoveryControls | undefined
   updateNotice?: ReactNode
+  mergeUpdateNotice?: ReactNode
   history: ChatMessage[]
   live: LiveTurn | undefined
   completed?: ChatMessage | undefined
@@ -253,7 +254,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} rulesToReview={summary?.rulesToReview} onOpenProject={onOpenProject}
         openTaskGroups={workload === 'failed' ? undefined : workload?.openTaskGroups} graph={summary?.graph}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (
@@ -304,6 +305,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
       <div className="home-dashboard" ref={dashboard}>
         {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
+        {mergeUpdateNotice}
         {!knowledge && (
           <aside className="home-map-rail" aria-label="What this computer knows">
             <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>

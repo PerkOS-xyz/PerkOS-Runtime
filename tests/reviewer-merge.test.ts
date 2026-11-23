@@ -740,7 +740,7 @@ it('reports when the default branch started failing after the task pulled it', a
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
-it('installs locked npm dependencies in both merge check copies without a setup command', async () => {
+it('prepares locked npm dependencies for both merge check copies without a setup command', async () => {
   advance('perkos.json', '{}')
   const dependencies = { 'fixture-dependency': 'file:fixture-dependency' }
   advance('package.json', JSON.stringify({ scripts: { test: 'node vitest.config.cjs' }, devDependencies: dependencies }))
@@ -755,8 +755,11 @@ it('installs locked npm dependencies in both merge check copies without a setup 
   advance('fixture-dependency/package.json', '{"name":"fixture-dependency","version":"1.0.0"}')
   advance('fixture-dependency/index.js', 'module.exports = true')
   advance('vitest.config.cjs', "require('fixture-dependency'); process.exit(require('node:fs').existsSync('feature') ? 1 : 0)")
+  project.folder = join(dir, 'main')
+  sh(repo, 'worktree', 'add', '--detach', project.folder, base)
   const runShell = shell.runShell
   const installed: string[] = []
+  const checked: string[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async args => {
     if (args.command === 'npm ci --include=dev --ignore-scripts --no-audit --no-fund') {
       const result = await runShell({ ...args, env: { npm_config_cache: join(dir, 'npm-cache') } })
@@ -765,13 +768,15 @@ it('installs locked npm dependencies in both merge check copies without a setup 
       installed.push(args.cwd)
       return result
     }
-    expect(installed).toContain(args.cwd)
+    expect(existsSync(join(args.cwd, 'node_modules', 'fixture-dependency', 'index.js'))).toBe(true)
+    checked.push(args.cwd)
     return runShell(args)
   })
 
   expect(await run()).toContain('Waiting for you: checks: Tests')
-  expect(installed.some(path => path.includes('perkos-merge-base-'))).toBe(true)
-  expect(installed.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
+  expect(checked.some(path => path.includes('perkos-merge-base-'))).toBe(true)
+  expect(checked.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
+  expect(installed).toHaveLength(process.platform === 'darwin' ? 1 : 2)
   expect(existsSync(join(repo, 'node_modules'))).toBe(false)
   expect(merged).toBe(false)
 })

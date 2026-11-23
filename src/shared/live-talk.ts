@@ -18,7 +18,7 @@ export interface LiveState {
 }
 
 export type LiveEvent =
-  /** The person turned it on or off. */
+  /** The person pressed the microphone to start Live, or the conversation ended. */
   | { type: 'on' }
   | { type: 'off' }
   /** A round of listening ended with these words; none when nothing was said. */

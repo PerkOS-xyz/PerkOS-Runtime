@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { removeRunTemp, removeRunTempSync } from './run-temp'
+import { folderBytes, removeRunTemp, removeRunTempSync } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
@@ -529,7 +529,7 @@ const signInToGitHub = (repo: string): string => `GitHub did not let this comput
  * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
  * `pull --ff-only`.
  */
-async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal, published?: { pushRepo?: string }): Promise<Run> {
   const [command, ...rest] = args
   const flags = rest.filter(arg => arg.startsWith('-'))
   const words = rest.filter(arg => !arg.startsWith('-'))
@@ -560,7 +560,10 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     git(folder, ['config', '--get', 'extensions.refstorage']),
   ])
   if (common.code !== 0) return common
-  const address = origin.code === 0 ? originAddress(origin.stdout, folder) : undefined
+  const pushUrl = published?.pushRepo === undefined ? undefined : `https://github.com/${published.pushRepo}.git`
+  if (pushUrl !== undefined && githubRepo(pushUrl) !== published?.pushRepo) return refused('Invalid task push destination.')
+  const address = pushUrl !== undefined ? originAddress(pushUrl, folder) : origin.code === 0 ? originAddress(origin.stdout, folder) : undefined
+  if (published !== undefined && !address?.github) return refused('Worktree cleanup needs a GitHub repository.')
   if (address === undefined) return refused(origin.code === 0 ? 'This project\'s origin is not an address this computer brings from. Set it to a web or ssh address, or a folder.' : 'This project has no origin to bring from.')
   // How the repository keeps its objects and refs, which the clean folder has to say too. Only the known ways.
   const hash = objectFormat.stdout.trim().toLowerCase()
@@ -1818,14 +1821,14 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
 }
 
 /**
- * Take a task's worktree away. The branch stays unless asked: it may hold work not pushed yet.
+ * Take a clean task worktree away. The branch stays unless asked: it may hold work not pushed yet.
  * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
  */
 export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
   const { repoPath, worktreePath, branch, deleteBranch = false } = options
   ensureFolder(repoPath)
   await serialized(repoPath, async () => {
-    const removed = await git(repoPath, ['worktree', 'remove', '--force', worktreePath])
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
     // A folder already gone is fine; prune below clears git's record of it.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
     await git(repoPath, ['worktree', 'prune'])
@@ -1833,6 +1836,43 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
       const deleted = await git(repoPath, ['branch', '-D', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
+  })
+}
+
+/** Remove a clean task checkout whose exact commit has reached GitHub. */
+export async function removePublishedWorktree(options: {
+  repoPath: string
+  worktreePath: string
+  mergedHead?: string
+  pushRepo?: string
+  current: () => boolean
+}): Promise<{ bytes: number | null; branch: string } | undefined> {
+  const { repoPath, worktreePath, mergedHead, pushRepo, current } = options
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
+  const [branch, head, status] = await Promise.all([
+    gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+    gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+    git(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+  ])
+  const ref = branch.stdout.trim()
+  const oid = head.stdout.trim()
+  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
+  if (oid !== mergedHead) {
+    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
+    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+  }
+  // Silent: Size is only for the removal log.
+  const bytes = await folderBytes(worktreePath).catch(() => null)
+  return serialized(repoPath, async () => {
+    const [latest, latestBranch] = await Promise.all([
+      gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+      gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+    ])
+    if (latest.code !== 0 || latest.stdout.trim() !== oid || latestBranch.code !== 0 || latestBranch.stdout.trim() !== ref || !current()) return
+    // Git also checks tracked and untracked files at removal time.
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+    if (removed.code !== 0) return
+    return { bytes, branch: ref.slice('refs/heads/'.length) }
   })
 }
 

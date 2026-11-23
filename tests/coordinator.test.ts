@@ -1,3 +1,4 @@
+import { Home } from '../src/main/core/home'
 import { linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -447,7 +448,7 @@ describe('project rules', () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Learning rules' })
     if (learnAlone === false) ctx.projects.setLearnAlone(project.id, false)
     const rule = 'Run the type check before handing in.'
-    vi.spyOn(ctx.work, 'consult').mockResolvedValue(rule)
+    vi.spyOn(ctx.work, 'consult').mockResolvedValue('PROJECT RULE: ' + rule)
     const first = ctx.projects.createTask({ projectId: project.id, name: 'First task' })
     for (let index = 0; index < 3; index++) {
       const task = index === 0 || !distinct ? first : ctx.projects.createTask({ projectId: project.id, name: 'Next task' })
@@ -457,8 +458,9 @@ describe('project rules', () => {
       expect(ctx.knowledge.ruleNotes(project.id).map(note => note.body.trim())).toEqual(accepted && index === 2 ? [rule] : [])
     }
     const proposals = ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')
-    expect(proposals).toHaveLength(1)
-    expect(proposals[0]?.ok === true).toBe(accepted)
+    expect(proposals).toHaveLength(distinct ? 3 : 1)
+    expect(proposals.every(proposal => proposal.ok === true)).toBe(accepted)
+    expect(ctx.coordinator.rulesToReview(project.id)).toHaveLength(accepted ? 0 : 1)
     expect(ctx.chats.history(sparkyChatId(project.id)).map(message => message.content)).toEqual(accepted
       ? ['Sparky accepted a rule that three tasks led to: Run the type check before handing in. You can remove it in Knowledge, Rules.'] : [])
   })
@@ -490,23 +492,83 @@ describe('project rules', () => {
     expect(notes[0]).toMatch(/^4:/)
     expect(notes.every(note => note.length === 4000)).toBe(true)
   })
-  it('approves while drafting is pending and consumes the notes after proposing', async () => {
+  it.each([
+    { classification: 'TASK ONLY', text: 'Add the missing test in tests/digest.test.ts for this change.' },
+    { classification: 'DISCARD', text: 'Re-initialize the project repository.' },
+  ])('keeps the original person note without proposing a rule for $classification feedback', async ({ classification, text }) => {
     const { ctx } = await machine()
     await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Pending rule' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Task-only feedback' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix' })
-    ctx.projects.record(task.id, { sendBackNotes: ['Check failed'], feedback: 'Check failed', status: 'Review' })
-    let finish!: (rule: string) => void
-    vi.spyOn(ctx.work, 'consult').mockImplementation(() => new Promise(resolve => { finish = resolve }))
-    await expect(ctx.work.approve(task.id)).resolves.toMatchObject({ status: 'Done' })
-    expect(ctx.coordinator.messages(project.id)).toHaveLength(0)
-    finish('Run the type check before handing in.')
+    vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+    const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue(classification)
+    ctx.work.sendBack(task.id, text, 'person')
     await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
-    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
-    ctx.coordinator.proposeRule(ctx.projects.task(task.id)!)
-    expect(ctx.work.consult).toHaveBeenCalledTimes(1)
+    expect(ctx.projects.task(task.id)?.notes).toEqual([
+      expect.objectContaining({ text, state: 'recorded', kind: 'send-back' }),
+    ])
+    expect(consult.mock.calls[0]?.[0]).toContain(text)
+    expect(ctx.coordinator.rulesToReview(project.id)).toEqual([])
+    expect(ctx.knowledge.ruleNotes(project.id)).toEqual([])
   })
-  it('combines repeated approved feedback, requires acceptance, and carries rules to builds and reviews', async () => {
+
+  it('drops proposals for finished and rewritten tasks and ignores a late draft', async () => {
+    const { ctx } = await machine()
+    await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Obsolete feedback' })
+    const finished = ctx.projects.createTask({ projectId: project.id, name: 'To finish' })
+    const rewritten = ctx.projects.createTask({ projectId: project.id, name: 'To rewrite' })
+    const rule = 'Keep changes within the allowed files.'
+    const ids = [finished, rewritten].map(task => ctx.coordinator.ask(task, rule, { kind: 'accept-rule', label: 'Accept', rule }))
+    expect(ctx.coordinator.rulesToReview(project.id)[0]?.tasks).toHaveLength(2)
+    const legacy = ctx.projects.createTask({ projectId: project.id, name: 'Already rewritten' })
+    const legacyId = ctx.coordinator.ask(legacy, rule, { kind: 'accept-rule', label: 'Accept', rule })
+    ctx.oplog.write('project:' + project.id, 'coordination', legacyId, { ts: Date.now() - 1000 })
+    expect(ctx.coordinator.rulesToReview(project.id)[0]?.tasks).toHaveLength(2)
+    ctx.projects.record(finished.id, { status: 'Done' })
+    expect(ctx.coordinator.rulesToReview(project.id)[0]?.tasks).toHaveLength(1)
+
+    let finish!: (rule: string) => void
+    const pending = new Promise<string>(resolve => { finish = resolve })
+    vi.spyOn(ctx.work, 'consult').mockReturnValue(pending)
+    ctx.projects.record(rewritten.id, { sendBackNotes: ['Use the original files.'] })
+    ctx.coordinator.proposeRule(ctx.projects.task(rewritten.id)!)
+    await Promise.resolve()
+    ctx.projects.updateTask(rewritten.id, { prompt: 'Use a new brief.' })
+    finish('PROJECT RULE: ' + rule)
+    await new Promise(resolve => setImmediate(resolve))
+
+    expect(ctx.coordinator.rulesToReview(project.id)).toEqual([])
+    ctx.coordinator.settle(project.id)
+    expect(ctx.coordinator.messages(project.id)).toEqual(expect.arrayContaining(ids.map(id =>
+      expect.objectContaining({ id, ok: true, answer: 'Rule proposal dismissed.' }))))
+  })
+
+  it('rechecks saved paraphrases, task-only proposals, and unsuitable rules', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Saved proposals' })
+    const rules = ['Stay within the allowed files.', 'Do not expand the file scope.', 'Cite the Settings screens by name.', 'Re-initialize the project repository.']
+    const tasks = rules.map((_, index) => ctx.projects.createTask({ projectId: project.id, name: 'Task ' + index }))
+    vi.spyOn(ctx.work, 'consult').mockImplementation(async (_, __, taskId) =>
+      taskId === tasks[2]!.id ? 'TASK ONLY' : taskId === tasks[3]!.id ? 'DISCARD' : 'PROJECT RULE: ' + rules[0])
+    rules.forEach((rule, index) => ctx.coordinator.ask(tasks[index]!, rule, { kind: 'accept-rule', label: 'Accept', rule }))
+    expect(ctx.coordinator.rulesToReview(project.id)).toHaveLength(4)
+    ctx.coordinator.checkSavedRules(project.id)
+    await vi.waitFor(() => expect(ctx.coordinator.rulesToReview(project.id)).toEqual([
+      expect.objectContaining({ rule: rules[0], tasks: expect.arrayContaining(tasks.slice(0, 2).map(task => task.code)) }),
+    ]))
+    expect(ctx.projects.task(tasks[2]!.id)?.notes?.[0]).toMatchObject({ text: rules[2], state: 'recorded' })
+    expect(ctx.projects.task(tasks[3]!.id)?.notes ?? []).toEqual([])
+    expect(ctx.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+      text: rules[3], ok: true, answer: 'Rule proposal dismissed.',
+    }))
+    const [group] = ctx.coordinator.rulesToReview(project.id)
+    ctx.coordinator.done(project.id, group!.id)
+    expect(ctx.coordinator.messages(project.id).filter(message => message.answer === 'Rule rejected.')).toHaveLength(2)
+    expect(ctx.coordinator.rulesToReview(project.id)).toEqual([])
+  })
+
+  it('groups repeated feedback, accepts every proposal in the group, and carries the rule to builds and reviews', async () => {
     const { ctx } = await machine()
     const dataDir = folders.at(-1)!
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
@@ -516,34 +578,43 @@ describe('project rules', () => {
     answers = {}
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
     const consult = vi.spyOn(ctx.work, 'consult')
-      .mockResolvedValueOnce('Run the type check before handing in.')
-      .mockResolvedValueOnce('  1. RUN THE TYPE CHECK BEFORE HANDING IN.  ')
-      .mockResolvedValueOnce('Run the type check before handing in')
+      .mockResolvedValueOnce('PROJECT RULE: Run the type check before handing in.')
+      .mockImplementationOnce(async prompt => {
+        expect(prompt).toContain('Run the type check before handing in.')
+        return 'PROJECT RULE: Run the type check before handing in.'
+      })
+      .mockResolvedValueOnce('PROJECT RULE: Run the type check before handing in')
     for (const name of ['First', 'Second', 'Punctuation variant']) {
       const task = ctx.projects.createTask({ projectId: project.id, name, agentId: builder.id })
       ctx.projects.record(task.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
-      await ctx.work.approve(task.id)
+      ctx.coordinator.proposeRule(ctx.projects.task(task.id)!)
       await vi.waitFor(() => expect(ctx.projects.task(task.id)?.sendBackNotes).toEqual([]))
     }
     const proposals = ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')
-    expect(proposals).toHaveLength(1)
-    const proposal = proposals[0]!
-    expect(settledBy(proposal, id => ctx.projects.task(id))).toBeUndefined()
+    expect(proposals).toHaveLength(3)
+    const [group] = ctx.coordinator.rulesToReview(project.id)
+    expect(group?.tasks).toHaveLength(3)
+    await ctx.plugin(Home)
+    const summary = await ctx.home.summary()
+    expect(summary.rulesToReview).toEqual([{ ...group, projectId: project.id }])
+    expect(summary.review.every(item => item.questionId === undefined)).toBe(true)
+    expect(settledBy(proposals[0]!, id => ctx.projects.task(id))).toBeUndefined()
     expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(0)
-    ctx.coordinator.act(project.id, proposal.id)
-    ctx.coordinator.act(project.id, proposal.id)
+    ctx.coordinator.act(project.id, group!.id)
+    ctx.coordinator.act(project.id, group!.id)
     expect(ctx.knowledge.ruleNotes(project.id)).toHaveLength(1)
+    expect(ctx.coordinator.messages(project.id).filter(message => message.answer === 'Rule accepted.')).toHaveLength(3)
     const approved = ctx.projects.createTask({ projectId: project.id, name: 'Third', agentId: builder.id })
-    consult.mockResolvedValueOnce('2. run the type check before handing in.')
+    consult.mockResolvedValueOnce('PROJECT RULE: 2. run the type check before handing in.')
     ctx.projects.record(approved.id, { sendBackNotes: ['Type check failed.'], status: 'Review' })
-    await ctx.work.approve(approved.id)
+    ctx.coordinator.proposeRule(ctx.projects.task(approved.id)!)
     await vi.waitFor(() => expect(ctx.projects.task(approved.id)?.sendBackNotes).toEqual([]))
-    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(1)
+    expect(ctx.coordinator.messages(project.id).filter(message => message.action?.kind === 'accept-rule')).toHaveLength(3)
     const different = ctx.projects.createTask({ projectId: project.id, name: 'Fourth', agentId: builder.id })
     const differentRule = 'Run the affected tests before handing in.'
-    consult.mockResolvedValueOnce(differentRule)
+    consult.mockResolvedValueOnce('PROJECT RULE: ' + differentRule)
     ctx.projects.record(different.id, { sendBackNotes: ['Tests failed.'], status: 'Review' })
-    await ctx.work.approve(different.id)
+    ctx.coordinator.proposeRule(ctx.projects.task(different.id)!)
     await vi.waitFor(() => expect(ctx.projects.task(different.id)?.sendBackNotes).toEqual([]))
     const openProposals = ctx.coordinator.messages(project.id).filter(message => !message.ok && message.action?.kind === 'accept-rule')
     expect(openProposals.map(message => message.action)).toEqual([{ kind: 'accept-rule', label: 'Accept', rule: differentRule }])
