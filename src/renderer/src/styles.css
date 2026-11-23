@@ -2706,20 +2706,17 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 :is(.home-age, .home-active) i::before { content: var(--flat-progress-content, none); display: block; width: clamp(0%, var(--progress, 0%), 100%); height: 100%; border-radius: inherit; background: var(--progress-ink); }
 .home-age { --progress-ink: var(--ember-soft); }
 .home-age[data-overdue='true'] { --progress-ink: var(--home-overdue); }
-.home-data header, .home-focus-meta { display: flex; align-items: center; gap: 5px 10px; flex-wrap: wrap; }
-.home-data header { justify-content: space-between; }
-.home-data select { max-width: 100%; }
-.home-focus-meta > b { font-size: 18px; }
-.home-focus-meta .home-chip { margin-inline-start: auto; }
-.home-segments { display: flex; gap: 2px; height: 7px; overflow: hidden; border-radius: 4px; background: var(--line); }
-.home-segments i, .home-flow-counts i, .home-donut-legend i { background: var(--step, var(--line-strong)); }
+.home-project-focus header { display: flex; align-items: center; justify-content: space-between; gap: 5px 10px; flex-wrap: wrap; }
+.home-project-focus select { max-width: 100%; }
+.home-project-focus .home-focus-summary { display: grid; justify-items: start; gap: 4px; border-top: 1px solid var(--line); padding-top: 6px; }
+.home-project-focus .home-focus-secondary { color: var(--text-muted); }
+.home-project-focus .home-building { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; max-width: 100%; }
+.home-project-focus .home-building button { text-align: start; overflow-wrap: anywhere; }
+.home-donut-legend i { background: var(--step, var(--line-strong)); }
 .home-data [data-step='Building'] { --step: var(--ember); }
 .home-data [data-step='Review'] { --step: var(--ember-soft); }
 .home-data [data-step='Done'] { --step: var(--ok); }
-.home-flow-counts { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; }
-.home-flow-counts li { display: inline-flex; align-items: center; gap: 4px; }
-.home-flow-counts i, .home-slots i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
-.home-building li { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 2px 0; }
+.home-slots i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
 .home-computers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 6px; align-items: start; }
 .home-computer { display: grid; justify-items: center; gap: 3px; padding: 5px; border-radius: 8px; background: var(--bg-raised); text-align: center; }
 .home-data .home-computer-tasks { display: grid; gap: 3px; min-width: 0; width: 100%; }
