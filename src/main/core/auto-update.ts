@@ -49,6 +49,8 @@ const settleResetLimitMs = 15 * 60_000
 export const maxDelayMs = 45 * 60_000
 export const drainMs = 15 * 60_000
 export const retryMs = 30 * 60_000
+export const defaultUpdateBatchMinutes = 60
+const batchDrainMs = 5 * 60_000
 
 export interface UpdateRelaunch {
   target: string
@@ -58,17 +60,19 @@ export interface UpdateRelaunch {
   beganStarts: number
 }
 
-/** Source updates settle before reserving the computer for activation. */
+/** Source updates wait for their batch before reserving the computer for activation. */
 export class AutoUpdate {
   readonly status: ComputerVersion
   private readonly started = Date.now()
   private running = false
   private installing = false
+  private readonly batchMs: number
 
   get draining(): boolean { return this.forcedAt !== undefined || this.takingGap }
   get takingGap(): boolean { return this.gapAt !== undefined }
   get applying(): boolean { return this.installing }
   constructor(private readonly options: {
+    batchMinutes?: number
     settleMs?: number
     maxDelayMs?: number
     drainMs?: number
@@ -98,6 +102,9 @@ export class AutoUpdate {
     log?: (event: JournalEvent, data?: unknown) => void
     run?: typeof runUpdateCommand
   }) {
+    const minutes = options.batchMinutes ?? defaultUpdateBatchMinutes
+    this.batchMs = Number.isFinite(minutes) && minutes >= 0 && Number.isSafeInteger(minutes * 60_000)
+      ? minutes * 60_000 : defaultUpdateBatchMinutes * 60_000
     this.lastTurnAt = options.lastTurnAt ?? -Infinity
     for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
@@ -135,7 +142,7 @@ export class AutoUpdate {
   private startsAllowedLogged = false
   private readonly pendingLogged = new Set<string>()
   private readonly blockedLogged = new Set<string>()
-  private readonly drainingLogged = new Set<string>()
+  private drainLogged = false
   private readonly waitSince = new Map<string, number>()
   private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
 
@@ -148,6 +155,7 @@ export class AutoUpdate {
   }
 
   private settled(now: number): boolean {
+    if (this.batchMs > 0) return now >= this.pendingSince + this.batchMs
     return now - this.lastSeen >= (this.options.settleMs ?? settleMs)
       || now - this.firstSeen >= (this.options.maxDelayMs ?? maxDelayMs)
   }
@@ -159,12 +167,16 @@ export class AutoUpdate {
     if (!this.status.updatingTo) {
       delete this.status.updatePendingSince
       delete this.status.updateWaitReason
+      delete this.status.updatePlannedAt
     } else {
       const now = Date.now()
       this.status.updatePendingSince = this.pendingSince
+      if (this.batchMs > 0 && !this.manual && this.drainingAt === undefined) {
+        this.status.updatePlannedAt = Math.max(this.pendingSince + this.batchMs, this.retryAt)
+      } else delete this.status.updatePlannedAt
       const due = this.installing || this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
-      if (due && this.waitForSparky()) this.status.updateWaitReason = 'sparky'
-      else if (this.installing) this.status.updateWaitReason = 'installing'
+      if (this.installing) this.status.updateWaitReason = 'installing'
+      else if (due && this.waitForSparky()) this.status.updateWaitReason = 'sparky'
       else if (this.drainingAt === undefined && now < this.retryAt && this.options.busy()) this.status.updateWaitReason = 'retry'
       else if (this.drainingAt === undefined && !this.manual && !this.settled(now)) this.status.updateWaitReason = 'settling'
       else if (this.takingGap && this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge gap'
@@ -189,7 +201,8 @@ export class AutoUpdate {
     const now = Date.now()
     if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
       || this.forcedAt !== undefined || now < this.retryAt || !(this.manual || this.settled(now))
-      || !this.options.canTakeGap?.() || this.waitForSparky()) return false
+      || (!(this.batchMs > 0 && !this.manual && this.status.updateEvenWhenBusy !== false) && !this.options.canTakeGap?.())
+      || this.waitForSparky()) return false
     this.gapAt = now
     this.heldMergeChecks.clear()
     this.held.reviews.clear()
@@ -217,6 +230,7 @@ export class AutoUpdate {
     this.heldMergeChecks.clear()
     this.pausedCodes.clear()
     this.drainingAt = undefined
+    this.drainLogged = false
     this.held.starts.clear()
   }
 
@@ -260,7 +274,7 @@ export class AutoUpdate {
     this.releaseDrain()
     this.manual = false
     this.sparkyRestartAccepted = false
-    this.retryAt = Date.now() + (this.options.retryMs ?? retryMs)
+    this.retryAt = Date.now() + (this.options.retryMs ?? (this.batchMs || retryMs))
     this.status.updatePending = true
     this.publishStatus()
   }
@@ -268,6 +282,7 @@ export class AutoUpdate {
   /** Recheck after any in-flight look has finished reading the current work state. */
   async workFinished(mayCheck = () => true): Promise<void> {
     const waiting = () => this.updating || (this.oneShot && !this.waitForSparky())
+      || (this.batchMs > 0 && this.wantsUpdate && this.status.updatingTo !== undefined && this.settled(Date.now()))
     if (!waiting() || this.applying) return
     await this.checking
     if (waiting() && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
@@ -316,12 +331,14 @@ export class AutoUpdate {
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, answer?: (decision: UpdateDecision) => void): Promise<void> {
     if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const now = Date.now()
-    if (answer === undefined && !this.takingGap && this.drainingAt !== undefined && now - this.drainingAt >= (this.options.drainMs ?? drainMs) && this.options.busy()) {
+    const batchedDrain = this.batchMs > 0 && !this.manual
+    const drainLimit = this.options.drainMs ?? (batchedDrain ? batchDrainMs : drainMs)
+    if (answer === undefined && (batchedDrain || !this.takingGap) && this.drainingAt !== undefined && now - this.drainingAt >= drainLimit && this.options.busy()) {
       this.deferUpdate()
       return
     }
     this.holdForGap()
-    if (answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
+    if (this.batchMs === 0 && answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -334,11 +351,12 @@ export class AutoUpdate {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
     }
-    const fetchDue = forceFetch || Date.now() - this.lastFetch >= 60_000
+    // A scheduled drain installs the target it reserved. Fetch again after releasing it.
+    const fetchDue = !(batchedDrain && this.drainingAt !== undefined) && (forceFetch || Date.now() - this.lastFetch >= 60_000)
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
     if (!fetchDue && !this.status.updatingTo) return
     if (!fetchDue && this.target) {
-      if (this.drainingAt !== undefined && this.options.busy()) return
+      if (!requested && this.drainingAt !== undefined && this.options.busy() && this.drainLogged) return
       if (this.drainingAt === undefined && !this.manual && !this.settled(now) && this.retryAt === 0) return
       if (this.drainingAt === undefined && now < this.retryAt && this.options.busy() && !this.manual) return
     }
@@ -424,13 +442,14 @@ export class AutoUpdate {
         answer?.('after-runs')
         return
       }
-      if (this.drainingAt === undefined && due && (this.manual || now >= this.retryAt || !this.options.busy())) {
+      if (this.drainingAt === undefined && due
+        && (this.manual || (this.batchMs === 0 && now >= this.retryAt) || !this.options.busy())) {
         this.drainingAt = now
         delete this.status.updatePending
         this.publishStatus()
       }
-      if (this.drainingAt !== undefined && !this.drainingLogged.has(target)) {
-        this.drainingLogged.add(target)
+      if (this.drainingAt !== undefined && !this.drainLogged) {
+        this.drainLogged = true
         this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
       }
       this.status.updatePending = this.drainingAt === undefined ? true : undefined

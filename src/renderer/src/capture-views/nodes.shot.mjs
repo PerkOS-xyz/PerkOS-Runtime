@@ -86,5 +86,7 @@ export default [
   { name: 'node-link-join', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, ready: '#link-invitation' },
   { name: 'node-link-waiting', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, prepare: prepareWaiting, paint: true },
   { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },
+  { name: 'nodes-update-planned', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'planned' } },
+  { name: 'nodes-update-draining', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'draining' } },
   { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
 ]
