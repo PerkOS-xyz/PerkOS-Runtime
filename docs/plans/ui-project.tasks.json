@@ -37,7 +37,7 @@
   {
     "key": "shell",
     "name": "Prioritize common project actions and make the center tabs keyboard accessible.",
-    "prompt": "Group secondary header actions, keep task and attention controls prominent, and make the waiting status and reset accessible without hover. Add keyboard tab navigation and panel labels. Preserve the board layout and all existing shortcuts. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/project-header.ts, src/renderer/src/styles.css, tests/project-header.test.ts, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Group secondary header actions, keep task and attention controls prominent, and make the waiting status and reset accessible without hover. Add keyboard tab navigation and panel labels. Verify small status text and the Light breadcrumb against their rendered backgrounds and correct insufficient contrast using existing theme tokens. Preserve the board layout and all existing shortcuts. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/project-header.ts, src/renderer/src/styles.css, tests/project-header.test.ts, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test arrow navigation, selected panel semantics and wait filter reset. Capture both sizes in Default, PerkOS Light and Ethereum, including More at the smaller size.",
     "waits": [
       "result",
@@ -62,7 +62,7 @@
   {
     "key": "settings",
     "name": "Keep project settings save feedback in view and point to failed fields.",
-    "prompt": "Keep section and save feedback in a stable area and expose failed fields from another section while preserving dirty-state behavior and permissions. The exact files allowed to change are src/renderer/src/work/ProjectSettings.tsx, src/renderer/src/styles.css, tests/project-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Consolidate the duplicate Save and Cancel rows into one reachable action area with stable section and save feedback and expose failed fields from another section while preserving dirty-state behavior and permissions. The exact files allowed to change are src/renderer/src/work/ProjectSettings.tsx, src/renderer/src/styles.css, tests/project-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test dirty and read-only states, successful save and failed save with field focus. Capture a long section and failed save at compact size.",
     "waits": [
       "result",
@@ -74,7 +74,7 @@
   {
     "key": "routines",
     "name": "Make routine loading, retry and form focus explicit.",
-    "prompt": "Distinguish loading, list failure, empty list and no eligible agents. Offer immediate retry and focus the routine name on form entry, with a stable return target after cancel or confirmed delete. The exact files allowed to change are src/renderer/src/work/ProjectRoutines.tsx, src/renderer/src/styles.css, tests/project-routines-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Distinguish loading, list failure, empty list and no eligible agents. Clear stale list errors after a successful refresh. Offer immediate retry and focus the routine name on form entry, with a stable return target after cancel or confirmed delete. The exact files allowed to change are src/renderer/src/work/ProjectRoutines.tsx, src/renderer/src/styles.css, a new test file at tests/project-routines-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test loading, failure and retry, empty and no-agent states, and keyboard focus after opening and closing the form. Capture the empty and creation states.",
     "waits": [
       "result",
