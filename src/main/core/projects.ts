@@ -26,7 +26,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -43,6 +43,7 @@ import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
+import { gitFresh, originAddress } from './git'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -66,6 +67,16 @@ export interface ProjectsConfig {
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+function readRepository(value: unknown): ProjectRepository | undefined {
+  const owner = text(field(value, 'owner'))
+  const name = text(field(value, 'name'))
+  const revision = field(value, 'revision')
+  if (!owner || /[^\w-]/.test(owner) || !name
+    || /[^\w.-]/.test(name) || name === '.' || name === '..'
+    || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return undefined
+  return { owner: owner.toLowerCase(), name: name.toLowerCase(), revision }
+}
 
 /** Match the source format used by work.ts when it records a review. */
 function reviewSource(task: Task): string {
@@ -300,7 +311,7 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme, project?.repository])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -394,7 +405,8 @@ export class Projects extends Service {
     const columns = this.boardColumns(project.id)
     const allow = this.allowed(project.id)
     const business = this.sharedBusiness(project.id)
-    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
+    const repository = this.sharedRepository(project.id)
+    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }), ...(repository === undefined ? {} : { repository }) }
     const router = this.router(project.id)
     const theme = this.projectTheme(project.id)
     const excluded = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildNodes']
@@ -831,22 +843,61 @@ export class Projects extends Service {
     return this.setReview(project.id, 'reviewer')
   }
 
+  private sharedRepository(id: string): ProjectRepository | undefined {
+    return readRepository(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.repository)
+  }
+
+  /** Read the checkout afresh before publishing an identity or sending an adoption. */
+  async resolveRepository(id: string, decision?: { replaceRevision?: number }): Promise<ProjectRepository | undefined> {
+    const project = this.items.find(item => item.id === id)
+    if (project === undefined || this.isLocalOnly(id)) return undefined
+    const folder = project.folder
+    const origin = folder === undefined ? undefined
+      : await gitFresh(folder, ['config', '--local', '--includes', '--null', '--get-all', 'remote.origin.url'], 5_000)
+    if (!this.items.includes(project) || this.isLocalOnly(id)) {
+      if (decision !== undefined) throw new Error('Project settings changed. Try again.')
+      return undefined
+    }
+    // Git fetches from the first URL when an origin has several configured URLs.
+    const url = origin?.code === 0 ? origin.stdout.split('\0', 1)[0] : undefined
+    const repo = folder !== undefined && url ? originAddress(url, folder)?.repo : undefined
+    if (repo === undefined) {
+      if (decision !== undefined) {
+        throw new Error(url ? 'The checkout origin is not a supported GitHub address.' : 'Choose a checkout with a GitHub origin.')
+      }
+      return undefined
+    }
+    const [owner, name] = repo.toLowerCase().split('/')
+    if (owner === undefined || name === undefined) return undefined
+    const current = this.sharedRepository(id)
+    if (current?.owner === owner && current.name === name) return current
+    if (current !== undefined && current.revision !== decision?.replaceRevision) {
+      if (decision !== undefined) throw new Error('The shared repository changed. Review the current setting and try again.')
+      return undefined
+    }
+    const repository = { owner, name, revision: (current?.revision ?? 0) + 1 }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { repository })
+    return repository
+  }
+
   /**
    * Take on a project another computer works on, under the same id, so both
    * computers' work on it shows as one project. It goes into the business of
    * the same name here, creating it when needed; its folder here is chosen here.
-   * A project this computer already has stays as it is.
-   * @param shared - the project's id, name and goal, and its business's name.
+   * Repeat adoption preserves local settings and can bring a newer repository revision.
+   * @param shared - project metadata from the source computer.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
     if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
     const business = shared.business?.trim() || this.sharedBusiness(shared.id)
-    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) {
-      this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, { business })
-    }
+    const fields: Record<string, unknown> = {}
+    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) fields.business = business
+    const repository = readRepository(shared.repository)
+    if (repository !== undefined && repository.revision > (this.sharedRepository(shared.id)?.revision ?? 0)) fields.repository = repository
+    if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
     if (known !== undefined) return this.withBoard(known)
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
