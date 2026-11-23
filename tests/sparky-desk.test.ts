@@ -1948,6 +1948,70 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it('hands stopped tasks on two boards to their PMs and confirms one Home card', async () => {
+    const ctx = await core(true)
+    try {
+      const parts = ['Console', 'Catalogue'].map((name, index) => {
+        const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Stopped ' + name, files: ['src/original.ts'] })
+        ctx.projects.record(task.id, {
+          status: 'In progress', dispatchState: 'failed', failures: 2, result: name + ' builder result',
+        })
+        return { project, task, added: 'src/extra-' + index + '.ts' }
+      })
+      const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => {
+        const index = prompt.includes('Your part: Widen and send back Stopped Console') ? 0 : 1
+        const { project, task, added } = parts[index]!
+        expect(prompt).toContain('Your part: Widen and send back ' + task.name)
+        expect(prompt).toContain(project.name + ' builder result')
+        expect(prompt).toContain('"files":["src/original.ts"]')
+        expect(prompt).toContain('Do not run shell commands')
+        expect(prompt).not.toContain(parts[1 - index]!.project.name + ' builder result')
+        return 'The builder needs one more file.\nPROPOSE: ' + JSON.stringify([
+          { kind: 'update', task: task.code ?? task.id, files: ['src/original.ts', added] },
+          ...(index === 0 ? [{ kind: 'send-back', task: task.code ?? task.id, note: 'Continue with the wider scope.' }] : []),
+        ])
+      })
+      const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+      const request = 'Widen and send back Stopped Console and Stopped Catalogue.'
+      const proposal = await offerAtHome(ctx, parts.map(({ project, task }, index) => ({
+        project: project.id, kind: 'delegate', key: 'part-' + index, mode: 'existing',
+        brief: 'Widen and send back ' + task.name,
+      })), request)
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(proposal.reply?.card).toMatchObject({
+        kind: 'proposal',
+        intro: expect.stringContaining('Catalogue: The builder needs one more file.'),
+        rows: parts.flatMap(({ project }) => [
+          { label: expect.stringMatching(new RegExp('Change .* in ' + project.name)) },
+          { label: expect.stringMatching(new RegExp('Send back .* in ' + project.name)) },
+        ]),
+      })
+      expect(sendBack).not.toHaveBeenCalled()
+      await proposal.decide(true)
+      expect(sendBack).toHaveBeenCalledTimes(2)
+      for (const { project, task, added } of parts) {
+        expect(ctx.projects.task(task.id, project.id)?.files).toEqual(['src/original.ts', added])
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('combines informational replies from existing-task handoffs', async () => {
+    const ctx = await core(true)
+    try {
+      const console = ctx.projects.create({ name: 'Console', orgId: ctx.orgs.active() })
+      const catalogue = ctx.projects.create({ name: 'Catalogue', orgId: ctx.orgs.active() })
+      vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => prompt.includes('Your part: Summarize the console decision.')
+        ? 'The reviewer asked for another test.' : 'The merge checks failed.')
+      const proposal = await offerAtHome(ctx, [
+        { project: console.id, kind: 'delegate', key: 'console', mode: 'existing', brief: 'Summarize the console decision.' },
+        { project: catalogue.id, kind: 'delegate', key: 'catalogue', mode: 'existing', brief: 'Explain the blocked merge.' },
+      ], 'Summarize the decision in Console and explain the blocked merge in Catalogue.')
+      expect(proposal.reply?.content).toBe('Console: The reviewer asked for another test.\n\nCatalogue: The merge checks failed.')
+      expect(proposal.reply?.card).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['both answer', 'one fails', 'prerequisite fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
     const ctx = await core(true)
     try {
