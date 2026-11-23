@@ -480,6 +480,11 @@ export interface ListenerRun {
   outcome: ListenerOutcome
 }
 
+export interface ListenerTestResult {
+  run: ListenerRun
+  preview?: ListenerAction & { name: string }
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -1033,6 +1038,7 @@ export interface HomeSummary {
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
   review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
+  rulesToReview?: { projectId: string; id: string; rule: string; since: number; tasks: string[] }[]
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 
@@ -1495,6 +1501,7 @@ export interface ComputerVersion {
   updatePending?: boolean
   updateForcedUntil?: number
   updatePendingSince?: number
+  mergeUpdateWaitSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string
@@ -1794,8 +1801,22 @@ export interface FolderInfo {
   example: string
 }
 
+/** Pending on the computer that answered the read. Only its own window receives the card. */
+export type InboxProposal = {
+  proposalId: string
+  chatId: string
+  botId: string
+  projectId?: string
+  at: number
+  label: 'Sparky proposal pending'
+  card?: Extract<import('./sparky-status').SparkyCard, { kind: 'proposal' }>
+}
+
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
+  inbox: {
+    proposals(): Promise<InboxProposal[]>
+  }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   windows: { open(projectId: string): Promise<void> }
@@ -1829,6 +1850,14 @@ export interface PerkosApi {
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
     create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+  }
+  listeners: {
+    list(projectId: string): Promise<Listener[]>
+    save(projectId: string, draft: ListenerDraft): Promise<Listener>
+    pause(projectId: string, id: string, paused: boolean): Promise<Listener>
+    test(projectId: string, id: string, sample: unknown): Promise<ListenerTestResult>
+    log(projectId: string, id: string): Promise<ListenerRun[]>
+    remove(projectId: string, id: string): Promise<void>
   }
   routines: {
     list(projectId: string): Promise<Routine[]>

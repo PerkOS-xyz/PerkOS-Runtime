@@ -4,6 +4,7 @@ import type { StatFacts } from '../../shared/stats'
 import type { SpeechApi } from '../../shared/speech'
 import { AppShell } from './AppShell'
 import { HomeView } from './home/HomeView'
+import { MergeUpdateWait } from './nodes/LocalUpdate'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { builderIdleLine, builderIdleNotice } from '../../shared/builder-idle'
 
@@ -92,6 +93,10 @@ const notes: KnowledgeNoteView[] = noteSamples.map(([category = '', title = ''],
 
 const shotOptions = new URLSearchParams(location.search)
 const shot = shotOptions.get('shot')
+const rulesToReview = shot === 'home-rules' ? [
+  { id: 'files', projectId: project.projectId, rule: 'Keep changes within the allowed files.', since: Date.now() - hour, tasks: ['TASK-636', 'TASK-651', 'TASK-658'] },
+  { id: 'checks', projectId: project.projectId, rule: 'Record the checks that passed.', since: Date.now() - hour, tasks: ['TASK-666'] },
+] : undefined
 if (shotOptions.has('idleBuilders')) {
   workload.idleNotice = builderIdleNotice({
     idleReason: 'Nothing is ready to build.',
@@ -101,7 +106,7 @@ if (shotOptions.has('idleBuilders')) {
 const recovery = shot === 'home-sparky-recovery'
 const timeout = shot === 'home-sparky-timeout'
 
-if (shot === 'home' || recovery || timeout) {
+if (shot === 'home' || rulesToReview || recovery || timeout) {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
@@ -155,9 +160,10 @@ export function ShotHome() {
     <AppShell railExpanded={false} onRailExpanded={noop} tab="home" onNavigate={noop} activeOrg={undefined} agentCount={4} projectCount={3} nodeCount={3} onlineNodeCount={1} shotReady>
       <HomeView
         profile={{ name: 'Ana', introduced: true }} sparky={composer ? { ...sparky, runtime: online.id, model: online.defaultModel } : speaker} firstDay={false}
-        summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
+        summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, rulesToReview, chats: [], agents: [], graph: { nodes: [], links: [] } }}
         bots={[speaker]} orgs={[]} runtimes={recovery ? [signedOutModel] : composer ? [online] : []} history={history}
         modelProblem={recovery ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, ...(timeout ? { retry: noop } : {}) }} live={undefined} notice={undefined}
+        mergeUpdateNotice={shotOptions.has('mergeUpdateWait') && <MergeUpdateWait computer={{ mergeUpdateWaitSince: Date.now() - 5 * 60_000 }} name="Mac Studio" />}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         {...(composer ? { onModel: noop } : {})}
         onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}

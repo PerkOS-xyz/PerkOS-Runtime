@@ -18,6 +18,7 @@ import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
+import { sweepMergeTemps } from './run-temp'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -54,9 +55,9 @@ import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
+import { Listeners, ListenerScheduler } from './listeners'
 import { watchRoutines } from './routines'
 import { watchOutsideWaits } from './outside-waits'
-import { Scheduler } from './scheduler'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
@@ -129,6 +130,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   const remote = new RemoteAccess(ctx, { ...options.remote, dataDir: options.dataDir })
   await ctx.plugin(Log, { dataDir: options.dataDir })
   ctx.effect(() => journalPerformance(ctx.log))
+  await sweepMergeTemps(ctx.log)
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
@@ -180,7 +182,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(OplogSync)
-  await ctx.plugin(Scheduler)
+  await ctx.plugin(Listeners, options.now === undefined ? {} : { now: options.now })
+  await ctx.plugin(ListenerScheduler)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
   await ctx.plugin(runtimeOllama)

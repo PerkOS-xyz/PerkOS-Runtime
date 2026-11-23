@@ -15,7 +15,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
 import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
-import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, ProjectDecisions, Task, WorkState } from '../../shared/contract'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, InboxProposal, NodeLoad, Project, ProjectDecisions, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -522,6 +522,41 @@ export class SparkyDesk extends Service {
       return { ...message, card: { ...message.card, available: canConfirm && state?.proposal !== undefined,
         ...(state?.reason === undefined ? {} : { unavailableReason: state.reason }) } }
     })
+  }
+
+  pendingProposals(atWindow: boolean): InboxProposal[] {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) return []
+
+    const summaries: InboxProposal[] = []
+    const append = (chatId: string, history: ChatMessage[], pending: (id: string) => boolean, projectId?: string) => {
+      for (const { id, at, card } of history) {
+        if (id === undefined || card?.kind !== 'proposal' || !pending(id)) continue
+        summaries.push({
+          proposalId: id, chatId, botId: sparky.id, at, label: 'Sparky proposal pending',
+          ...(projectId === undefined ? {} : { projectId }),
+          ...(atWindow ? { card: { ...card, available: true } } : {}),
+        })
+      }
+    }
+
+    const home = this.ctx.chats.history(sparky.id)
+    const homePending = this.homeProposals('home:' + sparky.id, home)
+    append(sparky.id, home, id => {
+      const proposal = homePending.get(id)?.proposal
+      return proposal !== undefined && (atWindow
+        || !proposal.targets?.some(target => this.ctx.projects.isLocalOnly(target.projectId)))
+    })
+
+    for (const { id } of this.ctx.projects.list()) {
+      if (!atWindow && this.ctx.projects.isLocalOnly(id)) continue
+      const chatId = sparkyChatId(id)
+      const history = this.ctx.chats.history(chatId)
+      const pending = this.projectProposals(id, history)
+      const settled = new Set(history.map(message => message.sparkyProposalResult?.proposalId))
+      append(chatId, history, proposalId => pending.has(proposalId) && !settled.has(proposalId), id)
+    }
+    return summaries
   }
 
   private homeProposals(scope: string, history: ChatMessage[]) {
