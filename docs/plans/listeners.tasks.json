@@ -1,0 +1,89 @@
+[
+  {
+    "key": "listener-storage",
+    "name": "Store project listeners locally and validate rules written in plain words.",
+    "prompt": "Introduce the listener contracts for a local webhook and board action, the deterministic field allowlist and rule compiler, and local SQLite storage for paused drafts, bounded normalized deliveries, unique delivery keys and redacted results. Append the migration and expose project-scoped cleanup in the store for the next task. Exact files allowed to change: src/shared/contract.ts, src/shared/listeners.ts, src/main/core/db.ts, src/main/core/listener-store.ts, tests/listener-store.test.ts, tests/listener-rules.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover upgrades of existing databases, project isolation, pause defaults, duplicate keys across restart, retention and queue limits, and matching or rejecting supported and unsupported sentences with the same normalized input.",
+    "waits": []
+  },
+  {
+    "key": "board-dispatch",
+    "name": "Create a pinned board task for a matching listener event.",
+    "prompt": "Add the listener service, lifecycle and desktop-only list, save, pause, test, log and remove calls. Validate local destinations, add project cleanup and route accepted events to Projects.createTask with a stable ID and a transactional outcome. Use the existing scheduler and keep sender text out of the task prompt. Exact files allowed to change: src/main/core/listeners.ts, src/main/core/listener-store.ts, src/main/core/app.ts, src/main/core/projects.ts, src/main/api.ts, src/shared/contract.ts, src/shared/client.ts, tests/listener-dispatch.test.ts, tests/listener-api.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests show a dry run writes only a test result, a match creates one pinned Backlog task with saved instructions, duplicate delivery and restart do not create another, and paused, removed, invalid destination, failed transaction and unauthorized calls are handled.",
+    "waits": [
+      "listener-storage"
+    ]
+  },
+  {
+    "key": "local-webhook",
+    "name": "Receive signed webhook deliveries on the owning computer.",
+    "prompt": "Start and stop a dedicated loopback HTTP receiver, add desktop endpoint and key issue or rotation calls, and use Secrets for signing keys. Route authenticated, size-limited signed deliveries to the shared ledger so provider retries are safe. Revoke keys on listener and project removal. Exact files allowed to change: src/main/core/listener-webhook.ts, src/main/core/app.ts, src/main/core/listeners.ts, src/main/api.ts, src/shared/client.ts, src/shared/contract.ts, tests/listener-webhook.test.ts, tests/listener-api.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover signed POST success, duplicate receipt, invalid signatures and timestamps, old keys, oversize bodies, timeouts, queue backpressure, deletion and server disposal.",
+    "waits": [
+      "listener-storage",
+      "board-dispatch"
+    ]
+  },
+  {
+    "key": "listeners-tab",
+    "name": "Add listener setup, testing, pause and history to the project desk.",
+    "prompt": "Add the desktop Listeners tab next to Routines, with a local webhook form, interpreted rule, endpoint and key controls, sample test preview, pause and history. Use local agents from the existing crews and reuse the project task opener. Exact files allowed to change: src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectListeners.tsx, tests/project-listeners.test.jsx, tests/project-chat-tabs.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Renderer tests cover switching projects and tabs, local agent choice, saving paused, one-time key presentation, testing without dispatch, pause and resume, errors and opening a resulting task.",
+    "waits": []
+  },
+  {
+    "key": "sparky-wake",
+    "name": "Let a matched event wake the project's Sparky in a read-only turn.",
+    "prompt": "Add the Wake Sparky action and sample preview. Reserve wakes before dispatch, defer around active project turns, and use an internal project-scoped Chats.converse thread with tool-free execution and a bounded data projection. Post an attributed outcome through ProjectChat.note and surface its reference. Skip interactive proposal and approval logic. Exact files allowed to change: src/shared/contract.ts, src/shared/listeners.ts, src/main/core/listeners.ts, src/main/core/listener-store.ts, src/main/core/sparky-desk.ts, src/main/core/chats.ts, src/renderer/src/work/ProjectListeners.tsx, tests/listener-dispatch.test.ts, tests/listener-sparky.test.ts, tests/project-listeners.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests show a single wake and labeled result, matching dry runs leave chat untouched, overlong data is bounded, hostile data cannot approve or use tools, an interactive proposal remains actionable, busy or paused events are handled, and interrupted reservations do not auto-replay.",
+    "waits": [
+      "listener-storage",
+      "board-dispatch",
+      "local-webhook",
+      "listeners-tab"
+    ]
+  },
+  {
+    "key": "cloud-webhook",
+    "name": "Connect listeners to the PerkOS Cloud webhook delivery contract.",
+    "prompt": "Add the Runtime adapter and Cloud endpoint choice behind availability of a deployed ingress contract. Use the existing desktop account service where it provides the needed authenticated access. Require bound envelopes, durable acknowledgement, bounded retry and expiry, and revision checks for pause, rotation and revocation. Keep the option unavailable without the Cloud dependency. Exact files allowed to change: src/shared/contract.ts, src/shared/listeners.ts, src/main/core/listener-cloud.ts, src/main/core/listeners.ts, src/main/core/app.ts, src/main/api.ts, src/renderer/src/work/ProjectListeners.tsx, tests/listener-cloud.test.ts, tests/project-listeners.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Contract tests with a fake service cover binding, unavailable service, offline replay within expiry, paused revisions, rotation, duplicates, and acknowledgement after durable Runtime acceptance. Renderer tests cover endpoint availability.",
+    "waits": [
+      "listener-storage",
+      "board-dispatch",
+      "local-webhook",
+      "listeners-tab",
+      "sparky-wake"
+    ]
+  },
+  {
+    "key": "github-events",
+    "name": "Listen for issue and pull request events from the project's GitHub repository.",
+    "prompt": "Add GitHub as a Cloud-backed source. Resolve the project's configured repository using the existing git helpers, bind the provider ID, validate the raw signed delivery, reject repository drift, and normalize supported events into fields for the shared matcher and test preview. Exact files allowed to change: src/shared/contract.ts, src/shared/listeners.ts, src/main/core/listener-github.ts, src/main/core/listener-cloud.ts, src/main/core/listeners.ts, src/renderer/src/work/ProjectListeners.tsx, tests/listener-github.test.ts, tests/project-listeners.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover genuine issue and pull request fixtures, unsupported actions, invalid signature, duplicate delivery, a fork or wrong repository, changed origin, and source-specific rule and sample rendering.",
+    "waits": [
+      "listener-storage",
+      "board-dispatch",
+      "local-webhook",
+      "listeners-tab",
+      "sparky-wake",
+      "cloud-webhook"
+    ]
+  },
+  {
+    "key": "email-events",
+    "name": "Listen for new messages in a dedicated email inbox.",
+    "prompt": "Add a read-only inbox adapter and connection controls once a provider and credential contract are available. Scope credentials and cursors to the selected inbox, project normalized metadata through the common matcher, and advance the cursor after durable handling. Exclude attachment and mailbox write paths. Exact files allowed to change: src/shared/contract.ts, src/shared/listeners.ts, src/main/core/listener-mail.ts, src/main/core/listener-store.ts, src/main/core/listeners.ts, src/main/core/app.ts, src/main/api.ts, src/renderer/src/work/ProjectListeners.tsx, tests/listener-mail.test.ts, tests/project-listeners.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests with a fake inbox cover initial backlog and paused skips, restart and deduplication, failure before cursor advance, credential revocation, inbox isolation and attachment omission. Renderer tests cover setup and dry runs.",
+    "waits": [
+      "listener-storage",
+      "board-dispatch",
+      "local-webhook",
+      "listeners-tab",
+      "sparky-wake",
+      "cloud-webhook",
+      "github-events"
+    ]
+  }
+]
