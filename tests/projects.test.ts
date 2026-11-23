@@ -69,15 +69,17 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     expect(() => ctx.projects.updateTask(task.id, { ownerNode: self.id })).toThrow('workflow actions')
     expect(() => ctx.projects.record(task.id, { status: 'In progress' })).toThrow('workflow actions')
     expect(() => ctx.projects.decide(task.id, { approval: true })).toThrow('workflow actions')
-    const running = { state: 'running', request: draft.prompt, attemptId: 'plan-1', revision: 'input-1' } satisfies TaskPlanning
+    const running = { state: 'running', request: draft.prompt, attemptId: 'plan-1', revision: ctx.projects.planningRevision(task) } satisfies TaskPlanning
     ctx.projects.recordTaskPlanning(task.id, undefined, running)
     const accepted = { ...running, state: 'accepted', brief: { prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'] } } satisfies TaskPlanning
-    ctx.projects.updateTask(task.id, { prompt: 'New request' })
+    const edited = ctx.projects.updateTask(task.id, { acceptance: 'New requirement' })
     expect(() => ctx.projects.recordTaskPlanning(task.id, running, accepted)).toThrow('out of date')
-    const retry = { ...running, request: 'New request', attemptId: 'plan-2', revision: 'input-2' }
+    expect(() => ctx.projects.recordTaskPlanning(task.id, undefined, running)).toThrow('out of date')
+    const retry = { ...running, attemptId: 'plan-2', revision: ctx.projects.planningRevision(edited) }
     ctx.projects.recordTaskPlanning(task.id, undefined, retry)
+    expect(() => ctx.projects.recordTaskPlanning(task.id, retry, accepted)).toThrow('out of date')
     const result = ctx.projects.recordTaskPlanning(task.id, retry, { ...accepted, ...retry, state: 'accepted' })
-    expect(result).toMatchObject({ prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'], planning: { state: 'accepted', request: 'New request' } })
+    expect(result).toMatchObject({ prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'], planning: { state: 'accepted', request: draft.prompt } })
     expect(resolveBoardColumn(result, columns).kind).toBe('build')
     expect(() => ctx.projects.updateTask(task.id, { files: ['other.ts'] })).toThrow('inputs are locked')
     expect(ctx.projects.updateTask(task.id, { priority: 'High' }).priority).toBe('High')
