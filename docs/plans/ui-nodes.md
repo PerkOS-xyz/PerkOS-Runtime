@@ -2,25 +2,25 @@
 
 ## Evidence and captures
 
-This is a source review. `npm run shot` reached Electron, which exited with SIGABRT before listing views or rendering. The registry supplied the view names below. The worktree rules leave the renderer build and captures to the app's desktop session. All filenames are planned. Visual contrast, clipping, focus-ring visibility and motion still need desktop verification.
+The findings below come from reading the renderer and its tests. The available proof images cover other views. Desktop evidence is pending for every screen below. Use 1440×900 and 1024×700 in the default theme, PerkOS Light and Stellar. Record the actual output filename for every capture.
 
-For each filename stem, append one of `-default-1440x900.png`, `-perkos-light-1440x900.png`, `-stellar-1440x900.png`, `-default-1024x700.png`, `-perkos-light-1024x700.png`, or `-stellar-1024x700.png`. Save under `.perkos/proof/`. For registered defaults use `npm run shot -- --size 1440x900 --view <view> --out <file>` and repeat at 1024×700. The CLI assigns themes through fixture registrations, and the relevant fixtures have no alternate theme registrations. Use the theme settings for the light and Stellar desktop passes and live navigation for missing fixtures.
+The registered views below have no alternate theme overrides. Use npm run shot with the registered view and requested size for default captures. Set PerkOS Light and Stellar in the desktop session for themed captures, and use desktop navigation to reach states without a registered view.
 
-| Screen reviewed | Filename stem | Fixture or live route |
-| --- | --- | --- |
-| Computer list and bulk update report | `nodes`, `nodes-update-all` | Registered views of the same names |
-| Map with computer and agent details | `nodes-map`, `nodes-map-agent` | `nodes-map`; select an agent live |
-| Invite a computer, choose guest access, share and approve | `invite-recipient`, `invite-guest`, `invite-share`, `invite-approve` | `device-invite-permission`, `device-invite-guest`, `device-invite-share`, `device-link-request` show the shared components in Devices; verify placement in Nodes live |
-| Join by invitation, address and code, or account, then wait | `node-link-join`, `node-link-manual`, `node-link-account`, `node-link-waiting` | Join and waiting have same-name fixtures; alternate methods live |
-| Agents directory and computer filters | `agents` | `agents`; exercise filters live |
-| Agent creation and editing on this or a linked computer | `agent-new-local`, `agent-edit-local`, `agent-new-remote`, `agent-edit-remote` | Live from Agents and Nodes |
-| Startup splash and checks | `welcome`, `welcome-checks` | `welcome` has no check rows; exercise live startup |
-| Name yourself, keep or rename the computer | `setup-your-name`, `setup-computer-name`, `setup-rename` | Live first run |
-| Model recommendation, download, offline and all options | `setup-model`, `setup-download`, `setup-offline`, `setup-model-options` | Live first run; also verify the ready and on-device variants |
-| Desk picker | `desk-picker` | Same-name fixture shows cached catalogue; exercise loading, error and search live |
-| Desk questions and final review | `desk-wizard`, `desk-development-code`, `desk-development-project`, `desk-development-team`, `desk-development-access`, `desk-development-review`, `desk-theme-project`, `desk-theme-brief`, `desk-theme-team`, `desk-theme-review` | `desk-wizard` shows a sample first question; use bundled Development and Theme Studio for the live steps |
+| Screen reviewed in source | Registered view or desktop route |
+| --- | --- |
+| Computer list and bulk update report | `nodes`, `nodes-update-all` |
+| Map with computer and agent details | `nodes-map`; select an agent live |
+| Invite a computer, choose guest access, share and approve | `device-invite-permission`, `device-invite-guest`, `device-invite-share`, `device-link-request` show the shared components in Devices; verify placement in Nodes live |
+| Join by invitation, address and code, or account, then wait | `node-link-join` and `node-link-waiting`; alternate methods live |
+| Agents directory and computer filters | `agents`; exercise filters live |
+| Agent creation and editing on this or a linked computer | Live from Agents and Nodes |
+| Startup splash and checks | `welcome` has no check rows; exercise live startup |
+| Name yourself, keep or rename the computer | Live first run |
+| Model recommendation, download, offline and all options | Live first run; also verify the ready and on-device variants |
+| Desk picker | `desk-picker` shows the cached catalogue; exercise loading, error and search live |
+| Desk questions and final review | `desk-wizard` shows a sample first question; use bundled Development and Theme Studio for the live steps |
 
-Prioritize `node-link-join`, `node-link-waiting`, `nodes-map` and `desk-wizard` at both sizes for the first eight default captures. Use dummy link data. For every view check Tab and Shift+Tab order, initial and return focus, Escape or Back, and scroll access at 1024×700. Check normal text at 4.5:1 and large text and essential controls at 3:1. Compare loading and settled layouts, and repeat transitions with reduced motion.
+For the first batch at 1024×700 in the default theme, use `nodes`, `nodes-map`, `agents`, `welcome`, `desk-picker`, `desk-wizard`, `node-link-join` and `node-link-waiting`. The eight-shot limit requires further desktop passes for the full matrix. Use dummy link data. For every view check Tab and Shift+Tab order, initial and return focus, Escape or Back, and scroll access at 1024×700. Check normal text at 4.5:1 and large text and essential controls at 3:1. Compare loading and settled layouts, and repeat transitions with reduced motion.
 
 ## Ranked findings
 
