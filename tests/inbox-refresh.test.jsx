@@ -1,0 +1,73 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { useInbox } from '../src/renderer/src/inbox/useInbox'
+
+const proposal = { chatId: 'chat', proposalId: 'proposal', at: 5, label: 'Sparky proposal pending' }
+
+let root, host, snapshot, emit, nodes, api
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  host = document.createElement('div')
+  root = createRoot(host)
+  nodes = [{ id: 'peer', name: 'Studio', state: 'online' }]
+  api = {
+    onEvent: listener => { emit = listener; return () => { emit = undefined } },
+    nodes: {
+      self: async () => ({ id: 'here', name: 'Laptop' }),
+      list: async () => nodes,
+      call: vi.fn(async (_id, method) => method === 'inbox.proposals' ? [proposal] : []),
+    },
+    projects: { list: async () => [] },
+    chats: { live: async () => [] },
+    inbox: { proposals: vi.fn(async () => []) },
+  }
+})
+afterEach(async () => {
+  await act(async () => root.unmount())
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+const mount = () => {
+  function Probe() {
+    snapshot = useInbox(api)
+    return null
+  }
+  return act(async () => root.render(<Probe />))
+}
+const advance = () => act(async () => vi.advanceTimersByTimeAsync(100))
+
+it('drops the previous share and in-flight results when a peer revokes access', async () => {
+  await mount()
+  expect(snapshot.rows).toHaveLength(1)
+  let release
+  api.nodes.call.mockImplementation(async (_id, method) =>
+    method === 'inbox.proposals' ? new Promise(resolve => { release = resolve }) : [])
+  await act(async () => { emit({ type: 'node/event', nodeId: 'peer', event: { type: 'turn/message' } }) })
+  await advance()
+  expect(release).toBeTypeOf('function')
+  nodes = []
+  await act(async () => { emit({ type: 'node/reset', nodeId: 'peer', sharingChanged: true }) })
+  expect(snapshot.rows).toEqual([])
+  await act(async () => { release([proposal]) })
+  await advance()
+  expect(snapshot.rows).toEqual([])
+  expect(snapshot.loading).toBe(false)
+})
+
+it('coalesces updates and clears a decision settled in another window', async () => {
+  api.inbox.proposals.mockResolvedValueOnce([proposal])
+  await mount()
+  expect(snapshot.rows.some(row => row.sourceNode === 'here')).toBe(true)
+  await act(async () => {
+    emit({ type: 'turn/message' })
+    emit({ type: 'turn/done' })
+    window.dispatchEvent(new Event('focus'))
+  })
+  await advance()
+  expect(api.inbox.proposals).toHaveBeenCalledTimes(2)
+  expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
+})
