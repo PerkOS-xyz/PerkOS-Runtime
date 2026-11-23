@@ -832,7 +832,7 @@ export const GEMINI_CLI: Vendor = {
     if (result.code !== 0) throw new Error('Gemini CLI version check failed.')
     // Check only for the credential file's existence. The CLI owns its contents.
     const google = existsSync(join(home, '.gemini', 'oauth_creds.json'))
-    const key = Boolean(env?.[GEMINI_KEY] ?? (separateHome ? undefined : process.env[GEMINI_KEY]))
+    const key = Object.hasOwn(env ?? {}, GEMINI_KEY) || (!separateHome && Object.hasOwn(process.env, GEMINI_KEY))
     return {
       signedIn: google || key,
       detail: google ? 'Signed in with Google.' : key ? 'Signed in with a Gemini API key.' : '',

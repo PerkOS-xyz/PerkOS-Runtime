@@ -6,7 +6,7 @@ import { runCli } from '../src/main/core/cli'
 import { GEMINI_CLI, VENDORS, type AgentInput, type ReadState } from '../src/main/plugins/runtime-subscriptions/vendors'
 import type { RuntimeStatus } from '../src/shared/contract'
 import { handbookFor, handbookWhole } from '../src/shared/handbook'
-import { supportsReview } from '../src/shared/review'
+import { reviewerModelWarning, supportsReview } from '../src/shared/review'
 import { modelAdvice } from '../src/shared/setup'
 
 vi.mock('../src/main/core/cli', () => ({ runCli: vi.fn() }))
@@ -74,15 +74,20 @@ it('checks installation, the OAuth cache and key presence without exposing crede
   const withKey = await GEMINI_CLI.account(binary)
   const separateHome = join(home, 'separate')
   const isolated = await GEMINI_CLI.account(binary, { [homeName]: separateHome })
+  const isolatedWithKey = await GEMINI_CLI.account(binary, {
+    [homeName]: separateHome,
+    get [keyName](): string { throw new Error('Account check must only check key presence') },
+  })
   mkdirSync(join(separateHome, '.gemini'), { recursive: true })
   writeFileSync(join(separateHome, '.gemini', 'oauth_creds.json'), JSON.stringify({ access_token: fakeToken }))
   const withGoogle = await GEMINI_CLI.account(binary, { [homeName]: separateHome })
-  expect([unsigned.signedIn, withKey.signedIn, isolated.signedIn, withGoogle.signedIn]).toEqual([false, true, false, true])
+  expect([unsigned.signedIn, withKey.signedIn, isolated.signedIn, isolatedWithKey.signedIn, withGoogle.signedIn])
+    .toEqual([false, true, false, true, true])
   expect(withGoogle.detail).toBe('Signed in with Google.')
   expect(GEMINI_CLI.home).toBe(homeName)
   expect(GEMINI_CLI.signInEnv(process.env)).toEqual([keyName])
   expect(runCli).toHaveBeenLastCalledWith(binary, ['--version'], undefined, { [homeName]: separateHome, [keyName]: undefined })
-  const output = JSON.stringify([unsigned, withKey, isolated, withGoogle, vi.mocked(runCli).mock.calls])
+  const output = JSON.stringify([unsigned, withKey, isolated, isolatedWithKey, withGoogle, vi.mocked(runCli).mock.calls])
   expect(output).not.toContain(fakeKey)
   expect(output).not.toContain(fakeToken)
   vi.mocked(runCli).mockResolvedValueOnce({ code: null, stdout: '', stderr: fakeToken })
@@ -101,5 +106,13 @@ it('offers Gemini alongside the other subscription runtimes', () => {
     .toMatchObject({ runtime: { id: 'gemini-cli' } })
   expect(handbookFor('gemini-cli', '', [], { platform: 'darwin', arch: 'arm64' })).toBe(handbookWhole())
   expect(handbookFor('gemini-cli', '', [], { platform: 'win32', arch: 'x64' }).length).toBeLessThan(handbookWhole().length)
-  expect(supportsReview('gemini-cli')).toBe(false)
+})
+
+it('applies the same reviewer eligibility rule to Gemini CLI and DeepSeek Harness', () => {
+  for (const runtime of ['gemini-cli', 'dsh']) {
+    const vendor = VENDORS.find(vendor => vendor.id === runtime)!
+    expect(supportsReview(vendor.id)).toBe(false)
+    expect(reviewerModelWarning('reviewer', vendor.id, vendor.label)).toContain(`${vendor.label} cannot review.`)
+    expect(reviewerModelWarning('builder', vendor.id, vendor.label)).toBeUndefined()
+  }
 })
