@@ -158,8 +158,6 @@ export interface Project {
   reviewRoundLimit?: number
   /** The desk it was made from; none for a project made by hand, which is its own custom desk. Shared by every computer. */
   desk?: import('./desks').DeskOrigin
-  /** Custom columns published after the desk workflow is activated. */
-  boardColumns?: import('./board-columns').BoardColumn[]
   /** Who sits in each seat of its desk; shared by every computer on the project. */
   team?: import('./desks').ProjectSeat[]
   createdAt: number

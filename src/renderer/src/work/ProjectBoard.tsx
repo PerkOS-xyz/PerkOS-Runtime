@@ -1,4 +1,4 @@
-import { resolveBoardColumn } from '../../../shared/board-columns'
+import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { buildAgentExclusion } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { boardStatusLine } from '../../../shared/board-status-line'
@@ -132,7 +132,7 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
  * shows the same board; each card says which computer's agent does it.
  */
 export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
-  project: Project
+  project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
