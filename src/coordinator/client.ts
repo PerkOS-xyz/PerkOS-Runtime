@@ -113,7 +113,7 @@ export class Coordinator {
     }, this.delay)
     this.delay = Math.min(this.delay * 2, 30000)
   }
-  async call<T = unknown>(method: string, args: unknown[] = []): Promise<T> {
+  async call<T = unknown>(method: string, args: unknown[] = [], timeoutMs = 30000): Promise<T> {
     this.unauthorized = false
     await this.connect()
     let computer = method === 'nodes.call' && typeof args[0] === 'string' ? args[0] : undefined
@@ -124,7 +124,7 @@ export class Coordinator {
         reject(new Error(computer === undefined
           ? 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.'
           : linkedTimeout(computer)))
-      }, 30000)
+      }, timeoutMs)
       this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value as T) }, reject: error => { clearTimeout(timer); reject(error) } })
       this.socket!.send(JSON.stringify({ id, method, args }))
       if (computer !== undefined) {
