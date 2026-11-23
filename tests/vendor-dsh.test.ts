@@ -81,7 +81,7 @@ it('offers dsh alongside the other subscriptions and uses Grok’s handbook poli
     cli: { installed: true, signedIn: true, connected: state === 'ready', login: '' },
     actions: [{ id: 'connect', label: 'Connect' }],
   })
-  expect(VENDORS.map(vendor => vendor.id)).toEqual(['claude-code', 'codex', 'grok', 'dsh'])
+  expect(VENDORS.map(vendor => vendor.id)).toEqual(['claude-code', 'codex', 'grok', 'dsh', 'gemini-cli'])
   expect(modelAdvice([status('dsh', 'needs-setup')], true)).toMatchObject({ kind: 'connect', runtime: { id: 'dsh' } })
   expect(modelAdvice([status('free', 'ready'), status('dsh', 'ready')], true)).toMatchObject({ runtime: { id: 'dsh' } })
   expect(modelAdvice([status('dsh', 'ready'), status('grok', 'ready')], true)).toMatchObject({ runtime: { id: 'grok' } })
