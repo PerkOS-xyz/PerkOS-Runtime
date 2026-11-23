@@ -43,7 +43,7 @@ import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { cpus, loadavg, tmpdir } from 'node:os'
+import { cpus, loadavg } from 'node:os'
 import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
@@ -55,8 +55,9 @@ import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './r
 import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
-import { leftover } from '../../shared/leftover'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, worktreeRemove } from './git'
+import { leftover, wasMerged } from '../../shared/leftover'
+import { makeMergeTemp, removeMergeTemp } from './run-temp'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
@@ -635,69 +636,63 @@ export class Work extends Service {
     }
   }
 
-  /**
-   * Take away what finished and deleted tasks left on this computer: the working folder of a task that is Done or
-   * gone, and the local branch of one whose work was merged. A branch that may hold work found nowhere else stays.
-   * @returns how many folders and branches it took away.
-   */
-  async tidy(now = Date.now()): Promise<number> {
+  /** Reclaim published worktrees left by finished or deleted tasks on this computer. */
+  tidy(now = Date.now()): Promise<number> {
+    return this.tidying ??= this.tidyWorktrees(now).finally(() => { this.tidying = undefined })
+  }
+
+  private tidying: Promise<number> | undefined
+
+  private async tidyWorktrees(now: number): Promise<number> {
     if (this.gone() || this.braked()) return 0
-    let gone = 0
-    const busy = (taskId: string): boolean => this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)
+    let removed = 0
     for (const project of this.ctx.projects.list()) {
       const repoPath = project.folder
       if (repoPath === undefined || statSync(repoPath, { throwIfNoEntry: false })?.isDirectory() !== true) continue
       const root = join(this.dataDir, 'worktrees', project.id)
       let names: string[] = []
-      try { names = readdirSync(root) } catch { /* No task of this project worked in a folder here. */ }
-      for (const name of names) {
-        const worktreePath = join(root, name)
-        const folder = statSync(worktreePath, { throwIfNoEntry: false })
-        if (folder?.isDirectory() !== true || busy(name)) continue
-        const task = this.ctx.projects.task(name)
+      try { names = readdirSync(root) } catch { /* No task folders here. */ }
+      for (const taskId of names) {
+        if (this.gone() || this.braked()) return removed
+        const path = join(root, taskId)
+        const folder = statSync(path, { throwIfNoEntry: false })
+        if (!folder?.isDirectory()) continue
+        const task = this.ctx.projects.task(taskId)
         if (task !== undefined && task.projectId !== project.id) continue
-        // A task that moved to another computer left its folder here. Once it is Done the folder goes; the branch
-        // and the task's record are the other computer's.
-        const moved = task !== undefined && !this.ctx.projects.owns(task)
-        const what = leftover(task, now, folder.mtimeMs)
-        if (what === 'keep') continue
-        const branch = what === 'folder and branch' && !moved ? task?.branch : undefined
+        const current = (): boolean => {
+          if (this.gone() || this.braked() || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return false
+          const latest = this.ctx.projects.task(taskId)
+          return this.ctx.projects.project(project.id)?.folder === repoPath
+            && latest?.updatedAt === task?.updatedAt && latest?.projectId === task?.projectId
+            && latest?.worktree === task?.worktree
+            && (latest !== undefined || this.ctx.oplog.get(projectScope(project.id), TASK, taskId, 'deleted')?.deleted === true)
+            && leftover(latest, now, folder.mtimeMs) !== 'keep'
+        }
+        if (!current()) continue
         try {
-          // A command-denial handoff can leave uncommitted work on the former owner's computer.
-          if (moved) {
-            const status = await gitStatus(worktreePath)
-            if (this.gone()) return gone
-            if (!status.repo || status.files.length > 0) continue
-          }
-          if (task && !moved) {
-            const comparison = await gitTaskComparisonPoints(task, repoPath)
-            if (this.gone()) return gone
-            this.ctx.projects.record(task.id, comparison)
-          }
-          await worktreeRemove({ repoPath, worktreePath, ...(branch === undefined ? {} : { branch, deleteBranch: true }) })
-          if (this.gone()) return gone
-          if (task !== undefined && !moved) this.ctx.projects.record(task.id, { worktree: null, ...(branch === undefined ? {} : { branch: null }) })
-          gone += 1
-          this.ctx.get('log')?.write('info', 'task.tidied', { projectId: project.id, ...(task === undefined ? {} : { taskId: task.id, taskCode: task.code }), msg: task === undefined ? 'Removed the folder of a deleted task' : branch === undefined ? 'Removed the folder of a finished task' : 'Removed the folder and the merged branch of a finished task' })
+          const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
+          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined)) removed += 1
         } catch (error) {
-          if (this.gone()) return gone
-          this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, ...(task === undefined ? {} : { taskId: task.id, taskCode: task.code }), data: error })
+          this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, taskId, taskCode: task?.code, data: error })
         }
       }
-      // Merged tasks whose folder went at the merge still have their local branch.
-      for (const task of this.ctx.projects.board(project.id)) {
-        if (task.branch === undefined || task.worktree !== undefined || busy(task.id) || !this.ctx.projects.owns(task) || leftover(task, now) !== 'folder and branch') continue
-        const comparison = await gitTaskComparisonPoints(task, repoPath)
-        if (this.gone()) return gone
-        this.ctx.projects.record(task.id, comparison)
-        // Silent: a branch already gone is the same as one deleted now.
-        await git(repoPath, ['branch', '-D', task.branch]).catch(() => undefined)
-        if (this.gone()) return gone
-        this.ctx.projects.record(task.id, { branch: null })
-        gone += 1
-      }
     }
-    return gone
+    return removed
+  }
+
+  private async tidyWorktree(repoPath: string, worktreePath: string, projectId: string, taskId: string, current: () => boolean, mergedHead?: string): Promise<boolean> {
+    if (!current()) return false
+    const task = this.ctx.projects.task(taskId)
+    const owned = task !== undefined && this.ctx.projects.owns(task) && task.worktree === worktreePath
+    const comparison = owned ? await gitTaskComparisonPoints(task, repoPath) : undefined
+    const removed = await removePublishedWorktree({ repoPath, worktreePath, current, mergedHead })
+    if (removed === undefined) return false
+    if (current() && owned) this.ctx.projects.record(taskId, { ...comparison, worktree: null })
+    this.ctx.get('log')?.write('info', 'task.tidied', {
+      projectId, taskId, taskCode: task?.code, msg: task === undefined ? 'Removed the folder of a deleted task' : 'Removed the folder of a finished task',
+      data: { path: worktreePath, bytes: removed.bytes },
+    })
+    return true
   }
 
   /**
@@ -2504,14 +2499,14 @@ export class Work extends Service {
       if (task.dispatchState !== 'awaiting_merge' || task.pr !== request.pr) throw new Error('The task is no longer waiting for this pull request')
       const folder = project.folder
       if (!folder) throw new Error('Choose a project folder on this computer')
-      const temporary = join(tmpdir(), 'perkos-approved-merge-' + randomUUID())
       const fetched = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
         () => git(folder, ['fetch', 'origin', request.head]))
       if (this.gone()) return
       if (fetched.code !== 0) throw new Error(fetched.stderr.trim().split('\n')[0] || 'Could not read the pull request head')
-      const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
-      if (added.code !== 0) throw new Error('Could not prepare the merge folder')
+      const temporary = await makeMergeTemp('perkos-approved-merge-')
       try {
+        const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
+        if (added.code !== 0) throw new Error('Could not prepare the merge folder')
         if (!activeApproval()) return
         if (workflow && await reviewedTree(temporary) !== task.reviewApproval?.tree) {
           if (activeApproval()) this.ctx.projects.invalidateWorkflowReview(this.ctx.projects.task(taskId)!)
@@ -2569,7 +2564,7 @@ export class Work extends Service {
           reason: merged ? '' : notice.replace(/^Waiting for you: /, ''),
           ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automaticMerge ? ' after your approval' : ' after you clicked Merge'}` } : {}),
         }, by, merged ? history.merged(notice === 'Already merged' ? 'github' : undefined) : undefined)
-      } finally { await git(folder, ['worktree', 'remove', '--force', temporary]) }
+      } finally { await removeMergeTemp(temporary, this.ctx.get('log'), fields, () => git(folder, ['worktree', 'remove', '--force', temporary])) }
       if (!automatic) await this.checkMerges()
     } catch (error) {
       if (!activeApproval()) return
@@ -3308,9 +3303,14 @@ export class Work extends Service {
         this.ctx.projects.recordMerge(latest, { id: randomUUID(), head: pr.headRefOid ?? latest.approvedHead ?? '', summary: '', ...card, pr: url, state: 'merged', reason: '' }, LOOKING, null)
       }
       if (project.folder) this.updatedRepositories.add(project.folder)
-      // Remove the working copy only after confirming all its work was merged.
-      if (kept === undefined && project.folder !== undefined && task.worktree !== undefined) {
-        await worktreeRemove({ repoPath: project.folder, worktreePath: task.worktree }).then(() => { if (!this.gone()) this.ctx.projects.record(task.id, { worktree: null }) }, () => undefined)
+      if (kept === undefined && project.folder !== undefined && latest.worktree !== undefined) {
+        const current = (): boolean => {
+          if (this.gone() || this.runs.has(task.id)) return false
+          const done = this.ctx.projects.task(task.id)
+          return done?.status === 'Done' && done.pr === url && done.worktree === latest.worktree
+        }
+        await this.tidyWorktree(project.folder, latest.worktree, task.projectId, task.id, current, pr.headRefOid)
+          .catch(this.caught('work.tidy', 'work.ts reconcilePullRequest'))
       }
     } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
       this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })

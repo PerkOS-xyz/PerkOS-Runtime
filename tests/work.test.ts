@@ -1654,7 +1654,7 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
+  it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'empty-commit', 'perkos', 'untracked-perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
     // Copy before creating worktrees so each case owns its Git metadata and files.
     cpSync(mergedSeed, repo, { recursive: true })
@@ -1670,14 +1670,21 @@ describe('agents working their tasks', () => {
       git(repo, 'worktree', 'add', '-qb', 'correction', folder)
       if (scenario === 'changed' || scenario === 'committed') writeFileSync(join(folder, 'file.txt'), 'correction\n')
       if (scenario === 'committed') git(folder, 'commit', '-qam', 'Correction after merge')
+      if (scenario === 'empty-commit') git(folder, 'commit', '--allow-empty', '-qm', 'Local-only commit')
       if (scenario === 'new') writeFileSync(join(folder, 'new.txt'), 'new correction\n')
       if (scenario === 'multiple') {
         writeFileSync(join(folder, 'file.txt'), 'correction\n')
         writeFileSync(join(folder, 'new.txt'), 'new correction\n')
       }
       if (scenario === 'removed') rmSync(join(folder, 'file.txt'))
-      mkdirSync(join(folder, '.perkos'))
-      writeFileSync(join(folder, '.perkos', 'agent.txt'), 'internal\n')
+      if (scenario === 'perkos') {
+        const excludes = git(folder, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude')
+        writeFileSync(excludes, '.perkos/\n')
+      }
+      if (scenario === 'perkos' || scenario === 'untracked-perkos') {
+        mkdirSync(join(folder, '.perkos'))
+        writeFileSync(join(folder, '.perkos', 'agent.txt'), 'internal\n')
+      }
       const before = git(folder, 'status', '--porcelain')
       ctx.projects.record(item.id, { status: 'Review', worktree: folder, branch: 'correction', pr: pr.url })
       await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
@@ -1688,7 +1695,7 @@ describe('agents working their tasks', () => {
       expect(saved.worktree).toBe(keep ? folder : undefined)
       const line = saved.proof?.find(line => line.label === 'Work kept')
       const journal = (await ctx.log.query({ eventPrefix: 'task.work_kept' })).entries.reverse()
-      if (keep) {
+      if (keep && scenario !== 'empty-commit' && scenario !== 'untracked-perkos') {
         expect(line?.note).toContain(folder)
         expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
         if (scenario !== 'unavailable') expect(line?.note).toContain(`work that is not in the merge (${scenario === 'multiple' ? '2 files' : '1 file'}).`)

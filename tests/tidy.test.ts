@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -8,8 +8,10 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
+import { findCli } from '../src/main/core/cli'
+import { Log } from '../src/main/core/log'
+import { removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData } from './shared-data'
@@ -39,86 +41,137 @@ it('lets a folder go once its task is over, and a branch only when its work was 
   expect(leftover(undefined, now, 0)).toBe('folder')
 })
 
-it('takes away the folders and merged branches that finished and deleted tasks left on this computer', async () => {
+it('removes published finished and deleted folders and keeps unpublished, dirty, and active work', async () => {
   const repo = join(dataDir, 'repo')
-  const origin = join(dataDir, 'origin.git')
-  git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
-  git(dataDir, 'clone', '-q', origin, repo)
+  git(dataDir, 'init', '-q', '-b', 'main', repo)
   writeFileSync(join(repo, 'shared.txt'), 'original')
   git(repo, 'add', '.')
   git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
-  git(repo, 'push', '-qu', 'origin', 'main')
-  const fake: BotRuntime = {
-    id: 'fake', worksInFolders: true,
-    status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
-    async *chat() { yield { type: 'text', delta: 'Finished' } },
-  }
   const ctx = new Context()
+  const originalPath = process.env.PATH
+  await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
-  await ctx.plugin(Work, { builderSpacingMs: 0, dataDir, tidyMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
-  ctx.effect(() => ctx.runtimes.add(fake))
+  await ctx.plugin(Work, { dataDir, tidyMs: 0 })
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Site', goal: '' })
     ctx.projects.setReview(project.id, 'person')
     ctx.projects.setFolder(project.id, repo)
     ctx.projects.setAccess(project.id, 'full')
-    const names = ['Merged', 'By hand', 'Going', 'Deleted', 'Merged earlier', 'Moved away', 'Moved away with edits']
-    const agents = names.map(name => ctx.bots.create({ name: `Agent ${name}`, role: '', runtime: 'fake', model: '', instructions: '' }))
-    const tasks = names.map((name, index) => ctx.projects.createTask({ projectId: project.id, name, agentId: agents[index]!.id }))
-    for (const task of tasks) ctx.work.start(task.id)
-    await expect.poll(() => tasks.every(task => ctx.projects.task(task.id)?.status === 'Review'), { timeout: 20_000 }).toBe(true)
-    await expect.poll(() => ctx.work.states(), { timeout: 20_000 }).toEqual([])
-    const [wasMergedTask, byHand, going, deleted, earlier, movedAway, movedWithEdits] = tasks.map(task => ctx.projects.task(task.id)!)
+    const names = ['Merged', 'By hand', 'In review', 'Cancelled', 'Moved away', 'Moved away with edits', 'Staged', 'Untracked', 'Sent back', 'In progress']
+    const [wasMergedTask, byHand, going, deleted, movedAway, movedWithEdits, staged, untracked, sentBack, running] = names.map(name => {
+      const task = ctx.projects.createTask({ projectId: project.id, name })
+      const branch = name.toLowerCase().replaceAll(' ', '-')
+      const worktree = join(dataDir, 'worktrees', project.id, task.id)
+      git(repo, 'worktree', 'add', '-qb', branch, worktree)
+      return ctx.projects.record(task.id, { status: 'Review', branch, worktree })
+    })
     const branches = (): string[] => git(repo, 'branch', '--format=%(refname:short)').split('\n')
-    for (const task of [wasMergedTask!, byHand!, going!, deleted!, earlier!]) { expect(existsSync(task.worktree!)).toBe(true); expect(branches()).toContain(task.branch) }
 
     ctx.projects.record(wasMergedTask!.id, { status: 'Done', proof: [merged] })
     ctx.projects.record(byHand!.id, { status: 'Done' })
-    // Its folder went when it was merged, as the merge check does; its branch stayed.
-    git(repo, 'worktree', 'remove', '--force', earlier!.worktree!)
-    ctx.projects.record(earlier!.id, { status: 'Done', proof: [merged], worktree: null })
     ctx.projects.removeTask(deleted!.id)
-    // Given to another computer, which finished it: its folder here is nobody's any more.
+    const unknown = join(dataDir, 'worktrees', project.id, 'unknown')
+    git(repo, 'worktree', 'add', '-qb', 'unknown', unknown)
+    ctx.projects.record(sentBack!.id, { status: 'Backlog', dispatchState: 'held' })
+    ctx.projects.record(running!.id, { status: 'In progress' })
     ctx.oplog.write(`project:${project.id}`, 'task', movedAway!.id, { ownerNode: 'studio', ownerName: 'Mac Studio', status: 'Done' })
-    expect(ctx.projects.owns(ctx.projects.task(movedAway!.id)!)).toBe(false)
-    const draft = join(movedWithEdits!.worktree!, 'draft.txt')
-    writeFileSync(draft, 'An uncommitted edit from the previous builder.')
+    const draft = join(movedWithEdits!.worktree!, 'shared.txt')
+    writeFileSync(draft, 'Uncommitted edit.')
     ctx.oplog.write(`project:${project.id}`, 'task', movedWithEdits!.id, { ownerNode: 'studio', ownerName: 'Mac Studio', status: 'Done', worktree: null })
+    ctx.projects.record(staged!.id, { status: 'Done' })
+    writeFileSync(join(staged!.worktree!, 'shared.txt'), 'staged')
+    git(staged!.worktree!, 'add', 'shared.txt')
+    ctx.projects.record(untracked!.id, { status: 'Done' })
+    writeFileSync(join(untracked!.worktree!, 'draft.txt'), 'untracked')
+
+    // Use real Git for local operations, and stand in for the authenticated GitHub ref lookup.
+    const bin = join(dataDir, 'bin')
+    const listings = join(dataDir, 'listings')
+    mkdirSync(bin)
+    mkdirSync(listings)
+    const realGit = findCli('git')!
+    for (const task of [wasMergedTask!, deleted!, movedAway!, movedWithEdits!, staged!, untracked!, sentBack!, running!, going!]) {
+      const head = git(task.worktree!, 'rev-parse', 'HEAD')
+      const ref = 'refs/heads/' + task.branch
+      const name = ref.split('/').at(-1)!
+      writeFileSync(join(listings, name), head + '\t' + ref + '\n')
+    }
+    writeFileSync(join(listings, 'unknown'), git(unknown, 'rev-parse', 'HEAD') + '\trefs/heads/unknown\n')
+    // This remote still has an older/different tip for the Done-by-hand task.
+    const byHandRef = 'refs/heads/' + byHand!.branch
+    writeFileSync(join(listings, byHandRef.split('/').at(-1)!), '0'.repeat(40) + '\t' + byHandRef + '\n')
+    git(repo, 'remote', 'add', 'origin', 'https://github.com/acme/site.git')
+    writeFileSync(join(bin, 'git'), [
+      '#!/bin/sh',
+      'last=""; for arg do last="$arg"; done',
+      'for arg do',
+      '  if [ "$arg" = "ls-remote" ]; then exec cat "$PERKOS_TIDY_LISTINGS/$(basename "$last")"; fi',
+      'done',
+      'exec "$PERKOS_TIDY_GIT" "$@"',
+    ].join('\n'), { mode: 0o755 })
+    process.env.PERKOS_TIDY_GIT = realGit
+    process.env.PERKOS_TIDY_LISTINGS = listings
+    process.env.PATH = bin + ':' + originalPath
 
     // Nothing goes while a task only just finished.
     expect(await ctx.work.tidy()).toBe(0)
     expect(existsSync(wasMergedTask!.worktree!)).toBe(true)
 
     const later = Date.now() + LEFTOVER_GRACE_MS + 60_000
-    expect(await ctx.work.tidy(later)).toBe(5)
-    // Merged: the folder and the local branch go, and the task forgets them.
-    expect(existsSync(wasMergedTask!.worktree!)).toBe(false)
-    expect(branches()).not.toContain(wasMergedTask!.branch)
+    expect(await ctx.work.tidy(later)).toBe(3)
+    for (const task of [wasMergedTask!, deleted!, movedAway!]) {
+      expect(existsSync(task.worktree!)).toBe(false)
+      expect(branches()).toContain(task.branch)
+    }
     expect(ctx.projects.task(wasMergedTask!.id)?.worktree).toBeUndefined()
-    expect(ctx.projects.task(wasMergedTask!.id)?.branch).toBeUndefined()
-    expect(branches()).not.toContain(earlier!.branch)
-    expect(ctx.projects.task(earlier!.id)?.branch).toBeUndefined()
-    // Done by hand, or deleted: the folder goes, the branch stays with whatever it holds.
-    expect(existsSync(byHand!.worktree!)).toBe(false)
-    expect(branches()).toContain(byHand!.branch)
-    expect(ctx.projects.task(byHand!.id)?.branch).toBe(byHand!.branch)
-    expect(existsSync(deleted!.worktree!)).toBe(false)
-    expect(branches()).toContain(deleted!.branch)
-    // Moved to another computer and Done there: the folder goes; its branch and its record are not this computer's.
-    expect(existsSync(movedAway!.worktree!)).toBe(false)
-    expect(branches()).toContain(movedAway!.branch)
-    expect(existsSync(draft)).toBe(true)
-    // Still going: untouched.
-    expect(existsSync(going!.worktree!)).toBe(true)
-    expect(ctx.projects.task(going!.id)?.worktree).toBe(going!.worktree)
-    // Nothing is left to take away.
+    expect(existsSync(unknown)).toBe(true)
+    for (const task of [going!, byHand!, movedWithEdits!, staged!, untracked!, sentBack!, running!]) {
+      expect(existsSync(task.worktree!)).toBe(true)
+    }
+    const { entries } = await ctx.log.query({ eventPrefix: 'task.tidied' })
+    expect(entries).toHaveLength(3)
+    expect(entries.map(entry => entry.data)).toEqual(expect.arrayContaining(
+      [wasMergedTask!, deleted!, movedAway!].map(task => ({ path: task.worktree, bytes: expect.any(Number) })),
+    ))
     expect(await ctx.work.tidy(later + LEFTOVER_GRACE_MS)).toBe(0)
   } finally {
     await ctx.fiber.dispose()
+    if (originalPath === undefined) delete process.env.PATH
+    else process.env.PATH = originalPath
+    delete process.env.PERKOS_TIDY_GIT
+    delete process.env.PERKOS_TIDY_LISTINGS
   }
 }, 60_000)
+
+it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {
+  const ctx = new Context()
+  await ctx.plugin(Log, { dataDir })
+  try {
+    const names = ['perkos-merge-ABC123', 'perkos-merge-peer-ABC123', 'perkos-merge-group-ABC123', 'perkos-base-recheck-ABC123', 'perkos-merge-base-ABC123']
+    const paths = names.map(name => join(dataDir, name))
+    for (const path of paths) {
+      mkdirSync(path)
+      writeFileSync(join(path, 'scratch'), '12345')
+    }
+    const other = join(dataDir, 'perkos-merge-unrelated')
+    mkdirSync(other)
+    const active = join(dataDir, 'perkos-merge-' + process.pid + '-ABC123')
+    mkdirSync(active)
+    const link = join(dataDir, 'perkos-merge-LINK12')
+    symlinkSync(other, link)
+    await removeMergeTemp(paths[0]!, ctx.log, {}, async () => { throw new Error('Git unregister failed') })
+    expect(existsSync(paths[0]!)).toBe(false)
+    await sweepMergeTemps(ctx.log, dataDir)
+    for (const path of paths) expect(existsSync(path)).toBe(false)
+    expect(existsSync(other)).toBe(true)
+    expect(existsSync(link)).toBe(true)
+    expect(existsSync(active)).toBe(true)
+    const { entries } = await ctx.log.query({ eventPrefix: 'merge.temp_removed' })
+    expect(entries.map(entry => entry.data)).toEqual(expect.arrayContaining(paths.map(path => ({ path, bytes: 5 }))))
+  } finally { await ctx.fiber.dispose() }
+})

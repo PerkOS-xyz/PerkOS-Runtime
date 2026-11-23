@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { removeRunTemp, removeRunTempSync } from './run-temp'
+import { folderBytes, removeRunTemp, removeRunTempSync } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
@@ -1795,14 +1795,14 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
 }
 
 /**
- * Take a task's worktree away. The branch stays unless asked: it may hold work not pushed yet.
+ * Take a clean task worktree away. The branch stays unless asked: it may hold work not pushed yet.
  * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
  */
 export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
   const { repoPath, worktreePath, branch, deleteBranch = false } = options
   ensureFolder(repoPath)
   await serialized(repoPath, async () => {
-    const removed = await git(repoPath, ['worktree', 'remove', '--force', worktreePath])
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
     // A folder already gone is fine; prune below clears git's record of it.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
     await git(repoPath, ['worktree', 'prune'])
@@ -1810,6 +1810,40 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
       const deleted = await git(repoPath, ['branch', '-D', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
+  })
+}
+
+/** Remove a clean task checkout whose exact commit has reached GitHub. */
+export async function removePublishedWorktree(options: {
+  repoPath: string
+  worktreePath: string
+  mergedHead?: string
+  current: () => boolean
+}): Promise<{ bytes: number | null } | undefined> {
+  const { repoPath, worktreePath, mergedHead, current } = options
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
+  const [branch, head, status] = await Promise.all([
+    gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+    gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+    git(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+  ])
+  const ref = branch.stdout.trim()
+  const oid = head.stdout.trim()
+  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
+  if (oid !== mergedHead) {
+    const origin = await git(repoPath, ['config', '--get', 'remote.origin.url'])
+    if (origin.code !== 0 || githubRepo(origin.stdout) === undefined) return
+    const remote = await git(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS)
+    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+  }
+  const bytes = await folderBytes(worktreePath).catch(() => null)
+  return serialized(repoPath, async () => {
+    const latest = await gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD'])
+    if (latest.code !== 0 || latest.stdout.trim() !== oid || !current()) return
+    // Git also checks tracked and untracked files at removal time.
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+    if (removed.code !== 0) return
+    return { bytes }
   })
 }
 
