@@ -44,7 +44,12 @@ export class LiveTurns extends Service {
         if (same) current.tools = upsert(current.tools, event.tool)
         return
       case 'turn/approval':
-        if (same) current.approvals = upsert(current.approvals, event.approval)
+        if (same) {
+          const { approval } = event
+          const askedAt = current.approvals.find(item => item.id === approval.id)?.askedAt
+            ?? (approval.state === 'asking' ? Date.now() : undefined)
+          current.approvals = upsert(current.approvals, askedAt === undefined ? approval : { ...approval, askedAt })
+        }
         return
       case 'turn/done':
       case 'turn/error':

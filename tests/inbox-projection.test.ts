@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
-import type { CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
-import { projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
+import type { ChatMessage, CoordinationMessage, LiveTurnView, ProjectPlan, Task } from '../src/shared/contract'
+import { compareInboxRows, projectConversationInbox, projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
 
 const project = { id: 'project', name: 'Project', orgId: 'business' }
 const task = (id: string, patch: Partial<Task> = {}): Task => ({
@@ -125,4 +125,49 @@ it('orders equal timestamps by stable row identity across input orders', () => {
   const first = question('a')
   const second = question('b')
   expect(rows({ messages: [second, first] })).toEqual(rows({ messages: [first, second] }))
+})
+
+it('keeps separate approval requests, including matching IDs in other conversations and nodes', () => {
+  const first = { id: 'first', tool: 'bash', reason: 'Run a command', state: 'asking', askedAt: 10 } as const
+  const turn: LiveTurnView = {
+    chatId: 'personal', turnId: 'turn', botId: 'agent', source: 'local', text: '', tools: [],
+    approvals: [first, { ...first, id: 'second', askedAt: 20 }, { ...first, id: 'withdrawn', state: 'withdrawn' }],
+  }
+  const projected = projectConversationInbox([
+    { sourceNode: 'studio', chatId: turn.chatId, turn },
+    { sourceNode: 'laptop', chatId: turn.chatId, turn },
+    { sourceNode: 'studio', chatId: 'project', project, turn: { ...turn, chatId: 'project' } },
+  ])
+  expect(projected.map(row => row.since)).toEqual([20, 20, 20, 10, 10, 10])
+  expect(new Set(projected.map(row => row.id)).size).toBe(6)
+  expect(projected).toContainEqual(expect.objectContaining({
+    kind: 'approval', sourceNode: 'studio', chatId: 'project', project, turnId: 'turn', botId: 'agent', approval: first,
+  }))
+})
+
+it('projects available proposals and orders mixed rows by time and then identity', () => {
+  const proposal = (id: string, at: number, available = true): ChatMessage => ({
+    id, role: 'assistant', content: '', at, card: { kind: 'proposal', intro: '', rows: [], available },
+  })
+  const history: ChatMessage[] = [
+    proposal('pending', 30),
+    proposal('unavailable', 60, false),
+    proposal('completed-home', 70),
+    { id: 'result-completed-home', role: 'assistant', content: 'Cancelled', at: 80 },
+    proposal('completed-project', 90),
+    { role: 'assistant', content: 'Done', at: 100, sparkyProposalResult: { proposalId: 'completed-project', outcomes: [] } },
+  ]
+  const conversations = [
+    { sourceNode: 'studio', chatId: 'home', history },
+    { sourceNode: 'laptop', chatId: 'home', history },
+    { sourceNode: 'studio', chatId: 'project', project, history: [proposal('pending', 40)] },
+  ]
+  const projected = projectConversationInbox(conversations)
+  expect(projected.map(row => row.since)).toEqual([40, 30, 30])
+  expect(new Set(projected.map(row => row.id)).size).toBe(3)
+  expect(projected[0]).toMatchObject({ kind: 'proposal', proposalId: 'pending', project, chatId: 'project', sourceNode: 'studio' })
+  const board = rows({ messages: [question('newest', { ts: 50 }), question('tie')] })
+  const mixed = [...projected, ...board].sort(compareInboxRows)
+  expect(mixed.map(row => row.since)).toEqual([50, 40, 30, 30, 30])
+  expect(mixed).toEqual([...board, ...projectConversationInbox([...conversations].reverse())].sort(compareInboxRows))
 })
