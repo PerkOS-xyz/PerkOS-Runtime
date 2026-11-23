@@ -3,7 +3,6 @@ import { Activity, House, MessagesSquare, MonitorSmartphone, PanelLeftClose, Pan
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
-import { useActiveThemeTemplate, useThemeImage } from './theme'
 
 /** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 export const TABS = [
@@ -47,8 +46,6 @@ type ShellProps = {
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
 export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
-  const template = useActiveThemeTemplate()
-  const logo = useThemeImage(template?.logo)
   const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
     <button key={id} type="button" className="rail-tab" aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
@@ -66,7 +63,7 @@ export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded,
       <nav id="app-sidebar" className="rail" hidden={boardMaximized} aria-label="PerkOS Runtime">
         {/* The PerkOS mark is always the first thing at the top left, and always goes Home. */}
         <div className="rail-head">
-          <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logo ?? logoName} alt="PerkOS" /></button>
+          <button type="button" className="wordmark" title="Back to Home" onClick={() => onNavigate('home')}><img src={logoName} alt="PerkOS" /></button>
           <button type="button" className="rail-toggle ghost" title={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-label={railExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={railExpanded} aria-controls="app-sidebar" onClick={() => onRailExpanded(!railExpanded)}>{railExpanded ? <PanelLeftClose size={18} /> : <PanelLeftOpen size={18} />}</button>
           {/* A wide window folds the sidebar into the same rail of icons, and back. */}
           {onRailMinimized !== undefined && <button type="button" className="rail-minimize ghost" title={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-label={railMinimized ? 'Show the sidebar' : 'Minimize the sidebar'} aria-expanded={!railMinimized} aria-controls="app-sidebar" onClick={() => onRailMinimized(!railMinimized)}>{railMinimized ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>}

@@ -1,7 +1,7 @@
 import { builtInThemes, cssTokens } from '../public/theme-palette.js'
 import type { ReactElement } from 'react'
 import type { PortableThemeFile } from '../../shared/themes'
-import { useActiveThemeTemplate, useThemeImage } from './theme'
+import { useThemeImage } from './theme'
 
 const columns = [['done', null], ['waiting', null, null], ['failed', null]]
 
@@ -32,20 +32,5 @@ export function ThemePreview({ id, theme, mark }: { id?: string; theme?: Portabl
         <span className="theme-preview-button" />
       </span>
     </span>
-  )
-}
-
-export function NetworkThemeHeader() {
-  const header = useActiveThemeTemplate()?.networkHeader
-  const logo = useThemeImage(header?.logo)
-  if (!header) return null
-  return (
-    <aside className="network-theme-header" aria-label={header.name}>
-      {logo && <img src={logo} alt="" />}
-      <div>
-        <strong>{header.name}</strong>
-        {header.notices.map((notice, index) => <div key={index}>{notice}</div>)}
-      </div>
-    </aside>
   )
 }

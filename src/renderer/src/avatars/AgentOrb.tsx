@@ -8,7 +8,6 @@
 import type { CSSProperties } from 'react'
 import { type AgentAvatar, archetypeOf, defaultAvatar, SPARKY_AVATAR } from '../../../shared/avatars'
 import sparkyHead from './sparky-head.webp'
-import { useActiveThemeTemplate, useThemeImage } from '../theme'
 
 const images = import.meta.glob<string>('./v3/*.webp', { eager: true, query: '?url', import: 'default' })
 
@@ -40,8 +39,6 @@ export function AgentOrb({ name, role, avatar, size = 40, status, thinking = fal
 }) {
   const look = avatar ?? defaultAvatar(role ?? '', name)
   const sparky = look === SPARKY_AVATAR
-  const template = useActiveThemeTemplate()
-  const sparkyImage = useThemeImage(sparky ? template?.sparky : undefined)
   const photo = typeof look === 'string' && !sparky ? look : undefined
   const archetype = archetypeOf(typeof look === 'number' ? look : 1)
   const own = sparky ? SPARKY_COLOR : `hsl(${archetype.hue} 90% 58%)`
@@ -53,7 +50,7 @@ export function AgentOrb({ name, role, avatar, size = 40, status, thinking = fal
     <span className="agent-face" style={style} data-thinking={thinking} aria-hidden="true">
       <span className="agent-face-glow" style={{ background: color, boxShadow: `0 0 ${Math.max(10, Math.round(size * 0.28))}px ${color}` }} />
       {sparky
-        ? <img className="agent-face-art agent-face-sparky" src={sparkyImage ?? sparkyHead} alt="" draggable={false} style={muted ? { filter: 'grayscale(.7) saturate(.55)' } : undefined} />
+        ? <img className="agent-face-art agent-face-sparky" src={sparkyHead} alt="" draggable={false} style={muted ? { filter: 'grayscale(.7) saturate(.55)' } : undefined} />
         : photo !== undefined
         ? <img className="agent-face-photo" src={photo} alt="" draggable={false} />
         : <img className="agent-face-art" src={avatarImage(archetype.id)} alt="" draggable={false} decoding="async" style={muted ? { filter: 'grayscale(.7) saturate(.55)' } : undefined} />}

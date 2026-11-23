@@ -1,5 +1,4 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { hash } from 'fast-sha256'
 import { parseThemeTemplateFile } from '../../shared/theme-template-file'
 import { validateThemeTemplateImage } from '../../shared/theme-template-images'
 import type { ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
@@ -10,15 +9,10 @@ export async function prepareSavedTemplate(theme: ThemeTemplate) {
   for (const image of [template.logo, template.sparky, template.networkHeader?.logo]) {
     if (!image) continue
     const bytes = Uint8Array.from(atob(image.base64), char => char.charCodeAt(0))
-    const digest = hash(bytes)
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
     hashes.set(image, Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join(''))
   }
   return { template, hashes }
-}
-
-export function useActiveThemeTemplate(): ThemeTemplate | undefined {
-  useThemeRevision()
-  return typeof window === 'undefined' ? undefined : window.perkosTheme?.getActiveTemplate?.()
 }
 
 export function useThemeImage(image: ThemeTemplateImage | undefined): string | undefined {
@@ -27,7 +21,6 @@ export function useThemeImage(image: ThemeTemplateImage | undefined): string | u
     if (!image) return
     let cancelled = false
     let url: string | undefined
-    let rendered: Blob | undefined
     void validateThemeTemplateImage(image, async blob => {
       const bitmap = await createImageBitmap(blob)
       try {
@@ -37,21 +30,19 @@ export function useThemeImage(image: ThemeTemplateImage | undefined): string | u
         canvas.width = width
         canvas.height = height
         canvas.getContext('2d')!.drawImage(bitmap, 0, 0)
-        rendered = await new Promise<Blob | undefined>(resolve => canvas.toBlob(result => resolve(result ?? undefined)))
+        url = canvas.toDataURL('image/png')
         return { width, height }
       } finally {
         bitmap.close()
       }
     }).then(() => {
-      if (cancelled || !rendered) return
-      url = URL.createObjectURL(rendered)
+      if (cancelled || !url) return
       setReady({ image, url })
     }).catch(() => {
       // An unavailable or invalid image leaves the default artwork in place.
     })
     return () => {
       cancelled = true
-      if (url) URL.revokeObjectURL(url)
     }
   }, [image])
   return ready?.image === image ? ready?.url : undefined
