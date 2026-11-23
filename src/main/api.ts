@@ -308,16 +308,21 @@ function projectSettings(project: Project) {
   }
 }
 
-export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handIn', 'work.release'])
+export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handIn', 'work.release', 'sparky.chat', 'sparky.confirm'])
 export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
 const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
 
+function workDevice(host: ApiHost): string {
+  const { deviceId } = host
+  if (host.local || host.peer !== undefined || host.scope !== 'coordinate' || host.buildTasks !== true || deviceId === undefined) {
+    throw new Error(WORK_PERMISSION)
+  }
+  return deviceId
+}
+
 function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
   const available = () => {
-    const { deviceId } = host
-    if (host.local || host.peer !== undefined || host.scope !== 'coordinate' || host.buildTasks !== true || deviceId === undefined) {
-      throw new Error(WORK_PERMISSION)
-    }
+    const deviceId = workDevice(host)
     const orders = ctx.get('workOrders')
     const bots = ctx.bots.list().filter(bot => bot.runtime === 'session' && bot.model === deviceId)
     const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
@@ -614,6 +619,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
     if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
+    if (coordinate && Object.hasOwn(projectActions, method)) return projectActions[method as keyof typeof projectActions](...args)
     if (method !== PR_RETRY) return handlers[method]!(...args)
     const [, taskId, owner, token] = call
     const task = ctx.projects.task(taskId)
@@ -808,6 +814,27 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const projectId = text(id, 'project')
       return ctx.sparkyDesk.send(projectId, text(message, 'message'), host.local, host.peer === undefined ? through() : null,
         async () => (await readWorkload(projectId)).charts, proposalWindow, optionalText(spokenProposalId, 'proposal'))
+    },
+    'sparky.chat': (id, value, seconds = 120) => {
+      workDevice(host)
+      const projectId = optionalText(id, 'project')
+      const message = text(value, 'message').trim()
+      if (!message) throw new Error('Write a message first.')
+      if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 600) {
+        throw new Error('Wait between 1 and 600 seconds.')
+      }
+      return ctx.sparkyDesk.coordinatorChat(projectId, message, seconds * 1000, through(),
+        projectId === undefined ? undefined : async () => (await readWorkload(projectId)).charts)
+    },
+    'sparky.confirm': async (id, proposalId, choice) => {
+      workDevice(host)
+      const projectId = optionalText(id, 'project')
+      const proposal = text(proposalId, 'proposal')
+      if (choice !== 'do' && choice !== 'cancel') throw new Error('Choose Do it or Cancel.')
+      await (projectId === undefined
+        ? ctx.sparkyDesk.decideHomeProposal(proposal, choice === 'do', 'button', by, invokeProposal)
+        : ctx.sparkyDesk.decideProposal(projectId, proposal, choice === 'do', 'button', by, invokeProposal))
+      return { proposal, choice }
     },
     'projects.sparky.workload': async id => (await readWorkload(text(id, 'project'))).charts,
     'projects.sparky.decideProposal': (id, proposalId, accept, via) => {
