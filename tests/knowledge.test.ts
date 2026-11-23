@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type WatchListener, type WatchOptions } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
@@ -12,6 +13,11 @@ import { sharedData } from './shared-data'
 import { buildContext } from '../src/main/core/context-budget'
 import { workContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, watch: vi.fn(fs.watch) }
+})
 
 let dataDir: string
 let vault: string
@@ -420,20 +426,41 @@ describe('knowledge scopes', () => {
     expect(ctx.knowledge.brief('global', 'Global:')).toBe('')
   })
 
-  it('tells the window when a note changes in the folder', async () => {
-    ctx.knowledge.write('global', { title: 'Seed', body: 'Starts the folder.' })
-    const changed: string[] = []
-    ctx.on('knowledge/changed', scopeId => {
-      changed.push(scopeId)
+  it('tells the window when a note changes in the folder', () => {
+    const watcher = new class extends EventEmitter {
+      close(): void { this.removeAllListeners() }
+      ref(): this { return this }
+      unref(): this { return this }
+    }()
+    vi.mocked(watch).mockImplementationOnce((_path, options: WatchOptions | WatchListener<string>, listener?: WatchListener<string>) => {
+      const onChange = typeof options === 'function' ? options : listener
+      if (onChange) watcher.on('change', onChange)
+      return watcher
     })
-    await new Promise(resolve => setTimeout(resolve, 100))
-    writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Written outside the app.\n')
-    await until(() => changed.includes('global'))
-    const rows = ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('outside')
-    expect(rows).toEqual([{ title: 'From Obsidian' }])
-    changed.length = 0
-    writeFileSync(join(vault, 'Global', 'From Obsidian.md'), 'Updated to mention galaxies.\n')
-    await until(() => changed.includes('global'))
-    expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('galaxies')).toEqual([{ title: 'From Obsidian' }])
+    try {
+      ctx.knowledge.write('global', { title: 'Seed', body: 'Starts the folder.' })
+      expect(watch).toHaveBeenLastCalledWith(vault, { recursive: true }, expect.any(Function))
+      const changed = vi.fn()
+      ctx.on('knowledge/changed', changed)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const notePath = join('Global', 'From Obsidian.md')
+      const search = ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?')
+
+      writeFileSync(join(vault, notePath), 'Written outside the app.\n')
+      watcher.emit('change', 'rename', notePath)
+      vi.runOnlyPendingTimers()
+      expect(changed).toHaveBeenCalledWith('global')
+      expect(search.all('outside')).toEqual([{ title: 'From Obsidian' }])
+
+      changed.mockClear()
+      writeFileSync(join(vault, notePath), 'Updated to mention galaxies.\n')
+      watcher.emit('change', 'change', notePath)
+      vi.runOnlyPendingTimers()
+      expect(changed).toHaveBeenCalledWith('global')
+      expect(search.all('galaxies')).toEqual([{ title: 'From Obsidian' }])
+    } finally {
+      vi.useRealTimers()
+      vi.mocked(watch).mockReset()
+    }
   })
 })
