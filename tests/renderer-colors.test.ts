@@ -22,12 +22,14 @@ describe('renderer color tokens', () => {
     expect(literals(css.replace(rootTokens, '').replace(/^(?:\[data-theme(?:-scheme)?='[\w-]+'\](?:, )?)+\s*\{[^}]*\}/gm, ''), namedCssColor)).toEqual([])
   })
 
-  it('keeps color literals out of renderer source except for avatar art', () => {
+  it('keeps color literals out of renderer source except for avatar art and network logos', () => {
     const files = readdirSync(renderer, { recursive: true, withFileTypes: true })
     const violations = files.flatMap(file => {
       if (!file.isFile() || !/\.(?:[cm]?[jt]sx?|svg|html|css)$/.test(file.name)) return []
       const path = join(file.parentPath, file.name)
       if ([join(renderer, 'styles.css'), join(renderer, 'avatars/AgentOrb.tsx')].includes(path)) return []
+      // Other organizations' logos, kept exactly as published: their terms forbid recoloring them (see NOTICE.md there).
+      if (file.parentPath === join(renderer, 'assets/theme-marks')) return []
       const source = readFileSync(path, 'utf8').replace(derivedHue, '')
       return literals(source, namedComponentColor).map(color => `${path}: ${color}`)
     })
