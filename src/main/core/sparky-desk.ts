@@ -20,6 +20,7 @@ import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
 import { needsYou } from '../../shared/needs-you'
+import { checksOf } from '../../shared/proof'
 import { taskReport } from '../../shared/reports'
 import { noticeLine, repairsToday } from '../../shared/review-exits'
 import { mergeCardState } from '../../shared/merges'
@@ -194,6 +195,28 @@ function namedTasks(board: readonly Task[], text: string): Task[] {
 }
 
 const mergeBlockBrief = 'For a task with mergeBlock in its record, state its recorded reason and next step. Only say it is waiting for approval when approval is the current next step.'
+
+function asksForOpenPullRequests(text: string): boolean {
+  return /\bgh\s+pr\s+list\b/i.test(text)
+    || (/\b(?:pull[ -]requests|PRs)\b/i.test(text)
+      && /\b(?:open|list|show|review|check|checks|merge|which|what|any|status)\b/i.test(text))
+}
+
+function recordedPullRequests(project: Project, board: readonly Task[]): string {
+  const today = repairsToday(board, Date.now())
+  const rows = board.flatMap(task => {
+    const pr = task.pr || task.mergeRequest?.pr
+    if (!pr || task.status === 'Done' || task.mergeRequest?.state === 'merged' || wasMerged(task)) return []
+    const block = mergeBlock(project, task, today)
+    const checks = checksOf(task.proof).map(check => check.label + ' ' + check.status)
+    const detail = [
+      block === undefined ? task.reviewNotice || task.mergeRequest?.state : block.reason + ' ' + block.next,
+      checks.length === 0 ? 'No task checks recorded.' : 'Recorded task checks — ' + checks.join(', ') + '.',
+    ].filter(Boolean).join('\n  ')
+    return ['- ' + taskLabel(task) + ' · ' + task.status + ' · ' + pr + '\n  ' + detail]
+  })
+  return [project.name, ...(rows.length === 0 ? ['No pull requests recorded on unfinished tasks.'] : rows)].join('\n')
+}
 
 function taskContext(project: Project, board: readonly Task[], named: readonly Task[],
   outsideWaitRefs?: (task: Task) => string[] | undefined,
@@ -707,6 +730,9 @@ export class SparkyDesk extends Service {
     const chatId = sparkyChatId(projectId)
     const decision = this.decideFromWords(projectId, chatId, sparky.id, text, window, spokenProposalId)
     if (decision !== undefined) return decision
+    if ((retry?.choice?.runtime ?? sparky.runtime) === 'codex' && asksForOpenPullRequests(text)) {
+      return this.answerFromPullRequestRecords(chatId, projectId, sparky, text, [project], retry, onSettled)
+    }
     const previous = this.proposals()[projectId]?.id
     const answered = (message: ChatMessage): ChatMessage => {
       this.closeAnsweredProposal(projectId, previous)
@@ -857,6 +883,12 @@ export class SparkyDesk extends Service {
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     const decision = this.decideFromWords(scope, sparky.id, sparky.id, text, window, spokenProposalId, true)
     if (decision !== undefined) return decision
+    if ((retry?.choice?.runtime ?? sparky.runtime) === 'codex' && asksForOpenPullRequests(text)) {
+      const projects = this.ctx.projects.list()
+      const question = text.toLowerCase()
+      const named = projects.filter(project => question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
+      return this.answerFromPullRequestRecords(sparky.id, scope, sparky, text, named.length ? named : projects, retry, onSettled)
+    }
     const previous = this.proposals()[scope]?.id
     let peers = new Map<string, PeerStatus>()
     return this.ctx.chats.send(sparky.id, onSettled === undefined ? text : COORDINATOR_MESSAGE + text, undefined, {
@@ -903,6 +935,29 @@ export class SparkyDesk extends Service {
         ].filter(Boolean).join('\n\n')
       },
     })
+  }
+
+  private answerFromPullRequestRecords(
+    chatId: string, scope: string, sparky: Bot, text: string, projects: readonly Project[], retry?: SparkyRetry, onSettled?: () => void,
+  ): { turnId: string } {
+    if (this.ctx.chats.answeringIn(id => id === chatId)) throw new Error(`${sparky.name} is still answering. Stop it first or wait.`)
+    const turnId = randomUUID()
+    const requestId = retry?.requestId ?? 'request-' + turnId
+    const records = projects.map(project => recordedPullRequests(project, this.ctx.projects.board(project.id)))
+    const content = [
+      'I can read PerkOS task records. I can’t verify which pull requests are open on GitHub, see live GitHub checks, or merge through this chat.',
+      ...(records.length === 0 ? ['No projects are recorded in PerkOS.'] : records),
+    ].join('\n\n')
+    if (retry === undefined) {
+      const message = this.ctx.chats.recordUserMessage(chatId, onSettled === undefined ? text : COORDINATOR_MESSAGE + text, requestId)
+      this.ctx.emit('turn/event', { type: 'turn/message', botId: sparky.id, chatId, turnId, message })
+    }
+    this.closeAnsweredProposal(scope, this.proposals()[scope]?.id)
+    const source = 'PerkOS Runtime'
+    this.ctx.emit('turn/event', { type: 'turn/start', botId: sparky.id, chatId, turnId, source })
+    this.ctx.chats.postOnce(chatId, { id: turnId, botId: sparky.id, role: 'assistant', content, at: Date.now(), replyTo: requestId, source })
+    onSettled?.()
+    return { turnId }
   }
 
   async decideHomeProposal(
