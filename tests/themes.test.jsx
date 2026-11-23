@@ -25,9 +25,11 @@ ${startup}
 })()`
 const networks = [
   ['ethereum', 'Ethereum'], ['base', 'Base'], ['solana', 'Solana'],
-  ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'], ['stacks', 'Stacks'],
+  ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'],
+  ['stellar-light', 'Stellar Light', 'light'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
+const darkNetworks = networks.filter(([, , scheme]) => scheme !== 'light')
 
 it.each([
   [['#112233', '#667788'], 'linear-gradient(90deg, #112233, #667788)'],
@@ -378,8 +380,9 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   for (const [label, names, chosen] of [
-    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...networkNames], 'Copper'],
-    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour'], 'Golden Hour'],
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood',
+      ...darkNetworks.map(([, name]) => name)], 'Copper'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Stellar Light'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -540,7 +543,7 @@ it('keeps network status colors readable, saturated, and distinct', () => {
   }
 })
 
-it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
+it.each(darkNetworks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
   expect(entry.querySelector('.theme-caption').textContent).toBe('Based on the official colors of ' + name + '. Not affiliated with or endorsed by it.')
