@@ -18,14 +18,18 @@ export interface CheckIdentity {
   versions: string
 }
 
+export type CheckProofProducer = 'build' | 'manual' | 'merge' | 'group'
+
 interface PassingRun {
   at: number
   durationMs: number
+  producer?: CheckProofProducer
 }
 
 function validRun(raw: unknown, now: number): raw is PassingRun {
   if (typeof raw !== 'object' || raw === null || !('at' in raw) || !('durationMs' in raw)) return false
-  return typeof raw.at === 'number' && raw.at <= now && now - raw.at < MAX_AGE
+  return (!('producer' in raw) || raw.producer === 'build' || raw.producer === 'manual' || raw.producer === 'merge' || raw.producer === 'group')
+    && typeof raw.at === 'number' && raw.at <= now && now - raw.at < MAX_AGE
     && typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
 }
 

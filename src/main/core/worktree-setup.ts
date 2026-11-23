@@ -145,32 +145,43 @@ export async function readSetupCommand(worktreePath: string, projectRoot: string
  * The command comes from the repository, so `allow` decides whether it may run here.
  * @returns `done` when it ran (now or before), `none` when there is nothing to run, `skipped` when `allow` refused it.
  */
-export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished, implicitNpm }: {
+export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished, implicitNpm, reportMode }: {
   projectRoot: string
   worktreePath: string
   signal?: AbortSignal
   allow?: (command: string) => boolean
   onFinished?: CheckFinished
   implicitNpm?: boolean
+  reportMode?: boolean
 }): Promise<'done' | 'none' | 'skipped'> {
+  const started = performance.now()
+  const startLoad = onFinished && loadavg()
+  const noSetup = (mode: 'marker' | 'none', command = '') => {
+    if (reportMode) onFinished?.({ label: 'Setup', command, status: 'passed', at: Date.now() }, Math.round(performance.now() - started), undefined, undefined, startLoad, undefined, { setupMode: mode })
+    return mode === 'marker' ? 'done' : 'none'
+  }
   const markers = join(worktreePath, '.perkos')
   const done = join(markers, 'setup-done')
   const lockMarker = join(markers, 'setup-lock')
   const completed = existsSync(done)
   const previousLock = await readOptional(lockMarker)
-  if (completed && previousLock === undefined) return 'done'
+  if (completed && previousLock === undefined) return noSetup('marker')
 
   const configured = await readSetupCommand(worktreePath, projectRoot)
   const implicit = configured === undefined && implicitNpm && ['package.json', 'package-lock.json'].every(file => existsSync(join(worktreePath, file)))
   const command = configured ?? (implicit ? IMPLICIT_NPM_SETUP : undefined)
-  if (command === undefined) return 'none'
+  if (command === undefined) return noSetup('none')
   const hash = isSafeSetup(command) ? await lockHash(worktreePath, command) : undefined
   const lockChanged = previousLock !== undefined && previousLock.toString() !== hash
-  if (completed && !lockChanged) return 'done'
+  if (completed && !lockChanged) return noSetup('marker', command)
 
-  const started = performance.now()
-  const startLoad = onFinished && loadavg()
-  const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => onFinished?.({ label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }, Math.round(performance.now() - started), output, undefined, startLoad)
+  let setupMode: 'clone' | 'install' | 'denied' | 'unknown' = 'unknown'
+  const finish = (status: 'passed' | 'failed' | 'skipped', output = '', note?: string) => {
+    const check = { label: 'Setup', command, status, at: Date.now(), ...(note ? { note } : {}) }
+    const duration = Math.round(performance.now() - started)
+    if (reportMode) onFinished?.(check, duration, output, undefined, startLoad, undefined, { setupMode })
+    else onFinished?.(check, duration, output, undefined, startLoad)
+  }
   await mkdir(markers, { recursive: true })
   await rm(join(markers, 'setup-failed'), { force: true })
   await writeFile(join(markers, 'setup-running'), command + '\n')
@@ -182,6 +193,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     const permitted = implicit || allow === undefined || allow(command)
     const install = async () => {
       if (!permitted) return false
+      setupMode = 'install'
       const result = await runShell({ command, cwd: worktreePath, env: { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }, ...(signal === undefined ? {} : { signal }) })
       output = result.output
       if (result.code !== 0) {
@@ -202,13 +214,17 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     }
     if (!reused && !permitted) {
       await writeFile(join(markers, 'setup-skipped'), `${command}\nNot run: only plain dependency installs run without the person's OK. Give the project Full access to run it.\n`)
+      setupMode = 'denied'
       finish('skipped')
       return 'skipped'
     }
     signal?.throwIfAborted()
     if (installedHash) await writeFile(lockMarker, installedHash)
     else await rm(lockMarker, { force: true })
-    if (reused) output = REUSE_NOTE + '\n'
+    if (reused) {
+      setupMode = 'clone'
+      output = REUSE_NOTE + '\n'
+    }
     await writeFile(done, output)
     finish('passed', output, reused ? REUSE_NOTE : undefined)
     return 'done'

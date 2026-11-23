@@ -73,6 +73,30 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
 
+it('correlates candidate phases, both queues and the final outcome', async () => {
+  const write = vi.fn()
+  const attemptFinished = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options,
+    checkTurn: { code: 'T', log: { write } as never },
+    beforeTurn: () => {},
+    runAttempt: run => run(),
+    attemptFinished,
+  })).toContain('Merged by PerkOS Runtime')
+  const id = attemptFinished.mock.calls[0]?.[0]?.mergeAttemptId
+  expect(id).toEqual(expect.any(String))
+  const entries = write.mock.calls.filter(([, event]) => ['merge.phase', 'check.started', 'check.finished'].includes(event))
+  expect(entries.every(([, , entry]) => entry.mergeAttemptId === id)).toBe(true)
+  const phases = entries.filter(([, event]) => event === 'merge.phase').map(([, , entry]) => entry.data)
+  expect(phases.map(data => data.phase)).toEqual(['preflight', 'checkout', 'cleanup', 'project-queue', 'github-merge', 'finalization'])
+  expect(phases[1]).toMatchObject({ approvalAt: 2, head, base, tree: task.reviewTree, durationMs: expect.any(Number) })
+  expect(entries.find(([, event]) => event === 'check.started')?.[2].data)
+    .toMatchObject({ waitMs: expect.any(Number), workerCap: expect.any(Number), slots: expect.any(Number) })
+  expect(entries.find(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')?.[2].data)
+    .toMatchObject({ setupMode: 'none' })
+})
+
 it.each(['already equal', 'catches up while waiting', 'gets the same tree while waiting'])('skips the turn when main is %s', async scenario => {
   if (scenario === 'already equal') {
     sh(repo, 'reset', '--hard', base)
@@ -465,7 +489,7 @@ it.each([
   } else {
     expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
     const [{ tree }] = groupChecked.mock.calls[0]!
-    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower] }, undefined, undefined)
+    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower], mergeAttemptId: expect.any(String) }, undefined, undefined)
     expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
   }
   if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')
@@ -736,7 +760,7 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
     checkCache: new CheckCache(dir, 'owner'), reusedChecks, checksMerged, checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
   expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup')
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
   const data = finished[0]![2].data
@@ -769,7 +793,7 @@ it('runs locally despite matching task proof and reuses that local pass after an
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
     .toContain('Merged by PerkOS Runtime')
   expect(shellRun).toHaveBeenCalledOnce()
-  expect(write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data.reused))
+  expect(write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data.reused))
     .toEqual([undefined, true])
 })
 
@@ -787,17 +811,17 @@ it('measures build to merge reuse across five tasks on this computer', async () 
     merged = false
     const current = { ...task, id: `fixture-${index}`, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
     const fields = { taskId: current.id }
-    const built = await runChecks({ folder: repo, full: true, cache, onFinished: checkJournal(log, fields) })
+    const built = await runChecks({ folder: repo, full: true, cache, proofProducer: 'build', onFinished: checkJournal(log, fields) })
     expect(built.every(check => check.status === 'passed' && check.reusedFrom === undefined)).toBe(true)
     expect(await mergeReviewedTask(repo, project, current, review, 'owner', github, approved, undefined, {
       checkCache: cache, checkTurn: { code: current.id, fields, log },
     })).toContain('Merged by PerkOS Runtime')
   }
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data)
   const reused = finished.filter(data => data.reused === true)
   expect(finished).toHaveLength(20)
   expect(reused).toHaveLength(10)
-  expect(reused.every(data => data.phase === 'merge' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
+  expect(reused.every(data => data.phase === 'merge' && data.proofProducer === 'build' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
   const savedMs = reused.reduce((total, data) => total + Number(data.savedMs), 0)
   expect(savedMs).toBeGreaterThan(0)
   console.info(`Five fixture tasks: ${reused.length} of ${finished.length} checks reused, ${(savedMs / 60_000).toFixed(3)} minutes of check time saved`)
