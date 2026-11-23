@@ -62,7 +62,7 @@ const exactAcceptance = 'When the person supplies acceptance criteria for a task
 
 export const proposalBrief = [
   'When the person asks you to change this project, end your reply with a separate line starting PROPOSE: followed by a JSON array of up to 50 actions in execution order.',
-  'The app shows one card and only the person can confirm it. Never claim it already ran. Never propose approval, merging, access or permission changes.',
+  'The app adds send-back for stopped-task fixes and handles confirmation. Never claim execution or propose approval, merges, access or permission changes.',
   'Use only these objects and include only fields needed:',
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
@@ -91,7 +91,7 @@ export const homeProposalBrief = [
   sparkyAdminSentence,
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
-  'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
+  'The app adds send-back for stopped-task fixes and handles confirmation. Describe proposed changes only. Never propose approval, merges, access changes or project settings.',
   'When a request needs new tasks in a project, do not write those tasks: hand that project its part with a delegate action and its Sparky PM writes them. Say in the brief what that project must deliver and what it can count on from the other parts. Use "needs" when a part cannot start before another is done. Keep create only for a single small task the person dictated word for word.',
   '- {"project":"project-id","kind":"delegate","key":"api","brief":"what this project must deliver","needs":["@admin"]}. Use up to five delegates, one per project, with unique keys of 1 to 30 lowercase letters, digits or dashes, and briefs of 1 to 2,000 characters. Omit "needs" when there are no prerequisites.',
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',

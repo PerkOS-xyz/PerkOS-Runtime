@@ -13,6 +13,7 @@ import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
+import { waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -239,12 +240,13 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
-  return { theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  const fixStoppedTasks = field(value, 'fixStoppedTasks')
+  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -542,7 +544,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
   }, projectId, includeOpenTasks)
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
-  const updateProject = (id: unknown, patch: unknown) => ctx.projects.update(text(id, 'project'), projectPatch(patch))
+  const updateProject = (id: unknown, patch: unknown) => {
+    const update = projectPatch(patch)
+    if (update.fixStoppedTasks !== undefined && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
+      throw new Error('Change this setting in the PerkOS Runtime window.')
+    }
+    return ctx.projects.update(text(id, 'project'), update)
+  }
   const projectActions: Record<Exclude<SettingCall[0], 'projects.update'> | 'projects.closeCycle', (...args: unknown[]) => Project> = {
     'projects.closeCycle': (id, cycleId) => ctx.projects.closeCycle(text(id, 'project'), text(cycleId, 'cycle')),
     'projects.setRebalanceWaiting': (id, on) => ctx.projects.setRebalanceWaiting(text(id, 'project'), on === true),
@@ -620,7 +628,40 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
     return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
   }
-  const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? { by, invoke: invokeProposal } : undefined
+  const sendBack = (id: unknown, note: unknown, from: Initiator) => {
+    const taskId = text(id, 'task')
+    const feedback = text(note, 'note')
+    const cancelReview = (task: Task | undefined) => {
+      if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
+        ctx.projects.decide(task.id, {}, from)
+      }
+    }
+    const task = ctx.projects.task(taskId)
+    if (task && !ctx.projects.owns(task)) cancelReview(task)
+    return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
+      const editing = ctx.work.finishTaskEditing(taskId)
+      if (editing) await editing
+      cancelReview(ctx.projects.task(taskId))
+      try {
+        // Use fresh review rounds, as when the person sends a task back.
+        ctx.work.sendBack(taskId, feedback, 'person', from)
+      } catch (error) {
+        const current = ctx.projects.task(taskId)
+        if (!(error instanceof Error && error.message.startsWith('Waits for ') && current?.status === 'Backlog'
+          && current.feedback === feedback.trim().slice(0, 4000)
+          && waitingFor(ctx.projects.board(current.projectId)).get(taskId)?.length)) throw error
+      }
+    })
+  }
+  const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? {
+    by, invoke: invokeProposal,
+    fix: (...call: CheckedAction['call']) => {
+      const from = { kind: 'sparky' } as const
+      if (call[0] === 'tasks.update') return ctx.projects.updateTask(call[1], taskPatch(call[2]), from, call[3])
+      if (call[0] === 'tasks.sendBack') return sendBack(call[1], call[2], from)
+      throw new Error('Only a stopped-task fix can run automatically.')
+    },
+  } : undefined
   const handlers: Record<string, Handler> = {
     ...sessionWork(ctx, host),
     'notices.test': () => {
@@ -938,24 +979,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
-    'tasks.sendBack': (id, note) => {
-      const taskId = text(id, 'task')
-      const feedback = text(note, 'note')
-      const cancelReview = (task: Task | undefined) => {
-        if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
-          ctx.projects.decide(task.id, {}, by)
-        }
-      }
-      const task = ctx.projects.task(taskId)
-      // Cancel any review on this computer immediately when the builder is elsewhere.
-      if (task && !ctx.projects.owns(task)) cancelReview(task)
-      return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
-        const editing = ctx.work.finishTaskEditing(taskId)
-        if (editing) await editing
-        cancelReview(ctx.projects.task(taskId))
-        ctx.work.sendBack(taskId, feedback, 'person', by)
-      })
-    },
+    'tasks.sendBack': (id, note) => sendBack(id, note, by),
     // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
     'tasks.mergeDecision': (id, requestId, accept) => {
       // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.
@@ -1093,7 +1117,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'home.retrySparky': (chatId, requestId) => {
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
-      ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'))
+      ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'), proposalWindow)
     },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
