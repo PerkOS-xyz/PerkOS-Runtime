@@ -15,7 +15,7 @@ import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/mai
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -72,6 +72,72 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each(['already equal', 'catches up while waiting', 'gets the same tree while waiting'])('skips the turn when main is %s', async scenario => {
+  if (scenario === 'already equal') {
+    sh(repo, 'reset', '--hard', base)
+    head = base
+  }
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const take = vi.fn()
+  const runAttempt: NonNullable<Parameters<typeof mergeReviewedTask>[8]>['runAttempt'] = async (run, _validate, _waiting, _fullTime, beforeTake) => {
+    if (scenario === 'gets the same tree while waiting') advance('feature', 'new\n')
+    response = (_route, value) => ({ ...value, base: { ...value.base, sha: scenario === 'catches up while waiting' ? head : base } })
+    await beforeTake?.(new AbortController().signal)
+    take()
+    return run()
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: () => {}, runAttempt,
+  })).toBe(NOTHING_TO_MERGE)
+  expect(take).not.toHaveBeenCalled()
+  expect(merged).toBe(false)
+})
+
+it('journals the turn taken by the local merge queue', async () => {
+  const journal = vi.fn()
+  const acquired = vi.fn()
+  const released = vi.fn()
+  const result = await withMergeTurn(undefined, new AbortController().signal, () => {}, () => {}, journal,
+    async turn => {
+      turn?.assertHeld()
+      return 'merged'
+    }, { prepare: async () => ({ computer: 'Workshop', limitMs: 60_000 }), acquired, released })
+  expect(result).toBe('merged')
+  expect(acquired).toHaveBeenCalledOnce()
+  expect(released).toHaveBeenCalledOnce()
+  expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])
+})
+
+it('expires an idle turn, releases its shared lease and journals both transitions', async () => {
+  vi.useFakeTimers()
+  try {
+    const lease = { version: 'shared', expiresAt: Date.now() + 15 * 60_000 }
+    const store = { take: async () => ({ lease }), release: vi.fn(async () => {}) }
+    const journal = vi.fn()
+    const started = vi.fn()
+    let progress: (() => void) | undefined
+    const result = withMergeTurn(store, new AbortController().signal, () => {}, () => {}, journal, async turn => {
+      progress = turn?.progress
+      started()
+      return new Promise<void>(() => {})
+    }, { prepare: async () => ({ computer: 'Workshop', limitMs: 15 * 60_000 }) })
+    const rejected = expect(result).rejects.toThrow(/exceeded the project merge turn limit/)
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    expect(started).toHaveBeenCalledOnce()
+    progress?.()
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    expect(store.release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(60_000)
+    await rejected
+    expect(store.release).toHaveBeenCalledWith(lease, expect.any(AbortSignal))
+    expect(journal.mock.calls).toEqual([
+      ['merge.turn_taken', lease], ['merge.turn_expired', lease], ['merge.turn_released', lease],
+    ])
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])(
   'checks a peer request with %s',
@@ -648,6 +714,10 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
   expect(merged).toBe(recovers)
 })
 it.each(['unchanged', 'same content', 'different content'])('compares the actual merge tree when main is %s', async moved => {
+  if (moved === 'same content') {
+    writeFileSync(join(repo, 'extra'), 'still needs to merge')
+    commit()
+  }
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
   const cache = new CheckCache(dir, 'owner')

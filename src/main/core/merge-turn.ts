@@ -7,6 +7,7 @@ export const MERGE_TURN_WAIT_MS = MERGE_TURN_WAIT_MINUTES * 60_000
 export const MERGE_TURN_POLL_MS = 5_000
 export const MERGE_TURN_LEASE_MS = (MAX_CHECK_MINUTES + 10) * 60_000
 export const MERGE_TURN_LOCAL = 'The shared merge turn is unavailable. Continuing in this computer’s project merge queue.'
+const MERGE_TURN_IDLE_MS = 5 * 60_000
 const STORE_FAILURE_LIMIT = 3
 // Give requests already sent to GitHub time to settle before another computer takes over.
 const STOP_MARGIN_MS = 2 * 60_000
@@ -60,6 +61,7 @@ export interface MergeTurnStore {
 export interface MergeTurn {
   signal: AbortSignal
   assertHeld(): void
+  progress?(): void
   expiresAt?: number
 }
 
@@ -69,12 +71,13 @@ export async function withMergeTurn<T>(
   store: MergeTurnStore | undefined, stop: AbortSignal, validate: () => void,
   waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
   run: (turn?: MergeTurn) => Promise<T>,
-  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, waitingHolder, probing, storeError }: {
+  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, released, waitingHolder, probing, storeError }: {
     pollMs?: number
     startedAt?: number
     canTake?: () => boolean
     prepare?: (signal: AbortSignal) => Promise<MergeTurnBudget | undefined>
-    acquired?: (startedAt: number) => void
+    acquired?: (startedAt: number, expiresAt: number) => void
+    released?: () => void
     waitingHolder?: () => string | MergeTurnHolder
     probing?: () => void
     storeError?: (operation: 'take' | 'release', error: unknown) => void
@@ -98,7 +101,10 @@ export async function withMergeTurn<T>(
     validateWait()
     const waitSignal = AbortSignal.any([stop, cutoffWait])
     if (prepare) probing?.()
-    const budget = prepare && canTake() ? await prepare(waitSignal) : undefined
+    const budget = prepare && canTake() ? await prepare(waitSignal).catch(error => {
+      validateWait()
+      throw error
+    }) : undefined
     validateWait()
     const started = Date.now()
     // A fraction of a millisecond here once made the release throw and left a turn no computer could read.
@@ -150,6 +156,13 @@ export async function withMergeTurn<T>(
       const cutoff = new AbortController()
       const timer = setTimeout(() => cutoff.abort(), Math.max(0, Math.ceil(remaining())))
       timer.unref()
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      const progress = () => {
+        if (!budget || cutoff.signal.aborted) return
+        clearTimeout(idleTimer)
+        idleTimer = setTimeout(() => cutoff.abort(), MERGE_TURN_IDLE_MS)
+        idleTimer.unref()
+      }
       const signal = AbortSignal.any([stop, cutoff.signal])
       const assertHeld = () => {
         if (remaining() <= 0) cutoff.abort()
@@ -157,14 +170,15 @@ export async function withMergeTurn<T>(
       }
       try {
         if (expired) journal('merge.turn_expired', expired)
-        if (lease.version) journal('merge.turn_taken', lease)
+        if (lease.version || budget) journal('merge.turn_taken', lease)
         validateWait()
         if (canTake()) {
           const runStarted = performance.now()
           try {
-            acquired?.(started)
+            acquired?.(started, lease.expiresAt)
+            progress()
             assertHeld()
-            const merge = run({ signal, assertHeld, expiresAt: lease.expiresAt - margin })
+            const merge = run({ signal, assertHeld, progress, expiresAt: lease.expiresAt - margin })
             return await (budget ? untilStopped(merge, cutoff.signal) : merge)
           } catch (error) {
             if (!cutoff.signal.aborted || stop.aborted) throw error
@@ -180,15 +194,21 @@ export async function withMergeTurn<T>(
         }
       } finally {
         clearTimeout(timer)
+        clearTimeout(idleTimer)
+        if (cutoff.signal.aborted && (lease.version || budget)) journal('merge.turn_expired', lease)
+        let leaseReleased = true
         if (store && lease.version && Date.now() < lease.expiresAt) {
           // A late release cannot clear a successor's turn.
           const releaseSignal = budget ? AbortSignal.timeout(Math.max(0, Math.ceil(lease.expiresAt - Date.now()))) : undefined
           const release = store.release(lease, releaseSignal)
-          const released = await (releaseSignal ? untilStopped(release, releaseSignal) : release).then(() => true).catch(error => {
+          leaseReleased = await (releaseSignal ? untilStopped(release, releaseSignal) : release).then(() => true).catch(error => {
             storeError?.('release', error)
             return false
           })
-          if (released) journal('merge.turn_released', lease)
+        }
+        if (leaseReleased) {
+          if (lease.version || budget) journal('merge.turn_released', lease)
+          released?.()
         }
       }
     }
