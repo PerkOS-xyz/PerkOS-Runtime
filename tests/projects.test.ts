@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Task } from '../src/shared/contract'
+import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
+import { reviewSource } from '../src/main/core/work'
+import type { Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
 import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
@@ -30,6 +32,73 @@ async function core(): Promise<Context> {
   await ctx.plugin(Projects, { dataDir })
   return ctx
 }
+
+it('stages evidence writes and requires workflow actions once explicitly activated', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const projectId = project.id
+    const scope = `project:${projectId}`
+    const self = ctx.nodes.self()
+    const columns: BoardColumn[] = [
+      { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
+      { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+      { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+      { id: 'approve', label: 'Approve', kind: 'approve' },
+      { id: 'done', label: 'Done', kind: 'done' },
+    ]
+    ctx.oplog.write(scope, 'project', projectId, {
+      desk: { id: 'test', version: 1, name: 'Test', descriptor: { columns } },
+      team: [{ seat: 'reviewer', role: 'reviewer', agentId: 'review-agent', agentName: 'Reviewer', nodeId: self.id }],
+    })
+    const draft = { projectId, name: 'Change', prompt: 'Original request' }
+    const reviewing = ctx.projects.createTask({ ...draft, status: 'Review', ownerNode: self.id })
+    expect(ctx.projects.boardColumns(projectId)).toBeUndefined()
+    expect(ctx.projects.updateTask(reviewing.id, { status: 'Done' }).status).toBe('Done')
+    ctx.projects.updateTask(reviewing.id, { status: 'Review' })
+    ctx.oplog.write(scope, 'project', projectId, { boardColumnsEnabled: true })
+    expect(ctx.projects.boardColumns(projectId)).toEqual(columns)
+    for (const status of ['In progress', 'Review', 'Done'] as const) {
+      expect(() => ctx.projects.createTask({ ...draft, status })).toThrow('entry column')
+    }
+    expect(() => ctx.projects.createTask({ ...draft, ownerNode: self.id })).toThrow('assigned seats')
+
+    const task = ctx.projects.createTask(draft)
+    expect(resolveBoardColumn(task, columns).kind).toBe('plan')
+    expect(() => ctx.projects.updateTask(task.id, { status: 'Review' })).toThrow('workflow actions')
+    expect(() => ctx.projects.updateTask(task.id, { ownerNode: self.id })).toThrow('workflow actions')
+    expect(() => ctx.projects.record(task.id, { status: 'In progress' })).toThrow('workflow actions')
+    expect(() => ctx.projects.decide(task.id, { approval: true })).toThrow('workflow actions')
+    const running = { state: 'running', request: draft.prompt, attemptId: 'plan-1', revision: 'input-1' } satisfies TaskPlanning
+    ctx.projects.recordTaskPlanning(task.id, undefined, running)
+    const accepted = { ...running, state: 'accepted', brief: { prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'] } } satisfies TaskPlanning
+    ctx.projects.updateTask(task.id, { prompt: 'New request' })
+    expect(() => ctx.projects.recordTaskPlanning(task.id, running, accepted)).toThrow('out of date')
+    const retry = { ...running, request: 'New request', attemptId: 'plan-2', revision: 'input-2' }
+    ctx.projects.recordTaskPlanning(task.id, undefined, retry)
+    const result = ctx.projects.recordTaskPlanning(task.id, retry, { ...accepted, ...retry, state: 'accepted' })
+    expect(result).toMatchObject({ prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'], planning: { state: 'accepted', request: 'New request' } })
+    expect(resolveBoardColumn(result, columns).kind).toBe('build')
+    expect(() => ctx.projects.updateTask(task.id, { files: ['other.ts'] })).toThrow('inputs are locked')
+    expect(ctx.projects.updateTask(task.id, { priority: 'High' }).priority).toBe('High')
+
+    const submitted = ctx.projects.task(reviewing.id)!
+    const at = Date.now()
+    const source = reviewSource(submitted)
+    const review = { taskId: submitted.id, nodeId: self.id, state: 'approved', source, finishedAt: at }
+    ctx.oplog.write(scope, 'review', 'wrong-seat', { ...review, agentId: 'other' })
+    ctx.oplog.write(scope, 'review', 'stale', { ...review, agentId: 'review-agent', source: 'older submission' })
+    ctx.oplog.write(scope, 'review', 'current', { ...review, agentId: 'review-agent' })
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'wrong-seat')).toThrow('assigned reviewer')
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'stale')).toThrow('current approval')
+    const parked = ctx.projects.recordTaskReviewApproval(submitted.id, 'current')
+    expect(parked.status).toBe('Review')
+    expect(resolveBoardColumn(parked, columns).kind).toBe('approve')
+    const changed = ctx.projects.record(submitted.id, { result: 'Replaced work' })
+    expect(changed).not.toHaveProperty('reviewApproval')
+    expect(resolveBoardColumn(changed, columns).kind).toBe('review')
+  } finally { await ctx.fiber.dispose() }
+})
 
 const agent = { role: 'researcher', runtime: 'free', model: '', instructions: '' }
 

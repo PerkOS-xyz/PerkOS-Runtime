@@ -404,6 +404,31 @@ export interface Routine {
 
 export type RoutineDraft = Omit<Routine, 'id' | 'projectId' | 'createdAt' | 'lastRunAt' | 'lastTaskId'> & { id?: string }
 
+export interface TaskPlanBrief {
+  prompt: string
+  acceptance: string
+  files: string[]
+}
+
+export type TaskPlanning = {
+  attemptId: string
+  revision: string
+  request: string
+} & (
+  | { state: 'running' }
+  | { state: 'accepted'; brief: TaskPlanBrief }
+  | { state: 'clarification' | 'failed'; notice: string }
+  | { state: 'split'; slices: Array<TaskPlanBrief & { name: string }> }
+)
+
+/** The reviewer's approval of a submission, pending the person's decision. */
+export interface TaskReviewApproval {
+  reviewId: string
+  source: string
+  tree?: string
+  at: number
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -427,6 +452,8 @@ export interface Task {
   /** Project-relative paths this task expects to change. */
   files?: string[]
   status: TaskStatus
+  planning?: TaskPlanning
+  reviewApproval?: TaskReviewApproval
   /** The current Done status came from closing a replaced review. */
   reviewClosed?: true
   /** When the task entered its current column, in milliseconds. */
