@@ -375,6 +375,6 @@ export class Home extends Service {
     const coordinator = this.ctx.get('coordinator')
     const rulesToReview = projects.flatMap(project =>
       (coordinator?.rulesToReview(project.id) ?? []).map(rule => ({ ...rule, projectId: project.id })))
-    return { chats, projects: progress, agents, review, rulesToReview, graph: { nodes, links } }
+    return { chats, projects: progress, agents, review, rulesToReview, pausedReviewers: this.ctx.projects.pausedReviewers(), graph: { nodes, links } }
   }
 }

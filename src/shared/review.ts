@@ -141,7 +141,7 @@ export function reviewTimeout(runtime: string, changedLines = 0): number {
   return Math.min(900_000, (REVIEW_TIMEOUTS[runtime] ?? REVIEW_TIMEOUTS.default!) + Math.ceil(Math.max(0, changedLines - 60) / 40) * 60_000)
 }
 
-const DAY_MS = 86_400_000
+export const REVIEW_HISTORY_MS = 86_400_000
 
 /** What the shared review records of the last day say about one reviewer. */
 export interface ReviewerHistory {
@@ -164,7 +164,7 @@ const percentile = (sorted: number[], p: number): number => sorted[Math.min(sort
  */
 export function reviewerHistory(records: readonly Pick<ReviewRecord, 'nodeId' | 'agentId' | 'state' | 'note' | 'startedAt' | 'finishedAt'>[], nodeId: string, agentId: string, now = Date.now()): ReviewerHistory {
   const done = records
-    .filter(r => r.nodeId === nodeId && r.agentId === agentId && r.finishedAt !== undefined && now - r.finishedAt <= DAY_MS
+    .filter(r => r.nodeId === nodeId && r.agentId === agentId && r.finishedAt !== undefined && now - r.finishedAt <= REVIEW_HISTORY_MS
       && (r.state === 'approved' || r.state === 'sent back' || r.state === 'asked the person' || (r.state === 'failed' && /timed out|before the deadline/i.test(r.note))))
     .sort((a, b) => a.finishedAt! - b.finishedAt!)
   // A review that ran out of time took at least its deadline, so it counts with that time.

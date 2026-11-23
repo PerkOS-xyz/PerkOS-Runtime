@@ -1,4 +1,12 @@
-import type { ReviewDecision, Task, TaskRepair } from './contract'
+import type { ReviewDecision, Task, TaskRepair, TaskReview } from './contract'
+
+export const INVALID_REVIEW_VERDICT = 'Reviewer returned an invalid verdict.'
+export const BUILDER_STOPPED = 'The builder stopped: '
+
+export function invalidReviewerVerdict(review: Pick<TaskReview, 'state' | 'note' | 'decision'>): boolean {
+  return (review.state === 'failed' && review.note.startsWith(INVALID_REVIEW_VERDICT))
+    || (review.state === 'asked the person' && review.decision === undefined && !review.note.startsWith(BUILDER_STOPPED))
+}
 
 /** The decisions only a person makes, as a reviewer names them on its DECISION line and as the person reads them. */
 export const REVIEW_DECISIONS: Readonly<Record<ReviewDecision, string>> = {
