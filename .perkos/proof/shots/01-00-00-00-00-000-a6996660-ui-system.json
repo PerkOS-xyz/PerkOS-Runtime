@@ -1,0 +1,10 @@
+[
+  {"size":"1440x900","view":"home"},
+  {"size":"1440x900","view":"board","chat":"open"},
+  {"size":"1024x700","view":"board","chat":"open"},
+  {"size":"1440x900","view":"board-perkos-light","chat":"open"},
+  {"size":"1440x900","view":"board-ethereum","chat":"open"},
+  {"size":"1440x900","view":"agents"},
+  {"size":"1024x700","view":"nodes"},
+  {"size":"1440x900","view":"settings"}
+]
