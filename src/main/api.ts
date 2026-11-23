@@ -126,7 +126,6 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
-  'listeners.list', 'listeners.save', 'listeners.pause', 'listeners.test', 'listeners.log', 'listeners.remove',
 ])
 
 /**
@@ -1545,6 +1544,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
+      if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
@@ -1639,7 +1639,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Apply the caller restrictions to the registered handlers.
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
-  if (!host.local) for (const name of WINDOW_ONLY) handlers[name] = refuse
+  if (!host.local) {
+    for (const name of WINDOW_ONLY) handlers[name] = refuse
+    // Listener configuration, tests and results belong to the window on the owning computer.
+    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.')) handlers[name] = refuse
+  }
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
   if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }

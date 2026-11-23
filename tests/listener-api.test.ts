@@ -100,10 +100,12 @@ it('refuses all listener calls from paired devices and linked computers', async 
   expect(await client(desktop).log(projectId, id)).toEqual([])
 })
 
-it('blocks a paired device from forwarding listener calls to another computer', () => {
-  const { handlers } = createApi(ctx, { ...desktop, local: false, scope: 'act' })
-  for (const method of ['list', 'save', 'pause', 'test', 'log', 'remove']) {
-    expect(() => handlers['nodes.call']!('linked-node', 'listeners.' + method, [projectId]))
-      .toThrow('computer itself')
+it('blocks desktops and paired devices from forwarding listener calls to another computer', () => {
+  for (const host of [desktop, { ...desktop, local: false, scope: 'act' as const }]) {
+    const { handlers } = createApi(ctx, host)
+    for (const method of ['list', 'save', 'pause', 'test', 'log', 'remove']) {
+      expect(() => handlers['nodes.call']!('linked-node', 'listeners.' + method, [projectId]))
+        .toThrow('computer itself')
+    }
   }
 })
