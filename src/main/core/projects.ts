@@ -72,7 +72,10 @@ function reviewSource(task: Task): string {
   return `${work}:${text}`
 }
 
-function readProject(value: unknown): Project | undefined {
+// Persist the sharing restriction before any project or board change is published.
+type SavedProject = Project & { localWorkflow?: true }
+
+function readProject(value: unknown): SavedProject | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
   const createdAt = field(value, 'createdAt')
   const updatedAt = field(value, 'updatedAt')
@@ -84,6 +87,7 @@ function readProject(value: unknown): Project | undefined {
     name,
     goal: goal ?? '',
     ...(folder === undefined || folder === '' ? {} : { folder }),
+    ...(field(value, 'localWorkflow') === true ? { localWorkflow: true as const } : {}),
     ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
@@ -213,7 +217,7 @@ export class Projects extends Service {
   private readonly projectsFile: string
   private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
-  private items: Project[]
+  private items: SavedProject[]
   private readonly reviewsRead = new Map<string, ReviewIndex>()
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
@@ -228,7 +232,7 @@ export class Projects extends Service {
     this.projectsFile = join(config.dataDir, 'projects.json')
     if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
-    this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
+    this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
     // Refresh cached reviews before other listeners read the board.
@@ -376,7 +380,8 @@ export class Projects extends Service {
   }
 
   /** A project with its board's shared settings. */
-  private withBoard(project: Project): Project {
+  private withBoard({ localWorkflow: _localWorkflow, ...project }: SavedProject): Project & { boardColumns?: BoardColumn[] } {
+    const columns = this.boardColumns(project.id)
     const allow = this.allowed(project.id)
     const business = this.sharedBusiness(project.id)
     project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
@@ -386,7 +391,7 @@ export class Projects extends Service {
     const excludedBuildNodes = Array.isArray(excluded) ? excluded.filter((id): id is string => typeof id === 'string') : []
     const excludedAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildAgents']
     const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
-    return { ...project, ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    return { ...project, ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
   private projectTheme(id: string): Project['theme'] {
@@ -429,7 +434,12 @@ export class Projects extends Service {
     return { ...(origin === undefined ? {} : { desk: origin }), ...(team === undefined || team.length === 0 ? {} : { team }) }
   }
 
-  /** Rollout sets the flag after validating the desk and its seat bindings. */
+  isLocalOnly(id: string): boolean {
+    return this.items.some(project => project.id === id && project.localWorkflow === true)
+      || this.ctx.oplog.get(projectScope(id), PROJECT, id)?.boardColumnsEnabled === true
+  }
+
+  /** Activated workflows read their columns from the saved descriptor. */
   boardColumns(projectId: string): BoardColumn[] | undefined {
     const saved = this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)
     if (saved?.boardColumnsEnabled !== true) return undefined
@@ -457,8 +467,39 @@ export class Projects extends Service {
    * @returns the updated project.
    */
   setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
-    if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name, ...(origin.descriptor === undefined ? {} : { descriptor: origin.descriptor }) }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    const project = this.items.find(item => item.id === id)
+    if (!project) throw new Error('That project no longer exists.')
+    const descriptor = origin.descriptor === undefined ? undefined : readDesk(origin.descriptor)
+    const columns = descriptor?.columns
+    if (this.isLocalOnly(id) || columns) {
+      if (!project.localWorkflow || !descriptor || !columns || this.desk(id).desk || this.board(id).length > 0
+        || descriptor.id !== origin.id || descriptor.version !== origin.version) {
+        throw new Error('Custom board workflows require a new local project.')
+      }
+      if (this.review(id) !== 'reviewer' || this.mergePolicy(id).mergeAfterApproval || this.router(id)?.moves) {
+        throw new Error('Custom boards require an assigned reviewer and a person to accept each merge.')
+      }
+      const nodeId = this.ctx.nodes.self().id
+      const owners = new Map<string, string>()
+      for (const column of columns) {
+        if (column.seat === undefined) continue
+        const matches = team.filter(seat => seat.seat === column.seat)
+        const seat = matches[0]
+        const agent = seat && this.ctx.bots.get(seat.agentId)
+        if (matches.length !== 1 || !seat || !agent || seat.nodeId !== nodeId
+          || (agent.orgId !== undefined && agent.orgId !== project.orgId)
+          || (column.kind === 'review' && agent.role.trim().toLowerCase() !== 'reviewer')) {
+          throw new Error(`${column.label} requires a valid local agent in its assigned seat.`)
+        }
+        owners.set(column.kind, agent.id)
+      }
+      if (owners.get('build') === owners.get('review')) throw new Error('Build and Review require different agents.')
+    }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+      desk: { id: origin.id, version: origin.version, name: origin.name, ...(descriptor === undefined ? {} : { descriptor }) },
+      team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })),
+      ...(columns === undefined ? {} : { boardColumnsEnabled: true }),
+    })
     return this.project(id)!
   }
 
@@ -519,6 +560,7 @@ export class Projects extends Service {
   }
 
   setMerger(id: string, merger: Project['merger']): Project {
+    if (merger && this.isLocalOnly(id) && merger.nodeId !== this.ctx.nodes.self().id) throw new Error('This board requires a local merger.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: merger ?? null })
     return this.project(id)!
   }
@@ -530,6 +572,9 @@ export class Projects extends Service {
 
   setRouter(id: string, router: NonNullable<Project['router']> | null): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
+    if (router && this.isLocalOnly(id) && (router.moves || router.nodeId !== this.ctx.nodes.self().id)) {
+      throw new Error('This board uses its assigned seats on this computer.')
+    }
     const { excluded, builders, mergerBuilds } = router?.settings ?? {}
     if (excluded !== undefined && (!Array.isArray(excluded) || !excluded.every(id => typeof id === 'string' && /^[^:\s]+$/.test(id)))) {
       throw new Error('Choose computers by their IDs.')
@@ -709,10 +754,10 @@ export class Projects extends Service {
    * @param draft - the business, a name and an optional goal.
    * @returns the new project.
    */
-  create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Project {
+  create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>, localWorkflow = false): Project {
     if (!this.ctx.orgs.has(draft.orgId)) throw new Error('That business no longer exists.')
     const now = Date.now()
-    const project: Project = { id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
+    const project: SavedProject = { ...(localWorkflow ? { localWorkflow: true } : {}), id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
     this.items.push(project)
     this.saveProjects()
     this.seedMergePolicy(project.id)
@@ -728,8 +773,9 @@ export class Projects extends Service {
    * @param shared - the project's id, name and goal, and its business's name.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
+    if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
     const business = shared.business?.trim() || this.sharedBusiness(shared.id)
     if (business !== undefined && this.sharedBusiness(shared.id) === undefined) {

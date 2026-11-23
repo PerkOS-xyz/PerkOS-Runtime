@@ -17,6 +17,7 @@ import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
+import { scopeProject } from './board'
 import { journalSync } from './sync-journal'
 
 declare module '@deepseek-ai/cordis' {
@@ -51,9 +52,18 @@ function add(total: ApplyReport, value: unknown): void {
 }
 
 /** The scopes this node keeps a shared log for. */
-export function isSharedScope(scope: string, projects: { project(id: string): Project | undefined }): boolean {
+export function isSharedScope(scope: string, projects: { project(id: string): Project | undefined; isLocalOnly?(id: string): boolean }): boolean {
   if (scope === 'global') return true
-  return scope.startsWith('project:') && projects.project(scope.slice('project:'.length)) !== undefined
+  const id = scopeProject(scope)
+  return id !== undefined && !projects.isLocalOnly?.(id) && projects.project(id) !== undefined
+}
+
+export function sharedOps(ops: readonly unknown[]): readonly unknown[] {
+  if (ops.some(op => {
+    const change = op as { entity?: unknown; field?: unknown; value?: unknown } | null | undefined
+    return change?.entity === 'project' && change.field === 'boardColumnsEnabled' && change.value === true
+  })) throw new Error('Custom board workflows cannot be activated through shared data.')
+  return ops
 }
 
 /** Pull from the receiver's actual vector, including its own missing records during recovery. */
@@ -172,7 +182,7 @@ export class OplogSync extends Service {
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const share = this.ctx.nodes.sharingFrom?.(nodeId)
     const grant = linkGrants.get(this.ctx.root)?.(nodeId)
-    const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
+    const scopes = ['global', ...this.ctx.projects.list().filter(project => shared.has(project.id) && !this.ctx.projects.isLocalOnly?.(project.id)).map(project => `project:${project.id}`)]
     for (const scope of scopes) {
       if (!readsScope(share, scope) || (share !== undefined && share.agents !== 'all')) continue
       if (only !== undefined && !only.includes(scope)) continue
@@ -193,7 +203,7 @@ export class OplogSync extends Service {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
     }, () => this.ctx.oplog.vector(scope), ops => {
-      const taken = this.ctx.oplog.apply(scope, ops)
+      const taken = this.ctx.oplog.apply(scope, sharedOps(ops))
       add(report.pulled, taken)
       return taken
     })

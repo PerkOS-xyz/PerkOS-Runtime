@@ -105,6 +105,12 @@ export class Desks extends Service {
     }
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
+    if (desk.columns) {
+      if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
+      if (power['project.review'] === 'person' || power['project.mergeAfterApproval'] === true) {
+        throw new Error('Custom boards require an assigned reviewer and a person to accept each merge.')
+      }
+    }
     if (!input.atTheWindow && (power['project.merger'] !== undefined && power['project.merger'] !== null || power['project.mergeAfterApproval'] === true || power['project.selfRepair'] === false)) throw new Error(AT_THE_COMPUTER)
 
     // Everything that can refuse, before anything is made.
@@ -125,7 +131,7 @@ export class Desks extends Service {
 
     const self = this.ctx.nodes.self()
     const made: Bot[] = []
-    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal: answerFor(desk, answers, 'project.goal') ?? '' })
+    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal: answerFor(desk, answers, 'project.goal') ?? '' }, desk.columns !== undefined)
     try {
       if (desk.theme !== undefined) this.ctx.projects.update(project.id, { theme: desk.theme })
       if (folder !== undefined) this.ctx.projects.setFolder(project.id, folder)
