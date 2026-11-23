@@ -1,3 +1,4 @@
+import { taskScope } from './task-scope'
 import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
@@ -117,6 +118,8 @@ export type WorkRecord = Partial<{
   repair: Task['repair'] | null
   splitInto: string[] | null
   changeSize: Task['changeSize'] | null
+  files: string[]
+  scopeRetried: true
   sizeRepair: Task['sizeRepair'] | null
   splitFrom: Task['splitFrom'] | null
   reviewNotice: string | null
@@ -1383,6 +1386,11 @@ export class Projects extends Service {
         : expected?.state !== 'running' || planning.attemptId !== expected.attemptId || planning.revision !== expected.revision)) {
       throw new Error('The planning evidence is invalid or out of date.')
     }
+    if (planning.state === 'accepted' || planning.state === 'split') {
+      const expand = taskScope(this.project(task.projectId)?.folder)
+      const briefs = planning.state === 'accepted' ? [planning.brief] : planning.slices
+      for (const brief of briefs) brief.files = expand(brief.files)
+    }
     this.ctx.oplog.write(projectScope(task.projectId), TASK, id, {
       planning,
       ...(planning.state === 'accepted' ? {
@@ -1404,7 +1412,7 @@ export class Projects extends Service {
       || task.conflicts?.some(conflict => ['planning', 'name', 'prompt', 'acceptance', 'files', 'parents', 'outsideWaits'].includes(conflict.field))) {
       throw new Error('This split proposal is out of date or already confirmed.')
     }
-    const originalScope = task.files
+    const originalScope = task.files && taskScope(this.project(task.projectId)?.folder)(task.files)
     if (proposal.slices.some(slice => slice.files.length === 0 || slice.files.some(file =>
       file.trim() !== file || /[\x00-\x1f\x7f]/.test(file) || (originalScope?.length && !originalScope.includes(file))))) {
       throw new Error('Every split slice needs a file scope within the original task’s scope.')
@@ -1572,6 +1580,8 @@ export class Projects extends Service {
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
+    if (record.files !== undefined) fields.files = readTaskFiles(record.files)
+    if (record.scopeRetried !== undefined) fields.scopeRetried = record.scopeRetried
     if (record.mergeChecks !== undefined) fields.mergeChecks = record.mergeChecks
     else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
       || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null

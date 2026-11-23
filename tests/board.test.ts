@@ -71,10 +71,10 @@ it('reads the first 20 valid outside waits from the shared record', () => {
   expect(readTask('p', 't', { name: 'Task', outsideWaits: first })).not.toHaveProperty('outsideWaits')
 })
 
-it('reads at most 30 distinct valid task files in order', () => {
+it('reads distinct valid task files in order, including scopes over 30 files', () => {
   const paths = ['a'.repeat(300), ...Array.from({ length: 30 }, (_, index) => `src/file-${index}.ts`)]
   const files = ['', null, 1, {}, '   ', 'b'.repeat(301), paths[0], ...paths]
-  expect(readTask('p', 't', { name: 'Task', files })?.files).toEqual(paths.slice(0, 30))
+  expect(readTask('p', 't', { name: 'Task', files })?.files).toEqual(paths)
   expect(readTask('p', 't', { name: 'Task', files: [null, 1, ''] })).not.toHaveProperty('files')
   expect(readTask('p', 't', { name: 'Task', files: 'src/file.ts' })).not.toHaveProperty('files')
 })
