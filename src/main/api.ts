@@ -171,8 +171,11 @@ export const NOT_FROM_A_DEVICE = 'Do this in PerkOS Runtime on the computer itse
  */
 export const NOT_FOR_AN_AGENT = 'An agent can only look at another computer. A person does this in PerkOS Runtime.'
 
-/** These evidence reads are reserved for people and their coordinating devices. */
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE])
+const PROJECT_DECISIONS = 'projects.sparky.decisions'
+const DECISIONS_DESKTOP_ONLY = 'Open project decisions in a PerkOS Runtime desktop window.'
+
+/** Agent runs may not read this evidence or the person's decisions. */
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
@@ -197,7 +200,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'desks.list', 'desks.picker', 'desks.get',
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
-  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', 'plans.get', 'coordination.get', 'brakes.get',
+  'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
@@ -848,6 +851,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.sparkyDesk.latestStatus(text(id, 'project'), through(), AbortSignal.timeout(25_000), true)
     },
     'projects.sparky.status': id => ctx.sparkyDesk.status(text(id, 'project'), host.peer === undefined ? through() : null),
+    [PROJECT_DECISIONS]: id => {
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) {
+        throw new Error(DECISIONS_DESKTOP_ONLY)
+      }
+      const project = projectForAction(id)
+      return ctx.sparkyDesk.decisions(project)
+    },
     'projects.sparky.did': async (id, action, taskIds, failed, note) => {
       const projectId = text(id, 'project')
       const done = Array.isArray(taskIds) ? taskIds.map(each => text(each, 'task')) : []
@@ -1466,6 +1476,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
+      if (device && method === PROJECT_DECISIONS) throw new Error(DECISIONS_DESKTOP_ONLY)
       if (coordinate && PERSON_APPROVALS.has(text(method, 'call'))) throw new Error(COORDINATOR_CANNOT_APPROVE)
       if (coordinate && method === 'projects.remove') throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
       if (coordinate && method === 'tasks.remove') throw new Error(COORDINATOR_NO_LINKED_TASK_REMOVAL)

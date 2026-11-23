@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
@@ -2653,6 +2654,39 @@ describe('Sparky proposals', () => {
       })
       expect(ctx.projects.board(project.id).map(each => each.id)).toEqual(expect.arrayContaining([task.id, waiting.id]))
       expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('reads all current person decisions, including project-level ones, from the desktop', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Decision list' })
+      ctx.projects.setReview(project.id, 'person')
+      const current = ctx.projects.project(project.id)!
+      const tasks = Array.from({ length: 27 }, (_, i) => {
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Approval ' + i })
+        ctx.projects.record(task.id, { status: 'Review', result: 'Finished.' })
+        return task
+      })
+      const repair = ctx.projects.createTask({ projectId: project.id, name: 'Automatic repair' })
+      ctx.projects.record(repair.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: MERGE_CARD_CONFLICT })
+      const stall = { since: Date.now() - 31 * 60_000, at: Date.now(), text: 'The merge turn cannot be read.' }
+      activeMergeStalls(ctx).set(project.id, stall)
+      expect(ctx.sparkyDesk.snapshot(current).groups.find(group => group.decision === 'look')).toMatchObject({ more: 2 })
+      expect(ctx.sparkyDesk.snapshot(current, undefined, { complete: true }).groups.find(group => group.decision === 'running')?.items)
+        .toContainEqual(expect.objectContaining({ taskId: repair.id, repairing: true }))
+
+      const { handlers } = createApi(ctx, { local: true, openExternal: async () => {}, pickFolder: async () => undefined })
+      const client = buildApi(async <T>(method: string, ...args: unknown[]) => await handlers[method]!(...args) as T, () => () => {})
+      const decisions = await client.projects.sparky.decisions(project.id)
+      expect(decisions).toEqual({
+        at: expect.any(Number),
+        items: expect.arrayContaining([
+          ...tasks.map(task => ({ taskId: task.id, name: task.name, reason: 'Ready for your review.', personAction: 'Record your review decision on the task card.' })),
+          { name: 'Merge turn stalled', reason: stall.text, since: stall.since, personAction: 'Check the project merge turn.' },
+        ]),
+      })
+      expect(decisions.items).toHaveLength(tasks.length + 1)
     } finally { await ctx.fiber.dispose() }
   })
 
