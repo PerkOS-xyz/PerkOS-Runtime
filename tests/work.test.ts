@@ -16,7 +16,7 @@ import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
@@ -91,16 +91,17 @@ const until = async (check: () => boolean): Promise<void> => {
   await expect.poll(check, { timeout: workTimeout }).toBe(true)
 }
 
-function setup(ctx: Context): { scout: string; task: (name: string, prompt?: string) => Task } {
+function setup(ctx: Context, checkout = true): { scout: string; task: (name: string, prompt?: string) => Task } {
   const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'fake', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
+  if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
 function planningTask(ctx: Context) {
   const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'fake', model: '', instructions: 'Builder instructions' })
   const planner = ctx.bots.create({ name: 'Planner', role: 'researcher', runtime: 'fake', model: 'planner-model', instructions: 'Planner persona' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Planning', goal: 'Unrelated project goal' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Planning', goal: 'Unrelated project goal' })
   const columns: BoardColumn[] = [
     { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
     { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
@@ -316,7 +317,7 @@ it.each(['hand in', 'stop after taking', 'stop before taking'] as const)('clears
     mkdirSync(folder)
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
-    ctx.projects.setFolder(project.id, folder)
+    ctx.projects.setFolder(project.id, testCheckout(dataDir, folder))
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Build from outside', agentId: agent.id })
     const current = () => ctx.projects.task(task.id)
     const cardText = () => cardActivity({
@@ -346,12 +347,12 @@ it.each(['hand in', 'stop after taking', 'stop before taking'] as const)('clears
 it('continues the same build after two drops without sending it to Backlog', async () => {
   const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [50, 100] }, true)
   try {
-    const draft = setup(ctx).task('Recover this')
+    const draft = setup(ctx, false).task('Recover this')
     const folder = join(dataDir, 'project')
     mkdirSync(folder)
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
-    ctx.projects.setFolder(draft.projectId, folder)
+    ctx.projects.setFolder(draft.projectId, testCheckout(dataDir, folder))
     ctx.projects.setAccess(draft.projectId, 'full')
     const states: Task[] = []
     ctx.on('tasks/changed', (_projectId, tasks) => {
@@ -463,14 +464,14 @@ it('moves a build with denied commands to a proven local builder before review',
   const ctx = await core()
   try {
     await ctx.plugin(Log, { dataDir })
-    const { scout, task } = setup(ctx)
+    const { scout, task } = setup(ctx, false)
     const ready = ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' })
     const blocked = task('Repair this')
     const folder = join(dataDir, 'project')
     mkdirSync(folder)
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
-    ctx.projects.setFolder(blocked.projectId, folder)
+    ctx.projects.setFolder(blocked.projectId, testCheckout(dataDir, folder))
     ctx.projects.setAccess(blocked.projectId, 'full')
     const attempts: Array<{ agent: string; folder?: string; prompt: string }> = []
     commandReports = request => {
@@ -518,7 +519,7 @@ it('moves a build with denied commands to a proven local builder before review',
   } finally { await ctx.fiber.dispose() }
 })
 
-it.each([true, false])('moves to another computer when an able builder is there (%s)', async remoteCanRun => {
+it.each([true, false])('moves a legacy command retry without a worktree to an able builder (%s)', async remoteCanRun => {
   const ctx = await core()
   try {
     await ctx.plugin(Log, { dataDir })
@@ -528,6 +529,7 @@ it.each([true, false])('moves to another computer when an able builder is there 
     const remote = { id: 'studio', name: 'Studio', state: 'online' as const, url: '', queued: [], linkedAt: 0 }
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([remote])
     vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+      if (method === 'projects.folderReady') return true
       if (method === 'bots.list') return [{ ...ctx.bots.get(scout), id: 'remote-builder', name: 'Studio builder', commandDeniedUntil: undefined, commandOutcome: remoteCanRun ? 'ran' : undefined }]
       if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
       if (method === 'tasks.work') return []
@@ -535,10 +537,9 @@ it.each([true, false])('moves to another computer when an able builder is there 
       if (method === 'nodes.load') return undefined
       throw new Error(method)
     })
-    commandReports = () => [{ type: 'command', outcome: 'denied' }]
-    reply = async function* () { throw new Error('Runtime ended after tool refusals') }
-    ctx.work.start(item.id)
-    await until(() => ctx.work.states().length === 0)
+    ctx.bots.observeCommand(scout, 'denied', item.projectId)
+    const recovering = ctx.projects.record(item.id, { status: 'In progress', dispatchState: 'working' })
+    await ctx.work.retryWithoutCommands(recovering, ctx.bots.get(scout)!, ctx.projects.project(item.projectId)!)
     const current = ctx.projects.task(item.id)!
     expect(current.status).toBe('Backlog')
     expect(current.reviewRounds).toBeUndefined()
@@ -570,6 +571,7 @@ it('does not route from an answer that mentions denial or from a mixed command r
     await until(() => ctx.projects.task(textOnly.id)?.status === 'Review')
     commandReports = () => [{ type: 'command', outcome: 'denied' }, { type: 'command', outcome: 'ran' }]
     const mixed = task('Mixed')
+    ctx.projects.setAccess(mixed.projectId, 'full')
     ctx.work.start(mixed.id)
     await until(() => ctx.projects.task(mixed.id)?.status === 'Review')
     expect(ctx.projects.task(textOnly.id)?.commandAttempt).toBeUndefined()
@@ -582,13 +584,13 @@ it('does not route from an answer that mentions denial or from a mixed command r
 it('ignores an Ask first refusal while recording a denial of an allowed Bash command', async () => {
   const ctx = await core()
   try {
-    const { scout, task } = setup(ctx)
+    const { scout, task } = setup(ctx, false)
     const refused = task('Outside the allow list')
     const folder = join(dataDir, 'plain-project')
     mkdirSync(folder)
     execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'Initial'], { cwd: folder })
-    ctx.projects.setFolder(refused.projectId, folder)
+    ctx.projects.setFolder(refused.projectId, testCheckout(dataDir, folder))
     ctx.projects.setAccess(refused.projectId, 'ask')
     commandReports = () => [{ type: 'command', outcome: 'denied', input: { command: 'custom-check' } }]
     ctx.work.start(refused.id)
@@ -611,7 +613,7 @@ it('keeps the agent out of builds across projects and manual starts until a comm
   try {
     const { scout, task } = setup(ctx)
     const item = task('Start it myself')
-    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
+    const other = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Other project' })
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
@@ -767,11 +769,11 @@ exit 1
       ...CODEX, binary: 'perkos-test-codex',
       account: async () => ({ signedIn: true, detail: '', models: ['m'], defaultModel: 'm' }),
     }] })
-    const { task } = setup(ctx)
+    const { task } = setup(ctx, false)
     const item = task('Finish with a busy temporary folder')
     const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'codex', model: '', instructions: '' })
     ctx.projects.record(item.id, { agentId: agent.id })
-    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.setFolder(item.projectId, testCheckout(dataDir, repo))
     ctx.projects.setAccess(item.projectId, 'ask')
     ctx.work.start(item.id)
     await until(() => ctx.work.states().length === 0)
@@ -820,14 +822,14 @@ it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal',
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
     const split = vi.spyOn(ctx.coordinator, 'splitOversized')
-    const { task } = setup(ctx)
+    const { task } = setup(ctx, false)
     const item = task('Whole change', 'Build the first feature\nBuild the second feature')
     ctx.projects.updateTask(item.id, { acceptance: 'First feature works\nSecond feature works' })
     let answerSparky!: (answer: string) => void
     const answer = new Promise<string>(resolve => { answerSparky = resolve })
     const consult = vi.spyOn(ctx.work, 'consult').mockReturnValueOnce(answer)
       .mockResolvedValue(outcome === 'second empty' ? proposal : 'Build it as one change.')
-    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.setFolder(item.projectId, testCheckout(dataDir, repo))
     ctx.projects.setReview(item.projectId, 'person')
     ctx.projects.setMergePolicy(item.projectId, [], 1_000, 60_000)
     const prompts: string[] = []
@@ -1009,8 +1011,9 @@ describe('builder slots', () => {
       expectWaitLine(ctx, third, 'Waits for a free slot on this computer (2 of 2 slots in use) · First, Second')
       const waits = (await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === third.id)
       expect(waits).toEqual([expect.objectContaining({ data: { working: 2, limit: 2, loadPerCore: expect.any(Number) } })])
+      await vi.waitFor(() => expect(release.get(second.agentId!)).toBeTypeOf('function'), { timeout: 5_000 })
       release.get(second.agentId!)!()
-      await vi.advanceTimersByTimeAsync(0)
+      await vi.waitFor(() => expect(ctx.projects.task(third.id)?.dispatchState).toBe('working'), { timeout: 5_000 })
       expect(ctx.projects.task(third.id)?.dispatchState).toBe('working')
     } finally {
       await ctx.fiber.dispose()
@@ -1047,12 +1050,14 @@ describe('builder slots', () => {
       expect(ctx.projects.task(first.id)?.dispatchState).toBe('working')
       expect(ctx.projects.task(low.id)?.dispatchState).toBe('queued')
 
+      await vi.waitFor(() => expect(release.get(first.agentId!)).toBeTypeOf('function'), { timeout: 5_000 })
       release.get(first.agentId!)!()
       await vi.advanceTimersByTimeAsync(30_000)
+      await vi.waitFor(() => expect(release.get(manual.agentId!)).toBeTypeOf('function'), { timeout: 5_000 })
       expect(ctx.projects.task(manual.id)?.dispatchState).toBe('working')
       release.get(manual.agentId!)!()
       await vi.advanceTimersByTimeAsync(30_000)
-      expect(ctx.projects.task(older.id)?.dispatchState).toBe('working')
+      await vi.waitFor(() => expect(ctx.projects.task(older.id)?.dispatchState).toBe('working'), { timeout: 5_000 })
       expect(ctx.projects.task(newer.id)?.dispatchState).toBe('queued')
     } finally {
       await ctx.fiber.dispose()
@@ -1079,9 +1084,10 @@ describe('builder slots', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(ctx.work.states().map(run => run.taskId)).toEqual([first.id])
       for (const task of [stopped, removed]) expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+      await vi.waitFor(() => expect(release.get(first.agentId!)).toBeTypeOf('function'), { timeout: 5_000 })
       release.get(first.agentId!)!()
       await vi.advanceTimersByTimeAsync(30_000)
-      expect(ctx.work.states()).toEqual([])
+      await vi.waitFor(() => expect(ctx.work.states()).toEqual([]), { timeout: 5_000 })
     } finally {
       await ctx.fiber.dispose()
       vi.useRealTimers()
@@ -1255,6 +1261,7 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     const late = task('Held during installation')
     ctx.work.start(long.id)
     await until(() => ctx.projects.task(long.id)?.dispatchState === 'working')
+    await until(() => ctx.projects.task(long.id)?.worktree !== undefined)
     let target = 'first-target'
     const log = vi.fn()
     const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
@@ -1286,6 +1293,7 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     ctx.work.start(duringWait.id)
     await until(() => ctx.projects.task(duringWait.id)?.dispatchState === 'working')
     expect(ctx.work.builderStatus().running).toBe(2)
+    await until(() => ctx.projects.task(duringWait.id)?.worktree !== undefined)
 
     clock.mockReturnValue(now + 40 * 60_000)
     await updater.check(true)
@@ -1452,7 +1460,7 @@ describe('automatic agent selection', () => {
       const reviewer = ctx.bots.create({ name: 'Grok Reviewer', role: '  ReViEwEr  ', runtime: 'fake', model: '', instructions: '' })
       const builder = scenario === 'no builders' ? undefined : ctx.bots.create({ name: 'Builder', role: 'developer', runtime: scenario === 'incompatible builder' ? 'grok' : 'fake', model: '', instructions: '' })
       if (scenario.endsWith('reply')) ctx.bots.create({ name: 'Other Builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build', goal: '' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build', goal: '' })
       const item = ctx.projects.createTask({ projectId: project.id, name: 'Build it', prompt: '', ownerNode: ctx.nodes.self().id, ...(scenario === 'manual reviewer' ? { agentId: reviewer.id } : {}) })
       const prompts: string[] = []
       reply = async function* (request) {
@@ -1629,7 +1637,7 @@ describe('agents working their tasks', () => {
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     await ctx.plugin(Log, { dataDir })
     try {
-      const item = setup(ctx).task('Merge correction')
+      const item = setup(ctx, false).task('Merge correction')
       ctx.projects.setFolder(item.projectId, repo)
       const folder = join(dataDir, 'worktrees', item.projectId, item.id)
       mkdirSync(join(dataDir, 'worktrees', item.projectId), { recursive: true })
@@ -1684,7 +1692,7 @@ describe('agents working their tasks', () => {
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     await ctx.plugin(Log, { dataDir })
     try {
-      const item = setup(ctx).task('Merge journal')
+      const item = setup(ctx, false).task('Merge journal')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, { status, pr: pr.url }, { kind: 'person' })
       if (status === 'Review') {
@@ -1709,7 +1717,7 @@ describe('agents working their tasks', () => {
     if (notice === 'Already merged') view.mockResolvedValueOnce({ ...pr, state: 'OPEN' })
     const ctx = await core({ view } as unknown as PullRequests)
     try {
-      const item = setup(ctx).task('Feature')
+      const item = setup(ctx, false).task('Feature')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.setReview(item.projectId, 'reviewer')
       const current = ctx.projects.record(item.id, { status: 'Review', worktree: join(dataDir, 'absent-worktree'), pushRepo: 'test/repo', reviewAttempt: 'review' })
@@ -1747,7 +1755,6 @@ describe('agents working their tasks', () => {
       const { task } = setup(ctx)
       const parent = task('Merged before restart')
       const child = task('After the merge')
-      ctx.projects.setFolder(parent.projectId, dataDir)
       ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
       ctx.projects.updateTask(child.id, { parents: [parent.id] })
       ctx.projects.setAutoRun(parent.projectId, true)
@@ -1770,7 +1777,7 @@ describe('agents working their tasks', () => {
     const view = vi.fn()
     const ctx = await core({ view } as unknown as PullRequests)
     try {
-      const item = setup(ctx).task('Approval withdrawn during retry')
+      const item = setup(ctx, false).task('Approval withdrawn during retry')
       ctx.projects.setReview(item.projectId, 'reviewer')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, {
@@ -1792,7 +1799,7 @@ describe('agents working their tasks', () => {
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     try {
-      const parent = setup(ctx).task('Merged during an update')
+      const parent = setup(ctx, false).task('Merged during an update')
       ctx.projects.setFolder(parent.projectId, dataDir)
       ctx.projects.record(parent.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
       ctx.nodes.updater = { updating: true, holdingStarts: true, beforeWork: async () => true } as AutoUpdate
@@ -1807,7 +1814,7 @@ describe('agents working their tasks', () => {
     const view = vi.fn(async () => pr)
     const ctx = await core({ find, view, open: async () => { throw new Error('Unexpected PR opening') } })
     try {
-      const item = setup(ctx).task('Feature')
+      const item = setup(ctx, false).task('Feature')
       ctx.projects.setReview(item.projectId, 'person')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, { status: 'Review', branch: 'feature', pushRepo: 'test/repo' })
@@ -1833,7 +1840,7 @@ describe('agents working their tasks', () => {
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
     try {
       await ctx.plugin(Log, { dataDir })
-      const { scout, task } = setup(ctx)
+      const { scout, task } = setup(ctx, false)
       const t = task('Approved change')
       ctx.projects.setFolder(t.projectId, dataDir)
       const approved = ctx.projects.record(t.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: pr.url })
@@ -1898,7 +1905,7 @@ describe('agents working their tasks', () => {
     const ctx = await core({ view } as unknown as PullRequests)
     try {
       ctx.nodes.updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true } as never
-      const { task } = setup(ctx)
+      const { task } = setup(ctx, false)
       const waiting = task('Approved')
       ctx.projects.setFolder(waiting.projectId, dataDir)
       const pr = 'https://github.com/test/repo/pull/1'
@@ -1919,7 +1926,7 @@ describe('agents working their tasks', () => {
     const view = vi.fn(async () => ({ state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1' }))
     const ctx = await core({ view } as unknown as PullRequests)
     try {
-      const item = setup(ctx).task('Already merged')
+      const item = setup(ctx, false).task('Already merged')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, { status, dispatchState: 'held', pr: 'https://github.com/test/repo/pull/1', reviewNotice: 'Waiting for the person', error: 'Old error' })
       expect(await ctx.work.checkMerges()).toBe(1)
@@ -1938,7 +1945,7 @@ describe('agents working their tasks', () => {
     const ctx = await core({ view } as unknown as PullRequests)
     const clock = vi.spyOn(Date, 'now')
     try {
-      const item = setup(ctx).task('Still waiting')
+      const item = setup(ctx, false).task('Still waiting')
       ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, { status: 'Review', dispatchState: 'held', pr: 'https://github.com/test/repo/pull/1', reviewNotice: 'Person decided.', error: 'Keep this' })
       const before = ctx.projects.task(item.id)
@@ -1969,7 +1976,6 @@ describe('agents working their tasks', () => {
       const item = setup(ctx).task('Building again')
       ctx.work.start(item.id)
       await until(() => request !== undefined)
-      ctx.projects.setFolder(item.projectId, dataDir)
       ctx.projects.record(item.id, { pr: 'https://github.com/test/repo/pull/1' })
       expect(await ctx.work.checkMerges()).toBe(1)
       expect(request?.signal?.aborted).toBe(true)
@@ -1995,7 +2001,7 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     try {
       await ctx.plugin(Log, { dataDir })
-      const { task } = setup(ctx)
+      const { task } = setup(ctx, false)
       const item = task('First')
       ctx.projects.setFolder(item.projectId, repo)
       ctx.work.start(item.id)
@@ -2018,7 +2024,7 @@ describe('agents working their tasks', () => {
       git(repo, '-c', 'user.email=test@example.com', 'commit', '-qam', 'Main moved')
       git(repo, 'push', '-q', 'origin', 'main')
       const main = git(repo, 'rev-parse', 'HEAD')
-      if (scenario === 'offline') git(repo, 'remote', 'set-url', 'origin', join(dataDir, 'missing.git'))
+      if (scenario === 'offline') rmSync(origin, { recursive: true })
       if (scenario === 'current') git(saved.worktree!, 'merge', '--ff-only', 'main')
       let content = ''
       let prompt = ''
@@ -2082,7 +2088,7 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     await ctx.plugin(Log, { dataDir })
     try {
-      const { task } = setup(ctx)
+      const { task } = setup(ctx, false)
       const first = task('First')
       const other = ctx.bots.create({ name: 'Other', role: '', runtime: 'fake', model: '', instructions: '' })
       const second = ctx.projects.createTask({ projectId: first.projectId, name: 'Second', agentId: other.id })
@@ -2218,7 +2224,7 @@ describe('agents working their tasks', () => {
     const ctx = await core()
     await ctx.plugin(Log, { dataDir })
     try {
-      const { task } = setup(ctx)
+      const { task } = setup(ctx, false)
       const first = task('First')
       ctx.projects.setFolder(first.projectId, repo)
       ctx.projects.setAccess(first.projectId, 'full')
@@ -2287,7 +2293,7 @@ describe('agents working their tasks', () => {
     git(repo, 'push', '-qu', 'origin', 'main')
     const ctx = await core()
     try {
-      const { task } = setup(ctx)
+      const { task } = setup(ctx, false)
       const item = task('Fix the menu')
       ctx.projects.setFolder(item.projectId, repo)
       ctx.work.start(item.id)
@@ -2306,28 +2312,15 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('keeps a non-repository project in its existing folder', async () => {
+  it('refuses to run in a non-repository project folder', async () => {
     const ctx = await core()
-    // A sandbox's temporary folder can be inside the checkout, where Git discovers its parent repository.
-    const status = vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     try {
-      const { task } = setup(ctx)
-      const item = task('Ordinary folder')
+      const item = setup(ctx, false).task('Ordinary folder')
       ctx.projects.setFolder(item.projectId, dataDir)
-      let folder: string | undefined
-      reply = async function* (request) {
-        folder = request.workspace?.folder
-        yield 'Finished'
-      }
-      ctx.work.start(item.id)
-      await until(() => ctx.work.states().length === 0)
-      expect(folder).toBe(dataDir)
-      expect(ctx.projects.task(item.id)?.branch).toBeUndefined()
-      expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
-    } finally {
-      await ctx.fiber.dispose()
-      status.mockRestore()
-    }
+      expect(() => ctx.work.start(item.id)).toThrow('Choose it in the project’s Folders.')
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining('Choose it in the project’s Folders.') })
+      expect(ctx.work.states()).toEqual([])
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('moves a started task to In progress, streams the work, and waits in Review until the person approves', async () => {

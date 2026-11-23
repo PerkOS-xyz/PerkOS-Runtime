@@ -50,7 +50,7 @@ import { isSharedScope } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
-import { TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
+import { FOLDER_WAIT_SUFFIX, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
 import type { WorkOrders } from './core/work-orders'
@@ -200,7 +200,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
   'routines.list',
-  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
+  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.folderReady', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'chats.history', 'chats.live', 'chats.folder', 'chats.access',
@@ -775,7 +775,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
-    'projects.overview': () => ctx.home.projects(),
+    'projects.overview': () => ctx.home.projects().map(project => ({
+      ...project, folderReady: ctx.projects.readyFolder(project.projectId) !== undefined,
+    })),
+    'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
+      origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
     'projects.adopt': value => ctx.projects.adopt({
       id: text(field(value, 'id'), 'project'),
       name: text(field(value, 'name'), 'name'),
@@ -967,14 +971,40 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
       }
     },
-    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
+    'tasks.create': async value => {
+      const projectId = text(field(value, 'projectId'), 'project')
+      const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value) }
+      if (draft.ownerNode !== undefined || draft.agentId) {
+        await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
+      }
+      return taskWithWarning(ctx.projects.createTask(draft, by))
+    },
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
     },
-    'tasks.buildWaits': id => {
+    'tasks.buildWaits': async id => {
       const project = ctx.projects.project(text(id, 'project'))
-      return project === undefined ? {} : buildWaits(ctx, project)
+      if (project === undefined) return {}
+      const waits = buildWaits(ctx, project)
+      const tasks = ctx.projects.board(project.id).filter(task =>
+        task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
+      const self = ctx.nodes.self().id
+      const local = tasks.filter(task => task.ownerNode === self)
+      if (local.length > 0 && ctx.projects.readyFolder(project.id) === undefined) {
+        const notice = ctx.projects.folderWait(project.id)
+        for (const task of local) waits[task.id] = { ownerNode: self, notice }
+      }
+      await Promise.all(ctx.nodes.list().filter(node => node.state === 'online'
+        && tasks.some(task => task.ownerNode === node.id)).map(async node => {
+        if (await ctx.projects.computerFolderReady(project.id, node.id)) return
+        for (const task of tasks) {
+          if (task.ownerNode !== node.id) continue
+          const notice = task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX) ? task.waitNotice : ctx.projects.folderWait(project.id, node.name)
+          waits[task.id] = { ownerNode: node.id, notice }
+        }
+      }))
+      return waits
     },
     'tasks.moveWaitingBuild': (id, ownerNode, agentId) => {
       const task = ctx.projects.task(text(id, 'task'))
@@ -983,7 +1013,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (task === undefined || move === undefined || move.ownerNode !== ownerNode || move.agentId !== agentId) {
         throw new Error('This move is no longer available. Check the task for an updated offer.')
       }
-      ctx.projects.updateTask(task.id, { ownerNode: move.ownerNode, agentId: move.agentId }, by)
+      return ctx.projects.checkTaskComputer(task.projectId, move.ownerNode).then(() => {
+        ctx.projects.updateTask(task.id, { ownerNode: move.ownerNode, agentId: move.agentId }, by)
+      })
     },
     'tasks.update': (id, patch, project) => {
       const update = taskPatch(patch)
@@ -994,7 +1026,18 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         : ctx.projects.resolveTask(projectId, taskId))?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
+      const save = () => taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
+      if (update.agentId !== undefined || update.ownerNode !== undefined || update.status === 'In progress') {
+        const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
+        if (current !== undefined) {
+          const keepOwner = update.agentId === undefined || update.agentId === current.agentId
+          const owner = update.ownerNode ?? (keepOwner ? current.ownerNode : undefined)
+          if (update.ownerNode !== undefined || update.agentId || (update.agentId === undefined && (owner !== undefined || current.agentId))) {
+            return ctx.projects.checkTaskComputer(current.projectId, owner ?? ctx.nodes.self().id).then(save)
+          }
+        }
+      }
+      return save()
     },
     'tasks.remove': async id => {
       if (coordinate) {
@@ -1007,7 +1050,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.work': () => ctx.work.states(),
     // The run happens on the computer whose agent does the task.
-    'tasks.start': id => onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, by)),
+    'tasks.start': async id => {
+      const task = ctx.projects.task(text(id, 'task'))
+      if (task?.ownerNode !== undefined && !ctx.projects.owns(task)) {
+        await ctx.projects.checkTaskComputer(task.projectId, task.ownerNode)
+      }
+      return onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, by))
+    },
     'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
       ? ctx.work.stop(text(id, 'task'), by)
       : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by)),
@@ -1471,15 +1520,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         || typeof explanation?.rule !== 'string' || typeof explanation.text !== 'string') return refuse('invalid handover')
       const router = ctx.get('router')
       if (router === undefined) return refuse('router is off')
-      return router.handover(taskId, {
-        ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName: to.agentName,
-      }, {
+      const destination = { ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId as string | undefined, agentName: to.agentName as string | undefined }
+      const reason = {
         rule: explanation.rule, text: explanation.text,
         ...(typeof explanation.deadline === 'number' ? { deadline: explanation.deadline } : {}),
         ...(typeof explanation.expectedPlacementAt === 'number' ? { expectedPlacementAt: explanation.expectedPlacementAt } : {}),
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
-      })
+      }
+      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
+        .then(ready => ready ? router.handover(taskId, destination, reason) : refuse('no folder'))
     },
     'nodes.link': (address, code, accountComputerId) => {
       linksHere()
@@ -1535,7 +1585,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
-      const pending = ctx.nodes.call(computer, text(method, 'call'), Array.isArray(args) ? args : [], through())
+      const sent = Array.isArray(args) ? args : []
+      const call = () => ctx.nodes.call(computer, text(method, 'call'), sent, through())
+      const sync = ctx.get('oplogSync')
+      // Share the project's established repository identity before the linked computer selects a checkout.
+      if (method === 'projects.setFolderPath' && typeof sent[0] === 'string' && ctx.projects.folderOrigin(sent[0]) !== undefined && sync !== undefined) {
+        return sync.sync(computer, [projectScope(sent[0])]).then(call)
+      }
+      const pending = call()
       if (method !== 'stats.get') return pending
       return pending.catch((error: unknown) => {
         ctx.get('log')?.error('stats.read', `api.ts nodes.call stats.get (${computer})`, error, { extra: { computer } })

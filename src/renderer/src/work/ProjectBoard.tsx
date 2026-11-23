@@ -197,7 +197,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus; terminal?: boolean } | undefined>()
   const openTask = useCallback((task: Task, terminal = false) => setDialog({ task, terminal }), [])
   const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
-    && (task.status === 'Backlog' || task.dispatchState === 'queued'))
+    && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
   useEffect(() => {
     const read = window.perkos?.tasks?.buildWaits
@@ -970,7 +970,7 @@ const TaskCard = memo(function TaskCard({
   const afterUpdate = task.dispatchState === 'after_update'
   const owner = crewOf(crews, task)
   const queuedNotice = afterUpdate
-    ? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? task.waitNotice ?? 'Starts after the update'
+    ? task.waitNotice ?? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? 'Starts after the update'
     : task.dispatchState === 'queued' ? task.waitNotice : undefined
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
@@ -1002,7 +1002,8 @@ const TaskCard = memo(function TaskCard({
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
-    && (task.status === 'Backlog' || task.dispatchState === 'queued') && task.dispatchState !== 'working'
+    && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
+    && task.waitNotice !== buildWait.notice
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly} />
   const connectionWait = !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
     && <span className="board-card-live" role="status">{task.waitNotice}</span>

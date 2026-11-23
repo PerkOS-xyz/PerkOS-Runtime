@@ -239,7 +239,8 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (input.agent && !input.computer) throw new Error('Give the computer of that agent too.')
     if (!input.agent && !input.computer) {
       const project = (await client.call<Project[]>('projects.list')).find(p => p.id === input.project)
-      if (project?.router?.moves !== true) throw new Error('This project has no router that moves tasks. Give an agent and a computer, or ask the person to choose who routes and turn on Move tasks in Project settings.')
+      if (project === undefined) throw new Error('That project no longer exists.')
+      if (project.router?.moves !== true) throw new Error('Choose a computer or an agent. This project has no router that moves tasks.')
     }
   }
   const tasks = await client.call<Task[]>('tasks.list', [input.project])
@@ -268,7 +269,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     ...(t.outsideWaits?.length ? { outsideWaits: t.outsideWaits.map(wait => `${wait.label} (${wait.status})`) } : {}),
     notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
       : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
-      : t.reviewNotice ?? t.error,
+      : t.reviewNotice ?? t.error ?? t.waitNotice,
     ...(t.pin ? { pinned: true } : {}),
     ...(t.rebalanceNotice === undefined ? {} : { moved: t.rebalanceNotice }),
     ...(t.warning === undefined ? {} : { warning: t.warning }),

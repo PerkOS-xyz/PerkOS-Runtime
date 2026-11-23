@@ -41,7 +41,7 @@ import { setDailyHour, watchDigest } from '../src/main/digest'
 import { Milestones, watchMilestones } from '../src/main/milestones'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
 
@@ -1773,6 +1773,7 @@ describe('Sparky proposals', () => {
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
     vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: peerBots.slice(0, 1) }])
     return vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+      if (method === 'projects.folderReady') return true
       if (method === 'bots.list') return peerBots
       if (method === 'tasks.work') return []
       if (method === 'nodes.load') return { memoryPressure: true, latest: null, series: [] }
@@ -1810,6 +1811,7 @@ describe('Sparky proposals', () => {
         agents: advertised.map(bot => ({ ...bot, role: 'builder', accessLevels: ['full'] })),
       }])
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'projects.folderReady') return nodeId !== noFolder.id && nodeId !== noStatus.id
         if (method === 'bots.list') return nodeId === studio.id ? advertised : builders
         if (method === 'tasks.work') return []
         if (method === 'nodes.load') return { memoryPressure: false }
@@ -1892,6 +1894,8 @@ describe('Sparky proposals', () => {
     const remote = new RemoteAccess(studio, { dataDir: studioDir, webRoot: join(studioDir, 'web'), port })
     try {
       const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      studio.projects.adopt(project)
+      studio.projects.setFolder(project.id, testCheckout(studioDir))
       studio.effect(() => studio.runtimes.add({ ...echo, id: 'codex', accessLevels: ['ask'] }))
       const source = studio.bots.create({
         name: 'Codex 4', role: 'builder', runtime: 'codex', model: 'm', effort: 'high',
@@ -2285,6 +2289,7 @@ describe('Sparky proposals', () => {
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
       vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: bots }])
       vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'projects.folderReady') return ageMs() === 0
         if (method === 'bots.list') return bots
         if (method === 'tasks.work') return []
         if (method === 'nodes.load') return { memoryPressure: false }
@@ -2506,7 +2511,7 @@ describe('Sparky proposals', () => {
     const ctx = await core(true)
     try {
       const { project } = stuck(ctx)
-      const other = ctx.projects.create({ orgId: ctx.orgs.create('Bakery business').id, name: 'Bakery' })
+      const other = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.create('Bakery business').id, name: 'Bakery' })
       const builder = ctx.bots.create({ orgId: project.orgId, name: 'Studio builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
       const baker = ctx.bots.create({ orgId: other.orgId, name: 'Bakery builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
@@ -3099,7 +3104,7 @@ describe('Sparky proposals', () => {
   it('replaces incompatible agents on creates and updates, keeps fitting agents, and clears old failures', async () => {
     const ctx = await core()
     try {
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Coffee shop' })
       const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
       const builder = ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const named = ctx.bots.create({ name: 'Named builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
@@ -3444,6 +3449,7 @@ describe('Sparky proposals', () => {
     try {
       await ctx.plugin(Log, { dataDir })
       const { project, task } = stuck(ctx)
+      ctx.projects.setFolder(project.id, testCheckout(dataDir))
       const { id: computer, name } = ctx.nodes.self()
       ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const proposal = await offer(ctx, project.id, [
@@ -3513,6 +3519,7 @@ it.each([{ reason: 'short of memory' }, { reason: 'too hot', thermalPressure: tr
     const studio = { id: 'studio', name: 'Studio', url: 'http://studio', state: 'online' as const, linkedAt: 0, queued: [], pressure: true, ...(thermalPressure ? { thermalPressure } : {}) }
     const mini = { id: 'mini', name: 'Mini', url: 'http://mini', state: 'online' as const, linkedAt: 0, queued: [], pressure: false }
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
+    vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'projects.folderReady')
     const announced = [
       { nodeId: studio.id, name: studio.name, busy: 0, agents: [
         { id: 'local', name: 'Local builder', role: 'builder', runtime: 'ollama' },

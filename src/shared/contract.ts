@@ -772,6 +772,7 @@ export interface ProjectThread {
 
 /** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
 export interface ProjectOverview {
+  folderReady?: boolean
   projectId: string
   orgId: string
   name: string

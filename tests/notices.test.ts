@@ -21,7 +21,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { questionNotices, reviewNotices, Told, waitingNotice } from '../src/main/notices'
 import { allowList, claudePermissionArgs, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 
 const folders: string[] = []
 afterEach(() => {
@@ -150,7 +150,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
       ctx.projects.setReview(project.id, 'person')
-      ctx.projects.setFolder(project.id, folder)
+      ctx.projects.setFolder(project.id, testCheckout(dataDir, folder))
       expect(() => ctx.projects.setAllowed(project.id, ['npm test && rm -rf ~'])).toThrow(/not one plain command/)
       // The window hears of the new list, as of any change to the board's settings.
       const told: Array<string[] | undefined> = []
@@ -162,7 +162,7 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       const own = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
       ctx.work.start(own.id)
       await expect.poll(() => ctx.projects.task(own.id)?.status).toBe('Review')
-      expect(requests[0]?.workspace).toMatchObject({ folder, access: 'ask', allow: ['npm run e2e', 'make preview'] })
+      expect(requests[0]?.workspace).toMatchObject({ folder: ctx.projects.task(own.id)?.worktree, access: 'ask', allow: ['npm run e2e', 'make preview'] })
 
       // Another computer's work in Review shows on this board, but waits on that computer, not here.
       const scope = `project:${project.id}`

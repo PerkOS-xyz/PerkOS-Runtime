@@ -31,7 +31,7 @@ import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MIN
 import { isReviewReason } from '../../shared/review-reasons'
 import { coverage, validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
-import { type Initiator, initiatorText } from '../../shared/initiator'
+import { BY_ITSELF, type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -40,12 +40,18 @@ import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
+import { folderRepository } from './git'
+
+export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     projects: Projects
+  }
+  interface Events {
+    'projects/folder'(projectId: string): void
   }
   interface Events {
     /** A project was added, edited or deleted. */
@@ -228,6 +234,8 @@ export class Projects extends Service {
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is Project => project !== undefined) : []
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
+    // Existing selected folders supply the repository identity for boards created before it was shared.
+    for (const project of this.items) this.rememberFolderOrigin(project.id, project.folder)
     // Refresh cached reviews before other listeners read the board.
     ctx.on('oplog/changed', (scope, touched) => {
       const projectId = scopeProject(scope)
@@ -283,11 +291,12 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme, this.folderOrigin(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
+      if (touched?.some(field => field.entity === PROJECT && field.field === 'folderOrigin')) ctx.emit('projects/folder', projectId)
     })
     for (const project of this.items) {
       const org = ctx.orgs.list().find(org => org.id === project.orgId)
@@ -788,6 +797,51 @@ export class Projects extends Service {
     return this.withBoard(next)
   }
 
+  folderOrigin(id: string): string | undefined {
+    return text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['folderOrigin'])
+  }
+
+  private rememberFolderOrigin(id: string, folder: string | undefined): void {
+    if (folder === undefined || this.folderOrigin(id) !== undefined) return
+    const origin = folderRepository(folder)?.origin
+    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
+  }
+
+  readyFolder(id: string, expected?: string): { path: string; common: string } | undefined {
+    const path = this.items.find(project => project.id === id)?.folder
+    if (path === undefined) return
+    const origin = this.folderOrigin(id)
+    if (origin === undefined || (expected !== undefined && origin !== expected)) return
+    const repository = folderRepository(path)
+    if (repository?.origin === origin) return { path, common: repository.common }
+  }
+
+  folderWait(id: string, computer?: string): string {
+    if (computer !== undefined) return computer + ' has no checked folder for this project.' + FOLDER_WAIT_SUFFIX
+    const missing = this.items.find(project => project.id === id)?.folder === undefined
+    return this.ctx.nodes.self().name + (missing ? ' has no folder for this project yet.' : ' has no checked folder for this project.') + FOLDER_WAIT_SUFFIX
+  }
+
+  async computerFolderReady(id: string, nodeId: string): Promise<boolean> {
+    if (nodeId === this.ctx.nodes.self().id) return this.readyFolder(id) !== undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', [id, this.folderOrigin(id) ?? null], BY_ITSELF)
+      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 5_000) })
+      return await Promise.race([response, deadline]) === true
+    } catch { // Silent: a peer that cannot confirm its checkout is ineligible for task delivery.
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async checkTaskComputer(id: string, nodeId: string): Promise<void> {
+    const computer = this.computer(nodeId)
+    if (await this.computerFolderReady(id, nodeId)) return
+    throw new Error(this.folderWait(id, nodeId === this.ctx.nodes.self().id ? undefined : computer.ownerName))
+  }
+
   /**
    * Let the project's agents work in a folder, or only talk again.
    * @param id - the project.
@@ -796,15 +850,19 @@ export class Projects extends Service {
    */
   setFolder(id: string, folder: string | undefined): Project {
     if (folder !== undefined && (!isAbsolute(folder) || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true)) throw new Error('That folder does not exist.')
+    if (!this.items.some(project => project.id === id)) throw new Error('That project no longer exists.')
     this.ctx.get('chats')?.resetProjectGitHubPins(id)
     const chats = join(dirname(this.projectsFile), 'chats')
     if (existsSync(chats)) for (const file of readdirSync(chats)) {
       if ((file === `project-${id}.github.json` || file.startsWith(`project-${id}-`) && file.endsWith('.github.json'))) rmSync(join(chats, file), { force: true })
     }
-    return this.change(id, current => {
+    this.rememberFolderOrigin(id, folder)
+    const changed = this.change(id, current => {
       const { folder: _old, ...rest } = current
       return folder === undefined ? rest : { ...rest, folder }
     })
+    this.ctx.emit('projects/folder', id)
+    return changed
   }
 
   /**
