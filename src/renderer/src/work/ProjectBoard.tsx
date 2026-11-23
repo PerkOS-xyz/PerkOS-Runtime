@@ -1,3 +1,4 @@
+import { ThemeLogo, ThemeNetworkHeader, useActiveTemplate } from '../ThemeBranding'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { buildAgentExclusion } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
@@ -174,6 +175,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     ask?: DeskAsk
   }
 }) {
+  const template = useActiveTemplate()
   const [viewChoice, setViewChoice] = useState<{ project: string; compact: boolean }>()
   let savedCompact = false
   try { savedCompact = localStorage.getItem(`perkos.projectBoard.compact.${project.id}`) === 'true' } catch { /* Optional persistence. */ }
@@ -651,8 +653,9 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
 
   const board = (
     <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
+      <ThemeNetworkHeader network={template?.networkHeader} />
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
-        <div className="project-head-row project-head-primary">{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
+        <div className="project-head-row project-head-primary"><ThemeLogo image={template?.logo} />{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
         <div className="project-head-row project-head-secondary">{renderControls(secondaryControls)}
           <div className="project-control project-control-more"><button ref={moreButton} type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>
         </div>
