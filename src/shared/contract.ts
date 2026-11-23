@@ -1567,6 +1567,8 @@ export interface ApprovalView {
   tool: string
   /** The agent's own reason for asking. */
   reason: string
+  /** When LiveTurns first saw this request asking. Older snapshots may omit it. */
+  askedAt?: number
   state: 'asking' | 'allowed' | 'refused' | 'withdrawn'
 }
 
