@@ -379,7 +379,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     return () => { clearInterval(timer); unsubscribe() }
   }, [project.id, moves])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
-  const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true)
+  const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true && message.action?.kind !== 'accept-rule')
   const askedTasks = new Set(questions.map(question => question.taskId))
   const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined

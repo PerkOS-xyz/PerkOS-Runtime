@@ -1307,6 +1307,10 @@ export class Projects extends Service {
     })
     const updated = this.task(id, project.id)!
     this.transition(current, updated, by)
+    if (changesBrief && ['name', 'prompt', 'acceptance', 'files'].some(key =>
+      !isDeepStrictEqual(updated[key as keyof Task], current[key as keyof Task]))) {
+      this.ctx.get('coordinator')?.retireTaskRules(project.id, id)
+    }
     this.warnRepeatedCodes(updated, codeReferences, by)
     return updated
   }
@@ -1397,7 +1401,11 @@ export class Projects extends Service {
         files: planning.brief.files.length ? planning.brief.files : null,
       } : {}),
     })
-    return this.task(id)!
+    const updated = this.task(id)!
+    if (planning.state === 'accepted' && this.planningRevision(updated) !== planning.revision) {
+      this.ctx.get('coordinator')?.retireTaskRules(task.projectId, id)
+    }
+    return updated
   }
 
   /** Confirm the exact proposal the person saw and keep the original card as the final slice. */
@@ -1466,6 +1474,7 @@ export class Projects extends Service {
       this.boards.delete(projectId)
       throw error
     }
+    this.ctx.get('coordinator')?.retireTaskRules(projectId, id)
     for (const child of children) this.step(this.task(child, projectId)!, 'task.created', by)
     return this.task(id, projectId)!
   }

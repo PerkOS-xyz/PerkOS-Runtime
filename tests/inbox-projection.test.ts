@@ -94,11 +94,11 @@ it('preserves separate questions even with the same wording or a message ID shap
   ])
 })
 
-it('clears Done, resolved, and stale review questions while keeping optional rules', () => {
+it('clears Done, resolved, and stale review questions and leaves rule proposals to Home', () => {
   const done = task('done', { status: 'Done' })
   const backlog = task('backlog', { status: 'Backlog' })
   const approved = task('approved', { dispatchState: 'awaiting_merge', reviewNotice: 'Approved by the person.' })
-  const rule = question('rule', { taskId: done.id, action: { kind: 'accept-rule', label: 'Accept', rule: 'Run checks' } })
+  const rule = question('rule', { taskId: backlog.id, action: { kind: 'accept-rule', label: 'Accept', rule: 'Run checks' } })
   expect(rows({ tasks: [done, backlog, approved], messages: [
     question('done-question', { taskId: done.id }),
     question('answered', { ok: true }),
@@ -106,7 +106,7 @@ it('clears Done, resolved, and stale review questions while keeping optional rul
     question('approved-question', { taskId: approved.id }),
     question('lead', { to: 'lead' }),
     rule,
-  ] })).toEqual([expect.objectContaining({ kind: 'rule', message: rule, task: done })])
+  ] })).toEqual([])
 })
 
 it('includes the proposed plan preview and excludes approved and materialized plans', () => {

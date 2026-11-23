@@ -571,7 +571,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     }
     load()
     const off = window.perkos.onEvent(event => {
-      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'turn/done' || event.type === 'runtimes') load()
+      if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'coordination' || event.type === 'turn/done' || event.type === 'runtimes') load()
     })
     return () => {
       alive = false
