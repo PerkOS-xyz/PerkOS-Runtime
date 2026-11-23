@@ -31,4 +31,9 @@ export type ThemeTemplate = {
 }
 export type PortableThemeFile = ThemeFile | ThemeTemplate
 export type BuiltInTheme = { label: string; scheme: ThemeScheme; palette?: ThemeFile; caption?: string; mark?: string }
-export type ProjectTheme = string | ThemeFile
+export type StoredThemeTemplate = Omit<ThemeTemplate, 'logo' | 'sparky' | 'networkHeader'> & {
+  logo?: string
+  sparky?: string
+  networkHeader?: Omit<NonNullable<ThemeTemplate['networkHeader']>, 'logo'> & { logo: string }
+}
+export type ProjectTheme = string | PortableThemeFile

@@ -31,6 +31,7 @@ import { type SettingsTab, SettingsView } from './settings/SettingsView'
 import { UserMenu } from './settings/UserMenu'
 import { ThemesPage } from './ThemesPage'
 import { AppShell, TABS } from './AppShell'
+import { NetworkThemeHeader } from './ThemePreview'
 import { Embers } from './welcome/Embers'
 import { ModelStep } from './welcome/ModelStep'
 import { SetupWizard } from './welcome/SetupWizard'
@@ -996,6 +997,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             else { setHomeVisit(visit => visit + 1); setView('home') }
           }}
         />
+
+      <NetworkThemeHeader />
 
       {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
       <ViewBoundary key={view} view={view}>

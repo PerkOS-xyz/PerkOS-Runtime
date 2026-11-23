@@ -6,14 +6,16 @@ import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
 import { themeNotices } from '../../../shared/trademarks'
 
-import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
+import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
+import { prepareSavedTemplate } from '../theme'
+import type { BuiltInTheme, PortableThemeFile, ProjectTheme, ThemeFile, ThemeScheme, ThemeTemplate } from '../../../shared/themes'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
   eager: true, query: '?url', import: 'default',
 })
 
 type Appearance = NonNullable<Window['perkosTheme']>
-type Form = { kind: 'import'; theme: ThemeFile }
+type Form = { kind: 'import'; theme: PortableThemeFile }
   | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
   | { kind: 'rename'; id: string; name: string }
 
@@ -24,15 +26,19 @@ declare global {
       colorTokens: readonly string[]
       maxBytes: number
       parseTheme: (text: string, bytes: number) => ThemeFile
-      cssTokens: (theme: ThemeFile) => CSSProperties
+      cssTokens: (theme: PortableThemeFile) => CSSProperties
       pickerColor: (value: string) => string
       serializeColor: (token: string, value: string) => string
       editColor: (value: string, hex: string) => string
       getRevision: () => number
       getSettingsRevision: () => number
-      getCustomTheme: (id: string) => ThemeFile | undefined
+      getCustomTheme: (id: string) => PortableThemeFile | undefined
+      getActiveTemplate: () => ThemeTemplate | undefined
       preview: (theme?: ThemeFile) => void
-      saveTheme: (theme: ThemeFile) => void
+      saveTheme: {
+        (theme: ThemeFile): void
+        (theme: ThemeTemplate, prepare: typeof prepareSavedTemplate): Promise<void>
+      }
       renameTheme: (id: string, name: string) => void
       deleteTheme: (id: string) => void
       getPreference: () => string
@@ -79,7 +85,7 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
   return { name, scheme, version: 1, tokens }
 }
 
-function downloadTheme(theme: ThemeFile) {
+function downloadTheme(theme: PortableThemeFile) {
   const file = new Blob([JSON.stringify(theme, null, 2) + '\n'], { type: 'application/json' })
   const url = URL.createObjectURL(file)
   const link = document.createElement('a')
@@ -129,8 +135,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     setError('')
     setReading(true)
     try {
-      const text = file.size <= appearance.maxBytes ? await file.text() : ''
-      setForm({ kind: 'import', theme: appearance.parseTheme(text, file.size) })
+      if (file.size > MAX_THEME_TEMPLATE_BYTES) throw new Error('Theme files must be 544 KiB or smaller.')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const text = new TextDecoder().decode(bytes)
+      let version: unknown
+      try { version = JSON.parse(text)?.version } catch { /* The legacy parser reports the file error. */ }
+      const theme = version === 2 ? await parseThemeTemplateFile(bytes) : appearance.parseTheme(text, file.size)
+      setForm({ kind: 'import', theme })
     } catch (reason) {
       reportError(reason)
     } finally {
@@ -147,7 +158,11 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     if (!form) return
     try {
       if (form.kind === 'rename') appearance.renameTheme(form.id, form.name)
-      else appearance.saveTheme(form.theme)
+      else if (form.theme.version === 2) {
+        setReading(true)
+        void appearance.saveTheme(form.theme, prepareSavedTemplate).then(cancel, reportError).finally(() => setReading(false))
+        return
+      } else appearance.saveTheme(form.theme)
       cancel()
     } catch (reason) {
       reportError(reason)
@@ -217,9 +232,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                   setError('')
                   try {
                     const preview = event.currentTarget.closest('.theme-entry')!.querySelector('.theme-preview')!
-                    const source = action === 'Export' && theme ? theme : readPalette(appearance, label, scheme, preview)
-                    if (action === 'Export') downloadTheme(source)
+                    if (action === 'Export') downloadTheme(theme ?? readPalette(appearance, label, scheme, preview))
+                    else if (theme?.version === 2) setForm({
+                      kind: 'import', theme: { ...theme, name: `${theme.name.slice(0, 75)} copy` },
+                    })
                     else {
+                      const source = readPalette(appearance, label, scheme, preview)
                       const copy = { ...source, name: `${source.name.slice(0, 75)} copy` }
                       edit(copy, copy)
                     }
@@ -300,13 +318,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             </div>
           )}
           <div className="theme-actions">
-            <button type="submit" className="primary">{form.kind === 'import' ? 'Use' : 'Save'}</button>
+            <button type="submit" className="primary" disabled={reading}>{form.kind === 'import' ? 'Use' : 'Save'}</button>
             {form.kind === 'duplicate' && <button type="button" className="ghost" onClick={() => {
               const theme = { ...form.theme, tokens: form.original.tokens }
               appearance.preview({ ...theme, name: form.original.name })
               setForm({ ...form, theme })
             }}>Reset</button>}
-            <button type="button" className="ghost" onClick={cancel}>Cancel</button>
+            <button type="button" className="ghost" disabled={reading} onClick={cancel}>Cancel</button>
           </div>
         </form>
       ) : (
