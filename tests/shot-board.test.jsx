@@ -20,6 +20,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'sparky-update-wait'],
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', undefined, 'task-agent-note', true, 'closed'],
+  ['closed', undefined, 'task-review-note', false, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
@@ -30,9 +31,10 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'board', false, 'closed', undefined, false, false, true],
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false, active = false) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}${active ? '&active=true' : ''}`)
-  if (view === 'task-agent-note') {
+  const noteView = taskAgentNoteViews.find(candidate => candidate.name === view)
+  if (noteView) {
     const params = new URLSearchParams(location.search)
-    for (const [name, value] of Object.entries(taskAgentNoteViews[0].query)) params.set(name, value)
+    for (const [name, value] of Object.entries(noteView.query)) params.set(name, value)
     history.replaceState({}, '', `/?${params}`)
   }
   const previousApi = window.perkos
@@ -74,7 +76,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
     if (view === 'task-agent-note') {
-      expect(host.querySelector(taskAgentNoteViews[0].ready)?.rows).toBe(3)
+      expect(host.querySelector(noteView.ready)?.rows).toBe(3)
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
+    if (view === 'task-review-note') {
+      expect(host.querySelector(noteView.ready)?.textContent).toContain('You may also change src/main/core/sparky-desk.ts.')
       expect(errors).not.toHaveBeenCalled()
       return
     }

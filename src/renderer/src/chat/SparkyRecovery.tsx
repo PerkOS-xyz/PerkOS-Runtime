@@ -30,7 +30,7 @@ export function SparkyRecoveryAction({ failure, requestId, controls }: {
   const retry = controls?.retry
   if (retry !== undefined && (failure.alternative !== undefined || failure.action === 'retry')) {
     return <button type="button" className="link-button" onClick={() => retry(requestId)}>
-      {failure.alternative === undefined ? 'Try again' : `Answer with ${failure.alternative.label} this time`}
+      {failure.kind === 'timeout' ? 'Continue' : failure.alternative === undefined ? 'Try again' : `Answer with ${failure.alternative.label} this time`}
     </button>
   }
   return <ModelsAction kind={failure.kind} open={controls?.openModels} />
