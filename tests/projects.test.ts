@@ -190,6 +190,7 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     ctx.projects.updateTask(reviewing.id, { status: 'Review' })
     ctx.oplog.write(scope, 'project', projectId, { boardColumnsEnabled: true })
     expect(ctx.projects.boardColumns(projectId)).toEqual(columns)
+    expect(ctx.projects.project(projectId)?.boardColumns).toEqual(columns)
     expect(() => ctx.projects.setReview(projectId, 'person')).toThrow('assigned reviewer')
     expect(() => ctx.projects.setMergeAfterApproval(projectId, true)).toThrow('a person')
     expect(ctx.projects.setReview(projectId, 'reviewer').review).toBe('reviewer')

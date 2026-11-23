@@ -1,0 +1,151 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+
+vi.mock('../src/renderer/src/work/BoardMotion', () => ({
+  BoardMotion: ({ children }) => children,
+  BoardCardMotion: ({ children }) => <li>{children}</li>,
+}))
+
+const project = { id: 'desk', name: 'Desk', review: 'reviewer' }
+const workflow = {
+  ...project,
+  boardColumns: [
+    { id: 'plan', label: 'Shape', kind: 'plan', seat: 'planner' },
+    { id: 'build', label: 'Make', kind: 'build', seat: 'builder' },
+    { id: 'review', label: 'Inspect', kind: 'review', seat: 'reviewer' },
+    { id: 'approve', label: 'Decide', kind: 'approve' },
+    { id: 'done', label: 'Complete', kind: 'done' },
+  ],
+  team: ['planner', 'builder', 'reviewer'].map(seat => ({ seat, agentName: seat + ' agent' })),
+}
+const task = { id: 'task', projectId: project.id, name: 'The request', prompt: 'Make it', status: 'Backlog', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+const approved = {
+  ...task, status: 'Review', result: 'Checks passed',
+  reviewApproval: { reviewId: 'verdict', source: 'source', at: 1 },
+  reviews: [{ id: 'verdict', state: 'approved', source: 'source', finishedAt: 1 }],
+}
+
+let root, host, api
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  api = Object.fromEntries(['create', 'update', 'start', 'confirmSplit', 'approve'].map(name => [name, vi.fn().mockResolvedValue(task)]))
+  window.perkos = { tasks: api, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.body.appendChild(document.createElement('div'))
+  root = createRoot(host)
+})
+afterEach(() => {
+  act(() => root.unmount())
+  host.remove()
+  localStorage.clear()
+  vi.unstubAllGlobals()
+})
+
+const render = (settings, tasks = [task], extra = {}) => act(async () => root.render(
+  <ProjectBoard project={settings} tasks={tasks} crews={[]} agents={[]} work={[]} onEdit={() => {}} {...extra} />,
+))
+const headings = () => [...host.querySelectorAll('.board-col-head > span:first-of-type')].map(el => el.textContent)
+const button = (scope, label) => [...scope.querySelectorAll('button')].find(el => (el.getAttribute('aria-label') ?? el.textContent.trim()) === label)
+const click = element => act(async () => element.click())
+const drop = status => act(async () => {
+  const event = new Event('drop', { bubbles: true, cancelable: true })
+  event.dataTransfer = { getData: () => task.id }
+  host.querySelector('[data-status="' + status + '"]').dispatchEvent(event)
+})
+
+it('preserves the default headings and drag behavior', async () => {
+  await render(project)
+  expect(headings()).toEqual(['Backlog', 'In progress', 'Review', 'Done'])
+  expect(host.querySelector('.board-card').draggable).toBe(true)
+  await drop('Review')
+  expect(api.update).toHaveBeenCalledWith(task.id, { status: 'Review' })
+})
+
+it('shows the desk order and owners and opens the entry form without assignment or status changes', async () => {
+  await render(workflow)
+  expect(headings()).toEqual(['Shape', 'Make', 'Inspect', 'Decide', 'Complete'])
+  expect([...host.querySelectorAll('.board-col-head small')].map(el => el.textContent))
+    .toEqual(['planner agent', 'builder agent', 'reviewer agent', 'Person', 'System'])
+  expect(host.querySelector('.board-columns').style.getPropertyValue('--board-tracks')).toBe('5')
+  expect(host.querySelector('[data-status="plan"] .board-card').draggable).toBe(false)
+  await drop('approve')
+  expect(api.update).not.toHaveBeenCalled()
+  expect(host.querySelectorAll('.board-add')).toHaveLength(1)
+  await click(host.querySelector('.board-add'))
+  expect(host.querySelector('#task-status').disabled).toBe(true)
+  expect(host.querySelector('#task-status').selectedOptions[0].textContent).toBe('Shape')
+  expect(host.querySelector('#task-agent')).toBeNull()
+  await act(async () => {
+    const input = host.querySelector('#task-name')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'New request')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click(button(host, 'Add task'))
+  expect(api.create).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, name: 'New request', prompt: '', priority: 'Medium', parents: [] })
+})
+
+it('uses Build as the entry on a desk without planning', async () => {
+  const settings = { ...workflow, boardColumns: workflow.boardColumns.slice(1) }
+  await render(settings)
+  expect(headings()).toEqual(['Make', 'Inspect', 'Decide', 'Complete'])
+  expect(host.querySelector('.board-columns').style.getPropertyValue('--board-tracks')).toBe('4')
+  expect(host.querySelector('[data-status="build"] .board-card')).not.toBeNull()
+  await click(host.querySelector('.board-card-open'))
+  await click(button(host, 'Start build'))
+  expect(api.start).toHaveBeenCalledExactlyOnceWith(task.id)
+  expect(api.update).not.toHaveBeenCalled()
+})
+
+it.each([false, true])('confirms the displayed split and approves current evidence (compact %s)', async compact => {
+  const planning = { state: 'split', attemptId: 'attempt', revision: 'revision', slices: [
+    { name: 'First slice', prompt: 'Build the form', acceptance: 'Form tests pass', files: ['form.ts'] },
+    { name: 'Second slice', prompt: 'Build the list', acceptance: 'List tests pass', files: ['list.ts'] },
+  ] }
+  await render(workflow, [{ ...task, planning }])
+  if (compact) await click(button(host, 'Compact view'))
+  await click(host.querySelector(compact ? '.board-compact-task' : '.board-card-open'))
+  const dialog = host.querySelector('[role="dialog"]')
+  expect(dialog.querySelector('ol').textContent).toMatch(/First slice.*Second slice/)
+  expect(dialog.textContent).toContain('form.ts')
+  await click(button(dialog, 'Confirm split'))
+  expect(api.confirmSplit).toHaveBeenCalledExactlyOnceWith(task.id, 'attempt', 'revision')
+  await render(workflow, [{ ...approved, editedAt: 2 }])
+  expect(host.querySelector('[data-status="review"] .board-card')).not.toBeNull()
+  expect(button(host, 'Approve')).toBeUndefined()
+  await render(workflow, [approved])
+  await click(button(host.querySelector('[data-status="approve"]'), 'Approve'))
+  expect(api.approve).toHaveBeenCalledExactlyOnceWith(task.id)
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+})
+
+it('retries planning with the person’s answer', async () => {
+  const planning = { state: 'clarification', notice: 'Which format?', attemptId: 'attempt', revision: 'revision' }
+  await render(workflow, [{ ...task, planning }])
+  expect(host.querySelector('.board-card').textContent).toContain(planning.notice)
+  await click(host.querySelector('.board-card-open'))
+  await act(async () => {
+    const prompt = host.querySelector('#task-prompt')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(prompt, 'Make it as CSV')
+    prompt.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click(button(host, 'Save and retry planning'))
+  expect(api.update).toHaveBeenCalledExactlyOnceWith(task.id, { name: task.name, prompt: 'Make it as CSV', parents: [] })
+  expect(api.start).toHaveBeenCalledExactlyOnceWith(task.id)
+})
+
+it.each([false, true])('opens archived workflow cards read only (compact %s)', async compact => {
+  const old = { id: 'old', number: 1, startedAt: 0, closedAt: 1 }
+  const current = { id: 'current', number: 2, startedAt: 1 }
+  await render({ ...workflow, cycles: [old, current], currentCycleId: current.id },
+    [{ ...approved, cycleId: old.id }])
+  await click(button(host, 'Cycle'))
+  await click(host.querySelector('[role="listbox"][aria-label="Cycle"] [role="option"]'))
+  if (compact) await click(button(host, 'Compact view'))
+  expect(host.querySelector('.board-card').draggable).toBe(false)
+  expect(host.querySelector('.board-add')).toBeNull()
+  await click(host.querySelector(compact ? '.board-compact-task' : '.board-card-open'))
+  expect(host.querySelector('[aria-label="Past cycle task"]').textContent).toContain('Read only · Decide')
+  expect(button(host, 'Approve')).toBeUndefined()
+})
