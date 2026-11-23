@@ -53,9 +53,10 @@ export const builtInThemes = {
   rosewood: { label: 'Rosewood', scheme: 'dark' },
   'golden-hour': { label: 'Golden hour', scheme: 'light' },
   ethereum: networkTheme('Ethereum', {
-    bg: '#000000', surface: '#121212', surface2: '#1B1B1B', text: '#EDEDED', muted: '#8C8C8C',
-    muted2: '#EDEDED', // Use main text for the lighter muted role on surface 2.
-    border: '#333333', primary: '#B38DF0', secondary: '#DAC5FC', success: '#16A34A', warning: '#FCD34D', danger: '#FCA5A5',
+    bg: '#0B0B12', surface: '#16161F', surface2: '#22222E', text: '#EDEDF3', muted: '#8A92B2',
+    muted2: '#EDEDF3', // Use main text for the lighter muted role on surface 2.
+    border: '#454A75', primary: '#B38DF0', secondary: '#8A92B2', success: '#16A34A', warning: '#FCD34D', danger: '#FCA5A5',
+    gradient: ['#62688F', '#B38DF0'], bar: '#0B0B12',
   }),
   base: networkTheme('Base', {
     bg: '#0A0B0D', surface: '#32353D', surface2: '#5B616E', text: '#FFFFFF', muted: '#B1B7C3',
