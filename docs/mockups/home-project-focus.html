@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project focus · Home design comparison</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d0a09;
+    --surface: #1b1512;
+    --raised: #15100e;
+    --ink: #f4ebe4;
+    --muted: #a8978b;
+    --line: #49362d;
+    --warn: #f2c063;
+    --green: #7fd6a3;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 1260px; margin: auto; padding: clamp(16px, 3vw, 40px); }
+  h1, h2, h3, h4, p { margin: 0; }
+  h1 { font-size: 28px; }
+  h2 { font-size: 17px; }
+  h3 { font-size: 13px; color: var(--muted); }
+  h4 { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  section { margin-top: 26px; }
+  .options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
+  article { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+  article:first-child > h3 { color: var(--green); }
+  .card {
+    display: grid; align-content: start; gap: 9px; flex: 1; overflow-wrap: anywhere;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 11px;
+  }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 10px; align-items: center; }
+  .picker, .button { border: 1px solid var(--line); background: var(--raised); border-radius: 6px; padding: 2px 7px; font-size: 12px; }
+  .button { display: inline-block; justify-self: start; margin-top: 4px; }
+  .row { border-top: 1px solid var(--line); padding-top: 7px; }
+  .muted { color: var(--muted); }
+  .alert { color: var(--warn); }
+  .lead { font-size: 20px; font-weight: 700; line-height: 1.2; }
+  .bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; gap: 2px; }
+  .bar span { flex: var(--count) 1 0; background: var(--step); }
+  .counts { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; }
+  .counts span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: var(--step); margin-right: 4px; }
+  .step-0 { --step: #665348; }
+  .step-1 { --step: #ff6a2b; }
+  .step-2 { --step: #ffb27a; }
+  .step-3 { --step: var(--green); }
+  @media (max-width: 740px) { .options { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Home · Project focus</h1>
+  <p class="muted">Three designs for the same projects. Pickers and actions are static previews.</p>
+
+  <section aria-labelledby="scenario-0">
+    <h2 id="scenario-0">Moving · Runtime changes</h2>
+    <div class="options">
+      <article>
+        <h3>A · Attention, now, finished · Recommended</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
+        <div class="row"><h4>Needs attention</h4>
+          <p>Nothing needs you.</p><p class="alert">1 task was sent back for changes.</p><span class="button">Open project</span></div>
+        <div class="row"><h4>Happening now</h4>
+          <p>1 task building · none in review</p><p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span></div>
+        <div class="row"><h4>Finished</h4>
+          <p>3 tasks finished today</p><p class="muted">3 of 6 finished overall</p><span class="button">See project tasks</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>B · Lead with the project status</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
+        <p class="lead">1 task building</p>
+        <p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span><p class="muted">Nothing needs you. 1 task was sent back for changes.</p>
+        <div class="row"><p>3 tasks finished today</p><p class="muted">3 of 6 finished overall</p><span class="button">Open project</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>C · Keep the flow bar</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
+        <p>Nothing needs you.</p><p class="alert">1 task was sent back for changes.</p><span class="button">Open project</span>
+        <div class="bar" aria-hidden="true"><span class="step-0" style="--count:2"></span><span class="step-1" style="--count:1"></span><span class="step-3" style="--count:3"></span></div>
+        <div class="counts"><span class="step-0">2 queued</span><span class="step-1">1 building</span><span class="step-2">0 in review</span><span class="step-3">3 finished</span></div>
+        <p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span><p>3 tasks finished today</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="scenario-1">
+    <h2 id="scenario-1">Stuck · Device pairing</h2>
+    <div class="options">
+      <article>
+        <h3>A · Attention, now, finished · Recommended</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Device pairing <span aria-hidden="true">⌄</span></span></header>
+        <div class="row"><h4>Needs attention</h4>
+          <p class="alert">1 merge needs your decision</p><p class="muted">PAIR-18 Finish phone reconnect · waiting 1 day</p><span class="button">Open PR</span></div>
+        <div class="row"><h4>Happening now</h4>
+          <p>1 task in review · none building</p></div>
+        <div class="row"><h4>Finished</h4>
+          <p>No tasks finished today</p><p class="muted">2 of 5 finished overall</p><span class="button">See project tasks</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>B · Lead with the project status</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Device pairing <span aria-hidden="true">⌄</span></span></header>
+        <p class="lead alert">1 merge needs your decision</p>
+        <p class="muted">PAIR-18 Finish phone reconnect · waiting 1 day</p><span class="button">Open PR</span><p>1 task in review · none building</p>
+        <div class="row"><p>No tasks finished today</p><p class="muted">2 of 5 finished overall</p><span class="button">Open project</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>C · Keep the flow bar</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Device pairing <span aria-hidden="true">⌄</span></span></header>
+        <p class="alert">1 merge needs your decision</p><p class="muted">PAIR-18 Finish phone reconnect · waiting 1 day</p><span class="button">Open PR</span>
+        <div class="bar" aria-hidden="true"><span class="step-0" style="--count:2"></span><span class="step-2" style="--count:1"></span><span class="step-3" style="--count:2"></span></div>
+        <div class="counts"><span class="step-0">2 queued</span><span class="step-1">0 building</span><span class="step-2">1 in review</span><span class="step-3">2 finished</span></div>
+        <p>No tasks finished today</p>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="scenario-2">
+    <h2 id="scenario-2">Idle · Theme Studio</h2>
+    <div class="options">
+      <article>
+        <h3>A · Attention, now, finished · Recommended</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Theme Studio <span aria-hidden="true">⌄</span></span></header>
+        <div class="row"><h4>Needs attention</h4>
+          <p>Nothing needs you.</p></div>
+        <div class="row"><h4>Happening now</h4>
+          <p>No work in progress.</p></div>
+        <div class="row"><h4>Finished</h4>
+          <p>No tasks finished today</p><p class="muted">4 of 4 finished overall</p><span class="button">See project tasks</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>B · Lead with the project status</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Theme Studio <span aria-hidden="true">⌄</span></span></header>
+        <p class="lead">No work in progress</p>
+        <p class="muted">Nothing needs you.</p>
+        <div class="row"><p>No tasks finished today</p><p class="muted">4 of 4 finished overall</p><span class="button">Open project</span></div>
+        </div>
+      </article>
+      <article>
+        <h3>C · Keep the flow bar</h3>
+        <div class="card">
+        <header><strong>Project focus</strong><span class="picker">Theme Studio <span aria-hidden="true">⌄</span></span></header>
+        <p>Nothing needs you.</p>
+        <div class="bar" aria-hidden="true"><span class="step-3" style="--count:4"></span></div>
+        <div class="counts"><span class="step-0">0 queued</span><span class="step-1">0 building</span><span class="step-2">0 in review</span><span class="step-3">4 finished</span></div>
+        <p>No tasks finished today</p>
+        </div>
+      </article>
+    </div>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,18 @@
+[
+  {
+    "key": "focus-summary",
+    "name": "Show current work and completions",
+    "prompt": "Implement Happening now and Finished from option A in docs/plans/home-project-focus.md. Edit only src/renderer/src/home/HomeDataPanel.tsx, src/renderer/src/styles.css, tests/home-project-focus.test.jsx (the test is new). Keep the picker and existing building-task action. Replace the percent and flow bar with plain-language work and completion summaries, the first available building task, and a See project tasks action. Keep the issue chip until the attention task replaces it. Scope styles to Project focus. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover picker changes, work counts with and without named building tasks, task and project actions, queued-only, idle and no-project states, and zero completions today. Long names wrap on narrow windows. Other Home cards and the board keep their behavior.",
+    "waits": []
+  },
+  {
+    "key": "focus-attention",
+    "name": "Put requests and issues first",
+    "prompt": "Implement Needs attention from option A in docs/plans/home-project-focus.md. Edit only src/renderer/src/home/HomeDataPanel.tsx, src/renderer/src/styles.css, tests/home-project-focus.test.jsx. Replace the issue chip with a section above Happening now. Use existing Home requests scoped to project and organization and route the oldest request through its existing action. Show problem counts separately and link to the project for details. Use existing Home theme tokens. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover project and organization filtering, oldest-first order, task, question and PR actions, a request with zero problem counters, issues without requests, missing issue data, and the idle message. Keyboard order follows reading order and written states work without color.",
+    "waits": [
+      "focus-summary"
+    ]
+  }
+]
