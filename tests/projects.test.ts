@@ -33,6 +33,138 @@ async function core(): Promise<Context> {
   return ctx
 }
 
+function splitFixture(ctx: Context) {
+  const orgId = ctx.orgs.active()
+  const { id: projectId } = ctx.projects.create({ orgId, name: 'Split project' })
+  const outside = ctx.projects.create({ orgId, name: 'Other project' })
+  const scope = `project:${projectId}`
+  const columns: BoardColumn[] = [
+    { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
+    { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+    { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+    { id: 'approve', label: 'Approve', kind: 'approve' },
+    { id: 'done', label: 'Done', kind: 'done' },
+  ]
+  ctx.oplog.write(scope, 'project', projectId, {
+    desk: { id: 'test', version: 1, name: 'Test', descriptor: { columns } },
+    boardColumnsEnabled: true,
+  })
+  const parent = ctx.projects.createTask({ projectId, name: 'Prerequisite' })
+  const external = ctx.projects.createTask({ projectId: outside.id, name: 'External prerequisite' })
+  const original = ctx.projects.createTask({
+    projectId, name: 'Original', prompt: 'Original request', priority: 'High', parents: [parent.id],
+    files: ['src/first.ts', 'src/second.ts', 'src/final.ts'],
+    outsideWaits: [{ projectId: outside.id, task: external.id }],
+  })
+  const dependent = ctx.projects.createTask({ projectId, name: 'Dependent', parents: [original.id] })
+  const running = {
+    state: 'running', request: original.prompt, attemptId: 'split-attempt',
+    revision: ctx.projects.planningRevision(original),
+  } as const
+  const slices = [
+    { name: 'First', prompt: 'Build first', acceptance: 'Check first', files: ['src/first.ts'] },
+    { name: 'Second', prompt: 'Build second', acceptance: 'Check second', files: ['src/second.ts'] },
+    { name: 'Final', prompt: 'Build final', acceptance: 'Check final', files: ['src/final.ts'] },
+  ]
+  ctx.projects.recordTaskPlanning(original.id, undefined, running)
+  ctx.projects.recordTaskPlanning(original.id, running, { ...running, state: 'split', slices })
+  const confirm = (attempt: string = running.attemptId, revision = running.revision) =>
+    ctx.projects.confirmTaskSplit(original.id, attempt, revision, { kind: 'person' })
+  return { projectId, scope, columns, original, parent, dependent, slices, confirm }
+}
+
+it('confirms an ordered split while preserving the final card and its dependent tasks', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, columns, original, parent, dependent, slices, confirm } = splitFixture(ctx)
+    expect(() => confirm('older-attempt')).toThrow('out of date')
+    expect(() => confirm(undefined, 'older-revision')).toThrow('out of date')
+    const final = confirm()
+    const second = ctx.projects.task(final.parents![0]!)!
+    const first = ctx.projects.task(second.parents![0]!)!
+    expect(final).toMatchObject({ id: original.id, code: original.code, cycleId: original.cycleId })
+    expect(first.parents).toEqual([parent.id])
+    expect(first.outsideWaits).toEqual(original.outsideWaits)
+    expect(second.outsideWaits).toBeUndefined()
+    expect(final.outsideWaits).toBeUndefined()
+    expect(ctx.projects.task(dependent.id)?.parents).toEqual([original.id])
+    for (const [index, card] of [first, second, final].entries()) {
+      const { name, ...brief } = slices[index]!
+      expect(card).toMatchObject({ name, prompt: brief.prompt, acceptance: brief.acceptance, priority: 'High',
+        planning: { state: 'accepted', request: original.prompt, brief } })
+      expect(card.files ?? []).toEqual(brief.files)
+      expect(resolveBoardColumn(card, columns).kind).toBe('build')
+    }
+    expect(() => confirm()).toThrow('already confirmed')
+    expect(ctx.projects.board(projectId)).toHaveLength(5)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('rejects a split whose original inputs changed or whose waits would form a cycle', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, parent, confirm } = splitFixture(ctx)
+    ctx.oplog.write(scope, 'task', parent.id, { parents: [original.id] })
+    expect(() => confirm()).toThrow('dependency cycle')
+    ctx.projects.updateTask(original.id, { prompt: 'Changed request' })
+    expect(() => confirm()).toThrow('out of date')
+    expect(ctx.projects.board(projectId)).toHaveLength(3)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('rejects split evidence with a missing or widened file scope', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, slices, confirm } = splitFixture(ctx)
+    const proposal = ctx.projects.task(original.id)!.planning
+    for (const files of [[], ['src/unplanned.ts']]) {
+      ctx.oplog.write(scope, 'task', original.id, {
+        planning: { ...proposal, slices: [{ ...slices[0], files }, ...slices.slice(1)] },
+      })
+      expect(() => confirm()).toThrow('file scope')
+    }
+    expect(ctx.projects.board(projectId)).toHaveLength(3)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('rolls back split writes on failure and uses the same child IDs on retry', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, confirm } = splitFixture(ctx)
+    const before = ctx.projects.board(projectId)
+    const vector = ctx.oplog.vector(scope)
+    const written: string[] = []
+    const write = ctx.oplog.write.bind(ctx.oplog)
+    const mock = vi.spyOn(ctx.oplog, 'write').mockImplementation((...args) => {
+      const [, entity, id, fields] = args
+      if (entity === 'task' && fields.planning) {
+        if (id === original.id) throw new Error('final write failed')
+        written.push(id)
+      }
+      return write(...args)
+    })
+    try {
+      expect(() => confirm()).toThrow('final write failed')
+      expect(ctx.oplog.vector(scope)).toEqual(vector)
+      expect(ctx.projects.board(projectId)).toEqual(before)
+      expect(written).toHaveLength(2)
+    } finally {
+      mock.mockRestore()
+    }
+    const final = confirm()
+    expect(final.parents).toEqual([written[1]])
+    expect(ctx.projects.task(written[1]!)?.parents).toEqual([written[0]])
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it('stages evidence writes and requires workflow actions once explicitly activated', async () => {
   const ctx = await core()
   try {

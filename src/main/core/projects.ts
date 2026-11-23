@@ -1388,6 +1388,76 @@ export class Projects extends Service {
     return this.task(id)!
   }
 
+  /** Confirm the exact proposal the person saw and keep the original card as the final slice. */
+  confirmTaskSplit(id: string, attemptId: string, revision: string, by: Initiator): Task {
+    const task = this.task(id)
+    const proposal = task?.planning
+    if (!task || !this.owns(task) || task.status !== 'Backlog' || proposal?.state !== 'split'
+      || resolveBoardColumn(task, this.boardColumns(task.projectId)).kind !== 'plan'
+      || proposal.attemptId !== attemptId || proposal.revision !== revision
+      || proposal.request !== task.prompt || revision !== this.planningRevision(task)
+      || task.conflicts?.some(conflict => ['planning', 'name', 'prompt', 'acceptance', 'files', 'parents', 'outsideWaits'].includes(conflict.field))) {
+      throw new Error('This split proposal is out of date or already confirmed.')
+    }
+    const originalScope = task.files
+    if (proposal.slices.some(slice => slice.files.length === 0 || slice.files.some(file =>
+      file.trim() !== file || /[\x00-\x1f\x7f]/.test(file) || (originalScope?.length && !originalScope.includes(file))))) {
+      throw new Error('Every split slice needs a file scope within the original task’s scope.')
+    }
+
+    const { projectId } = task
+    const scope = projectScope(projectId)
+    const children = proposal.slices.slice(0, -1).map((_, index) =>
+      createHash('sha256').update(JSON.stringify([projectId, id, attemptId, index])).digest('hex'))
+    if (children.some(child => this.ctx.oplog.has(scope, TASK, child))) {
+      throw new Error('A task for this split already exists.')
+    }
+
+    // Preserve saved waits even when a dependency's project is unavailable here.
+    const waits = (card: Task) => [
+      ...(card.parents ?? []).map(taskId => ({ projectId: card.projectId, taskId })),
+      ...(card.outsideWaits ?? []),
+    ]
+    const pending = waits(task)
+    const seen = new Set<string>()
+    while (pending.length > 0) {
+      const wait = pending.pop()!
+      if (wait.projectId === projectId && (wait.taskId === id || children.includes(wait.taskId))) {
+        throw new Error('Confirming this split would create a dependency cycle.')
+      }
+      const key = JSON.stringify([wait.projectId, wait.taskId])
+      if (seen.has(key)) continue
+      seen.add(key)
+      const dependency = this.task(wait.taskId, wait.projectId)
+      if (dependency) pending.push(...waits(dependency))
+    }
+
+    const now = Date.now()
+    const cycleId = task.cycleId ?? this.currentCycleId(projectId)
+    try {
+      this.ctx.db.transaction(() => {
+        proposal.slices.forEach(({ name, ...brief }, index) => {
+          const child = children[index]
+          this.ctx.oplog.write(scope, TASK, child ?? id, {
+            name, prompt: brief.prompt, acceptance: brief.acceptance, files: brief.files,
+            parents: index === 0 ? task.parents ?? null : [children[index - 1]],
+            outsideWaits: index === 0 ? task.outsideWaits ?? null : null,
+            planning: { state: 'accepted', attemptId, revision, request: proposal.request, brief } satisfies TaskPlanning,
+            ...(child === undefined ? {} : {
+              cycleId, status: 'Backlog', statusAt: now, priority: task.priority, createdAt: now + index, createdBy: initiatorText(by),
+            }),
+          })
+        })
+      })
+    } catch (error) {
+      // Change listeners may have read the board while the transaction was open.
+      this.boards.delete(projectId)
+      throw error
+    }
+    for (const child of children) this.step(this.task(child, projectId)!, 'task.created', by)
+    return this.task(id, projectId)!
+  }
+
   /** Park a current approval from the bound reviewer for the person's decision. */
   recordTaskReviewApproval(id: string, reviewId: string): Task {
     const task = this.task(id)
