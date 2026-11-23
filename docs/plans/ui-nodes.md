@@ -2,25 +2,25 @@
 
 ## Desktop evidence
 
-I opened all eight desktop images in `.perkos/proof/` and verified their dimensions. They use the default PerkOS theme at 1024×700. The last two images failed to show their requested states.
+The evidence table uses the eight images from the latest task proof in `.perkos/proof/`. All eight images were inspected and their dimensions were verified. They use the default PerkOS theme at 1024×700. The last two images failed to show their requested states.
 
 | ID | Requested view | Capture file | Visible state |
 | --- | --- | --- | --- |
-| N1 | `nodes` | `shot-5e84cc94-0f3c-4bc0-af35-b63f14eca231.png` | List and local diagnostics |
-| N2 | `nodes-map` | `shot-c3173da8-ecc2-45c6-9712-d6f3bf513207.png` | Selected computer’s details, scrolled to its agents |
-| A1 | `agents` | `shot-fc6e9ba0-66e4-457d-96bf-c5e455487cbc.png` | Directory, filters and unavailable model |
-| W1 | `welcome` | `shot-9ff2f3c3-f8ae-499d-8394-4a67be00e364.png` | Startup splash without check rows |
-| D1 | `desk-picker` | `shot-3a8f295a-fcec-4b14-95fe-33ace59b0667.png` | Cached Development and Theme Studio desks |
-| D2 | `desk-wizard` | `shot-3803c219-8c8f-44fb-8117-044fdfb8d8d7.png` | Studio’s first question and theme preview |
-| L1 | `node-link-join` | `shot-314b9a06-db04-43e9-bf1e-33a25f90e489.png` | Nodes list with Join highlighted. The form is absent. |
-| L2 | `node-link-waiting` | `shot-aa486391-1181-421e-bd80-2d39e454c8d9.png` | Nodes list with Join highlighted. The approval message and code are absent. |
+| N1 | `nodes` | `shot-2288b8a4-5fbb-444a-ad07-d58c24704c13.png` | List and local diagnostics |
+| N2 | `nodes-map` | `shot-799a639f-2899-4118-b6cf-cec55f5137e1.png` | Selected computer’s details, scrolled to its agents |
+| A1 | `agents` | `shot-2ed781a3-1a56-4f1e-89c4-574898796409.png` | Directory, filters and unavailable model |
+| W1 | `welcome` | `shot-6d1c110c-c0cc-4259-81b5-cb59c8db5452.png` | Startup splash without check rows |
+| D1 | `desk-picker` | `shot-d5b4758d-dbe7-476e-96fd-0b66c0d28c95.png` | Cached Development and Theme Studio desks |
+| D2 | `desk-wizard` | `shot-e5432635-eef5-45f1-9e90-e51c63331e1c.png` | Studio’s first question and theme preview |
+| L1 | `node-link-join` | `shot-0861edf4-1660-4606-9b4a-8e32d601b642.png` | Nodes list with Join highlighted. The form is absent. |
+| L2 | `node-link-waiting` | `shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png` | Nodes list with Join highlighted. The approval message and code are absent. |
 
 ### Missing coverage
 
-- Capture the area at 1440×900 in default PerkOS and at both sizes in PerkOS Light and Stellar. The desktop runner takes eight requests per pass. The registry applies theme overrides per view, and these views have no PerkOS Light or Stellar variants. The proof request format has no theme option.
-- Capture the full map with selected computer and agent details and the bulk update report. Replace L1 and L2 and capture the invite permission, guest, share and incoming approval states in Nodes. Include all three join methods.
+- The 1440×900 default attempt and the two attempts passing `--theme perkos-light` and `--theme stellar` all exited with `SIGABRT` before Electron could capture a window. The commands and registry inventory are in `.perkos/proof/ui-nodes-capture.log`. The inventory was read directly with `discoverViews()` because even `npm run shot` exited before printing usage. The runner applies themes from registry entries, and neither the CLI nor the proof manifest maps a theme argument to the capture. The registered PerkOS Light and Stellar views depict other areas. Completing the two theme passes for this area requires a desktop session with theme selection or separate capture fixtures.
+- Capture the full map with selected computer and agent details and the bulk update report. Reproduce L1 and L2 in a desktop session using the `node-link-join` and `node-link-waiting` registry entries. The current entries expect the invitation input and approval panel respectively, but the proof displays only the list in both cases. Capture invite permission, guest, share and incoming approval, and all three join methods. The registry also has invite and approval fixtures under `devices`; verify the intended Nodes entry point when using them.
 - Capture local and linked agent creation and editing, startup check rows, naming and the model recommendation, download, offline, all-options and ready states. Capture picker loading, search and errors, and the Development and Theme Studio questions and final review.
-- The earlier attempt’s tracked request file, `.perkos/proof/shots/01-0-602ce27b-ui-nodes.json`, needs separate cleanup. Changing it or the capture fixtures falls outside the two-file scope.
+- The proof runner reads at most eight requests per pass and generates new filenames on each run. Use the requested view and dimensions in the table to reproduce the six ranked captures. The failed requests are identified so they can be retried with their state checks.
 
 ## Ranked problems
 
