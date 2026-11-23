@@ -33,16 +33,18 @@ export async function folderBytes(path: string): Promise<number> {
   return bytes
 }
 
-export async function removeMergeTemp(path: string, log?: Log, fields: LogFields = {}, unregister?: () => Promise<unknown>): Promise<void> {
+export async function removeMergeTemp(path: string, log?: Log, fields: LogFields = {}, unregister?: () => Promise<unknown>): Promise<boolean> {
   // Silent: Removal still runs if the initial stat fails.
   const exists = await lstat(path).catch(() => undefined)
   // Silent: Size is only for the removal log.
   const bytes = exists === undefined ? undefined : await folderBytes(path).catch(() => undefined)
   try { await unregister?.() }
   catch { /* Remove the files even if Git cannot unregister the copy. */ }
-  if (await removeRunTemp(path, fields) && exists !== undefined) {
+  const removed = await removeRunTemp(path, fields)
+  if (removed && exists !== undefined) {
     log?.write('info', 'merge.temp_removed', { ...fields, data: { path, bytes: bytes ?? null } })
   }
+  return removed
 }
 
 export function makeMergeTemp(prefix: string): Promise<string> {
