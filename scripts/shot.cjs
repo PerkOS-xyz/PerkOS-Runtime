@@ -18,11 +18,11 @@ const pausing = args.includes('--pause-animation')
 const pausedAnimation = option('--pause-animation')
 // A measured page runs in a real window in front, unless --offscreen keeps the capture surface.
 const offscreen = !measuring || args.includes('--offscreen')
-const { discoverViews } = require('./shot-views.cjs')
+const { discoverViews, captureUsage } = require('./shot-views.cjs')
 const views = discoverViews()
 const capture = views.get(view)
 if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
-  console.error(`Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen])`); app.exit(1)
+  console.error(captureUsage(views)); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
 } else {

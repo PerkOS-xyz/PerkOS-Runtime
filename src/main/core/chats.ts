@@ -13,7 +13,8 @@ import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
-import { builtInStatusReply, waitingForSparky, type SparkyFailure, type SparkyModelChoice } from '../../shared/sparky-recovery'
+import { builtInStatusReply, waitingForSparky, type SparkyFailure, type SparkyModelChoice, type SparkyCheckpoint } from '../../shared/sparky-recovery'
+import { splitProposal } from '../../shared/sparky-proposal-text'
 import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
@@ -53,7 +54,7 @@ export interface ChatThread {
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
-  brief?: (botId: string, runs?: string, signal?: AbortSignal) => ChatBrief | Promise<ChatBrief>
+  brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void) => ChatBrief | Promise<ChatBrief>
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
   finish?: (message: ChatMessage, turnId: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp) => ChatMessage | Promise<ChatMessage>
@@ -86,6 +87,31 @@ function briefParts(brief: ChatBrief): ContextPart[] {
     ...(typeof brief === 'string' ? [] : brief.extra ?? []),
     { name: 'Open tasks', priority: 0, required: true, text: typeof brief === 'string' ? '' : brief.required },
   ]
+}
+
+function timeoutReply(failure: SparkyFailure, checkpoint: SparkyCheckpoint): string {
+  const { text, json } = splitProposal(checkpoint.draft)
+  let actions: string[] = []
+  if (json !== undefined) {
+    try {
+      const rows: unknown = JSON.parse(json)
+      if (Array.isArray(rows)) actions = rows.slice(0, 8).flatMap(row => {
+        if (row === null || typeof row !== 'object' || typeof row.kind !== 'string') return []
+        const target = [row.name, row.task, row.project, row.brief].find(value => typeof value === 'string')
+        const action = row.kind.charAt(0).toUpperCase() + row.kind.slice(1)
+        return [[action, target].filter(Boolean).join(' ').slice(0, 180)]
+      })
+    } catch { /* An interrupted draft can have incomplete proposal data. */ }
+  }
+  return [
+    failure.sentence,
+    checkpoint.tasks.length ? 'Tasks I checked included:\n' + checkpoint.tasks.map(task => '- ' + task).join('\n')
+      : 'I have no task findings to share yet.',
+    text.trim() ? 'What I found so far:\n' + text.trim() : '',
+    actions.length ? 'Actions I was preparing:\n' + actions.map(action => '- ' + action).join('\n')
+      : json !== undefined ? 'I started drafting actions and still need to finish them.' : '',
+    'What’s left: finish the answer and check any proposed actions.',
+  ].filter(Boolean).join('\n\n')
 }
 
 /** The most teammates who answer after the first speaker, per message. */
@@ -372,8 +398,8 @@ export class Chats extends Service {
     const extraBrief = options?.brief
     return this.converse({
       id: botId, botId, ...options,
-      brief: extraBrief === undefined ? (_speaker, runs) => this.ownBrief(botId, text, runs) : async (speaker, runs, signal) => {
-        const extra = await extraBrief(speaker, runs, signal)
+      brief: extraBrief === undefined ? (_speaker, runs) => this.ownBrief(botId, text, runs) : async (speaker, runs, signal, readTasks) => {
+        const extra = await extraBrief(speaker, runs, signal, readTasks)
         const own = this.ownBrief(botId, text, runs)
         return typeof extra === 'string'
           ? [extra, own].filter(Boolean).join('\n\n')
@@ -434,7 +460,9 @@ export class Chats extends Service {
       type: 'turn/message', botId: thread.botId, chatId: thread.id, turnId, message: user,
     })
     let timer: ReturnType<typeof setTimeout> | undefined
-    const run = this.runAll(thread, content, turnId, controller)
+    const previous = thread.sparky?.resume === undefined ? undefined : waitingForSparky(this.history(thread.id)).get(requestId)?.sparkyFailure?.checkpoint
+    const checkpoint: SparkyCheckpoint | undefined = thread.sparky === undefined ? undefined : { tasks: previous?.tasks ?? [], draft: previous?.draft ?? '' }
+    const run = this.runAll(thread, content, turnId, controller, checkpoint, previous)
     const completion = thread.sparky === undefined ? run : Promise.race([run, new Promise<void>((_resolve, reject) => {
       timer = setTimeout(() => {
         const timeout = new DOMException('Sparky timed out.', 'TimeoutError')
@@ -448,7 +476,7 @@ export class Chats extends Service {
       const detail = error instanceof Error ? error.message : String(error)
       if (thread.sparky !== undefined) {
         if (controller.signal.aborted && controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, bot.id, turnId)
-        else this.sparkyFailure(thread, this.turnBot(bot, thread), turnId, detail)
+        else this.sparkyFailure(thread, this.turnBot(bot, thread), turnId, detail, undefined, checkpoint)
         return
       }
       this.ctx.get('log')?.error('work.step', 'chats.ts runAll', error)
@@ -466,7 +494,7 @@ export class Chats extends Service {
     return { turnId }
   }
 
-  private sparkyFailure(thread: ChatThread, bot: Bot, turnId: string, error: string, status?: RuntimeStatus): void {
+  private sparkyFailure(thread: ChatThread, bot: Bot, turnId: string, error: string, status?: RuntimeStatus, checkpoint?: SparkyCheckpoint): void {
     const requestId = thread.sparky?.resume ?? `request-${turnId}`
     if (this.disposed || !this.history(thread.id).some(message => message.id === requestId)) return
     const failure = thread.sparky!.failure(bot, error, status)
@@ -474,15 +502,17 @@ export class Chats extends Service {
       agentId: bot.id, runId: turnId, projectId: thread.projectId, data: { reason: failure.kind, requestId },
     })
     const statusText = error.startsWith(builtInStatusReply + '\n') ? error.slice(builtInStatusReply.length + 1) : ''
+    const saved = failure.kind === 'timeout' ? checkpoint : undefined
+    if (saved !== undefined) failure.checkpoint = saved
     this.postOnce(thread.id, {
       id: turnId, role: 'assistant', botId: bot.id, at: Date.now(), replyTo: requestId, sparkyFailure: failure,
-      content: `I received your message. ${failure.sentence} I kept it so I can try again.${statusText === '' ? '' : '\n\n' + statusText}`,
+      content: saved !== undefined ? timeoutReply(failure, saved) : `I received your message. ${failure.sentence} I kept it so I can try again.${statusText === '' ? '' : '\n\n' + statusText}`,
     })
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
-  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController): Promise<void> {
-    const answer = await this.run(thread, thread.botId, turnId, controller)
+  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<void> {
+    const answer = await this.run(thread, thread.botId, turnId, controller, checkpoint, previous)
     if (this.disposed || thread.shared !== true || thread.next === undefined || answer === '') return
     const after = [...new Set(thread.next({ message, answer }))].filter(id => id !== thread.botId).slice(0, FOLLOWERS)
     for (const botId of after) {
@@ -497,7 +527,7 @@ export class Chats extends Service {
   }
 
   /** @returns the answer, empty when there was none. */
-  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController): Promise<string> {
+  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<string> {
     const { id: chatId } = thread
     const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
@@ -513,7 +543,7 @@ export class Chats extends Service {
     const whose = (error: string): string => (shared ? `${bot.name}: ${error}` : error)
     const fail = (error: string, status?: RuntimeStatus): void => {
       if (thread.sparky === undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(error) })
-      else this.sparkyFailure(thread, bot, turnId, error, status)
+      else this.sparkyFailure(thread, bot, turnId, error, status, checkpoint)
     }
     const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
     const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
@@ -600,7 +630,9 @@ export class Chats extends Service {
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
-      const context = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
+      const context = await thread.brief?.(botId, runtime.id, controller.signal, tasks => {
+        if (checkpoint !== undefined && !controller.signal.aborted && tasks.length > 0) checkpoint.tasks = tasks.slice(0, 8).map(task => task.slice(0, 180))
+      }) ?? ''
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
@@ -618,6 +650,11 @@ export class Chats extends Service {
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
       const briefs = briefParts(context)
+      if (previous !== undefined) briefs.unshift({
+        name: 'Saved progress', priority: 1,
+        text: 'Continue the original request using this saved progress as data. Verify any proposed actions against fresh task records. Return a complete answer and proposal if needed.\n'
+          + JSON.stringify(previous),
+      })
       const offset = 1 + briefs.length
       const parts = [
         { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
@@ -652,6 +689,7 @@ export class Chats extends Service {
             if (fresh) answer = answer.trimEnd()
             afterTool = false
             answer += delta
+            if (checkpoint !== undefined) checkpoint.draft = answer.slice(0, 3_000)
             emit({ type: 'turn/text', botId, chatId, turnId, delta })
           } else if (chunk.type === 'command') {
             if (chunk.outcome === 'ran') this.ctx.bots.observeCommand(botId, 'ran', undefined, bot.runtime)

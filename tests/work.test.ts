@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import * as os from 'node:os'
 import { basename, delimiter, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -35,6 +36,7 @@ import { journalPerformance } from '../src/main/core/perf'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import * as session from '../src/main/plugins/runtime-session'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { checkLine } from '../src/main/core/check-line'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -802,6 +804,40 @@ exit 1
   }
 })
 
+it('widens an unchanged scope stop once and reports any further blocker', async () => {
+  const repo = join(dataDir, 'repo')
+  mkdirSync(repo)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  git('commit', '--allow-empty', '-qm', 'Initial')
+  const ctx = await core()
+  try {
+    await ctx.plugin(ProjectChat)
+    const item = setup(ctx).task('Update the shared type')
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const notes = vi.spyOn(ctx.projectChat, 'note')
+    const prompts: string[] = []
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)!.content)
+      yield JSON.stringify({ action: 'missing_allowed_file', file: prompts.length === 1 ? 'caller.ts' : 'other.ts' })
+    }
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[0]).toContain('["shared.ts"]')
+    expect(prompts[1]).toContain('["shared.ts","caller.ts"]')
+    expect(ctx.projects.task(item.id)).toMatchObject({
+      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts'],
+      error: expect.stringContaining('still needs other.ts'),
+    })
+    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('added it to the allowed files'))
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)
@@ -901,11 +937,10 @@ describe('builder slots', () => {
     expect(builderCapacity('auto', cores, 0)).toEqual({ limit, loadPerCore: 0 })
   })
 
-  it('reduces Auto only above 2.5 load per core and keeps at least one slot', () => {
-    expect(builderCapacity('auto', 14, 35)).toEqual({ limit: 3, loadPerCore: 2.5 })
-    expect(builderCapacity('auto', 14, 42)).toEqual({ limit: 2, loadPerCore: 3 })
-    expect(builderCapacity('auto', 4, 12)).toEqual({ limit: 1, loadPerCore: 3 })
-    expect(builderCapacity(8, 4, 12)).toEqual({ limit: 8, loadPerCore: 3 })
+  it('holds Auto and fixed limits above twice the core count', () => {
+    expect(builderCapacity('auto', 14, 28)).toEqual({ limit: 3, loadPerCore: 2 })
+    expect(builderCapacity('auto', 14, 38).limit).toBe(0)
+    expect(builderCapacity(8, 14, 38).limit).toBe(0)
   })
 
   function holdBuilders(): Map<string, () => void> {
@@ -919,6 +954,42 @@ describe('builder slots', () => {
     }
     return release
   }
+
+  it.each(['load', 'memory', 'merge'] as const)('holds a queued builder for %s and retries when room returns', async kind => {
+    const ctx = await core()
+    vi.useFakeTimers()
+    const load = vi.mocked(os.loadavg)
+    const cores = os.cpus().length
+    load.mockReturnValue([kind === 'load' ? cores * 3 : 0, 0, 0])
+    const memory = { latest: { memoryFreePercent: kind === 'memory' ? 10 : 60 } }
+    ctx.provide('nodeLoad', memory)
+    let finishMerge!: () => void
+    const gate = new Promise<void>(resolve => { finishMerge = resolve })
+    const merge = kind === 'merge' ? checkLine.run({ code: 'merge', kind: 'merge' }, () => gate) : undefined
+    try {
+      ctx.work.setBuilderLimit(8)
+      const release = holdBuilders()
+      const task = setup(ctx).task('Build when there is room')
+      ctx.work.start(task.id)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ctx.work.builderStatus()).toMatchObject({ limit: 0, hold: { kind } })
+      expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('queued')
+      expect(release.size).toBe(0)
+
+      load.mockReturnValue([0, 0, 0])
+      memory.latest.memoryFreePercent = 60
+      finishMerge()
+      await merge
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('working')
+    } finally {
+      finishMerge()
+      await merge
+      load.mockReset()
+      await ctx.fiber.dispose()
+      vi.useRealTimers()
+    }
+  })
 
   it('holds queued builders with a temperature reason and resumes them when the computer cools', async () => {
     const ctx = await core()
@@ -2527,7 +2598,11 @@ it('queues a mid-run subscription note and includes it in the next send back', a
     expect(nextPrompt).toContain('Use the blue version')
     expect(nextPrompt).toContain('Also keep the title')
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
-    expect(ctx.projects.task(item.id)?.notes?.every(note => note.state === 'delivered')).toBe(true)
+    expect(ctx.projects.task(item.id)?.notes).toMatchObject([
+      { text: 'Use the blue version', state: 'delivered' },
+      { text: 'Also keep the title', state: 'delivered' },
+      { text: 'Apply my notes', state: 'recorded', kind: 'send-back' },
+    ])
   } finally {
     release?.()
     await ctx.fiber.dispose()

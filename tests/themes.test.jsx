@@ -24,12 +24,12 @@ ${palette}
 ${startup}
 })()`
 const networks = [
-  ['ethereum', 'Ethereum'], ['base', 'Base'], ['solana', 'Solana'],
+  ['ethereum', 'Ethereum'], ['base', 'Base'], ['base-light', 'Base Light', 'light'], ['solana', 'Solana'],
   ['robinhood-chain', 'Robinhood Chain'], ['stellar', 'Stellar'],
   ['stellar-light', 'Stellar Light', 'light'], ['stacks', 'Stacks'],
 ]
 const networkNames = networks.map(([, name]) => name)
-const darkNetworks = networks.filter(([, , scheme]) => scheme !== 'light')
+const darkNetworkNames = networks.filter(([, , scheme]) => scheme !== 'light').map(([, name]) => name)
 
 it.each([
   [['#112233', '#667788'], 'linear-gradient(90deg, #112233, #667788)'],
@@ -205,7 +205,7 @@ it('shows only the original Stellar mark, inside the Stellar tile on its dark sw
     .map(([id, { mark }]) => [id, mark])).toEqual([['stellar', 'stellar-logo-white.png']])
   const card = document.querySelector('button[aria-label="Stellar theme"]')
   const image = card.querySelector('.theme-preview[data-theme="stellar"] > img')
-  expect([...document.querySelectorAll('img')]).toEqual([image])
+  expect([...document.querySelectorAll('.theme-grid img')]).toEqual([image])
   expect(image.getAttribute('src')).toBe(stellarLogo)
   expect(image.getAttribute('alt')).toBe('')
   const style = document.head.appendChild(document.createElement('style'))
@@ -309,7 +309,7 @@ it('shows a data-defined network mark and its notices and includes all networks 
 
     // Check the Electron entry point's wiring without starting the desktop app.
     const main = readFileSync('src/main/index.ts', 'utf8')
-    expect(main).toContain("import { themeNotices } from '../shared/trademarks'")
+    expect(main).toContain("import { networkNotices, themeNotices } from '../shared/trademarks'")
     expect(main).toContain("credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\\n\\n')")
   } finally {
     delete themeNotices[id]
@@ -380,9 +380,8 @@ it('updates both ways when matching the system and stops following when a card i
   expect(document.documentElement.dataset.theme).toBe('perkos')
 
   for (const [label, names, chosen] of [
-    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood',
-      ...darkNetworks.map(([, name]) => name)], 'Copper'],
-    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Stellar Light'], 'Golden Hour'],
+    ['Dark theme', ['PerkOS', 'Ember', 'Matrix', 'High contrast', 'Copper', 'Rosewood', ...darkNetworkNames], 'Copper'],
+    ['Light theme', ['PerkOS Light', 'Retro Pop', 'Ember Day', 'Golden Hour', 'Base Light', 'Stellar Light'], 'Golden Hour'],
   ]) {
     act(() => document.querySelector(`button[aria-label="${label}"]`).click())
     const options = [...document.querySelectorAll('[role="option"]')]
@@ -543,16 +542,16 @@ it('keeps network status colors readable, saturated, and distinct', () => {
   }
 })
 
-it.each(darkNetworks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name) => {
+it.each(networks)('applies the %s colors and keeps text on each surface and accent fill at 4.5:1', (id, name, scheme = 'dark') => {
   openThemes()
   const entry = document.querySelector('.theme-entry[aria-label="' + name + '"]')
   expect(entry.querySelector('.theme-caption').textContent).toBe('Based on the official colors of ' + name + '. Not affiliated with or endorsed by it.')
   const preview = entry.querySelector('.theme-preview')
-  expect(preview.dataset.themeScheme).toBe('dark')
+  expect(preview.dataset.themeScheme).toBe(scheme)
   act(() => entry.querySelector('.theme-card').click())
   const root = document.documentElement
   expect(root.dataset.theme).toBe(id)
-  expect(root.dataset.themeScheme).toBe('dark')
+  expect(root.dataset.themeScheme).toBe(scheme)
   const token = name => root.style.getPropertyValue(name)
   for (const [ink, fill] of [
     ['--text', '--bg-rgb'], ['--text-muted', '--bg-rgb'],
@@ -767,6 +766,7 @@ it('exports every built-in palette and re-imports representative themes', async 
       ['Ember day', 'ember-day', 'light', '255, 248, 239'],
       ['Retro Pop', 'retro-pop', 'light', '228, 213, 250'],
       ['Base', 'base', 'dark', '10, 11, 13'],
+      ['Base Light', 'base-light', 'light', '255, 255, 255'],
     ]) {
       const index = palettes.findIndex(palette => palette.name === name)
       expect(click.mock.contexts[index].download).toBe(slug + '.perkos-theme.json')
@@ -811,7 +811,7 @@ function changeInput(input, value) {
   })
 }
 
-it('previews color edits, resets them, and restores a saved copy before rendering', () => {
+it('previews color edits, resets them, and restores a saved copy before rendering', async () => {
   const stylesheet = document.head.appendChild(document.createElement('style'))
   stylesheet.textContent = css
   try {
@@ -820,18 +820,21 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     expect(action('Delete', perkos)).toBeUndefined()
     act(() => action('Duplicate', perkos).click())
     const documentRoot = document.documentElement
-    const picker = () => [...document.querySelectorAll('.theme-color')].find(label => label.textContent === 'bg-rgb').querySelector('input')
+    const picker = () => [...document.querySelectorAll('.theme-studio-swatch label')]
+      .find(label => label.textContent.startsWith('Background')).querySelector('input')
     const initial = picker().value
     changeInput(picker(), '#224466')
-    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
+    expect(document.querySelector('.theme-studio-sample').style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
+    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
     act(() => action('Reset').click())
     expect(picker().value).toBe(initial)
     act(() => action('Cancel').click())
     expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
     const reopened = openMore()
     act(() => action('Duplicate', reopened).click())
-    changeInput(picker(), '#336699')
-    act(() => action('Save').click())
+    changeInput(picker(), '#224466')
+    expect(action('Save as local theme').disabled).toBe(false)
+    await act(async () => action('Save as local theme').click())
     const id = window.perkosTheme.getPreference()
     const copy = openMore(document.querySelector('[aria-label="PerkOS copy"]'))
     act(() => action('Rename', copy).click())
@@ -849,7 +852,7 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     })
     try {
       expect(page.document.documentElement.dataset.theme).toBe(id)
-      expect(page.document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('51, 102, 153')
+      expect(page.document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
       expect(page.perkosTheme.themes[id].label).toBe('My palette')
     } finally {
       page.close()

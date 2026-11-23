@@ -214,7 +214,7 @@ it('blocks local models under memory pressure and prefers builders over reviewer
 
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
   const sample = { ...ctx.nodeLoad.read().latest!, memoryFreePercent: 6, swapUsedPercent: 89 }
-  vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest: sample, series: [] })
+  const latest = vi.spyOn(ctx.nodeLoad, 'latest', 'get').mockReturnValue(sample)
   const pressure = vi.spyOn(ctx.nodeLoad, 'pressure', 'get').mockReturnValue(true)
   expect(ctx.router.status()).toMatchObject({
     limit: 0, hold: { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 },
@@ -229,6 +229,7 @@ it('blocks local models under memory pressure and prefers builders over reviewer
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([])
   expect(ctx.router.pick(task)).toBeUndefined()
   thermalPressure.mockRestore()
+  latest.mockReturnValue({ ...sample, memoryFreePercent: 60 })
   expect(ctx.router.status()).not.toHaveProperty('hold')
   expect(ctx.router.pick(task, bot => bot.id === local.id)?.builder.id).toBe(local.id)
   ctx.work.setBuilderLimit(0)

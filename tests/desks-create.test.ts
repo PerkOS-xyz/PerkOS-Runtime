@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Desk, deskCard, readDesk } from '../src/shared/desks'
+import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -487,5 +487,81 @@ describe('making a project from the Development desk', () => {
     expect(agents[0]).toMatchObject({ role: 'builder', model: 'm', instructions: 'Small steps.', dailyTokens: 5000 })
     expect(project.team).toHaveLength(1)
     await ctx.fiber.dispose()
+  })
+})
+
+describe('custom board creation', () => {
+  function customDesk(ctx: Context): Desk {
+    const original = ctx.desks.get('development')
+    return readDesk({
+      ...original, format: DESK_COLUMNS_FORMAT,
+      seats: original.seats.map(seat => seat.id === 'reviewer' ? { ...seat, optional: false } : seat),
+      columns: [
+        { id: 'make', label: 'Make', kind: 'build', seat: 'builder' },
+        { id: 'inspect', label: 'Inspect', kind: 'review', seat: 'reviewer' },
+        { id: 'accept', label: 'Accept', kind: 'approve' },
+        { id: 'complete', label: 'Complete', kind: 'done' },
+      ],
+    })
+  }
+
+  it('activates the saved columns and seat bindings across reloads', async () => {
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir)
+    let id: string
+    let desk: Desk
+    try {
+      desk = customDesk(ctx)
+      vi.spyOn(ctx.desks, 'get').mockReturnValue(desk)
+      const { project, agents } = await make(ctx, answers(repository()))
+      id = project.id
+      expect(project).toMatchObject({ boardColumns: desk.columns, team: [
+        { seat: 'builder', agentId: agents[0]!.id, nodeId: ctx.nodes.self().id },
+        { seat: 'reviewer', agentId: agents[1]!.id, nodeId: ctx.nodes.self().id },
+      ] })
+      expect(() => ctx.projects.adopt({ id, name: project.name })).toThrow(/local project/)
+      expect(() => ctx.projects.setReview(id, 'person')).toThrow(/assigned reviewer/)
+      expect(() => ctx.projects.setMergeAfterApproval(id, true)).toThrow(/person to accept/)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+
+    const reloaded = await core(dataDir)
+    try {
+      expect(reloaded.desks.get('development').columns).toBeUndefined()
+      expect(reloaded.projects.project(id)?.desk?.descriptor).toEqual(desk)
+      expect(reloaded.projects.boardColumns(id)).toEqual(desk.columns)
+      expect(reloaded.projects.isLocalOnly(id)).toBe(true)
+    } finally {
+      await reloaded.fiber.dispose()
+    }
+  })
+
+  it('rejects remote creation, incompatible answers and invalid owner identities', async () => {
+    const ctx = await core()
+    try {
+      vi.spyOn(ctx.desks, 'get').mockReturnValue(customDesk(ctx))
+      const desk = ctx.desks.get('development')
+      const shared = ctx.projects.adopt({ id: 'shared', name: 'Shared' })
+      expect(() => ctx.projects.setDesk(shared.id, { ...desk, descriptor: desk }, [])).toThrow(/new local project/)
+      ctx.projects.remove(shared.id)
+      const folder = repository()
+      await expect(make(ctx, answers(folder), false)).rejects.toThrow(/on this computer/)
+      for (const power of [{ 'project.review': 'person' }, { 'project.mergeAfterApproval': true }]) {
+        await expect(make(ctx, answers(folder, { power }))).rejects.toThrow(/assigned reviewer/)
+      }
+      const existing = ctx.bots.create({ name: 'Existing Reviewer', role: 'reviewer', runtime: 'fake', model: '', instructions: '' })
+      await expect(make(ctx, answers(folder, { seats: {
+        builder: { agentId: existing.id }, reviewer: { agentId: existing.id },
+      } }))).rejects.toThrow(/same agent in two seats/)
+      const builder = ctx.bots.create({ name: 'Existing Builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+      const before = ctx.bots.list().length
+      await expect(make(ctx, answers(folder, { seats: {
+        builder: { create: { name: 'Temporary Builder', runtime: 'fake' } }, reviewer: { agentId: builder.id },
+      } }))).rejects.toThrow(/valid local agent/)
+      untouched(ctx, before)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
