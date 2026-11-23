@@ -1,3 +1,4 @@
+import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
@@ -317,7 +318,8 @@ function useTopBarBottom(): number {
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router, projectFolder, initiallyShowTerminal = false }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router, projectFolder, columns, initiallyShowTerminal = false }: {
+  columns?: readonly BoardColumn[] | undefined
   projectFolder?: string | undefined
   initiallyShowTerminal?: boolean
   router?: Project['router']
@@ -355,6 +357,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [priority, setPriority] = useState<TaskPriority>(task?.priority ?? 'Medium')
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
+  const stage = task && resolveBoardColumn(task, columns)
+  const columnLabel = columns?.find(entry => entry.id === (stage?.columnId ?? columns[0]?.id))?.label
+  const planning = task?.planning
+  const locked = columns !== undefined && task !== undefined && (task.status !== 'Backlog' || (stage?.kind === 'build' && planning?.state === 'accepted'))
+  const [workflowBusy, setWorkflowBusy] = useState(false)
   const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
   const chosen = { ownerNode, agentId }
   const agent = agentOf(crews, chosen)
@@ -377,7 +384,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
   const terminalFolder = task?.worktree ?? (proofTerminal && task?.branch === undefined ? projectFolder : undefined)
   const routerChoice = routed && choice === ''
-  const fields = {
+  const fields = columns ? { name, prompt, priority } : {
     name, prompt, priority, status: column,
     ...(routerChoice && (task === undefined || awaitingPlacement) ? {} : { agentId }),
     ...(ownerNode === '' ? {} : { ownerNode }),
@@ -404,9 +411,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const save = (): void => {
     setError(undefined)
-    const resolved = commitParents()
+    const resolved = locked ? [] : commitParents()
     if (resolved === undefined) return
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, { ...fields, parents: resolved })
+    const patch = locked ? { priority } : { ...fields, parents: resolved }
+    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   /** Save what the dialog shows, then hand the task to its agent. */
@@ -422,6 +430,27 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const act = (action: Promise<unknown>): void => {
     setError(undefined)
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
+  }
+  const workflowAction = async (action: () => Promise<unknown>) => {
+    setWorkflowBusy(true)
+    setError(undefined)
+    try { await action(); onClose() }
+    catch (failure) { setError(reason(failure)) }
+    finally { setWorkflowBusy(false) }
+  }
+  const canRunStage = columns && task && !run && !away && !merging && waits.length === 0
+    && (stage?.kind === 'build' || (stage?.kind === 'plan' && planning?.state !== 'running' && planning?.state !== 'split'))
+  const runStage = () => {
+    if (!task) return
+    const resolved = locked ? undefined : commitParents()
+    if (!locked && resolved === undefined) return
+    void workflowAction(async () => {
+      if (resolved !== undefined && (name !== task.name || prompt !== task.prompt
+        || JSON.stringify(resolved) !== JSON.stringify(task.parents ?? []))) {
+        await window.perkos.tasks.update(task.id, { name, prompt, parents: resolved })
+      }
+      await window.perkos.tasks.start(task.id)
+    })
   }
   const sendAgentNote = (restart = false): void => {
     if (task === undefined) return
@@ -447,7 +476,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now(), reviewRoundLimit) : undefined
   const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
-  const canStart = run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
+  const canApprove = inReview && (columns === undefined || stage?.kind === 'approve')
+  const canStart = !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
   const startLabel = waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
   const reviewAt = task === undefined ? undefined : reviewAgainAt(task)
@@ -458,7 +488,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     const timer = window.setTimeout(() => setReviewClock(clock => clock + 1), Math.max(0, reviewAt - Date.now()))
     return () => window.clearTimeout(timer)
   }, [reviewAt, offerReviewAgain])
-  const hasButton = (inReview || merging !== undefined) && note === undefined
+  const planningRunning = stage?.kind === 'plan' && planning?.state === 'running'
+  const hasButton = canRunStage || planningRunning || (stage?.kind === 'plan' && planning?.state === 'split' && !onDevice) || (canApprove || merging !== undefined) && note === undefined
     || canStart || (!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   return (
     <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
@@ -481,11 +512,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
-              {inReview && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
+              {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
-              {inReview && note === undefined && (
+              {canApprove && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
-                  if (task!.worktree !== undefined) setShipping(true)
+                  if (columns || task!.worktree !== undefined) setShipping(true)
                   act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
                 }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}
@@ -494,6 +525,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {merging !== undefined && note === undefined && retryMerge && !onDevice && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, retryMerge, true))}>Try the merge again</button>
+              )}
+              {planningRunning && task && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop planning</button>}
+              {canRunStage && <button type="button" className="primary" disabled={workflowBusy || name.trim() === ''} onClick={runStage}>
+                {stage?.kind === 'plan' ? planning?.state === 'failed' ? 'Retry planning' : planning?.state === 'clarification' ? 'Save and retry planning' : 'Start planning' : task.dispatchState === 'failed' ? 'Retry build' : 'Start build'}
+              </button>}
+              {stage?.kind === 'plan' && planning?.state === 'split' && !onDevice && task && (
+                <button type="button" className="primary" disabled={workflowBusy} onClick={() => void workflowAction(
+                  () => window.perkos.tasks.confirmSplit(task.id, planning.attemptId, planning.revision),
+                )}>Confirm split</button>
               )}
               {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (
@@ -515,7 +555,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
               {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>}
               {!hasButton && note === undefined && (
-                <p className="task-dialog-actions-empty">{agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
+                <p className="task-dialog-actions-empty">{!columns && agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
               )}
             </section>
             <div className="task-dialog-main">
@@ -532,14 +572,27 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       note={run?.state === 'working' ? 'The agent is working in this folder too.' : undefined}
                       onClose={() => setTerminal(false)} />
               )}
+              {stage?.kind !== 'legacy' && stage?.notice && <p className="field-hint" role="status">{stage.notice}</p>}
+              {columns && planning && <section className="field" aria-label="Planning">
+                {planning.state === 'running' && <p role="status">Planning is in progress.</p>}
+                {planning.state === 'accepted' && <>
+                  <strong>Accepted brief</strong>
+                  <p>{planning.brief.prompt}</p><p>{planning.brief.acceptance}</p>
+                  <ul>{planning.brief.files.map(file => <li key={file}>{file}</li>)}</ul>
+                </>}
+                {planning.state === 'split' && <ol>{planning.slices.map((slice, index) => <li key={index}>
+                  <strong>{slice.name}</strong><p>{slice.prompt}</p><p>{slice.acceptance}</p>
+                  <ul>{slice.files.map(file => <li key={file}>{file}</li>)}</ul>
+                </li>)}</ol>}
+              </section>}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>
-                  <input id="task-name" autoFocus value={name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
+                  <input id="task-name" readOnly={locked} autoFocus value={locked ? task?.name : name} maxLength={120} placeholder="Write the opening-day menu" onChange={event => setName(event.target.value)} />
                 </div>
                 <div className="field">
                   <label htmlFor="task-prompt">What to do</label>
-                  <textarea id="task-prompt" value={prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
+                  <textarea id="task-prompt" readOnly={locked} value={locked ? task?.prompt : prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
                   <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
                 </div>
               </EditFields>
@@ -676,7 +729,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             </div>
 
             <div className="task-dialog-side">
-              <div className="field">
+              {!columns && <div className="field">
                 <label htmlFor="task-agent">Agent</label>
                 <div className="task-agent">
                   {agentName === undefined
@@ -716,7 +769,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 {task?.route?.last && [...task.route.last].sort((a, b) => b.at - a.at).map(move =>
                   <p key={move.at} className="field-hint">Moved from {move.fromName} to {move.toName}{move.agentName === undefined ? '' : `, ${move.agentName}`}: {move.text}</p>
                 )}
-              </div>
+              </div>}
 
               {task !== undefined && ['Predecessors', 'Successors'].map(label => {
                 const related = label === 'Predecessors' ? parents.flatMap(id => tasks.find(each => each.id === id) ?? []) : tasks.filter(each => each.parents?.includes(task.id))
@@ -731,15 +784,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               <div className="field">
                 <label htmlFor="task-parents">Blocked by <span className="field-hint">(optional)</span></label>
-                <input id="task-parents" value={parentText} placeholder="TASK-41, TASK-42" aria-invalid={parentError !== undefined} aria-describedby={parentError ? 'task-parents-error' : undefined}
-                  onChange={event => setParentText(event.target.value)} onBlur={() => { commitParents() }}
-                  onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitParents() } }} />
+                <input id="task-parents" readOnly={locked} value={parentText} placeholder="TASK-41, TASK-42" aria-invalid={parentError !== undefined} aria-describedby={parentError ? 'task-parents-error' : undefined}
+                  onChange={event => setParentText(event.target.value)} onBlur={() => { if (!locked) commitParents() }}
+                  onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); if (!locked) commitParents() } }} />
                 {parentError && <p id="task-parents-error" className="error-line" role="alert">{parentError}</p>}
                 <div className="task-parents">
                   {parents.map(id => {
                     const parent = tasks.find(each => each.id === id)
                     if (parent === undefined) return null
-                    return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={() => {
+                    return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={locked ? undefined : () => {
                       const rest = parents.filter(each => each !== id)
                       setParents(rest)
                       setParentText(rest.map(each => tasks.find(item => item.id === each)?.code ?? '').join(', '))
@@ -760,8 +813,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
 
               <div className="field">
                 <label htmlFor="task-status">Column</label>
-                <select id="task-status" value={column} onChange={event => setColumn(event.target.value as TaskStatus)}>
-                  {STATUSES.map(item => <option key={item} value={item}>{item}</option>)}
+                <select id="task-status" disabled={columns !== undefined} value={column} onChange={event => setColumn(event.target.value as TaskStatus)}>
+                  {columns ? <option value={column}>{columnLabel}</option> : STATUSES.map(item => <option key={item} value={item}>{item}</option>)}
                 </select>
               </div>
 
