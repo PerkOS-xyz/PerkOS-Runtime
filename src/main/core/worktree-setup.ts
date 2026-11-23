@@ -1,12 +1,13 @@
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { runShell } from './shell'
 import { loadavg } from 'node:os'
 import type { CheckFinished } from './proof'
-import { gitExclude } from './git'
+import { git, gitExclude } from './git'
 
 const execFileAsync = promisify(execFile)
 
@@ -41,35 +42,87 @@ export async function readSetup(folder: string): Promise<string | undefined> {
   return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
 }
 
-async function reuseDependencies(projectRoot: string, worktreePath: string): Promise<boolean> {
-  if (process.platform !== 'darwin') return false
-  const destination = join(worktreePath, 'node_modules')
-  if (await lstat(destination).then(() => true, () => false)) return false
-  for (const lockfile of ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock']) {
-    if (!existsSync(join(projectRoot, lockfile))) continue
-    try {
-      const [projectLock, worktreeLock, modules] = await Promise.all([
-        readFile(join(projectRoot, lockfile)),
-        readFile(join(worktreePath, lockfile)),
-        lstat(join(projectRoot, 'node_modules')),
-      ])
-      if (!projectLock.equals(worktreeLock) || !modules.isDirectory()) return false
-      await gitExclude(worktreePath, '/node_modules')
-      try {
-        // -c requires copy-on-write cloning; never fall back to a full copy.
-        await execFileAsync('/bin/cp', ['-cR', resolve(projectRoot, 'node_modules'), destination])
-      } catch {
-        await rm(destination, { recursive: true, force: true })
-        return false
-      }
-      return true
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'EEXIST') return false
-      throw error
-    }
+const LOCKFILES: Record<string, readonly string[]> = {
+  npm: ['npm-shrinkwrap.json', 'package-lock.json'],
+  pnpm: ['pnpm-lock.yaml'],
+  yarn: ['yarn.lock'],
+  bun: ['bun.lock', 'bun.lockb'],
+}
+const IMPLICIT_NPM_SETUP = 'npm ci --include=dev --ignore-scripts --no-audit --no-fund'
+const REUSE_NOTE = 'Reused shared dependencies (same lockfile).'
+const pendingInstalls = new Map<string, Promise<void>>()
+
+async function readOptional(path: string): Promise<Buffer | undefined> {
+  try { return await readFile(path) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
   }
-  return false
+}
+
+async function lockHash(folder: string, command: string): Promise<string | undefined> {
+  for (const file of LOCKFILES[command.trim().split(/\s+/, 1)[0]!] ?? []) {
+    const contents = await readOptional(join(folder, file))
+    if (contents) return createHash('sha256').update(file + '\0').update(contents).digest('hex')
+  }
+  return undefined
+}
+
+// Silent: Unavailable module metadata lets setup fall back to a local install.
+const moduleInfo = (path: string) => lstat(path).catch(() => undefined)
+
+async function cloneModules(source: string, destination: string): Promise<boolean> {
+  const sourceInfo = await moduleInfo(source)
+  if (!sourceInfo?.isDirectory() || await moduleInfo(destination)) return false
+  // macOS cp falls back to copying bytes across volumes.
+  if (sourceInfo.dev !== (await stat(dirname(destination))).dev) return false
+  try {
+    // Keep npm writes inside the task and preserve relative symlinks within the clone.
+    await execFileAsync('/bin/cp', ['-cRP', source, destination])
+    return true
+  } catch { // Silent: After removing any partial clone, setup can install locally.
+    await rm(destination, { recursive: true, force: true })
+    return false
+  }
+}
+
+async function prepareSharedModules(worktreePath: string, key: string, signal: AbortSignal | undefined, install: () => Promise<boolean>): Promise<boolean> {
+  const common = await git(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+  if (common.code !== 0) {
+    await install()
+    return false
+  }
+  const cache = join(common.stdout.trim(), 'perkos-dependencies')
+  const entry = join(cache, key)
+  const sharedModules = join(entry, 'node_modules')
+  const modules = join(worktreePath, 'node_modules')
+  const previous = pendingInstalls.get(entry)
+  let release!: () => void
+  const current = new Promise<void>(resolve => { release = resolve })
+  pendingInstalls.set(entry, current)
+  try {
+    await previous
+    signal?.throwIfAborted()
+    if (await cloneModules(sharedModules, modules)) return true
+    const existing = await moduleInfo(modules)
+    if (await install() && !existing && (await moduleInfo(modules))?.isDirectory() && !await moduleInfo(sharedModules)) {
+      // Publish a complete snapshot atomically. Another host process may win the rename.
+      let staging: string | undefined
+      try {
+        await mkdir(entry, { recursive: true })
+        staging = await mkdtemp(join(cache, '.install-'))
+        const snapshot = join(staging, 'node_modules')
+        if (await cloneModules(modules, snapshot)) await rename(snapshot, sharedModules)
+      } catch { // Silent: A cache failure leaves the successful worktree install available.
+      } finally {
+        if (staging) await rm(staging, { recursive: true, force: true })
+      }
+    }
+    return false
+  } finally {
+    release()
+    if (pendingInstalls.get(entry) === current) pendingInstalls.delete(entry)
+  }
 }
 
 export async function readSetupCommand(worktreePath: string, projectRoot: string, source?: () => Promise<string | undefined>): Promise<string | undefined> {
@@ -88,22 +141,32 @@ export async function readSetupCommand(worktreePath: string, projectRoot: string
 }
 
 /**
- * Run the repository's optional setup once for this worktree. Failed setups can be retried.
+ * Prepare a worktree's dependencies. Rerun a lockfile-based setup when the lock changes.
  * The command comes from the repository, so `allow` decides whether it may run here.
  * @returns `done` when it ran (now or before), `none` when there is nothing to run, `skipped` when `allow` refused it.
  */
-export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished }: {
+export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished, implicitNpm }: {
   projectRoot: string
   worktreePath: string
   signal?: AbortSignal
   allow?: (command: string) => boolean
   onFinished?: CheckFinished
+  implicitNpm?: boolean
 }): Promise<'done' | 'none' | 'skipped'> {
   const markers = join(worktreePath, '.perkos')
-  if (existsSync(join(markers, 'setup-done'))) return 'done'
+  const done = join(markers, 'setup-done')
+  const lockMarker = join(markers, 'setup-lock')
+  const completed = existsSync(done)
+  const previousLock = await readOptional(lockMarker)
+  if (completed && previousLock === undefined) return 'done'
 
-  const command = await readSetupCommand(worktreePath, projectRoot)
+  const configured = await readSetupCommand(worktreePath, projectRoot)
+  const implicit = configured === undefined && implicitNpm && ['package.json', 'package-lock.json'].every(file => existsSync(join(worktreePath, file)))
+  const command = configured ?? (implicit ? IMPLICIT_NPM_SETUP : undefined)
   if (command === undefined) return 'none'
+  const hash = isSafeSetup(command) ? await lockHash(worktreePath, command) : undefined
+  const lockChanged = previousLock !== undefined && previousLock.toString() !== hash
+  if (completed && !lockChanged) return 'done'
 
   const started = performance.now()
   const startLoad = onFinished && loadavg()
@@ -114,22 +177,40 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   let output = ''
   try {
     signal?.throwIfAborted()
-    if (isSafeSetup(command) && await reuseDependencies(projectRoot, worktreePath)) {
-      const note = "Reused the project's installed dependencies (same lockfile)."
-      await writeFile(join(markers, 'setup-done'), note + '\n')
-      finish('passed', note, note)
-      return 'done'
+    if (lockChanged) await rm(done, { force: true })
+    let installedHash = hash
+    const permitted = implicit || allow === undefined || allow(command)
+    const install = async () => {
+      if (!permitted) return false
+      const result = await runShell({ command, cwd: worktreePath, env: { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }, ...(signal === undefined ? {} : { signal }) })
+      output = result.output
+      if (result.code !== 0) {
+        if (implicit) throw new Error('checks: dependency setup failed in the temporary copy')
+        throw new Error(`Worktree setup failed (${result.signal ?? `exit ${result.code}`}).`)
+      }
+      installedHash = hash === undefined ? undefined : await lockHash(worktreePath, command)
+      return installedHash === hash
     }
-    if (allow !== undefined && !allow(command)) {
+    const share = process.platform === 'darwin' && !lockChanged && hash !== undefined && hash === await lockHash(projectRoot, command)
+    let reused = false
+    if (share) {
+      await gitExclude(worktreePath, '/node_modules')
+      const profile = createHash('sha256').update(command.trim()).digest('hex')
+      reused = await prepareSharedModules(worktreePath, `${hash}-${profile}`, signal, install)
+    } else {
+      await install()
+    }
+    if (!reused && !permitted) {
       await writeFile(join(markers, 'setup-skipped'), `${command}\nNot run: only plain dependency installs run without the person's OK. Give the project Full access to run it.\n`)
       finish('skipped')
       return 'skipped'
     }
-    const result = await runShell({ command, cwd: worktreePath, env: { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }, ...(signal === undefined ? {} : { signal }) })
-    output = result.output
-    if (result.code !== 0) throw new Error(`Worktree setup failed (${result.signal ?? `exit ${result.code}`}).`)
-    await writeFile(join(markers, 'setup-done'), output)
-    finish('passed')
+    signal?.throwIfAborted()
+    if (installedHash) await writeFile(lockMarker, installedHash)
+    else await rm(lockMarker, { force: true })
+    if (reused) output = REUSE_NOTE + '\n'
+    await writeFile(done, output)
+    finish('passed', output, reused ? REUSE_NOTE : undefined)
     return 'done'
   } catch (error) {
     output += `\n${error instanceof Error ? error.message : String(error)}\n`

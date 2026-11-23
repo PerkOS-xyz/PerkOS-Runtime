@@ -25,6 +25,14 @@ async function prepare({ contents, view }) {
 
 export default [
   { name: 'home', component: 'ShotHome' },
+  { name: 'home-rules', component: 'ShotHome', query: { shot: 'home-rules' }, async prepare({ contents }) {
+    await contents.executeJavaScript(`(async () => {
+      const rules = document.querySelector('.home-rules details')
+      rules.open = true
+      rules.scrollIntoView({ block: 'center', behavior: 'instant' })
+      await document.fonts.ready
+    })()`)
+  } },
   { name: 'home-knowledge', component: 'ShotHome', query: { shot: 'home' }, prepare },
   { name: 'home-knowledge-maximized', component: 'ShotHome', query: { shot: 'home' }, prepare },
 ]

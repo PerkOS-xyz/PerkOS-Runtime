@@ -54,7 +54,7 @@ export function useNodes() {
             // Version reports are snapshots: discard update status left by the old process.
             const {
               version, versionCommit, versionDate, latestBuild, updatesSupported, keepLatest, updateEvenWhenBusy,
-              updateDraining, updateForcedUntil, updatePending, updatePendingSince, updateWaitReason, updatingTo, updateError, ...identity
+              updateDraining, updateForcedUntil, updatePending, updatePendingSince, mergeUpdateWaitSince, updateWaitReason, updatingTo, updateError, ...identity
             } = node
             return { ...identity, ...inner.computer }
           }))
