@@ -16,6 +16,7 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    inbox: { proposals: () => call('inbox.proposals') },
     reports: {
       digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
       dailyHour: () => call('reports.dailyHour'),

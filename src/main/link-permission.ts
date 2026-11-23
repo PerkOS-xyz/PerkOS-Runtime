@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type CoreEvent, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
@@ -226,6 +226,16 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
   const [first, second, third] = args
   const allResources = permission.agents === 'all' && permission.projects === 'all'
   const may = (each: LinkAction) => permission.may.includes(each)
+  if (method === 'inbox.proposals') return allow(true, result => (result as InboxProposal[]).flatMap(
+    ({ proposalId, chatId, botId, projectId, at }) => {
+      const visible = projectId === undefined ? fullShare(permission)
+        : includesId(permission.projects, projectId) && includesId(permission.agents, botId) && !localOnly(ctx, projectId)
+      return visible ? [{
+        proposalId, chatId, botId, at, label: 'Sparky proposal pending',
+        ...(projectId === undefined ? {} : { projectId }),
+      }] : []
+    },
+  ))
   if (method === 'nodes.requestUpdate') return allow(allResources)
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
