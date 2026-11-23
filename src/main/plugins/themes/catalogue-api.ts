@@ -65,6 +65,7 @@ async function get(fetcher: typeof fetch, signal: AbortSignal, detail?: string):
     }
     return JSON.parse(body) as unknown
   } finally {
+    // Silent: A cancellation error during cleanup does not affect the catalogue result.
     void reader?.cancel().catch(() => {})
   }
 }
