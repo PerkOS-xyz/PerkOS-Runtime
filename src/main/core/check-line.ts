@@ -91,6 +91,10 @@ export class CheckLine {
   get running(): number { return this.active.length }
   get depth(): number { return this.pending.length }
 
+  get mergeWaitingOrRunning(): boolean {
+    return this.active.some(turn => turn.kind === 'merge') || this.pending.some(entry => entry.turn.kind === 'merge')
+  }
+
   constructor(private readonly machine: CheckMachine = thisComputer) {}
 
   /** The slots this computer has now. Auto reads the load each time. */
@@ -101,8 +105,10 @@ export class CheckLine {
   }
 
   private workers(cores: number): number {
-    // When Auto closes a slot under load, leave that slot's CPU budget free.
-    return testWorkers(cores, this.setting === 'auto' ? autoSlots(cores, 0) : this.setting)
+    const slots = this.setting === 'auto' ? autoSlots(cores, 0) : this.setting
+    // A check can still make progress with one worker when the machine is saturated.
+    const free = Math.max(1, Math.floor(cores - this.machine.load()))
+    return testWorkers(free, slots)
   }
 
   /** What Settings shows: the chosen setting and what it means here now. */

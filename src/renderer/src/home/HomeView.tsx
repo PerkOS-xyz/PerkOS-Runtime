@@ -1,13 +1,15 @@
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
-import type { DeskCard } from '../../../shared/desks'
+import { checkAnswers, type Desk, type DeskAnswers, type DeskCard, type DeskLook } from '../../../shared/desks'
+import { answersOf, reviewerSeated, seatCandidates, startState, withLook, type WizardState } from '../../../shared/desk-wizard'
 import type { LivePhase } from '../../../shared/live-talk'
 import { agoText } from '../../../shared/recap'
-import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-actions'
+import { actionLabel, readAction, withoutAction, type ProjectSeed, type SparkyAction } from '../../../shared/sparky-actions'
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { SPARKY_ADMIN, SPARKY_PM } from '../../../shared/sparky-roles'
+import { REPLACED_PROPOSAL } from '../../../shared/sparky-status'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -36,6 +38,7 @@ const KNOWLEDGE_OPEN = 'perkos.home.knowledge'
 
 /** How many items each "pick up" list shows on Home. */
 const PICK = 3
+const NO_DESKS: DeskCard[] = []
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
@@ -48,7 +51,7 @@ function homeAuthorLabel(message?: ChatMessage): string {
   return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
 }
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runtimes, modelProblem, sparkyRecovery, updateNotice, history, live, completed, notice, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -60,6 +63,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   firstDay: boolean
   bots: Bot[]
   orgs: Org[]
+  activeOrgId?: string
   /** What this computer can think with, for the switch in Sparky's box. */
   runtimes: RuntimeStatus[]
   /**
@@ -74,6 +78,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   live: LiveTurn | undefined
   completed?: ChatMessage | undefined
   notice: string | undefined
+  confirmedProjects?: Set<string>
   onOpenChat: (botId: string, orgId?: string) => void
   onOpenProject: (projectId: string, orgId: string) => void
   onOpenNeedsYou: (item: HomeSummary['review'][number]) => void
@@ -89,13 +94,14 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
-  onStartDesk: (deskId: string, seed: { name?: string; goal?: string; folder?: string }) => void
+  onStartDesk: (deskId: string | undefined, seed: Omit<ProjectSeed, 'seats'>) => void
 }) {
   // What Sparky may propose is read against what this computer really has.
-  const [desks, setDesks] = useState<DeskCard[]>([])
+  const [deskList, setDesks] = useState<DeskCard[]>()
+  const desks = deskList ?? NO_DESKS
   useEffect(() => {
     let listening = true
-    window.perkos.desks.list().then(found => { if (listening) setDesks(found) }, () => undefined)
+    window.perkos.desks.list().then(found => { if (listening) setDesks(found) }, () => { if (listening) setDesks(NO_DESKS) })
     return () => { listening = false }
   }, [])
   const known = useMemo(() => summary?.projects ?? [], [summary])
@@ -106,32 +112,74 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   // starts at the computer itself, so a paired phone or browser is offered none.
   const onDevice = useOnDevice()
   const read = live === undefined && lastMessage?.role === 'assistant' && lastMessage.partial !== true ? readAction(lastMessage.content, known, desks).action : undefined
-  const proposal = read?.kind === 'start' && onDevice ? undefined : read
+  const proposal = (onDevice && read?.kind !== 'open') || (deskList === undefined && read?.kind === 'create') ? undefined : read
   // He said a button would follow: where a desk cannot start, the page says where it can.
-  const elsewhere = read?.kind === 'start' && onDevice
+  const elsewhere = onDevice && read !== undefined && read.kind !== 'open'
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
   const deciding = useRef(false)
-  const [decided, setDecided] = useState<string>()
+  const [pendingDecision, setPendingDecision] = useState<string>()
   const [decisionError, setDecisionError] = useState<string>()
-  const lastAnswer = history.findLast(message => message.role === 'assistant')
+  const [unavailable, setUnavailable] = useState<ReadonlyMap<string, string>>(new Map())
+  const chatId = sparky?.id
+  const closedProposal = 'This proposal is no longer available. Ask Sparky again.'
+  useEffect(() => {
+    if (onDevice || chatId === undefined || !history.some(message => message.card?.kind === 'proposal' && message.card.available)) return
+    const chats = window.perkos.chats
+    if (chats === undefined) return
+    let generation = 0
+    const refresh = (): void => {
+      const request = ++generation
+      void chats.history(chatId).then(messages => {
+        if (request !== generation) return
+        const reasons = new Map<string, string>()
+        const ids = new Set(messages.map(message => message.id))
+        for (const message of messages) {
+          if (message.id === undefined || message.card?.kind !== 'proposal' || message.card.available) continue
+          reasons.set(message.id, message.card.unavailableReason
+            ?? (ids.has('result-' + message.id) ? 'This card was already decided.' : closedProposal))
+        }
+        setUnavailable(reasons)
+      }, () => undefined)
+    }
+    refresh()
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'projects') refresh()
+    })
+    return () => { generation++; off() }
+  }, [chatId, history, onDevice, decisionError])
+
+  const resultIds = new Set(history.map(message => message.id))
+  const replacedIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' ? message.card.replaces ?? [] : []))
   const cardWasDecided = (answer: ChatMessage): boolean => answer.card?.kind === 'proposal'
-    && (!answer.card.available || answer.id === undefined || answer.id === decided
-      || history.some(message => message.id === 'result-' + answer.id))
-  const taskProposalId = !onDevice && lastAnswer?.card?.kind === 'proposal'
-    && !cardWasDecided(lastAnswer) ? lastAnswer.id : undefined
-  const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
+    && (resultIds.has('result-' + answer.id) || (!answer.card.available && answer.card.unavailableReason === undefined))
+  const unavailableReason = (message: ChatMessage): string | undefined => {
+    if (message.card?.kind !== 'proposal') return undefined
+    const { id } = message
+    if (id !== undefined && replacedIds.has(id)) return REPLACED_PROPOSAL
+    if (message.card.unavailableReason !== undefined) return message.card.unavailableReason
+    const refreshedReason = id === undefined ? undefined : unavailable.get(id)
+    if (id !== undefined && resultIds.has('result-' + id)) return refreshedReason ?? 'This card was already decided.'
+    if (refreshedReason !== undefined) return refreshedReason
+    if (onDevice) return 'Choose Do it or Cancel on the computer running PerkOS.'
+    if (id === undefined || !message.card.available) return closedProposal
+    return undefined
+  }
+  const activeIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' && message.id !== undefined
+    && unavailableReason(message) === undefined ? [message.id] : []))
+  const blockedReason = live !== undefined ? 'Wait for Sparky to finish answering.'
+    : pendingDecision !== undefined ? 'Wait for the proposal decision to finish.' : undefined
   const decide = (id: string, accept: boolean): boolean => {
-    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
+    if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return false
     deciding.current = true
-    setDecided(id)
+    setPendingDecision(id)
     setDecisionError(undefined)
     void window.perkos.home.decideProposal(id, accept, 'button')
       .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
-      .finally(() => { deciding.current = false })
+      .finally(() => { deciding.current = false; setPendingDecision(undefined) })
     return true
   }
   const spokenSend = (text: string, id: string): string | undefined => {
-    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return undefined
+    if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return undefined
     void say(text, id)
     return 'result-' + id
   }
@@ -155,7 +203,9 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   }
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
-  useEffect(() => { if (live !== undefined || taskProposalId !== undefined) setTalking(true) }, [live, taskProposalId])
+  const hasOpenProposal = activeIds.size > 0
+  const projectProposal = proposal?.kind === 'create' ? lastMessage?.content : undefined
+  useEffect(() => { if (live !== undefined || hasOpenProposal || projectProposal !== undefined) setTalking(true) }, [live, hasOpenProposal, projectProposal])
   const alone = sparky !== undefined && !talking && live === undefined && waitingForSparky(history).size === 0
   const say = (text: string, proposalId?: string): void | Promise<boolean> => {
     setTalking(true)
@@ -237,7 +287,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const starts = (
     <div className="home-starts">
       {/* What Sparky proposed: it happens only when the person presses it. */}
-      {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }), ...(offered.folder === undefined ? {} : { folder: offered.folder }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
+      {offered !== undefined && offered.kind !== 'create' && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }), ...(offered.folder === undefined ? {} : { folder: offered.folder }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
       {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
       <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />{firstDay ? 'Start a project' : 'Start a new project'}</button>
       {/* Agents are made at a computer: a paired phone or browser is not offered one. */}
@@ -354,8 +404,17 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
               foot={<ModelSwitch bot={sparky} runtimes={runtimes} disabled={live !== undefined} {...(onModel === undefined ? {} : { onChange: onModel })} />}
               card={message => {
                 const id = message.id
+                if (offered?.kind === 'create' && message === shown.at(-1)) {
+                  const key = id ?? `${message.at}:${lastMessage?.content}`
+                  return <CreateProjectProposal key={key} action={offered} at={message.at} intro={message.content} bots={bots} runtimes={runtimes}
+                    confirmed={confirmedProjects?.has(key) === true} onConfirmed={() => confirmedProjects?.add(key)}
+                    org={orgs.find(org => org.id === (activeOrgId ?? (orgs.length === 1 ? orgs[0]?.id : undefined)))}
+                    onOpenProject={onOpenProject} onStartDesk={onStartDesk} />
+                }
                 if (message.card?.kind !== 'proposal') return undefined
-                return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && id === taskProposalId}
+                const reason = unavailableReason(message)
+                return <ProposalCard proposal={reason === undefined ? message.card : { ...message.card, unavailableReason: reason }}
+                  at={message.at} active={id !== undefined && activeIds.has(id)}
                   blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}
@@ -371,6 +430,145 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
 
     </main>
   )
+}
+
+/** Resolve the seat assignments proposed on Home. */
+function proposedSeats(desk: Desk, bots: readonly Bot[], orgId: string, state: WizardState, written: ProjectSeed['seats'] = {}): {
+  seats: WizardState['seats']
+  problems: string[]
+} {
+  const seats = state.seats
+  const assignments = new Map<string, string[]>()
+  const problems: string[] = []
+  for (const [label, agent] of Object.entries(written)) {
+    const wanted = label.trim().toLowerCase()
+    const matches = desk.seats.filter(seat => seat.id.toLowerCase() === wanted || seat.name.toLowerCase() === wanted)
+    if (matches.length !== 1) {
+      problems.push(`Could not find a unique seat named “${label}”.`)
+      continue
+    }
+    const id = matches[0]!.id
+    assignments.set(id, [...(assignments.get(id) ?? []), agent.trim()])
+  }
+  for (const seat of desk.seats) {
+    const choices = assignments.get(seat.id) ?? []
+    if (choices.length !== 1) {
+      problems.push(choices.length === 0 ? `Choose an agent for ${seat.name}.` : `Choose one agent for ${seat.name}.`)
+      continue
+    }
+    const agent = choices[0]!
+    const matches = seatCandidates(seat, bots, orgId, state)
+      .filter(bot => bot.id === agent || bot.name.toLowerCase() === agent.toLowerCase())
+    if (matches.length === 1) seats[seat.id] = { kind: 'agent', agentId: matches[0]!.id }
+    else problems.push(`“${agent}” could not be matched to an available agent for ${seat.name}.`)
+  }
+  return { seats, problems }
+}
+
+function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirmed, onConfirmed, onOpenProject, onStartDesk }: {
+  action: Extract<SparkyAction, { kind: 'create' }>
+  at: number
+  intro: string
+  bots: Bot[]
+  runtimes: RuntimeStatus[]
+  org: Org | undefined
+  confirmed: boolean
+  onConfirmed: () => void
+  onOpenProject: (projectId: string, orgId: string) => void
+  onStartDesk: (deskId: string | undefined, seed: Omit<ProjectSeed, 'seats'>) => void
+}) {
+  const { deskId, deskName, seed } = action
+  const [lookup, setLookup] = useState<{ desk?: Desk; look?: DeskLook; problems: string[] }>()
+  const [busy, setBusy] = useState(false)
+  const [created, setCreated] = useState(confirmed)
+  const [failure, setFailure] = useState<string>()
+  const creating = useRef(false)
+  useEffect(() => {
+    let current = true
+    void Promise.allSettled([
+      deskId === undefined ? undefined : window.perkos.desks.get(deskId),
+      seed.folder === undefined ? undefined : window.perkos.desks.look(seed.folder),
+    ]).then(([desk, look]) => {
+      if (!current) return
+      const problems: string[] = []
+      if (desk.status === 'rejected') problems.push(`Could not load the desk. ${String(desk.reason)}`)
+      if (look.status === 'rejected') problems.push(`Could not find the folder. ${String(look.reason)}`)
+      setLookup({
+        problems,
+        ...(desk.status === 'fulfilled' && desk.value !== undefined ? { desk: desk.value } : {}),
+        ...(look.status === 'fulfilled' && look.value !== undefined ? { look: look.value } : {}),
+      })
+    })
+    return () => { current = false }
+  }, [deskId, seed.folder])
+  const { desk, look } = lookup ?? {}
+  const problems = [...(lookup?.problems ?? ['Checking the desk and folder…'])]
+  if (deskId === undefined) problems.push(deskName === '' ? 'Choose a desk.' : `Could not find the desk “${deskName}”.`)
+  if (seed.name === undefined) problems.push('Enter the project name.')
+  if (seed.goal === undefined) problems.push('Enter the project goal.')
+  if (seed.folder === undefined) problems.push('Enter an absolute folder path.')
+  if (org === undefined) problems.push('Choose a business.')
+  if (action.seatProblem !== undefined) problems.push(action.seatProblem)
+  const state = desk === undefined || org === undefined
+    ? undefined
+    : { ...startState(desk, bots, runtimes, org.id, seed), seats: {} }
+  const assignments = desk === undefined || org === undefined || state === undefined
+    ? undefined
+    : proposedSeats(desk, bots, org.id, state, seed.seats)
+  problems.push(...(assignments?.problems ?? []))
+  let answers: DeskAnswers | undefined
+  if (desk !== undefined) {
+    const targets = desk.steps.flatMap(step => step.questions.flatMap(question => 'fills' in question ? [question.fills] : []))
+    if (!targets.includes('project.name') || !targets.includes('project.goal') || !targets.includes('project.folder')) {
+      problems.push('Open this desk in the wizard to review which project details it accepts.')
+    }
+    if (look !== undefined && state !== undefined && problems.length === 0) {
+      state.power.review = reviewerSeated(desk, state) ? 'reviewer' : 'person'
+      const checked = withLook(desk, state, look, true)
+      try {
+        const given = answersOf(desk, checked, true)
+        checkAnswers(desk, given)
+        answers = given
+      } catch (error) {
+        problems.push(error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+  const rows = [
+    { label: `Desk: ${deskName || 'Missing'}`, details: [] },
+    { label: `Business: ${org?.name ?? 'Missing'}`, details: [] },
+    { label: `Project: ${seed.name ?? 'Missing'}`, details: [] },
+    { label: `Goal: ${seed.goal ?? 'Missing'}`, details: [] },
+    { label: `Folder: ${look?.folder ?? seed.folder ?? 'Missing'}`, details: [] },
+    ...(look === undefined ? [] : [{ label: `Repository: ${look.github ?? (look.repo ? 'Local Git repository' : 'No Git repository')}`, details: [] }]),
+    ...(desk?.seats ?? []).map(seat => {
+      const choice = assignments?.seats[seat.id]
+      const agent = choice?.kind === 'agent' ? bots.find(bot => bot.id === choice.agentId)?.name : undefined
+      return { label: `${seat.name}: ${agent ?? 'Missing'}`, details: [] }
+    }),
+  ]
+  const decide = (create: boolean): void => {
+    if (creating.current || created) return
+    if (!create) {
+      const { seats: _seats, ...wizardSeed } = seed
+      return onStartDesk(deskId, wizardSeed)
+    }
+    if (desk === undefined || answers === undefined || org === undefined || failure !== undefined) return
+    creating.current = true
+    setBusy(true)
+    void window.perkos.desks.create({ deskId: desk.id, version: desk.version, orgId: org.id, answers })
+      .then(({ project }) => {
+        onConfirmed()
+        setCreated(true)
+        onOpenProject(project.id, project.orgId)
+      }, (error: unknown) => {
+        creating.current = false
+        setFailure(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => setBusy(false))
+  }
+  return <ProposalCard proposal={{ kind: 'proposal', intro: created ? 'Project created.' : intro, rows, available: !created }} at={at}
+    active={!created} blockedReason={failure ?? (problems.length > 0 ? problems.join(' ') : undefined)} onDecision={decide} project busy={busy} />
 }
 
 /** Each project's knowledge on Home: how many notes, in which categories, one click from opening it. */

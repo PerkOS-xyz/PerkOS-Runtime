@@ -11,7 +11,7 @@ import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-scree
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
-import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
 import { sparkyAvailability, type SparkyProblem } from '../../shared/sparky-recovery'
 import { hasModel, sparkyOf } from '../../shared/setup'
@@ -46,6 +46,10 @@ import { type DeskAsk, ProjectBoard } from './work/ProjectBoard'
 import { useBoardMaximized } from './work/useBoardMaximized'
 import { ProjectChat } from './work/ProjectChat'
 import { ProjectsView } from './work/ProjectsView'
+// @ts-expect-error Vite needs the .tsx extension to distinguish the view from the selectors on macOS.
+import { MyAgentsWorkView, MyTasksView, type CrossProjectFilters, type CrossProjectTarget } from './work/CrossProjectViews.tsx'
+import { selectCrossProjectFilterOptions, selectMyAgentsWork, selectMyTasks, type CrossProjectProject } from './work/crossProjectViews'
+import { useCrossProjectViews } from './work/useCrossProjectViews'
 import { SparkyPanel } from './work/SparkyPanel'
 import { useSparkyUnread } from './work/useSparkyDesk'
 import { NodesView } from './nodes/NodesView'
@@ -70,7 +74,7 @@ function retainTasks(previous: Task[], next: Task[]): Task[] {
   return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
 }
 
-type View = 'home' | 'agents' | 'chat' | 'chats' | 'projects' | 'project' | 'settings' | 'themes' | 'activity' | 'nodes' | 'node-chat' | 'remote-project-chat'
+type View = typeof TABS[number]['id'] | 'chat' | 'project' | 'settings' | 'themes' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -119,6 +123,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
+  const [tasksFilters, setTasksFilters] = useState<CrossProjectFilters>({ projectId: '', computerId: '' })
+  const [agentsWorkFilters, setAgentsWorkFilters] = useState<CrossProjectFilters>({ projectId: '', computerId: '' })
+  const [crossProjectWork, setCrossProjectWork] = useState<WorkState[]>([])
   // Going Home from the sidebar lands on its first view, with Sparky alone, even when Home is already open.
   const [homeVisit, setHomeVisit] = useState(0)
   const [showHomeWaiting, setShowHomeWaiting] = useState(false)
@@ -187,7 +194,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
-  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
+  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
+  const confirmedProjects = useRef(new Set<string>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
@@ -270,6 +278,9 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     let chatsWithEvents: Set<string> | undefined = new Set()
     const updateWork = (runs: Parameters<typeof workStore.replace>[0]): void => {
       if (workStore.replace(runs)) setWork(workStore.assignments)
+      const activity = runs.map(({ taskId, projectId, agentId, state, taskLabel, phase, startedAt, runId, attemptId }) =>
+        ({ taskId, projectId, agentId, state, taskLabel, phase, startedAt, runId, attemptId, text: '' }))
+      setCrossProjectWork(current => sameSnapshot(current, activity) ? current : activity)
     }
     void Promise.all([
       window.perkos.bots.list().then(list => {
@@ -487,6 +498,13 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     }
   }, [projectId, projectSpeaker, mergeHistoryVersion])
 
+  const navigateRail = useCallback((to: typeof TABS[number]['id']): void => navigate(() => {
+    setNodeFocus(undefined)
+    setRailExpanded(false)
+    if (to === 'home') setHomeVisit(visit => visit + 1)
+    setView(to)
+  }), [navigate])
+
   // Number shortcuts move between sidebar sections from anywhere.
   useEffect(() => {
     if (screen !== 'app') return
@@ -495,14 +513,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       const tab = TABS.find(item => item.key === event.key)
       if (tab === undefined) return
       event.preventDefault()
-      navigate(() => {
-        if (tab.id === 'home') setHomeVisit(visit => visit + 1)
-        setView(tab.id)
-      })
+      navigateRail(tab.id)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [screen, navigate])
+  }, [screen, navigateRail])
 
   // The agents of the open business, and Sparky, who works for all of them.
   const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
@@ -606,11 +621,21 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (!localBusiness && orgId !== activeOrgId) void window.perkos.orgs.setActive(orgId).catch(() => undefined)
   }
   /** Open a project's board (or its knowledge), switching to its business first. */
-  const openProject = (id: string, orgId: string, knowledge = false): void => navigate(() => {
+  const showProject = (id: string, orgId: string, knowledge = false): void => {
     selectProjectBusiness(id, orgId)
     setProjectId(id)
     setProjectKnowledge(knowledge)
     setView('project')
+  }
+  const openProject = (id: string, orgId: string, knowledge = false): void =>
+    navigate(() => showProject(id, orgId, knowledge))
+  const openCrossProjectTask: ComponentProps<typeof MyTasksView>['onNavigate'] = target => navigate(() => {
+    const local = projectsRef.current.find(item => item.id === target.projectId)
+    if (local === undefined) return
+    setOpenRequest(target.taskId === undefined ? undefined : {
+      projectId: local.id, taskIds: [target.taskId], version: ++openRequestVersion.current,
+    })
+    showProject(local.id, local.orgId)
   })
   openCurrentProject.current = id => openProject(id, activeOrgId)
   /** Open a project on this computer with one of its chats beside the board (undefined speaker = project chat). */
@@ -858,7 +883,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     <AppShell
       boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
-      tab={tab} onNavigate={to => navigate(() => { setNodeFocus(undefined); if (to === 'home') setHomeVisit(visit => visit + 1); setView(to) })} activeOrg={activeOrg}
+      tab={tab} onNavigate={navigateRail} activeOrg={activeOrg}
       agentCount={agents.length} projectCount={orgProjects.length}
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projectsWaiting={allProjects.filter(item => item.waiting).length}
@@ -971,7 +996,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
           }) } : {})} />)}
         <TopBar
-          place={view === 'remote-project-chat' ? 'projects' : view === 'themes' ? 'settings' : view}
+          place={view === 'remote-project-chat' ? 'projects' : view === 'themes' ? 'settings'
+            : view === 'my-tasks' || view === 'my-agents-work' ? 'home' : view}
           {...(view === 'node-chat' && chatNode !== undefined && chatNodeBot !== undefined ? { computer: `${chatNodeBot.name} on ${chatNode.name}` } : {})}
           orgs={orgs}
           activeOrg={activeOrg}
@@ -1009,6 +1035,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             firstDay={firstDay}
             bots={bots}
             orgs={orgs}
+            activeOrgId={activeOrgId}
+            confirmedProjects={confirmedProjects.current}
             runtimes={runtimes}
             modelProblem={modelProblem}
             updateNotice={<SparkyUpdate computer={computer} />}
@@ -1046,9 +1074,17 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
-            onStartDesk={(deskId, seed) => setStarting({ deskId, seed })}
+            onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
           />
         )
+        : view === 'my-tasks' || view === 'my-agents-work'
+        ? <CrossProjectPage
+            tasksPage={view === 'my-tasks'}
+            input={{ enabled: true, projects: allProjects, nodes, teams, localId, localName, bots, work: crossProjectWork, orgs }}
+            filters={view === 'my-tasks' ? tasksFilters : agentsWorkFilters}
+            onFiltersChange={view === 'my-tasks' ? setTasksFilters : setAgentsWorkFilters}
+            onNavigate={openCrossProjectTask}
+          />
         : view === 'agents'
         ? <AgentsView
             local={{ agents, runtimes, activity: localAgentActivity }}
@@ -1218,6 +1254,70 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
         })} />
     </AppShell>
   )
+}
+
+function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNavigate }: {
+  tasksPage: boolean
+  input: Parameters<typeof useCrossProjectViews>[0]
+  filters: CrossProjectFilters
+  onFiltersChange: (filters: CrossProjectFilters) => void
+  onNavigate: ComponentProps<typeof MyTasksView>['onNavigate']
+}) {
+  const { snapshot, errors, refresh } = useCrossProjectViews(input)
+  const options = selectCrossProjectFilterOptions(snapshot, tasksPage ? 'tasks' : 'agents')
+  const computers = options.computers.flatMap(({ id, label }) => id === null ? [] : [{ id, label }])
+  const projectOptions = new Map(options.projects.map(option => [option.id, option]))
+  const computerOptions = new Map(computers.map(option => [option.id, option]))
+
+  function target({ project, sourceComputerId }: CrossProjectProject, taskId?: string): CrossProjectTarget {
+    const local = project.nodes.find(node => node.nodeId === undefined)
+    if (local) return { kind: 'local', projectId: project.projectId, orgId: local.orgId, taskId }
+    const source = project.nodes.find(node => node.nodeId === sourceComputerId) ?? project.nodes[0]
+    return { kind: 'remote', computer: source?.name ?? 'the linked computer' }
+  }
+
+  const issues = errors.map(({ resource, projectId, computerId }) => {
+    if (resource === 'work') return `Activity unavailable on ${computerOptions.get(computerId ?? '')?.label ?? computerId}.`
+    const name = projectOptions.get(projectId ?? '')?.label ?? projectId
+    return `${resource === 'board' ? 'Board' : 'Decisions'} unavailable for ${name}.`
+  })
+  const loading = snapshot.projects.some(({ project, board, decisions }) =>
+    (!board && !errors.some(error => error.projectId === project.projectId && error.resource === 'board')) ||
+    (tasksPage && !decisions && !board?.stale &&
+      !errors.some(error => error.projectId === project.projectId && error.resource === 'decisions')))
+  const props = { ...options, computers, filters, onFiltersChange, onNavigate, issues, loading, onRefresh: refresh }
+
+  if (tasksPage) {
+    const groups = selectMyTasks(snapshot).map(({ source, rows, completed }) => ({
+      project: projectOptions.get(source.project.projectId)!,
+      rows: [...rows, ...completed].map(row => ({
+        id: row.key, title: row.name, code: row.code, column: row.task?.status,
+        computer: row.computerId == null ? undefined : { id: row.computerId, label: row.computerName ?? row.computerId },
+        projectDecision: row.taskId === undefined,
+        createdByPerson: row.createdByPerson, updatedAt: row.task?.updatedAt,
+        decision: row.decisions.length > 0 ? { since: row.decisions[0]?.since } : undefined,
+        nextAction: row.decisions[0]?.personAction, completed: row.task?.status === 'Done',
+        target: target(source, row.taskId),
+      })),
+    }))
+    return <MyTasksView {...props} groups={groups} />
+  }
+
+  const { rows, rosterGaps } = selectMyAgentsWork(snapshot)
+  const agents = rows.map(({ agent, computer, status, working, queued }) => ({
+    id: agent.id, name: agent.name, computer: { id: computer.id, label: computer.name },
+    availability: status === 'offline' || status === 'unavailable' ? status : 'available' as const,
+    runs: [...working, ...queued].map(({ run, source, task, label }) => ({
+      id: JSON.stringify([run.projectId, run.taskId, run.runId ?? run.attemptId]),
+      project: projectOptions.get(run.projectId) ?? { id: run.projectId, label: run.projectId },
+      title: label, code: task?.code, column: task?.status, state: run.state, phase: run.phase,
+      startedAt: run.startedAt,
+      nextAction: task && source?.decisions?.find(decision => decision.taskId === task.id)?.personAction,
+      target: source && task ? target(source, task.id) : undefined,
+    })),
+  }))
+  return <MyAgentsWorkView {...props} agents={agents}
+    issues={[...issues, ...rosterGaps.map(computer => `Agent roster unavailable on ${computer.name}.`)]} />
 }
 
 function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed'>) {

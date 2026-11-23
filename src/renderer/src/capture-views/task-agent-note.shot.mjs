@@ -21,4 +21,10 @@ async function prepare({ contents }) {
 export default [{
   name: 'task-agent-note', component: 'ShotBoard', query: { shot: 'board', agentNote: 'true' },
   ready: '.task-agent-note textarea', prepare,
+}, {
+  name: 'task-review-note', component: 'ShotBoard', query: { shot: 'board', reviewNote: 'true' },
+  ready: '[aria-label="Review rounds"] .work-box',
+  async prepare({ contents }) {
+    await contents.executeJavaScript(`document.querySelector('[aria-label="Review rounds"]').scrollIntoView({ block: 'center' })`)
+  },
 }]

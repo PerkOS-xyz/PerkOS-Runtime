@@ -1,0 +1,54 @@
+[
+  {
+    "key": "measure",
+    "name": "Measure missing merge phases",
+    "prompt": "Add correlated phase telemetry and collect comparable laptop and Studio samples.",
+    "acceptance": "Report checkout, setup mode, worker cap and effective workers, both queues, proof provenance, retries, finalization and cleanup. Expected time saved. 0s direct.",
+    "waits": []
+  },
+  {
+    "key": "reuse",
+    "name": "Reuse exact candidate check proof earlier",
+    "prompt": "Use the existing local cache before setup where identity can be validated. Admit trusted matching reviewer proof. Measure untouched-file retry latency and targeted diagnostics.",
+    "acceptance": "A stable candidate can skip setup and commands. Drift, stale proof, failure and environment mismatches fall back. Retry continues to require passing proof. Expected time saved. About 3s per existing hit, about 280s in commands per additional full hit.",
+    "waits": [
+      "measure"
+    ]
+  },
+  {
+    "key": "group",
+    "name": "Coalesce approved candidates earlier",
+    "prompt": "Build on merge-group coverage and avoid obsolete solo checks. Preserve verified publication order and exact tree coverage.",
+    "acceptance": "Tests cover independent prefix verification or exact atomic publication, changed base, changed approval, failed groups and solo fallback. Expected time saved. About 280s of commands per fresh run avoided.",
+    "waits": [
+      "reuse"
+    ]
+  },
+  {
+    "key": "workers",
+    "name": "Limit total merger test workers",
+    "prompt": "Honor lower project caps and compare worker budgets of 2, 3 and 4 under overlapping load.",
+    "acceptance": "Report effective workers, queue time, full-suite time and one-minute load. Verify delayed and canceled checks. Expected time saved. 0s assumed until measured. Target lower peak load.",
+    "waits": [
+      "group"
+    ]
+  },
+  {
+    "key": "warm",
+    "name": "Reuse an isolated warm check worktree",
+    "prompt": "Lease a warm worktree and validate dependency and runtime identity on every use. Reset or discard on drift and cleanup failure.",
+    "acceptance": "Tests cover isolation, concurrent leases, lockfile drift, failed cleanup and restart. Expected time saved. About 3s in setup per eligible fresh run. Filesystem savings to measure.",
+    "waits": [
+      "workers"
+    ]
+  },
+  {
+    "key": "affected",
+    "name": "Validate and roll out affected-test selection",
+    "prompt": "Shadow selection against the full suite, then schedule full runs on main and narrowly enable affected tests with a conservative fallback.",
+    "acceptance": "Full checks cover broad or unknown changes and stale or failing scheduled results. Report shadow misses and selected-test time. Expected time saved. About 211s per eligible fresh run if selection takes 60s, before scheduled-run cost.",
+    "waits": [
+      "warm"
+    ]
+  }
+]

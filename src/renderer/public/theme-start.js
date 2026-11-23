@@ -1,4 +1,4 @@
-import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
+import { builtInThemes, colorTokens, compileThemeTemplate, cssTokens, mapThemeImages, maxBytes, optionalColorTokens, parseColor, parseTheme, themeName, validateTheme, validateProjectTheme } from './theme-palette.js'
 
 /* Run in the head before the body can paint, including in a linked browser. */
 (() => {
@@ -8,6 +8,9 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
   const projectThemesKey = `${storageKey}.projects`
   const customKey = `${storageKey}.custom`
   const customThemes = Object.create(null)
+  const imageHashes = new WeakMap()
+  const libraryLimit = 2 * 1024 * 1024
+  let hasTemplateLibrary = false
   let draft
   let revision = 0
   let settingsRevision = 0
@@ -39,21 +42,35 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
   try {
     let stored
     try {
-      stored = JSON.parse(localStorage.getItem(customKey) ?? '{}')
+      const raw = localStorage.getItem(customKey)
+      if (raw !== null) {
+        stored = JSON.parse(raw)
+        if (stored?.version === 2 && raw.length > libraryLimit) stored = undefined
+      }
     } catch {
       // An unreadable custom library does not affect built-in preferences.
     }
-    for (const [id, theme] of Object.entries(stored ?? {})) {
+    hasTemplateLibrary = stored?.version === 2
+    for (const [id, theme] of Object.entries((hasTemplateLibrary ? stored.themes : stored) ?? {})) {
       if (!/^custom-[\da-f]{32}$/.test(id)) continue
       try {
-        const validated = validateTheme(theme)
+        const validated = theme?.version === 2 && hasTemplateLibrary
+          ? mapThemeImages(theme, hash => {
+            if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid theme image reference.')
+            const image = stored.images?.[hash]
+            if (!image || typeof image.base64 !== 'string') throw new Error('Theme image is unavailable.')
+            imageHashes.set(image, hash)
+            return image
+          })
+          : validateTheme(theme)
+        if (validated.version === 2) compileThemeTemplate(validated)
         customThemes[id] = validated
         themes[id] = { label: validated.name, scheme: validated.scheme }
       } catch {
         // Skip invalid saved entries while restoring the other themes.
       }
     }
-    preference = normalize(localStorage.getItem(storageKey))
+    preference = normalize((hasTemplateLibrary ? stored.preference : undefined) ?? localStorage.getItem(storageKey))
     useProjectThemes = localStorage.getItem(projectThemesKey) !== 'false'
     for (const scheme of Object.keys(systemDefaults)) {
       const id = localStorage.getItem(systemKey(scheme))
@@ -136,18 +153,61 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
     next.finished.then(clear, clear)
   }
 
-  function storeTheme(theme, id) {
-    writeCustomThemes({ ...customThemes, [id]: theme })
+  function storeTheme(theme, id, selected = preference) {
+    writeCustomThemes({ ...customThemes, [id]: theme }, selected)
     customThemes[id] = theme
     themes[id] = { label: theme.name, scheme: theme.scheme }
   }
 
-  function writeCustomThemes(next) {
+  function writeCustomThemes(next, selected = preference) {
+    const useLibrary = hasTemplateLibrary || Object.values(next).some(theme => theme.version === 2)
+    const images = Object.create(null)
+    const entries = Object.entries(next).map(([id, theme]) => [id, theme.version === 2 ? mapThemeImages(theme, image => {
+      const hash = imageHashes.get(image)
+      if (!hash) throw new Error('Theme image was not prepared for storage.')
+      images[hash] = image
+      return hash
+    }) : theme])
+    const saved = Object.fromEntries(entries)
+    const data = JSON.stringify(useLibrary ? { version: 2, preference: selected, themes: saved, images } : saved)
+    if (useLibrary && data.length > libraryLimit) throw new Error('Theme storage is full.')
     try {
-      localStorage.setItem(customKey, JSON.stringify(next))
+      localStorage.setItem(customKey, data)
     } catch {
       throw new Error('Theme storage is unavailable or full.')
     }
+    hasTemplateLibrary = useLibrary
+  }
+
+  async function saveTemplate(theme, id, prepare) {
+    const { template, hashes } = await prepare(theme)
+    for (const [image, hash] of hashes) imageHashes.set(image, hash)
+    storeTheme(template, id, id)
+    choose(id, true)
+  }
+
+  function choose(value, alreadySaved = false) {
+    const next = normalize(value)
+    if (hasTemplateLibrary && !alreadySaved && next !== preference) {
+      try {
+        writeCustomThemes(customThemes, next)
+      } catch {
+        // As with legacy preference writes, apply the choice for this session.
+      }
+    }
+    draft = undefined
+    if (next === 'system' && preference !== 'system') {
+      const { scheme } = themes[preference]
+      if (!systemThemes[scheme]) saveSystemTheme(scheme, preference)
+      if (!systemThemes.light && systemThemes.dark === 'perkos') {
+        saveSystemTheme('light', 'perkos-light')
+      }
+    }
+    preference = next
+    save(storageKey, preference)
+    apply()
+    syncNative()
+    notifySettingsChanged()
   }
 
   const api = window.perkosTheme = {
@@ -162,15 +222,17 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
     getRevision: () => revision,
     getSettingsRevision: () => settingsRevision,
     getCustomTheme: id => customThemes[id],
+    getActiveTemplate: () => appliedTheme?.version === 2 ? appliedTheme : undefined,
     preview(theme) {
       draft = theme && validateTheme(theme)
       apply()
       syncNative()
     },
-    saveTheme(theme) {
+    saveTheme(theme, prepare) {
       const id = 'custom-' + Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
-      storeTheme(validateTheme(theme), id)
-      api.choose(id)
+      if (theme?.version === 2) return saveTemplate(theme, id, prepare)
+      storeTheme(validateTheme(theme), id, id)
+      choose(id, true)
     },
     renameTheme(id, name) {
       if (!customThemes[id]) return
@@ -181,13 +243,13 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       if (!customThemes[id]) return
       const next = { ...customThemes }
       delete next[id]
-      writeCustomThemes(next)
+      writeCustomThemes(next, preference === id ? defaultTheme : preference)
       delete customThemes[id]
       delete themes[id]
       for (const scheme of Object.keys(systemDefaults)) {
         if (systemThemes[scheme] === id) saveSystemTheme(scheme, systemDefaults[scheme])
       }
-      api.choose(preference)
+      choose(preference, true)
     },
     getPreference: () => preference,
     getUseProjectThemes: () => useProjectThemes,
@@ -197,7 +259,17 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       applyProjectTheme(false)
     },
     setProjectTheme(value, animate = true) {
-      const theme = validateProjectTheme(value) ?? undefined
+      let theme
+      if (value?.version === 2) {
+        try {
+          compileThemeTemplate(value)
+          theme = value
+        } catch {
+          // Ignore a template with an invalid palette.
+        }
+      } else {
+        theme = validateProjectTheme(value) ?? undefined
+      }
       if (JSON.stringify(theme) === JSON.stringify(projectTheme)) return
       const previous = projectOverride()
       projectTheme = theme
@@ -210,22 +282,7 @@ import { builtInThemes, colorTokens, cssTokens, maxBytes, optionalColorTokens, p
       apply()
       notifySettingsChanged()
     },
-    choose(value) {
-      draft = undefined
-      const next = normalize(value)
-      if (next === 'system' && preference !== 'system') {
-        const { scheme } = themes[preference]
-        if (!systemThemes[scheme]) saveSystemTheme(scheme, preference)
-        if (!systemThemes.light && systemThemes.dark === 'perkos') {
-          saveSystemTheme('light', 'perkos-light')
-        }
-      }
-      preference = next
-      save(storageKey, preference)
-      apply()
-      syncNative()
-      notifySettingsChanged()
-    },
+    choose,
   }
   appearance.addEventListener('change', apply)
   apply()

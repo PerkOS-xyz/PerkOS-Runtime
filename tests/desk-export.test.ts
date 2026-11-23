@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
 import type { Project } from '../src/shared/contract'
 import { deskFromProject } from '../src/shared/desk-export'
-import { DESK_FORMAT, readDesk } from '../src/shared/desks'
+import { DESK_COLUMNS_FORMAT, DESK_FORMAT, readDesk, serializeDeskForPublish } from '../src/shared/desks'
 
 const snapshot = JSON.parse(readFileSync(new URL('../src/main/plugins/desks/public-snapshot.json', import.meta.url), 'utf8'))
 const origin = readDesk(snapshot.desks.find((desk: { id: string }) => desk.id === 'development'))
@@ -69,4 +69,32 @@ it('keeps project and computer data out of the exported JSON', () => {
     agent.id, agent.key, agent.computerName, team[0]!.nodeId, '"agentId":', '"nodeId":', '"folder":', '"key":']) {
     expect(json).not.toContain(value)
   }
+})
+
+it('round-trips custom columns and questions with portable seat IDs', () => {
+  const privateSeat = team[0]!.agentId
+  const descriptor = readDesk({
+    ...origin, format: DESK_COLUMNS_FORMAT,
+    seats: origin.seats.map(seat => seat.id === 'builder' ? { ...seat, id: privateSeat }
+      : seat.id === 'reviewer' ? { ...seat, optional: false } : seat),
+    steps: origin.steps.map(step => ({ ...step, questions: step.questions.map(question =>
+      question.kind === 'seat' && question.seat === 'builder' ? { ...question, seat: privateSeat } : question) })),
+    columns: [
+      { id: 'make', label: 'Make', kind: 'build', seat: privateSeat },
+      { id: 'inspect', label: 'Inspect', kind: 'review', seat: 'reviewer' },
+      { id: 'accept', label: 'Accept', kind: 'approve' },
+      { id: 'complete', label: 'Complete', kind: 'done' },
+    ],
+  })
+  const filled = [{ ...team[0]!, seat: privateSeat }, ...team.slice(1)]
+  const desk = deskFromProject({ project: { ...project, team: filled }, origin: descriptor, agents })
+  const json = serializeDeskForPublish(desk)
+  expect(json).not.toContain(privateSeat)
+  expect(json).not.toContain(team[0]!.nodeId)
+  const reloaded = readDesk(JSON.parse(json))
+  expect(reloaded.columns).toEqual(descriptor.columns?.map(column => column.kind === 'build'
+    ? { ...column, seat: 'builder' } : column))
+  expect(reloaded.steps).toEqual(origin.steps)
+  expect(() => deskFromProject({ project: { ...project, team: filled.slice(1) }, origin: descriptor, agents }))
+    .toThrow(/Cannot export Make/)
 })
