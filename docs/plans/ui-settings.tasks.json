@@ -3,7 +3,7 @@
     "key": "models-recovery",
     "name": "Make each model connection show its next step and recover from errors.",
     "prompt": "Render empty runtime/provider groups with a useful state and show action failures on the affected card for Claude Code, Codex, Grok and hosted API-key providers. Return focus from the key form on dismissal or success. Keep vendor handoffs and masked key handling. Allowed files: src/renderer/src/settings/RuntimeSection.tsx, src/renderer/src/settings/FreeProviders.tsx, tests/settings-models.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test missing, signed-out, connecting, ready and failed runtime cards and the key form's rejection, retry, Escape and focus after success. Capture the expanded setup and key form at 1024×700 using safe fixture data.",
+    "acceptance": "Test missing, signed-out, connecting, ready and failed runtime cards and the key form's rejection, retry, Escape and focus after success. Capture expanded Claude Code, Codex and Grok setup and the open Groq key form at 1024×700 using safe fixture data.",
     "waits": []
   },
   {
@@ -17,7 +17,7 @@
     "key": "settings-menu",
     "name": "Make the Settings menu usable without a mouse.",
     "prompt": "Give the menu the rail's section order, include This computer, and manage menu focus on open, arrow navigation and Escape. Keep Health in Activity and preserve existing routes and Voice availability. Allowed files: src/renderer/src/settings/UserMenu.tsx, tests/user-settings-menu.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test opening with Enter and Space, Arrow Up and Down, Escape focus return, This computer activation, Health and hidden Voice. Capture the open menu in the desktop session and verify the focus indicator in all three themes.",
+    "acceptance": "Test opening with Enter and Space, Arrow Up and Down, Escape focus return, This computer activation, Health and hidden Voice. Capture the open menu with a keyboard-focused item at both requested sizes and verify the focus indicator in PerkOS, PerkOS Light and Stellar.",
     "waits": []
   },
   {
