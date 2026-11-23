@@ -802,6 +802,40 @@ exit 1
   }
 })
 
+it('widens an unchanged scope stop once and reports any further blocker', async () => {
+  const repo = join(dataDir, 'repo')
+  mkdirSync(repo)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  git('commit', '--allow-empty', '-qm', 'Initial')
+  const ctx = await core()
+  try {
+    await ctx.plugin(ProjectChat)
+    const item = setup(ctx).task('Update the shared type')
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const notes = vi.spyOn(ctx.projectChat, 'note')
+    const prompts: string[] = []
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)!.content)
+      yield JSON.stringify({ action: 'missing_allowed_file', file: prompts.length === 1 ? 'caller.ts' : 'other.ts' })
+    }
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[0]).toContain('["shared.ts"]')
+    expect(prompts[1]).toContain('["shared.ts","caller.ts"]')
+    expect(ctx.projects.task(item.id)).toMatchObject({
+      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts'],
+      error: expect.stringContaining('still needs other.ts'),
+    })
+    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('added it to the allowed files'))
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each(['finished', 'empty', 'second empty', 'third empty', 'changed proposal', 'measurement fails'] as const)('hands in size case: %s', async outcome => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)

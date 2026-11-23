@@ -541,6 +541,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
+  scopeRetried?: true
   sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
@@ -927,6 +928,7 @@ export interface PlannedTask {
   name: string
   prompt: string
   priority: TaskPriority
+  files?: string[]
   agentId?: string
 }
 

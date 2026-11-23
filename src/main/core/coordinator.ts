@@ -1,3 +1,4 @@
+import { taskScope } from './task-scope'
 import { cannotRunCommands } from '../../shared/command-status'
 import { supportsRemoteAccess } from '../../shared/setup'
 import { buildAgentExclusion } from '../../shared/routing'
@@ -32,7 +33,7 @@ import { settledBy } from '../../shared/sparky-notes'
 import { initiatorText, type Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
-import { PROJECT, projectScope, scopeProject } from './board'
+import { PROJECT, projectScope, readTaskFiles, scopeProject } from './board'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
 import type {} from './nodes'
@@ -153,7 +154,7 @@ export function readRethink(reply: string): Rethink | undefined {
     const tasks = parts.map(part => ({ name: field(part, 'name'), prompt: field(part, 'prompt'), acceptance: field(part, 'acceptance'), needs: field(part, 'needs'), files: field(part, 'files') }))
     if (!tasks.every(part => typeof part.name === 'string' && part.name.trim() !== '' && typeof part.prompt === 'string' && typeof part.acceptance === 'string')) return undefined
     return { action, tasks: tasks.map((part, index) => ({
-      files: Array.isArray(part.files) ? part.files.filter((file): file is string => typeof file === 'string').slice(0, 20).map(file => file.slice(0, 200)) : [],
+      files: readTaskFiles(part.files) ?? [],
       name: (part.name as string).trim(),
       prompt: (part.prompt as string).trim(),
       acceptance: (part.acceptance as string).trim(),
@@ -811,6 +812,8 @@ export class Coordinator extends Service {
     }
     restoreSplitRequirements(kept, requirements, changes)
     if (sizeRepair && task.acceptance !== undefined) kept.at(-1)!.acceptance += `\n\nAlso check, from the whole task: ${task.acceptance}`
+    const expand = taskScope(folder)
+    for (const each of kept) each.files = expand(each.files)
     const first = kept[0]!
     const rest = kept.slice(1)
     const [second, third] = rest
@@ -826,7 +829,7 @@ export class Coordinator extends Service {
     const agentId = buildAgentExclusion(routing, owner, task.agentId) === undefined ? task.agentId : undefined
     for (const each of rest) {
       const parents = [...new Set([task.id, ...(each.needs ?? []).map(position => partIds[position - 1]!)])]
-      const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, priority: task.priority, ...(agentId === undefined ? {} : { agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents })
+      const made = this.ctx.projects.createTask({ projectId: project.id, name: each.name, prompt: each.prompt, acceptance: each.acceptance, files: each.files, priority: task.priority, ...(agentId === undefined ? {} : { agentId }), ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode }), parents })
       this.ctx.oplog.write(scope, RETHINK, made.id, { part: true })
       partIds.push(made.id)
       codes.push(made.code ?? made.name)
@@ -840,7 +843,7 @@ export class Coordinator extends Service {
         ? `${secondCode} can start after the first part. ${thirdCode} also waits for ${secondCode}.`
         : `${secondCode} and ${thirdCode} can run side by side after the first part.`
     // The task goes on as its first part, in its own folder and branch: what its builder already did is kept.
-    this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance })
+    this.ctx.projects.updateTask(task.id, { name: first.name, prompt: first.prompt, acceptance: first.acceptance, files: first.files })
     // A smaller task is a new start for the reviewer.
     this.ctx.projects.record(task.id, { reviewRounds: null, reviewRoundLimit: null, reviewRoundLimitNote: null, uncountedReviews: null, ...(sizeRepair && task.sizeRepair === undefined ? { sizeRepair: 'split' as const } : {}), splitFrom: task.splitFrom ?? { name: task.name, prompt: task.prompt, ...(task.acceptance === undefined ? {} : { acceptance: task.acceptance }) } })
     const splitNote = [decision.note, ...changes].join(' ')
