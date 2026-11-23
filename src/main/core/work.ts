@@ -2079,6 +2079,7 @@ export class Work extends Service {
   private async requireWorkflowReview(task: Task): Promise<void> {
     const changed = 'The reviewed work changed. It needs another review.'
     if (!this.workflowReviewMatches(task)) throw new Error('A current approval from the assigned reviewer is needed.')
+    // Silent: an unreadable tree invalidates the approval and requires another review.
     const tree = task.worktree === undefined ? undefined : await reviewedTree(task.worktree).catch(() => undefined)
     if (!this.workflowReviewMatches(task)) throw new Error(changed)
     if (tree !== task.reviewApproval?.tree || (task.worktree !== undefined && tree === undefined)) {
