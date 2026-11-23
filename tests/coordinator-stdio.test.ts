@@ -73,7 +73,12 @@ beforeEach(async () => {
   server = createServer(async (req, res) => {
     let body = ''
     for await (const chunk of req) body += chunk
-    pairs.push(JSON.parse(body))
+    const pairing = JSON.parse(body)
+    pairs.push(pairing)
+    if (pairing.code === 'agent-' + 'a'.repeat(43)) {
+      res.writeHead(410, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'This invitation was already used.' }))
+      return
+    }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: secret }))
   })
   sockets = new WebSocketServer({ server, path: '/ws' })
@@ -231,6 +236,12 @@ it('pairs with coordinate scope, keeps the token private and saves mode 600, inc
   expect((await stat(join(directory, 'token.json'))).mode & 0o777).toBe(0o600)
   expect(JSON.parse(await readFile(join(directory, 'token.json'), 'utf8')).token).toBe(secret)
 })
+it('forwards a one-time invitation key and reports the app’s pairing refusal', async () => {
+  const code = 'agent-' + 'a'.repeat(43)
+  await expect(callTool(client, 'pair', { code })).rejects.toThrow('This invitation was already used.')
+  expect(pairs).toMatchObject([{ code, mcp: true }])
+})
+
 it.each(['Other project', 'test project', 'Test project '])('refuses deletion with the name %j without calling projects.remove', async name => {
   await client.pair('123456')
   await expect(callTool(client, 'project_remove', { project: 'project', name })).rejects.toThrow('The project ID and exact name did not match.')
@@ -384,7 +395,7 @@ it('reconnects with since and boot and returns replayed milestones', async () =>
 it('offers no approval or merge tools and gives an actionable unpaired error', async () => {
   expect(tools.some(t => /approve|merge/.test(t.name))).toBe(false)
   await expect(callTool(client, 'approve', {})).rejects.toThrow('tools/list')
-  await expect(callTool(client, 'list_projects', {})).rejects.toThrow('Pair first: open a code in Settings, Devices.')
+  await expect(callTool(client, 'list_projects', {})).rejects.toThrow('Pair first using the invitation prompt from Settings → Devices.')
 })
 it('starts a fresh session when paired again while connected', async () => {
   await client.pair('123456')

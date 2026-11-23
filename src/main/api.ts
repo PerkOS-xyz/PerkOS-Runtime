@@ -92,6 +92,7 @@ export interface ApiHost {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  workProjectId?: string
   deviceId?: string
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
@@ -332,7 +333,18 @@ function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
   const available = () => {
     const deviceId = workDevice(host)
     const orders = ctx.get('workOrders')
-    const bots = ctx.bots.list().filter(bot => bot.runtime === 'session' && bot.model === deviceId)
+    const { workProjectId } = host
+    const runs = workProjectId === undefined ? undefined : ctx.work.states()
+    const bots = ctx.bots.list().filter(bot => {
+      if (bot.runtime !== 'session' || bot.model !== deviceId) return false
+      if (runs === undefined) return true
+      const order = orders?.open(bot.id)
+      return order !== undefined && runs.some(run => {
+        if (run.agentId !== bot.id || run.projectId !== workProjectId || run.state !== 'working' || run.phase !== undefined) return false
+        const task = ctx.projects.task(run.taskId)
+        return task !== undefined && task.projectId === workProjectId && (task.worktree ?? ctx.projects.project(run.projectId)?.folder) === order.folder
+      })
+    })
     const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
     if (orders !== undefined) workClaims.set(orders, claims)
     const taken = bots.find(bot => claims.get(bot.id) === deviceId && orders?.open(bot.id)?.takenAt !== undefined)
@@ -898,6 +910,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'sparky.chat': (id, value, seconds = 120) => {
       workDevice(host)
       const projectId = optionalText(id, 'project')
+      if (host.workProjectId !== undefined && host.workProjectId !== projectId) throw new Error('This agent may only work on its invited project.')
       const message = text(value, 'message').trim()
       if (!message) throw new Error('Write a message first.')
       if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 600) {
@@ -909,6 +922,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'sparky.confirm': async (id, proposalId, choice) => {
       workDevice(host)
       const projectId = optionalText(id, 'project')
+      if (host.workProjectId !== undefined && host.workProjectId !== projectId) throw new Error('This agent may only work on its invited project.')
       const proposal = text(proposalId, 'proposal')
       if (choice !== 'do' && choice !== 'cancel') throw new Error('Choose Do it or Cancel.')
       await (projectId === undefined

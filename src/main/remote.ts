@@ -20,7 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
-import type { AgentPairing } from '../shared/agent-setup'
+import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
@@ -117,6 +117,9 @@ interface Device {
   invitationId?: string
   mcp?: boolean
   lastSeenAt?: number
+  workProjectId?: string
+  invitedAgent?: true
+  lastCallAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
   permission?: LinkPermission
@@ -247,7 +250,8 @@ export class RemoteAccess {
   private readonly online = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
   private pairing?: Pairing
-  private agentPairing?: Pairing & { id: string }
+  private readonly agentInvitations = new Map<string, { expiresAt: number; permission: AgentPermission; projectId?: string; used?: true }>()
+  private readonly agentCalls = new Map<string, number>()
   private readonly invitations = new LinkRequests((step, id, fingerprint, request) => {
     const approvedBy = step === 'approved' ? this.permissionGiver() : undefined
     this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint, ...(approvedBy === undefined ? {} : { approvedBy }) } })
@@ -255,7 +259,6 @@ export class RemoteAccess {
       this.ctx.emit('link/requests', this.invitations.count, step === 'requested')
     }
   })
-  private agentReceipt?: { id: string; deviceId: string }
   /** Links started without a code by a computer of the same account, waiting for it to prove its key. Each is good once. */
   private readonly linking = new Map<string, { peer: Peer; nonce: string; expiresAt: number; exchange?: ReturnType<typeof answerExchange> }>()
   /** When links without a code were asked in the last minute: anyone on the network can ask, so the work it costs is bounded. */
@@ -465,6 +468,7 @@ export class RemoteAccess {
         ...(nodeId === undefined ? {
           scope: paired?.scope ?? 'act',
           ...(paired === undefined ? {} : { device: paired.name, deviceId: paired.id }),
+          ...(paired?.workProjectId === undefined ? {} : { workProjectId: paired.workProjectId }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
@@ -679,13 +683,14 @@ export class RemoteAccess {
       port: this.port,
       ...addresses,
       ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
-      devices: this.devices().map((device): DeviceView => ({
+      devices: this.devices().map((device): DeviceView & { invitedAgent?: true } => ({
         id: device.id,
         name: device.name,
         ...(device.key === undefined ? {} : { fingerprint: nodeFingerprint(device.key) }),
         ...(this.keyMismatches.has(device.id) ? { problem: KEY_CHANGED } : {}),
         pairedAt: device.pairedAt,
         ...(device.mcp === true ? { mcp: true } : {}),
+        ...(device.invitedAgent === true ? { invitedAgent: true } : {}),
         ...(device.lastSeenAt === undefined ? {} : { lastSeenAt: device.lastSeenAt }),
         online: (this.online.get(device.id) ?? 0) > 0,
         ...(device.nodeId === undefined ? { scope: device.scope ?? 'act' } : {
@@ -760,7 +765,7 @@ export class RemoteAccess {
   }
 
   private newPairing(): Pairing {
-    return { code: this.invitations.deviceCode(this.pairing?.code, this.agentPairing?.code), expiresAt: Date.now() + PAIR_TTL_MS, tries: 0 }
+    return { code: this.invitations.deviceCode(this.pairing?.code), expiresAt: Date.now() + PAIR_TTL_MS, tries: 0 }
   }
 
   invite(address: string, draft?: unknown): LinkInvitation {
@@ -770,7 +775,7 @@ export class RemoteAccess {
     const target = new URL(address)
     if (!['http:', 'https:'].includes(target.protocol) || target.origin !== address) throw new Error('Use the computer’s HTTP or HTTPS address.')
     const permission = { ...this.fullPermission(), ...(draft === undefined ? {} : permissionDraft(draft)) }
-    return this.invitations.invite(key, address, permission, this.pairing?.code, this.agentPairing?.code)
+    return this.invitations.invite(key, address, permission, this.pairing?.code)
   }
 
   currentInvitation(): LinkInvitation | undefined {
@@ -808,18 +813,31 @@ export class RemoteAccess {
     return this.invitations.decide(id) === 'denied'
   }
 
-  pairAgent(): AgentPairing {
+  pairAgent(permission: unknown, projectId?: unknown): AgentPairing {
     if (this.server === undefined) throw new Error('Turn on access in Settings, Devices first.')
-    const id = randomUUID()
-    const pairing = this.newPairing()
-    this.agentPairing = { id, ...pairing }
-    this.agentReceipt = undefined
-    return { id, code: pairing.code, expiresAt: pairing.expiresAt }
+    if (typeof permission !== 'string' || !Object.hasOwn(agentPermissions, permission)) throw new Error('Choose what the agent may do.')
+    const project = permission === 'work' && typeof projectId === 'string' ? this.ctx.get('projects')?.project(projectId) : undefined
+    if (permission === 'work' && project === undefined) throw new Error('Choose the project the agent may work on.')
+    const now = Date.now()
+    for (const [key, invitation] of this.agentInvitations) {
+      if (invitation.expiresAt <= now) this.agentInvitations.delete(key)
+    }
+    const code = 'agent-' + randomBytes(32).toString('base64url')
+    const expiresAt = now + 15 * 60_000
+    this.agentInvitations.set(hash(code), { expiresAt, permission: permission as AgentPermission, projectId: project?.id })
+    return { id: randomUUID(), code, expiresAt }
   }
 
-  testAgent(id: unknown): boolean {
-    const receipt = this.agentReceipt
-    return receipt !== undefined && receipt.id === id && this.devices().some(device => device.id === receipt.deviceId)
+  connectedAgents(): ConnectedAgent[] {
+    return this.devices().filter(device => device.mcp === true).map(device => ({
+      id: device.id,
+      name: device.name,
+      permission: device.scope === 'view' ? 'view' : device.buildTasks ? 'work' : 'coordinate',
+      projectId: device.workProjectId,
+      lastCallAt: this.agentCalls.get(device.id) ?? device.lastCallAt,
+      manageAgents: device.manageAgents,
+      removeProjects: device.removeProjects,
+    }))
   }
 
   /** Unpair a device and close its connection. */
@@ -834,12 +852,20 @@ export class RemoteAccess {
   }
 
   private removeDevice(deviceId: string, ended?: string): RemoteStatus {
+    this.agentCalls.delete(deviceId)
     this.keyMismatches.delete(deviceId)
     const devices = this.devices()
-    const grant = devices.find(device => device.id === deviceId)?.permission
+    const removed = devices.find(device => device.id === deviceId)
+    const grant = removed?.permission
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
+    if (removed?.buildTasks === true) {
+      const orders = this.ctx.get('workOrders')
+      for (const bot of this.ctx.bots.list()) {
+        if (bot.runtime === 'session' && bot.model === deviceId) orders?.release(bot.id, 'The local agent connection was revoked.')
+      }
+    }
     for (const client of this.sockets.clients) {
       if ((client as WebSocket & { deviceId?: string }).deviceId !== deviceId) continue
       if (ended !== undefined && client.readyState === client.OPEN) client.send(JSON.stringify({ linkEnded: ended }))
@@ -1242,6 +1268,7 @@ export class RemoteAccess {
     })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
     const devices = this.devices()
+    const mcpDevice = devices.some(device => device.id === deviceId && device.mcp === true)
     const learnedKey = devices.some(device => device.id === deviceId && device.key === undefined) ? key : undefined
     writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
       ...device, lastSeenAt: Date.now(), ...(learnedKey === undefined ? {} : { key: learnedKey }),
@@ -1419,6 +1446,7 @@ export class RemoteAccess {
         send({ id, result: accepted })
         return
       }
+      if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       const startedWith = grant
       let permission: ReturnType<RemoteAccess['authorizeLink']> | undefined
       try {
@@ -1466,6 +1494,18 @@ export class RemoteAccess {
     })
     client.on('close', code => {
       clearTimeout(handshakeTimer)
+      const lastCallAt = this.agentCalls.get(deviceId)
+      if (lastCallAt !== undefined) {
+        try {
+          const devices = this.devices()
+          if (devices.some(device => device.id === deviceId)) {
+            writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? { ...device, lastCallAt } : device))
+          }
+          this.agentCalls.delete(deviceId)
+        } catch (error) {
+          this.ctx.get('log')?.error('remote.call', 'remote.ts close', error)
+        }
+      }
       journal?.disconnect(code === 4401 ? 'revoked' : 'closed')
       load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
@@ -1629,34 +1669,47 @@ export class RemoteAccess {
       json(400, { error: 'Send the code as JSON.' })
       return
     }
-    const agent = this.agentPairing
-    // The terminal's device code also pairs coordinators. Keep that exact match for headless installs.
-    const matchesAgent = agent !== undefined && agent.expiresAt > Date.now() && sameSecret(agent.code, code)
-    const useAgentCode = matchesAgent || (mcp && !sameSecret(this.pairing?.code ?? '', code))
-    const pairing = useAgentCode ? agent : this.pairing
+    if (code.startsWith('agent-')) {
+      if (!mcp || !loopback(request.socket.remoteAddress)) {
+        return json(403, { error: 'Use this invitation from an MCP client on this computer.' })
+      }
+      const key = hash(code)
+      const invitation = this.agentInvitations.get(key)
+      if (invitation?.used) return json(410, { error: 'This invitation was already used. Copy a new invitation prompt in Settings.' })
+      if (invitation === undefined || invitation.expiresAt <= Date.now()) {
+        return json(410, { error: 'This invitation is expired or invalid. Copy a new invitation prompt in Settings.' })
+      }
+      const project = invitation.projectId === undefined ? undefined : this.ctx.projects.project(invitation.projectId)
+      if (invitation.permission === 'work' && project === undefined) {
+        return json(410, { error: 'The invited project no longer exists. Copy a new invitation prompt in Settings.' })
+      }
+      let admitted: ReturnType<RemoteAccess['letIn']>
+      try {
+        admitted = this.letIn(name || 'Local agent', undefined, true, true, invitation)
+      } catch (error) {
+        this.ctx.get('log')?.error('remote.call', 'remote.ts pairDevice', error)
+        return json(500, { error: 'PerkOS could not save the agent connection. Try pairing again.' })
+      }
+      if ('error' in admitted) return json(403, admitted)
+      invitation.used = true
+      this.changed()
+      return json(200, admitted)
+    }
+
+    // The terminal's device code also pairs coordinators on headless installs.
+    const pairing = this.pairing
     if (pairing === undefined || pairing.expiresAt <= Date.now()) {
-      json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
-      return
-    }
-    if (useAgentCode && (!coordinate || !loopback(request.socket.remoteAddress))) {
-      json(403, { error: 'Use this code from an MCP client on the computer itself.' })
-      return
-    }
-    const clear = (): void => {
-      if (useAgentCode) this.agentPairing = undefined
-      else this.pairing = undefined
+      return json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
     }
     if (!sameSecret(pairing.code, code)) {
       pairing.tries += 1
-      if (pairing.tries >= PAIR_TRIES) clear()
+      if (pairing.tries >= PAIR_TRIES) this.pairing = undefined
       this.changed()
-      json(401, { error: pairing.tries >= PAIR_TRIES ? 'Too many wrong codes. Open a new one on the computer.' : 'That code does not match.' })
-      return
+      return json(401, { error: pairing.tries >= PAIR_TRIES ? 'Too many wrong codes. Open a new one on the computer.' : 'That code does not match.' })
     }
-    clear()
-    const admitted = this.letIn(name, undefined, coordinate, useAgentCode)
+    this.pairing = undefined
+    const admitted = this.letIn(name, undefined, coordinate, mcp && coordinate)
     if ('error' in admitted) return json(403, admitted)
-    if (useAgentCode && agent !== undefined) this.agentReceipt = { id: agent.id, deviceId: admitted.deviceId }
     this.changed()
     json(200, admitted)
   }
@@ -1666,7 +1719,7 @@ export class RemoteAccess {
    * @returns what it is answered: its token, and which node this is.
    */
   private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string; tls: boolean },
-    coordinate = false, mcp = false): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
+    coordinate = false, mcp = false, invitation?: { permission: AgentPermission; projectId?: string }): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
     const devices = this.devices()
     const replaced = node === undefined ? [] : devices.filter(each => each.nodeId === node.id)
     if (replaced.some(each => this.refusesKey(each, node?.key))) return { error: KEY_CHANGED }
@@ -1683,8 +1736,26 @@ export class RemoteAccess {
       if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
     } else if (coordinate) device.scope = 'coordinate'
     if (mcp) device.mcp = true
+    if (invitation !== undefined) {
+      device.invitedAgent = true
+      device.lastCallAt = device.pairedAt
+    }
+    if (invitation?.permission === 'view') device.scope = 'view'
+    if (invitation?.permission === 'work') {
+      device.buildTasks = true
+      device.workProjectId = invitation.projectId
+    }
     const gone = new Set(replaced.map(each => each.id))
-    writeJson(this.devicesFile, [...devices.filter(each => !gone.has(each.id)), device])
+    const project = device.workProjectId === undefined ? undefined : this.ctx.projects.project(device.workProjectId)
+    const bot = project === undefined ? undefined : this.ctx.bots.create({
+      name: device.name, role: 'builder', runtime: 'session', model: device.id, instructions: '', orgId: project.orgId,
+    })
+    try {
+      writeJson(this.devicesFile, [...devices.filter(each => !gone.has(each.id)), device])
+    } catch (error) {
+      if (bot !== undefined) this.ctx.bots.remove(bot.id)
+      throw error
+    }
     for (const old of replaced) {
       this.keyMismatches.delete(old.id)
       for (const client of this.sockets.clients) {
