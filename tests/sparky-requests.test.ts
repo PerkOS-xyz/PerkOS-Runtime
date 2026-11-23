@@ -71,6 +71,9 @@ it('reports each part and task once, and closes only after every project finishe
 
     projects.push({ id: 'docs', name: 'Docs' })
     vi.advanceTimersByTime(120_000)
+    expect(postOnce.mock.calls.map(([, message]) => message.sparkyProjectName)).toEqual([
+      'Console', 'Public', 'Public', 'Docs', undefined,
+    ])
     expect(postOnce.mock.calls.slice(2).map(([, message]) => message.content)).toEqual([
       'Public finished its part of "Manage the desks" (1 tasks).',
       'Docs finished its part of "Manage the desks" (1 tasks).',

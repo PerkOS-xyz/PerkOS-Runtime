@@ -119,11 +119,13 @@ function ReplyText({ text, bubble }: { text: string; bubble: boolean }) {
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
+export function Conversation({ speaker, team, authorLabel, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
   team?: Bot[]
+  /** The displayed byline for a settled message, or for the live reply when no message is supplied. */
+  authorLabel?: (message?: ChatMessage) => string
   history: ChatMessage[]
   live: LiveTurn | undefined
   /** The last turn confirmed by the live store, including turns that finish between renders. */
@@ -245,7 +247,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
           <div className="msg-row" {...highlight} data-workload={message.card?.kind === 'workload' || undefined}>
             <AgentOrb name={author.name} role={author.role} {...faceOf(author)} size={compact ? 26 : 30} />
             <div className="msg assistant">
-              <span className="msg-author">{author.name}{when !== undefined && <> · {timestamp}</>}</span>
+              <span className="msg-author">{authorLabel?.(message) ?? author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
               {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
@@ -256,7 +258,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
         </Fragment>
       )
     })
-  }, [history, speaker, team, compact, card, messageBubbles, matches, selected, sparkyRecovery])
+  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selected, sparkyRecovery])
 
   const searchInProgress = useRef(searching)
   searchInProgress.current = searching
@@ -348,7 +350,7 @@ export function Conversation({ speaker, team, history, live, completed, notice, 
           <div className="msg-row">
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />
             <div className="msg assistant">
-              <span className="msg-author">{liveAuthor.name}<span className="msg-time" /></span>
+              <span className="msg-author">{authorLabel?.() ?? liveAuthor.name}<span className="msg-time" /></span>
               {live.tools !== undefined && <ToolTrail tools={live.tools} />}
               {live.approvals?.map(approval => <ApprovalCard key={approval.id} approval={approval} name={liveAuthor.name} {...(onAllowAll === undefined ? {} : { onAlways: onAllowAll })} {...(onAnswer === undefined ? {} : { onAnswer })} />)}
               {live.text === '' ? <span className="stamp">{live.status ?? `Thinking · ${live.source}`}</span> : <ReplyText text={live.text} bubble={messageBubbles} />}

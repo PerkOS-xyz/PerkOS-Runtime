@@ -8,7 +8,7 @@ import { agoText } from '../../../shared/recap'
 import { actionLabel, readAction, withoutAction, type ProjectSeed, type SparkyAction } from '../../../shared/sparky-actions'
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
-import { SPARKY_ADMIN } from '../../../shared/sparky-roles'
+import { SPARKY_ADMIN, SPARKY_PM } from '../../../shared/sparky-roles'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -40,6 +40,15 @@ const PICK = 3
 const NO_DESKS: DeskCard[] = []
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
+
+function homeAuthorLabel(message?: ChatMessage): string {
+  // Earlier request reports recorded the project name only in their generated text.
+  const legacyProject = message?.source === 'PerkOS Runtime' && message.id?.startsWith('request-report-')
+    ? /^(.*?) (?:finished|needs you for) its part of "/.exec(message.content)?.[1]
+    : undefined
+  const project = message?.sparkyProjectName ?? legacyProject
+  return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
+}
 
 export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
@@ -335,6 +344,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
               key={sparky.id}
               draftKey="home"
               speaker={sparky}
+              authorLabel={homeAuthorLabel}
               history={alone ? [] : shown}
               sparkyRecovery={sparkyRecovery}
               live={arriving}
