@@ -195,7 +195,9 @@ function namedTasks(board: readonly Task[], text: string): Task[] {
 
 const mergeBlockBrief = 'For a task with mergeBlock in its record, state its recorded reason and next step. Only say it is waiting for approval when approval is the current next step.'
 
-function taskContext(project: Project, board: readonly Task[], named: readonly Task[]): { named: string; open: string } {
+function taskContext(project: Project, board: readonly Task[], named: readonly Task[],
+  outsideWaitRefs?: (task: Task) => string[] | undefined,
+): { named: string; open: string } {
   const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
   const today = repairsToday(board, Date.now())
   const record = (task: Task) => {
@@ -219,6 +221,7 @@ function taskContext(project: Project, board: readonly Task[], named: readonly T
     const full = JSON.stringify({
       ...record(task), prompt: task.prompt, acceptance: task.acceptance ?? '',
       waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
+      outsideWaits: outsideWaitRefs?.(task),
     })
     if (full.length + 1 > remaining) return JSON.stringify({ ...record(task), details: '[shortened]' })
     remaining -= full.length + 1
@@ -828,7 +831,8 @@ export class SparkyDesk extends Service {
         const relevant = boards.filter(({ project, named }) => named.length > 0
           || question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
         const context = (relevant.length > 0 ? relevant : boards).slice(0, 8).map(({ project, board, named }) => {
-          const tasks = taskContext(project, board, named)
+          const tasks = taskContext(project, board, named, task => task.outsideWaits?.map(({ projectId, taskId }) =>
+            projectId + '/' + (this.ctx.projects.task(taskId, projectId)?.code ?? taskId)))
           return [
             'Project ' + project.name + ' [' + project.id + ']',
             this.buildContext(project, peers),
@@ -1014,7 +1018,58 @@ export class SparkyDesk extends Service {
       project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers),
       actions, created, home, shown, this.ctx.projects.routines(project.id),
     )
-    return home ? checked.map(action => ({ ...action, label: action.label + ' in ' + project.name + ' (' + this.business(project) + ')' })) : checked
+    if (!home) return checked
+    return checked.map((action, index) => {
+      const label = action.label + ' in ' + project.name + ' (' + this.business(project) + ')'
+      const proposed = actions[index]!
+      const call = action.call
+      if (call[0] !== 'tasks.update' || proposed.kind !== 'update' || proposed.outsideWaits === undefined) return { ...action, label }
+      const details = [...action.details]
+      const outsideWaits = proposed.outsideWaits.map(ref => {
+        const [projectId, code] = ref.split('/') as [string, string]
+        if (projectId === project.id) throw new Error('Use a normal wait for a task of the same project.')
+        const other = this.ctx.projects.project(projectId)
+        if (other === undefined) throw new Error('This computer does not have the project of that wait.')
+        const task = this.ctx.projects.resolveTask(projectId, code)
+        details.push('Waits for ' + other.name + ': ' + taskLabel(task))
+        return { projectId, task: task.id }
+      })
+      if (outsideWaits.length === 0) details.push('Clear waits for other projects.')
+      return { ...action, label, details, call: [call[0], call[1], { ...call[2], outsideWaits }, call[3]] }
+    })
+  }
+
+  private checkOutsideWaitCycles(checked: readonly CheckedAction[]): void {
+    if (!checked.some(({ call }) => call[0] === 'tasks.update' && call[2].outsideWaits !== undefined)) return
+    type Dependency = { projectId: string; taskId: string }
+    const key = ({ projectId, taskId }: Dependency) => JSON.stringify([projectId, taskId])
+    const edits = new Map<string, { parents?: readonly string[]; outsideWaits?: readonly Dependency[] }>()
+    for (const { call, creates } of checked) {
+      if (call[0] !== 'tasks.update' && call[0] !== 'tasks.create') continue
+      const [projectId, taskId, patch] = call[0] === 'tasks.update'
+        ? [call[3], call[1], call[2]] as const : [call[1].projectId, creates, call[1]] as const
+      if (taskId === undefined || (patch.parents === undefined && patch.outsideWaits === undefined)) continue
+      const source = key({ projectId, taskId })
+      const outsideWaits = patch.outsideWaits?.map(wait => ({ projectId: wait.projectId, taskId: wait.task }))
+      edits.set(source, {
+        ...edits.get(source),
+        ...(patch.parents === undefined ? {} : { parents: patch.parents }),
+        ...(outsideWaits === undefined ? {} : { outsideWaits }),
+      })
+      const pending = [...(patch.parents ?? []).map(taskId => ({ projectId, taskId })), ...(outsideWaits ?? [])]
+      const seen = new Set<string>()
+      while (pending.length > 0) {
+        const next = pending.pop()!
+        const nextKey = key(next)
+        if (nextKey === source) throw new Error('Those waits would create a cycle.')
+        if (seen.has(nextKey)) continue
+        seen.add(nextKey)
+        const edit = edits.get(nextKey)
+        const task = this.ctx.projects.task(next.taskId, next.projectId)
+        for (const parent of edit?.parents ?? task?.parents ?? []) pending.push({ projectId: next.projectId, taskId: parent })
+        for (const wait of edit?.outsideWaits ?? task?.outsideWaits ?? []) pending.push(wait)
+      }
+    }
   }
 
   private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined; checked?: CheckedAction[] }, peers: ReadonlyMap<string, PeerStatus>): CheckedAction[] {
@@ -1036,6 +1091,7 @@ export class SparkyDesk extends Service {
       this.check(project, actions, peers, undefined, proposal.targets !== undefined, shown && indices.map(index => shown[index]!))
         .forEach((action, index) => { checked[indices[index]!] = action })
     }
+    this.checkOutsideWaitCycles(checked)
     return checked
   }
 

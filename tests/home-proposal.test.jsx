@@ -336,7 +336,10 @@ it('shows each reported reason beside the computer’s builder count', async () 
   await home([], undefined, { summary })
   expect([...container.querySelectorAll('.home-computer')].map(card =>
     [...card.querySelectorAll('small')].map(label => label.textContent),
-  )).toEqual(cases.map(([allowed, , line]) => ['Load per core', `0/${allowed} builder slots`, ...(line === undefined ? [] : [line])]))
+  )).toEqual(cases.map(([allowed, hold, line], index) => [
+    ...(index === 0 ? ['This computer'] : []), ...(!hold && line ? [line] : []),
+    `0 of ${allowed} builders busy`, ...(hold ? [line] : []), 'Load per core',
+  ]))
 })
 
 it('hides the idle-builder notice when refreshed workload has no idle reason', async () => {
@@ -378,7 +381,7 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(query('.home-focus-meta').textContent).toBe('38%3/8 done2 done todayNo problems')
   expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
   expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
-  expect(query('.home-slots').textContent).toBe('1/3 builder slots · 3 allowed (Auto)')
+  expect(query('.home-slots').textContent).toBe('1 of 3 builders busy · 3 allowed (Auto)')
   expect(rows('.home-slots')[1].textContent).toContain('3 allowed (set here)')
   expect(rows('.home-slots')[3].textContent).toContain('0 allowed (3 set here)')
   expect(rows('.home-computer:first-child .home-slots i').map(slot => slot.dataset.used)).toEqual(['true', 'false', 'false'])
