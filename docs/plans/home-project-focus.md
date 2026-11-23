@@ -4,14 +4,14 @@ The project picker scopes every answer to the selected project.
 
 ## What I want to know when I open Home
 
-The reported demo shows “50%”, “3/6 done”, “3 done today”, “1 sent back”, a four-color bar with a legend, and one named task. The local capture command stopped at Electron startup with SIGABRT. A Home capture is queued for the desktop session. The review below uses the reported demo and current renderer and fixture, so placement and density in the desktop window still need visual confirmation.
+The 2026-11-16 demo and the current Home capture fixture use different data. The demo values below come from the task report. The fixture values come from the fixture and renderer code. The 1280 × 800 Home capture with chat closed is first in the desktop proof queue. Electron exited with SIGABRT in the agent session, so visual verification is pending.
 
-| Question | Evidence and gap |
-| --- | --- |
-| What is my project doing right now? | “Building now” names one task in the demo. The current Home fixture supplies five named builds and three tasks in Review. The live work comes after the numbers and legend, and Review only has a count. |
-| Is anything stuck or waiting for me? | “1 sent back” leaves me guessing whether I need to act or someone is already fixing it. The current fixture yields “No problems” for Runtime changes even though the Home attention list contains two review requests and a merge decision for it. “Waiting” in the bar is the remainder after building, review and done, so it doesn't answer who needs to act. |
-| Is it moving? | “3 done today” and one build show activity in the demo. The large 50% repeats the lifetime fraction and draws the eye away from today's movement. |
-| What finished? | The demo says three finished today. It gives no names or way to open completed work from the card. |
+| Question | Reported demo | Current Home fixture and gap |
+| --- | --- | --- |
+| What is my project doing right now? | “Building now” lists one task. The four-color bar and legend summarize Waiting, Building, Review and Done. | Runtime changes supplies five named builds. The legend reads Waiting 7, Building 5, Review 3 and Done 21. The named work follows the legend, and Review only shows a count. |
+| Is anything stuck or waiting for me? | “1 sent back” leaves ownership and the next action unclear. | All three problem counters are zero, so the card renders “No problems”. The separate Needs you list has two Runtime changes review requests and one merge decision. Its initial three entries include a Customer research question, with the second Runtime changes review under “1 more”. The Waiting count is the remainder after Building, Review and Done and gives no owner or next action. |
+| Is it moving? | “50%” leads, followed by “3/6 done” and “3 done today”. One build is in progress. | The fixture renders “58%”, “21/36 done” and “21 done today”. The percent and fraction express the same overall progress. Today's count and the build rows answer the question more directly. |
+| What finished? | “3 done today” gives the count. | The fixture shows “21 done today”. The completion line has no task names or action to open completed work. |
 
 [Card renderer](../../src/renderer/src/home/HomeDataPanel.tsx) · [Home capture fixture](../../src/renderer/src/ShotHome.tsx) · [Issue counting](../../src/main/core/home.ts) · [Home data contract](../../src/shared/contract.ts)
 
