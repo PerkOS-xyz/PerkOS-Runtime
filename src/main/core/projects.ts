@@ -1,4 +1,7 @@
-import { validateProjectTheme } from '../../renderer/public/theme-palette.js'
+import { taskScope } from './task-scope'
+import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
+import { readThemeTemplate } from '../../shared/theme-template-file'
+import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
@@ -117,6 +120,8 @@ export type WorkRecord = Partial<{
   repair: Task['repair'] | null
   splitInto: string[] | null
   changeSize: Task['changeSize'] | null
+  files: string[]
+  scopeRetried: true
   sizeRepair: Task['sizeRepair'] | null
   splitFrom: Task['splitFrom'] | null
   reviewNotice: string | null
@@ -202,6 +207,13 @@ interface CachedReview {
 interface ReviewIndex {
   records: Map<string, CachedReview>
   summaries?: { sorted: TaskReview[]; byTask: Map<string, TaskReview[]> }
+}
+
+const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
+const THEME_IMAGE_PART_COUNT = 4 // A 128 KiB image needs at most four parts.
+
+function themeImageHash(image: ThemeTemplateImage): string {
+  return createHash('sha256').update(Buffer.from(image.base64, 'base64')).digest('hex')
 }
 
 export class Projects extends Service {
@@ -386,9 +398,54 @@ export class Projects extends Service {
     return { ...project, ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
+  private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>): void {
+    const records = new Map<string, Record<string, unknown>>()
+    const reference = mapThemeImages(template, image => {
+      const hash = themeImageHash(image)
+      if (!records.has(hash)) {
+        const parts: Record<string, unknown> = { mime: image.mime }
+        for (let offset = 0; offset < image.base64.length; offset += THEME_IMAGE_PART_SIZE) {
+          parts['part-' + offset / THEME_IMAGE_PART_SIZE] = image.base64.slice(offset, offset + THEME_IMAGE_PART_SIZE)
+        }
+        records.set(hash, parts)
+      }
+      return hash
+    })
+    this.ctx.oplog.writeBatch(projectScope(id), [
+      ...Array.from(records, ([hash, fields]) => ({ entity: 'theme-image', id: hash, fields })),
+      { entity: PROJECT, id, fields: fields(reference) },
+    ])
+  }
+
+  private restoreTheme(id: string, stored: StoredThemeTemplate): ThemeTemplate {
+    const images = new Map<string, ThemeTemplateImage>()
+    return mapThemeImages(stored, hash => {
+      if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid theme image reference.')
+      const cached = images.get(hash)
+      if (cached !== undefined) return cached
+      const record = this.ctx.oplog.get(projectScope(id), 'theme-image', hash)
+      const mime = record?.mime
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp' && mime !== 'image/svg+xml') {
+        throw new Error('Theme image is unavailable.')
+      }
+      const base64 = Array.from({ length: THEME_IMAGE_PART_COUNT }, (_, index) => {
+        const part = record?.['part-' + index]
+        if (part === undefined) return ''
+        if (typeof part !== 'string' || part.length > THEME_IMAGE_PART_SIZE) throw new Error('Invalid theme image part.')
+        return part
+      }).join('')
+      const image: ThemeTemplateImage = { mime, base64 }
+      if (themeImageHash(image) !== hash) throw new Error('Theme image is incomplete or damaged.')
+      images.set(hash, image)
+      return image
+    })
+  }
+
   private projectTheme(id: string): Project['theme'] {
     try {
-      return validateProjectTheme(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['theme']) ?? undefined
+      const stored = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['theme']
+      if (field(stored, 'version') === 2) return this.restoreTheme(id, stored as StoredThemeTemplate)
+      return validateProjectTheme(stored) ?? undefined
     } catch {
       // A peer can relay a palette this version does not support.
       return undefined
@@ -409,7 +466,10 @@ export class Projects extends Service {
     const descriptor = field(desk, 'descriptor')
     if (origin !== undefined && descriptor !== undefined) {
       try {
-        const checked = readDesk(descriptor)
+        const stored = field(descriptor, 'theme')
+        const checked = field(stored, 'version') === 2
+          ? readDesk({ ...descriptor as object, theme: this.restoreTheme(id, stored as StoredThemeTemplate) })
+          : readDesk(descriptor)
         if (checked.id === origin.id && checked.version === origin.version) origin.descriptor = checked
       } catch {
         // A project with an unreadable descriptor can still use its original catalogue version.
@@ -455,7 +515,16 @@ export class Projects extends Service {
    */
   setDesk(id: string, origin: import('../../shared/desks').DeskOrigin, team: import('../../shared/desks').ProjectSeat[]): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk: { id: origin.id, version: origin.version, name: origin.name, ...(origin.descriptor === undefined ? {} : { descriptor: origin.descriptor }) }, team: team.map(seat => ({ seat: seat.seat, role: seat.role, agentId: seat.agentId, agentName: seat.agentName, nodeId: seat.nodeId })) })
+    const { id: deskId, version, name, descriptor } = origin
+    const desk = { id: deskId, version, name, ...(descriptor === undefined ? {} : { descriptor }) }
+    const seats = team.map(({ seat, role, agentId, agentName, nodeId }) => ({ seat, role, agentId, agentName, nodeId }))
+    if (descriptor?.theme?.version === 2) {
+      this.storeTheme(id, readThemeTemplate(descriptor.theme), theme => ({
+        desk: { ...desk, descriptor: { ...descriptor, theme } }, team: seats,
+      }))
+    } else {
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { desk, team: seats })
+    }
     return this.project(id)!
   }
 
@@ -753,8 +822,8 @@ export class Projects extends Service {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
-    const theme = validateProjectTheme(patch.theme)
-    const shared: Record<string, unknown> = theme === undefined ? {} : { theme }
+    const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
+    const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
     if (patch.excludedBuildNodes !== undefined) {
       const ids = patch.excludedBuildNodes
@@ -782,7 +851,12 @@ export class Projects extends Service {
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
       updatedAt: Date.now(),
     }
-    if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
+    if (typeof theme === 'object' && theme?.version === 2) {
+      this.storeTheme(id, theme, reference => ({ ...shared, theme: reference }))
+    } else {
+      if (theme !== undefined) shared.theme = theme
+      if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
+    }
     this.items[index] = next
     this.saveProjects()
     return this.withBoard(next)
@@ -1382,6 +1456,11 @@ export class Projects extends Service {
         : expected?.state !== 'running' || planning.attemptId !== expected.attemptId || planning.revision !== expected.revision)) {
       throw new Error('The planning evidence is invalid or out of date.')
     }
+    if (planning.state === 'accepted' || planning.state === 'split') {
+      const expand = taskScope(this.project(task.projectId)?.folder)
+      const briefs = planning.state === 'accepted' ? [planning.brief] : planning.slices
+      for (const brief of briefs) brief.files = expand(brief.files)
+    }
     this.ctx.oplog.write(projectScope(task.projectId), TASK, id, {
       planning,
       ...(planning.state === 'accepted' ? {
@@ -1403,7 +1482,7 @@ export class Projects extends Service {
       || task.conflicts?.some(conflict => ['planning', 'name', 'prompt', 'acceptance', 'files', 'parents', 'outsideWaits'].includes(conflict.field))) {
       throw new Error('This split proposal is out of date or already confirmed.')
     }
-    const originalScope = task.files
+    const originalScope = task.files && taskScope(this.project(task.projectId)?.folder)(task.files)
     if (proposal.slices.some(slice => slice.files.length === 0 || slice.files.some(file =>
       file.trim() !== file || /[\x00-\x1f\x7f]/.test(file) || (originalScope?.length && !originalScope.includes(file))))) {
       throw new Error('Every split slice needs a file scope within the original task’s scope.')
@@ -1571,6 +1650,8 @@ export class Projects extends Service {
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
+    if (record.files !== undefined) fields.files = readTaskFiles(record.files)
+    if (record.scopeRetried !== undefined) fields.scopeRetried = record.scopeRetried
     if (record.mergeChecks !== undefined) fields.mergeChecks = record.mergeChecks
     else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
       || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null

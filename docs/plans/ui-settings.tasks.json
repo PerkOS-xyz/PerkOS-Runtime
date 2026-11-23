@@ -1,0 +1,76 @@
+[
+  {
+    "key": "models-recovery",
+    "name": "Make each model connection show its next step and recover from errors.",
+    "prompt": "Render empty runtime/provider groups with a useful state and show action failures on the affected card for Claude Code, Codex, Grok and hosted API-key providers. Return focus from the key form on dismissal or success. Keep vendor handoffs and masked key handling. Allowed files: src/renderer/src/settings/RuntimeSection.tsx, src/renderer/src/settings/FreeProviders.tsx, tests/settings-models.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test missing, signed-out, connecting, ready and failed runtime cards and the key form's rejection, retry, Escape and focus after success. Capture expanded Claude Code, Codex and Grok setup and the open Groq key form at 1024×700 using safe fixture data.",
+    "waits": []
+  },
+  {
+    "key": "devices-pairing",
+    "name": "Make device pairing and its permissions clear before sharing a code.",
+    "prompt": "Group pairing a phone or browser, inviting a computer and connecting a local agent by what each allows. Put the existing permission explanation next to the relevant action and explain unavailable or expired codes. Move focus between the pairing action and its code or replacement, preserving the QR description and typed code. Keep reach, permissions and code lifecycle intact. Allowed files: src/renderer/src/settings/DevicesSection.tsx, src/renderer/src/settings/InviteComputer.tsx, tests/devices-section.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test access off, no usable address, code expiry, permission copy and focus on code creation and expiry. Capture device pairing and invitation permissions at 1024×700.",
+    "waits": []
+  },
+  {
+    "key": "settings-menu",
+    "name": "Make the Settings menu usable without a mouse.",
+    "prompt": "Give the menu the rail's section order, include This computer, and manage menu focus on open, arrow navigation and Escape. Keep Health in Activity and preserve existing routes and Voice availability. Allowed files: src/renderer/src/settings/UserMenu.tsx, tests/user-settings-menu.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test opening with Enter and Space, Arrow Up and Down, Escape focus return, This computer activation, Health and hidden Voice. Capture the open menu with a keyboard-focused item at both requested sizes and verify the focus indicator in PerkOS, PerkOS Light and Stellar.",
+    "waits": []
+  },
+  {
+    "key": "general-read-state",
+    "name": "Show which General settings were actually loaded.",
+    "prompt": "Group desktop notices separately from in-app notices and shorten duplicate help. Show pending, failed and retry states for notice preferences and the summary hour, preserving confirmed values when possible. Keep notification and update behavior. Allowed files: src/renderer/src/settings/SettingsView.tsx, tests/settings-general.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test delayed and failed reads, retry, saved values, rollback on failed save and the desktop-only count. Capture General at both requested sizes and verify Updates stays reachable.",
+    "waits": []
+  },
+  {
+    "key": "voice-test",
+    "name": "Keep the microphone control, status and result together.",
+    "prompt": "Place the microphone test before the secondary voice-model controls and keep Start the test and Stop and read next to the microphone and readable status. Keep the current action in place across idle, listening and result states. Show a recoverable speech model read failure and provide arrow navigation for the voice model radios. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/VoiceTests.tsx, src/renderer/src/settings/SpeechSetting.tsx, src/renderer/src/styles.css, tests/settings-voice-tab.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test focus during start and stop, silence, denied permission, failed model read, and keyboard model selection. Capture idle and listening at 1024×700 with the microphone action visible before scrolling and verify reduced motion. Scope CSS to Voice.",
+    "waits": [
+      "general-read-state"
+    ]
+  },
+  {
+    "key": "health-warnings",
+    "name": "Make Health warnings understandable alongside the computer status.",
+    "prompt": "Lead recorded warnings with the time, affected computer and a plain description, keeping original warning details. Present report loading and failure with appropriate status semantics. Preserve alert thresholds and report contents. Allowed files: src/renderer/src/settings/HealthSection.tsx, tests/health-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test a healthy computer with a recorded warning, confirmed empty, loading, read failure and keyboard access to Save a report when supported. Capture Health in Activity at 1024×700.",
+    "waits": []
+  },
+  {
+    "key": "computer-capacity",
+    "name": "Show the builder limit alongside the capacity available now.",
+    "prompt": "Display effective capacity next to the builder limit and distinguish waiting for readings from missing metrics in Pressure and load. Keep hold explanations and settings in place during live updates. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/ComputerLoadSettings.tsx, src/renderer/src/settings/BuilderLimitSetting.tsx, tests/computer-load-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test first read, normal load, memory hold and a missing metric without changing routing. Capture This computer normally and while held at both sizes.",
+    "waits": [
+      "general-read-state",
+      "voice-test"
+    ]
+  },
+  {
+    "key": "account-status",
+    "name": "Keep Account focused on identity and make sign-in status recoverable.",
+    "prompt": "Move Checks at once on this computer and its search terms to This computer. Give account status a visible loading, error and retry path and announce cancellation while preserving the existing browser handoff announcement and sign-in flow. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/AccountSection.tsx, tests/account-section.test.jsx, tests/settings-computer-checks.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test delayed status, failed status and retry, signed-in and paired-device behavior, cancellation, and search reaching check concurrency under This computer. Capture Account at 1024×700.",
+    "waits": [
+      "general-read-state",
+      "voice-test",
+      "computer-capacity"
+    ]
+  },
+  {
+    "key": "themes-selection",
+    "name": "Keep the selected theme and its available actions easy to find.",
+    "prompt": "Identify the selected theme in words and keep the current card and neighboring controls stable while trademark notices appear on selection or focus. Preserve the existing accessible More button names and Escape focus return. Keep filter feedback and import errors available without changing palette values or the template format. Allowed files: src/renderer/src/settings/ThemesSection.tsx, src/renderer/src/styles.css, tests/themes.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test the visible selected label, existing accessible More names, search with no matches, import failure and Escape focus return. Verify keyboard traversal across Stellar and adjacent tiles without a row jump, with captures at 1440×900 and 1024×700. Verify More stays reachable when the Stellar notice is visible.",
+    "waits": [
+      "voice-test"
+    ]
+  }
+]

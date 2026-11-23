@@ -187,7 +187,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
-  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string } } | undefined>()
+  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
+  const confirmedProjects = useRef(new Set<string>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
   // Counted as already asked until the real answer is read, so the first-run question never flashes by.
@@ -1009,6 +1010,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             firstDay={firstDay}
             bots={bots}
             orgs={orgs}
+            activeOrgId={activeOrgId}
+            confirmedProjects={confirmedProjects.current}
             runtimes={runtimes}
             modelProblem={modelProblem}
             updateNotice={<SparkyUpdate computer={computer} />}
@@ -1046,7 +1049,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
-            onStartDesk={(deskId, seed) => setStarting({ deskId, seed })}
+            onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
           />
         )
         : view === 'agents'

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -33,9 +33,10 @@ async function core(): Promise<Context> {
   return ctx
 }
 
-function splitFixture(ctx: Context) {
+function splitFixture(ctx: Context, folder?: string) {
   const orgId = ctx.orgs.active()
   const { id: projectId } = ctx.projects.create({ orgId, name: 'Split project' })
+  if (folder) ctx.projects.setFolder(projectId, folder)
   const outside = ctx.projects.create({ orgId, name: 'Other project' })
   const scope = `project:${projectId}`
   const columns: BoardColumn[] = [
@@ -114,6 +115,22 @@ it('rejects a split whose original inputs changed or whose waits would form a cy
   } finally {
     await ctx.fiber.dispose()
   }
+})
+
+it('shows code-derived files in the split proposal and carries them into Build', async () => {
+  const ctx = await core()
+  try {
+    mkdirSync(join(dataDir, 'src'))
+    writeFileSync(join(dataDir, 'src', 'first.ts'), 'export type First = { value: string }')
+    writeFileSync(join(dataDir, 'src', 'caller.ts'), 'import type { First } from "./first"')
+    const { original, confirm } = splitFixture(ctx, dataDir)
+    const proposal = ctx.projects.task(original.id)!.planning
+    const files = ['src/first.ts', 'src/caller.ts']
+    expect(proposal).toMatchObject({ state: 'split', slices: [expect.objectContaining({ files }), expect.anything(), expect.anything()] })
+    const final = confirm()
+    const second = ctx.projects.task(final.parents![0]!)!
+    expect(ctx.projects.task(second.parents![0]!)?.files).toEqual(files)
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('rejects split evidence with a missing or widened file scope', async () => {

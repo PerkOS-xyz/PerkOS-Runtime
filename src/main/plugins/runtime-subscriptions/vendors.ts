@@ -857,6 +857,11 @@ export function readLogin(output: string, hosts: readonly string[]): LoginPrompt
 
 /** Folder reviews use the vendor's read-only tools. */
 export function reviewArgs(vendor: Vendor, input: ChatInput, folderReview = false): { args: string[]; stdin?: string } {
+  if (vendor.id === 'codex') {
+    const request = vendor.chat(input)
+    request.args.splice(1, 0, '-c', 'approval_policy="never"')
+    return request
+  }
   if (vendor.id === 'claude-code' && !folderReview) return vendor.chat(input)
   if (vendor.id === 'claude-code') {
     const request = vendor.chat(input)

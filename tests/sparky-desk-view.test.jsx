@@ -152,9 +152,14 @@ it('shows the same model notice on Home and in project chat, with one action on 
   await emit({ ...failure, id: 'alternate', sparkyFailure: { ...failure.sparkyFailure, alternative: { runtime: 'builtin', label: 'Qwen' } } })
   await click(button('Answer with Qwen this time'))
   expect(retry).toHaveBeenCalledExactlyOnceWith(request.id)
+  await emit({ ...failure, id: 'timeout', content: 'I ran out of time while answering.',
+    sparkyFailure: { ...failure.sparkyFailure, kind: 'timeout', action: 'retry', alternative: { runtime: 'builtin', label: 'Qwen' } } })
+  expect(button('Answer with Qwen this time')).toBeUndefined()
+  await click(button('Continue'))
+  expect(retry).toHaveBeenNthCalledWith(2, request.id)
   await emit({ id: 'answer', role: 'assistant', content: 'Here is the proposed task.', at: NOW, replyTo: request.id })
   expect(container.querySelector('.sparky-waiting')).toBeNull()
-  expect(button('Answer with Qwen this time')).toBeUndefined()
+  expect(button('Continue')).toBeUndefined()
 })
 
 const searchField = () => container.querySelector('input[aria-label="Search messages"]')

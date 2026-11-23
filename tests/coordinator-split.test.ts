@@ -1,5 +1,5 @@
 import { roundLimitRethinking } from '../src/shared/review-rounds'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -61,6 +61,27 @@ function board(ctx: Context, prompt = 'Do the change', acceptance = 'Screenshots
   ctx.projects.record(task.id, { worktree: process.cwd() })
   return { project, task, author }
 }
+
+it('writes code-derived files on both split build cards', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx, 'Update Shared. Update other.', 'Caller works. Other works.')
+  const { dir } = machines.at(-1)!
+  ctx.projects.record(task.id, { worktree: dir })
+  writeFileSync(join(dir, 'shared.ts'), 'export type Shared = { value: number }')
+  writeFileSync(join(dir, 'caller.ts'), 'import type { Shared } from "./shared"')
+  writeFileSync(join(dir, 'caller.test.ts'), 'import "./caller"')
+  writeFileSync(join(dir, 'other.ts'), 'export const other = 1')
+  const proposal = { action: 'split' as const, note: 'Separate changes.', tasks: [
+    { name: 'Shared type', prompt: 'Update Shared.', acceptance: 'Caller works.', files: ['shared.ts'] },
+    { name: 'Other change', prompt: 'Update other.', acceptance: 'Other works.', files: ['other.ts'] },
+  ] }
+  vi.spyOn(ctx.work, 'consult').mockResolvedValue(JSON.stringify(proposal))
+  const current = ctx.projects.task(task.id)!
+  expect(await ctx.coordinator.splitOversized(project, current, 'Too large.', proposal, new AbortController().signal)).toBeDefined()
+  const cards = ctx.projects.board(project.id)
+  expect(cards.find(card => card.id === task.id)?.files?.toSorted()).toEqual(['caller.test.ts', 'caller.ts', 'shared.ts'])
+  expect(cards.find(card => card.id !== task.id)?.files).toEqual(['other.ts'])
+})
 
 it.each([[false, false], [true, true]])('creates split parts with only original requirements (proposed additions: %s, omission: %s)', async (withAdditions, withOmission) => {
   const ctx = await machine()

@@ -1,0 +1,55 @@
+[
+  {
+    "key": "repository-identity",
+    "name": "Share the verified GitHub origin",
+    "prompt": "Resolve the source checkout’s origin to a revisioned GitHub identity and carry it through project metadata and adoption. Keep paths local. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Tests cover HTTPS and SSH origins, unsupported origins, secret-free metadata, repeat adoption and origin changes.",
+    "waits": []
+  },
+  {
+    "key": "folder-readiness",
+    "name": "Verify configured checkouts on each computer",
+    "prompt": "Publish target-owned, revisioned readiness to authorized callers and invalidate it on folder or origin changes. Verify existing checkouts in place. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Tests distinguish ready, missing, moved and mismatched checkouts, stale state and older peers.",
+    "waits": [
+      "repository-identity"
+    ]
+  },
+  {
+    "key": "dispatch-readiness",
+    "name": "Keep tasks away from computers without a ready folder",
+    "prompt": "Gate router and scheduler placement, command retry, manual assignment and moves, and bound dispatch. Revalidate on receipt and owner start or resume. Hold work with the setup reason and wake dispatch when ready. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Tests show folderless peers receive no work, ready peers can take it, pins and seats survive the hold, and a vanished checkout prevents agent invocation and Review.",
+    "waits": [
+      "folder-readiness"
+    ]
+  },
+  {
+    "key": "folder-preview",
+    "name": "Preview paths, existing folders and free space",
+    "prompt": "Calculate the target-native default. Check path safety, occupancy, checkout identity and disk space, and return a scoped proposal for confirmation. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Tests cover macOS, Linux and Windows, conflicting and matching directories, and low space on either volume.",
+    "waits": [
+      "folder-readiness"
+    ]
+  },
+  {
+    "key": "folder-clone",
+    "name": "Provision a checkout on the target after consent",
+    "prompt": "Add target-side confirmation, credential handling, staging, verification, progress, cancel and recovery. Preserve existing files. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Tests cover authorization, failed sign-in, duplicate starts, disk exhaustion, cancellation, restart and destination races.",
+    "waits": [
+      "folder-preview",
+      "dispatch-readiness"
+    ]
+  },
+  {
+    "key": "folder-rail",
+    "name": "Put folder setup and progress in the rail",
+    "prompt": "Wire preview, clone confirmation, reuse, retry and cancel into Folders. Show status, actionable errors and the board’s folder hold. Follow docs/plans/remote-project-folders.md.",
+    "acceptance": "Renderer tests cover confirmation, reuse, progress, offline and authentication states, and the hold clearing after readiness.",
+    "waits": [
+      "folder-clone"
+    ]
+  }
+]

@@ -1,8 +1,24 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
 import { BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, isReviewAfterMain, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, personApprovalLine, PERSON_STOPPED, REVIEW_AGAIN, reviewExit } from './review-exits'
-import type { Bot, Org, Project, ReviewRecord, Task, TaskReview } from './contract'
+import type { Bot, Org, Project, ReviewRecord, Task, TaskNote, TaskReview } from './contract'
 import { missingCaptureSummary } from './proof'
+
+export function isPersonTaskNote(note: Pick<TaskNote, 'author'>): boolean {
+  return /^(?:computer:[^/]+\/)?person:/.test(note.author)
+}
+
+export function legacyPersonSendBack(task: Pick<Task, 'notes' | 'feedback' | 'feedbackBy' | 'updatedAt'>): TaskNote | undefined {
+  if (task.feedbackBy !== 'person' || !task.feedback?.trim()
+    || task.notes?.some(note => note.kind === 'send-back' && note.text === task.feedback)) return undefined
+  return { id: 'legacy-person-send-back', text: task.feedback, author: 'person:window', at: task.updatedAt, state: 'recorded', kind: 'send-back' }
+}
+
+export function taskReviewNotes(task: Pick<Task, 'notes' | 'feedback' | 'feedbackBy' | 'updatedAt'>): TaskNote[] {
+  const legacy = legacyPersonSendBack(task)
+  return [...(task.notes ?? []), ...(legacy === undefined ? [] : [legacy])]
+    .reverse().sort((a, b) => b.at - a.at)
+}
 
 /** Conservative chars: the review prompt may use half the window's tokens, counted at two chars per token so dense
  * code and escaped JSON still fit; the other half stays for the reply. Every other turn counts four chars per token
@@ -105,7 +121,7 @@ export function diffSize(diff: string): string {
 /**
  * Review runtimes supply either a tools-disabled turn or a read-only folder sandbox.
  */
-export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok'].includes(runtime)
+export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok', 'codex'].includes(runtime)
 
 /**
  * What the form of an agent says when its role is reviewer and what it runs on cannot review: the choice is the
