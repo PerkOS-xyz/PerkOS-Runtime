@@ -3,14 +3,14 @@
     "key": "startup-status",
     "name": "Make startup checks easy to follow while setup is waiting.",
     "prompt": "Give the running check and outcome a stable position and announce meaningful changes. Preserve timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test waiting, running, failed and ready checks. Capture startup with and without rows. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Test waiting, running, failed and ready checks. Capture startup with and without rows, showing that the status stays in the same place. Use 1024×700 in the default PerkOS theme.",
     "waits": []
   },
   {
     "key": "agent-model-action",
     "name": "Put model recovery beside the warning in the Agents directory.",
     "prompt": "Move the Edit action next to the unavailable-model warning and explain restrictions when editing is disabled. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test the warning for editable and restricted agents, and keyboard activation of Edit. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Test the warning for editable and restricted agents, and keyboard activation of Edit. Capture the unavailable-model warning and adjacent action. Use 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status"
     ]
@@ -19,7 +19,7 @@
     "key": "computer-summary",
     "name": "Show which computers are online before the diagnostic detail.",
     "prompt": "Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked states above the fold. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked computer names and states before diagnostics. Use 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status",
       "agent-model-action"
@@ -29,7 +29,7 @@
     "key": "map-detail-layout",
     "name": "Keep the selected computer identifiable while browsing map details.",
     "prompt": "Adjust the placement of the details and provide a keyboard route back to the drawing. Preserve map geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Verify keyboard navigation from a computer to its agent actions and back. Capture initial and scrolled map details. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Verify keyboard navigation from a computer to its agent actions and back. Capture initial and scrolled details to verify selection context and the existing drawing. Use 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status",
       "agent-model-action",
@@ -40,14 +40,14 @@
     "key": "desk-picker-status",
     "name": "Explain which choices work when the desk catalogue is unavailable.",
     "prompt": "Say that cached desks still work, keep Blank project visible and distinguish loading, failures and zero search matches. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test all four catalogue states with Blank project available and verify Tab and Escape. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Test all four catalogue states with Blank project available and verify Tab and Escape. Capture the cached notice and usable choices. Use 1024×700 in the default PerkOS theme.",
     "waits": []
   },
   {
     "key": "desk-question-layout",
     "name": "Keep short desk questions and their previews close together.",
     "prompt": "Close the gap between short questions and previews. Keep actions reachable while longer steps scroll, and preserve defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Capture short and long question layouts. Verify Back, validation and access to Next and Create, including on final review. Use 1024×700 in the default PerkOS theme for desktop checks.",
+    "acceptance": "Capture short and long question layouts. Verify Back, validation and access to Next and Create, including on final review. Show the preview near a short question and the footer within reach on a long step. Use 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status",
       "agent-model-action",
