@@ -19,10 +19,11 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllEnvs())
 
-it('sends the task on stdin and confines agent turns to workspace writes', () => {
+it.each([undefined, 'session-1'])('sends the task on stdin with workspace-write agent permissions and no resume flag (session %s)', sessionId => {
   vi.stubEnv(keyName, fakeKey)
-  const chat = DSH.chat(turn)
-  const agent = DSH.agent?.(turn)
+  const input = sessionId === undefined ? turn : { ...turn, sessionId }
+  const chat = DSH.chat(input)
+  const agent = DSH.agent?.(input)
   expect(chat).toEqual({ args: ['--profile', 'headless', '--json', '-'], stdin: 'Be brief.\n\n--hello' })
   expect(agent).toEqual({
     args: ['--profile', 'headless', '--json', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '-'],
@@ -36,14 +37,14 @@ it('reports that model selection is unavailable for headless turns', () => {
   expect(() => DSH.agent?.({ ...turn, model: 'deepseek-reasoner' })).toThrow('Model selection is unavailable')
 })
 
-it('emits the final answer once from newline-delimited headless events', () => {
+it.each(['completed', { kind: 'completed' }])('emits the final answer once from headless events with reason %j', reason => {
   const lines = [
     '{"type":"session","sessionId":"session-1","cwd":"/repo"}',
     '{"type":"status","phase":"turn_start"}',
     '{"type":"thinking","text":"I can answer briefly."}',
     '{"type":"text","text":"Hello"}',
     '{"type":"status","phase":"turn_end"}',
-    '{"type":"final","sessionId":"session-1","reason":{"kind":"completed"},"text":"Hello!"}',
+    JSON.stringify({ type: 'final', sessionId: 'session-1', reason, text: 'Hello!' }),
   ]
   const state = { streamed: false }
   expect(lines.flatMap(line => DSH.read(JSON.parse(line), state))).toEqual([{ type: 'text', delta: 'Hello!' }])
@@ -62,9 +63,11 @@ it('checks the installed CLI version and exposes only the key name and sign-in s
   vi.stubEnv(keyName, fakeKey)
   const names = DSH.signInEnv(process.env)
   const withKey = await DSH.account('/test/dsh', {})
+  const emptyKey = await DSH.account('/test/dsh', { [keyName]: '' })
   expect(names).toEqual([keyName])
   expect(withKey).toMatchObject({ signedIn: true, models: [], defaultModel: '' })
-  expect(JSON.stringify([noKey, withKey, names])).not.toContain(fakeKey)
+  expect(emptyKey).toMatchObject({ signedIn: false })
+  expect(JSON.stringify([noKey, withKey, emptyKey, names])).not.toContain(fakeKey)
   expect(runCli).toHaveBeenLastCalledWith('/test/dsh', ['--version'], undefined, { [keyName]: undefined })
 
   vi.mocked(runCli).mockResolvedValueOnce({ code: null, stdout: '', stderr: fakeKey })

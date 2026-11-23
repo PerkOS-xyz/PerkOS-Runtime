@@ -768,7 +768,7 @@ export const DSH: Vendor = {
   async account(binary, env) {
     const result = await runCli(binary, ['--version'], undefined, { [DSH_KEY]: undefined })
     if (result.code !== 0) throw new Error('DeepSeek Harness version check failed.')
-    const signedIn = Object.hasOwn(env ?? {}, DSH_KEY) || Object.hasOwn(process.env, DSH_KEY)
+    const signedIn = Boolean(env?.[DSH_KEY] ?? process.env[DSH_KEY])
     return {
       signedIn,
       detail: signedIn ? 'Signed in with a DeepSeek API key, billed by use. The headless profile chooses the model.' : '',
@@ -781,10 +781,11 @@ export const DSH: Vendor = {
   agent: input => dshTurn(input, ['--permission-mode', 'workspace-write', '--approval-policy', 'never']),
   read: withIdentity(line => {
     const kind = field(line, 'type')
+    // RuntimeChunk has no session ID field.
     if (kind === 'error') throw new Error(text(field(line, 'message')) ?? 'DeepSeek Harness could not answer.')
     if (kind !== 'final') return []
     const reason = field(line, 'reason')
-    if (field(reason, 'kind') !== 'completed') {
+    if ((text(reason) ?? field(reason, 'kind')) !== 'completed') {
       throw new Error(text(field(reason, 'message')) ?? 'DeepSeek Harness did not complete the turn.')
     }
     const answer = text(field(line, 'text'))
