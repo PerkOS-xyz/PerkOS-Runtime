@@ -120,7 +120,8 @@ export function parseColor(value) {
 }
 
 export function cssTokens(theme) {
-  const tokens = Object.fromEntries(Object.entries(theme.tokens).map(([token, value]) => [
+  const palette = theme.version === 2 ? compileThemeTemplate(theme) : theme
+  const tokens = Object.fromEntries(Object.entries(palette.tokens).map(([token, value]) => [
     token, token.endsWith('-rgb') ? parseColor(value).channels.join(', ') : value,
   ]))
   // Legacy radius values applied only where a component used --radius directly.
@@ -128,6 +129,133 @@ export function cssTokens(theme) {
     tokens['--control-radius'] = 'var(--radius)'
   }
   return tokens
+}
+
+const templateColors = ['background', 'surface', 'text', 'primary', 'secondary', 'success', 'warning', 'danger']
+const black = '#000000'
+const white = '#FFFFFF'
+
+function hexColor(channels) {
+  return '#' + channels.map(channel => Math.round(channel).toString(16).padStart(2, '0')).join('').toUpperCase()
+}
+
+function templateColor(value, role) {
+  const parsed = typeof value === 'string' && parseColor(value.trim())
+  if (!parsed || parsed.alpha !== undefined) throw new Error(`Choose an opaque color for ${role}.`)
+  return hexColor(parsed.channels)
+}
+
+function mixColor(from, to, percent) {
+  const end = parseColor(to).channels
+  return hexColor(parseColor(from).channels.map((start, i) => (start * (100 - percent) + end[i] * percent) / 100))
+}
+
+function luminance(color) {
+  const [r, g, b] = parseColor(color).channels.map(channel => {
+    const srgb = channel / 255
+    return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function contrast(ink, fill) {
+  const a = luminance(ink)
+  const b = luminance(fill)
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
+function requireContrast(ink, fills, role, minimum = 4.5) {
+  const failures = Object.entries(fills).flatMap(([fillRole, fill]) => {
+    const ratio = contrast(ink, fill)
+    return ratio < minimum ? [`${fillRole} (${ratio.toFixed(3)}:1)`] : []
+  })
+  if (failures.length) throw new Error(`${role} needs ${minimum}:1 contrast on ${failures.join(', ')}.`)
+}
+
+function fillInk(fill) {
+  return contrast(black, fill) >= contrast(white, fill) ? black : white
+}
+
+export function compileThemeTemplate(template) {
+  if (template?.version !== 2) throw new Error('Unsupported theme format version.')
+  const name = themeName(template.name)
+  const { colors, scheme } = template
+  if (scheme !== 'dark' && scheme !== 'light') throw new Error('Choose a dark or light color scheme.')
+  if (!colors || typeof colors !== 'object' || Array.isArray(colors)) throw new Error('The template needs a colors object.')
+  const { background: bg, surface, text, primary, secondary, success, warning, danger } = Object.fromEntries(
+    templateColors.map(role => [role, templateColor(colors[role], role)]),
+  )
+  const bar = colors.bar === undefined ? surface : templateColor(colors.bar, 'bar')
+  const stops = colors.gradient === undefined ? [primary, primary] : colors.gradient
+  if (!Array.isArray(stops) || (stops.length !== 2 && stops.length !== 3)) {
+    throw new Error('Choose two or three gradient stops.')
+  }
+  const gradient = Array.from(stops, (stop, i) => templateColor(stop, `gradient stop ${i + 1}`))
+
+  requireContrast(text, { background: bg, surface, bar }, 'Text')
+  let surface2 = mixColor(surface, text, 8)
+  for (let percent = 7; contrast(text, surface2) < 4.5; percent--) {
+    surface2 = mixColor(surface, text, percent)
+  }
+
+  const fills = { background: bg, surface, hover: surface2, bar }
+  function readable(swatch, role, backgrounds = fills, tint = 0) {
+    const compositeFills = candidate => tint ? {
+      ...backgrounds,
+      ...Object.fromEntries(Object.entries({ background: bg, surface }).map(([key, fill]) => [
+        `${key} with ${role} tint`, mixColor(fill, candidate, tint),
+      ])),
+    } : backgrounds
+    for (let percent = 0; percent <= 100; percent++) {
+      const candidate = mixColor(swatch, text, percent)
+      if (Object.values(compositeFills(candidate)).every(fill => contrast(candidate, fill) >= 4.5)) return candidate
+    }
+    requireContrast(text, compositeFills(text), role)
+  }
+
+  // These roles supply both foregrounds and translucent variants in CSS.
+  const accent = readable(primary, 'Primary', fills, 12)
+  const soft = readable(secondary, 'Secondary', fills, 10)
+  const ok = readable(success, 'Success', fills, 12)
+  const warn = readable(warning, 'Warning', fills, 26)
+  const error = readable(danger, 'Danger', fills, 12)
+  const tinted = {
+    'approval panel': mixColor(bg, accent, 12),
+    'selected room': mixColor(surface, accent, 12),
+    'selected room secondary': mixColor(surface, soft, 10),
+    'bar button': mixColor(bar, accent, 8),
+    'bar button secondary': mixColor(bar, soft, 8),
+  }
+  requireContrast(text, tinted, 'Text')
+  const muted = readable(mixColor(text, surface, 25), 'Muted text', { ...fills, ...tinted })
+  const muted2 = readable(mixColor(text, surface2, 25), 'Muted hover text', { hover: surface2 })
+  const border = mixColor(surface, text, 25)
+  const strong = mixColor(surface, text, 40)
+  const ink = fillInk(primary)
+  requireContrast(ink, {
+    'primary button hover': hexColor(parseColor(primary).channels.map(channel => Math.min(255, channel * 1.07))),
+  }, 'Primary ink')
+  requireContrast(soft, fills, 'Focus outline', 3)
+  // Both team-picker gradient endpoints use the same secondary role.
+  const { palette } = networkTheme(name, {
+    bg, surface, surface2, text, muted, muted2, border, primary: accent, secondary: soft,
+    success: ok, warning: warn, danger: error, ink, scheme, gradient, bar,
+  })
+  Object.assign(palette.tokens, {
+    '--accent-fill': primary,
+    '--team-picker-ink': fillInk(soft),
+    '--stop-ink': fillInk(error),
+    '--line-strong': strong,
+    '--line-ink-rgb': text,
+    '--bar-button-line': strong,
+    '--black-rgb': black,
+    '--white-rgb': white,
+    // These roles are decorative and do not share the adjusted foregrounds.
+    '--task-done-border-rgb': success,
+    '--welcome-glow-rgb': primary,
+    '--voice-glow-rgb': secondary,
+  })
+  return palette
 }
 
 function validValue(token, value) {
