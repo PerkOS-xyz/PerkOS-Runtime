@@ -663,6 +663,7 @@
   --shadow-style: initial;
   --control-radius: initial;
   --bar-fill: initial;
+  --brand-gradient: initial;
   --bar-button-line: initial;
   --canvas-overlay: initial;
   --accent-fill: initial;
@@ -685,7 +686,7 @@ span.theme-preview {
 .theme-preview-rail > span:first-child { background: var(--ember); }
 .theme-preview-topbar, .theme-preview-mark { grid-area: 1 / 2; }
 .theme-preview-topbar { display: flex; align-items: center; padding-inline: 6px; background: var(--bar-fill, var(--surface)); border-radius: var(--control-radius, 4px); }
-.theme-preview-logo { width: 24%; height: 7px; border-radius: 3px; background: linear-gradient(90deg, rgb(var(--logo-start-rgb)), rgb(var(--logo-end-rgb))); }
+.theme-preview-logo { width: 24%; height: 7px; border-radius: 3px; background: var(--brand-gradient, linear-gradient(90deg, rgb(var(--logo-start-rgb)), rgb(var(--logo-end-rgb)))); }
 .theme-preview-mark { display: block; width: auto; height: 16px; place-self: center end; margin-inline-end: 4px; }
 .theme-preview-columns { grid-area: 2 / 2; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .theme-preview-column { display: grid; align-content: start; gap: 3px; padding: 4px; background: var(--bg-raised); border: var(--outline-weight, 1px) solid var(--line); border-radius: var(--control-radius, 4px); }

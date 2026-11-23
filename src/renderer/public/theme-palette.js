@@ -1,13 +1,14 @@
-function networkTheme(name, {
+export function networkTheme(name, {
   bg, surface, surface2, text, muted, muted2, border, primary, secondary, success, warning, danger, ink = bg, fillOnly = false, mark,
+  scheme = 'dark', gradient, bar,
 }) {
   return {
     label: name,
-    scheme: 'dark',
+    scheme,
     ...(mark && { mark }),
     caption: `Based on the official colors of ${name}. Not affiliated with or endorsed by it.`,
     palette: {
-      name, scheme: 'dark', version: 1,
+      name, scheme, version: 1,
       tokens: {
         '--bg-rgb': bg, '--surface-rgb': surface, '--bg-raised-rgb': surface, '--surface-hover-rgb': surface2,
         '--text': text, '--text-strong': text, '--text-muted': muted, '--text-faint': muted,
@@ -16,7 +17,9 @@ function networkTheme(name, {
         '--ember-rgb': fillOnly ? secondary : primary, '--ember-soft-rgb': secondary,
         '--accent-fill': primary, '--accent-fill-ink': ink,
         '--primary-ink': ink, '--team-picker-ink': bg, '--stop-ink': bg,
-        '--logo-start-rgb': primary, '--logo-end-rgb': primary,
+        '--logo-start-rgb': gradient?.[0] ?? primary, '--logo-end-rgb': gradient?.at(-1) ?? primary,
+        ...(gradient && { '--brand-gradient': `linear-gradient(90deg, ${gradient.join(', ')})` }),
+        ...(bar && { '--bar-fill': bar }),
         '--ok-rgb': success, '--warn-rgb': warning, '--danger-rgb': danger,
         '--priority-high': danger, '--danger-soft': danger, '--dictation-error': danger, '--ember-rose-rgb': danger,
         '--info-rgb': secondary, '--waiting-rgb': secondary, '--blue-rgb': secondary, '--sparky-rgb': secondary,
@@ -102,7 +105,7 @@ export const colorTokens = `
 `.trim().split(/\s+/)
 export const optionalColorTokens = ['--text-muted-surface-2', '--accent-fill', '--accent-fill-ink', '--bar-fill', '--bar-button-line', '--canvas-overlay']
 export const styleTokens = ['--radius', '--font-display', '--font-mono', '--outline-weight', '--shadow-style']
-const allowedTokens = new Set([...colorTokens, ...optionalColorTokens, ...styleTokens])
+const allowedTokens = new Set([...colorTokens, ...optionalColorTokens, ...styleTokens, '--brand-gradient'])
 export function parseColor(value) {
   if (/^#(?:[\da-f]{3}|[\da-f]{6})$/i.test(value)) {
     const digits = value.slice(1)
@@ -129,6 +132,9 @@ export function cssTokens(theme) {
 
 function validValue(token, value) {
   if (typeof value !== 'string' || value.length > 160 || value !== value.trim()) return false
+  if (token === '--brand-gradient') {
+    return /^linear-gradient\(90deg(?:, *#(?:[\da-f]{3}|[\da-f]{6})){2,3}\)$/i.test(value)
+  }
   if (token === '--outline-weight') return /^(?:0|[0-8]px)$/.test(value)
   if (token === '--shadow-style') return /^(?:none|[0-8]px [0-8]px #[\da-f]{6})$/i.test(value)
   if (token === '--radius') return /^(?:0|\d{1,3}(?:\.\d{1,3})?(?:px|rem|em))$/.test(value)
