@@ -1,4 +1,4 @@
-import { styleTokens } from '../../public/theme-palette.js'
+import { compileThemeTemplate, styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
@@ -6,6 +6,7 @@ import { Check } from 'lucide-react'
 import { ThemeNotices, useActiveTemplate } from '../ThemeBranding'
 import { ThemePreview } from '../ThemePreview'
 import { themeDraft, ThemeStudio } from './ThemeStudio'
+import { ThemeStudioPreview } from './ThemeStudioPreview'
 import { networkNotices, themeNotices } from '../../../shared/trademarks'
 
 import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
@@ -87,7 +88,8 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
 }
 
 function downloadTheme(theme: PortableThemeFile) {
-  const file = new Blob([JSON.stringify(theme, null, 2) + '\n'], { type: 'application/json' })
+  const text = theme.version === 2 ? JSON.stringify(theme) : JSON.stringify(theme, null, 2) + '\n'
+  const file = new Blob([text], { type: 'application/json' })
   const url = URL.createObjectURL(file)
   const link = document.createElement('a')
   link.href = url
@@ -162,7 +164,12 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     try {
       if (file.size > MAX_THEME_TEMPLATE_BYTES) throw new Error('Theme files must be 544 KiB or smaller.')
       const bytes = new Uint8Array(await file.arrayBuffer())
-      const text = new TextDecoder().decode(bytes)
+      let text: string
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      } catch {
+        throw new Error('The theme file must be UTF-8.')
+      }
       let version: unknown
       try { version = JSON.parse(text)?.version } catch { /* The legacy parser reports the file error. */ }
       const theme = version === 2 ? await parseThemeTemplateFile(bytes) : appearance.parseTheme(text, file.size)
@@ -180,12 +187,16 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   }
 
   const submit = (): void => {
-    if (!form) return
+    if (!form || reading) return
     try {
       if (form.kind === 'rename') appearance.renameTheme(form.id, form.name)
       else if (form.theme.version === 2) {
         setReading(true)
-        void appearance.saveTheme(form.theme, prepareSavedTemplate).then(cancel, reportError).finally(() => setReading(false))
+        setError('')
+        void appearance.saveTheme(form.theme, prepareSavedTemplate).then(() => {
+          setFilter('')
+          cancel()
+        }, reportError).finally(() => setReading(false))
         return
       } else appearance.saveTheme(form.theme)
       cancel()
@@ -302,12 +313,15 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
         }} />
       </div>
       {error && <p role="alert">{error}</p>}
-      {form ? (
+      {form && (
         <form className="theme-form" onSubmit={event => { event.preventDefault(); submit() }}>
           {form.kind === 'import' ? (
             <>
               <strong>{form.theme.name}</strong>
-              <ThemePreview theme={form.theme} />
+              {form.theme.version === 2
+                ? <ThemeStudioPreview draft={form.theme} network={form.theme.networkHeader}
+                    palette={compileThemeTemplate(form.theme)} />
+                : <ThemePreview theme={form.theme} />}
             </>
           ) : (
             <label className="field">
@@ -318,63 +332,65 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
             </label>
           )}
           <div className="theme-actions">
-            <button type="submit" className="primary" disabled={reading}>{form.kind === 'import' ? 'Use' : 'Save'}</button>
+            <button type="submit" className="primary" disabled={reading}>
+              {form.kind === 'import' && form.theme.version === 1 ? 'Use' : 'Save'}
+            </button>
             <button type="button" className="ghost" disabled={reading} onClick={cancel}>Cancel</button>
           </div>
         </form>
-      ) : (
-        <>
-          <div className="setting-stack theme-system-settings">
-            <SettingRow label="Use project themes" help="Apply each project’s theme while viewing it.">
-              <SettingSwitch label="Use project themes" checked={useProjectThemes} onChange={on => {
-                setUseProjectThemes(on)
-                appearance.setUseProjectThemes(on)
-              }} />
-            </SettingRow>
-            <SettingRow label="Match the system" help="Switch between your dark and light themes when your computer’s appearance changes.">
-              <SettingSwitch label="Match the system" checked={selected === 'system'}
-                onChange={on => choose(on ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
-            </SettingRow>
-            {(['dark', 'light'] as const).map(scheme => {
-              const label = scheme === 'dark' ? 'Dark theme' : 'Light theme'
-              return <SettingRow key={scheme} label={label} help={`Use this theme in ${scheme} mode when matching the system.`}>
-                <SettingSelect label={label} value={appearance.getSystemTheme(scheme)} onChange={id => appearance.chooseSystemTheme(scheme, id)}
-                  options={Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme)
-                  .map(([value, theme]) => ({ value, label: theme.label }))} />
-              </SettingRow>
-            })}
-          </div>
-          <div className="theme-studio-workspace">
-            <div className="theme-studio-panel theme-studio-templates">
-              <div className="field">
-                <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
-                  onChange={event => {
-                    setFilter(event.target.value)
-                    setOpenMenu(undefined)
-                  }} />
-                <small role="status">Showing {shown} themes</small>
-              </div>
-              {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
-                <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
-                  <h4 id={`${groupId}-${index}`}>{label}</h4>
-                  <div className="theme-grid">{themes.map(renderTheme)}</div>
-                </section>
-              ))}
-            </div>
-            {studioOpen && defaults && <ThemeStudio key={studio?.revision ?? 0} initial={studio?.theme ?? defaults.dark}
-              defaults={defaults} fresh={studio?.fresh ?? true} focusName={Boolean(studio)}
-              onSave={async theme => {
-                setReading(true)
-                try {
-                  await appearance.saveTheme(theme, prepareSavedTemplate)
-                  setStudioOpen(false)
-                } finally {
-                  setReading(false)
-                }
-              }} onExport={downloadTheme} onCancel={() => setStudioOpen(false)} />}
-          </div>
-        </>
       )}
+      <div hidden={Boolean(form)}>
+        <div className="setting-stack theme-system-settings">
+          <SettingRow label="Use project themes" help="Apply each project’s theme while viewing it.">
+            <SettingSwitch label="Use project themes" checked={useProjectThemes} onChange={on => {
+              setUseProjectThemes(on)
+              appearance.setUseProjectThemes(on)
+            }} />
+          </SettingRow>
+          <SettingRow label="Match the system" help="Switch between your dark and light themes when your computer’s appearance changes.">
+            <SettingSwitch label="Match the system" checked={selected === 'system'}
+              onChange={on => choose(on ? 'system' : document.documentElement.dataset.theme ?? 'ember-night')} />
+          </SettingRow>
+          {(['dark', 'light'] as const).map(scheme => {
+            const label = scheme === 'dark' ? 'Dark theme' : 'Light theme'
+            return <SettingRow key={scheme} label={label} help={`Use this theme in ${scheme} mode when matching the system.`}>
+              <SettingSelect label={label} value={appearance.getSystemTheme(scheme)} onChange={id => appearance.chooseSystemTheme(scheme, id)}
+                options={Object.entries(appearance.themes).filter(([, theme]) => theme.scheme === scheme)
+                .map(([value, theme]) => ({ value, label: theme.label }))} />
+            </SettingRow>
+          })}
+        </div>
+        <div className="theme-studio-workspace">
+          <div className="theme-studio-panel theme-studio-templates">
+            <div className="field">
+              <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
+                onChange={event => {
+                  setFilter(event.target.value)
+                  setOpenMenu(undefined)
+                }} />
+              <small role="status">Showing {shown} themes</small>
+            </div>
+            {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
+              <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
+                <h4 id={`${groupId}-${index}`}>{label}</h4>
+                <div className="theme-grid">{themes.map(renderTheme)}</div>
+              </section>
+            ))}
+          </div>
+          {studioOpen && defaults && <ThemeStudio key={studio?.revision ?? 0} initial={studio?.theme ?? defaults.dark}
+            defaults={defaults} fresh={studio?.fresh ?? true} focusName={Boolean(studio)}
+            onSave={async theme => {
+              setReading(true)
+              try {
+                await appearance.saveTheme(theme, prepareSavedTemplate)
+                setFilter('')
+                setStudioOpen(false)
+              } finally {
+                setReading(false)
+              }
+            }} onExport={downloadTheme} onCancel={() => setStudioOpen(false)} />}
+        </div>
+      </div>
       {!hasNativeAbout && (
         <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
           <h4 id="theme-trademarks-title">Trademarks</h4>
