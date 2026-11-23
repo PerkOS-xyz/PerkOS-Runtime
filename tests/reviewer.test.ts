@@ -664,6 +664,41 @@ it('tells the builder who sent its work back', async () => {
   ctx.work.sendBack(t.id, 'These checks failed before the merge.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('sparky')
 })
+
+it('reviews a widened file scope after a person sends the task back', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const prompt = 'Change a.ts only.'
+  const older = 'Keep a.ts in scope.'
+  const widened = 'You may also change b.ts.'
+  const diff = 'diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-old\n+new'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.updateTask(t.id, { prompt })
+  // Submit the rebuilt work directly so the test exercises the review turn.
+  vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
+  ctx.projects.record(t.id, { feedback: older, feedbackBy: 'person' })
+  ctx.work.sendBack(t.id, 'Check again.', 'sparky')
+  await ctx.work.addNote(t.id, 'Run the related tests.')
+  ctx.work.sendBack(t.id, widened, 'person', { kind: 'computer', nodeId: 'remote', for: { kind: 'person', device: 'Phone' } })
+  ctx.work.sendBack(t.id, 'Please verify the result.', 'reviewer')
+
+  answer = async request => {
+    const content = request.messages[0]!.content
+    const evidence = JSON.parse(content.split('\n\n').findLast(line => line.startsWith('{'))!)
+    const allowed = content.includes('overrides the original task’s file list and limits')
+      && evidence.reviewNotes?.some((note: { text: string }) => note.text === widened)
+    return allowed ? 'Checked the allowed change to b.ts.\nVERDICT: approve' : 'b.ts is outside the task.\nREASON: other\nVERDICT: send back'
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Changed b.ts', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  const request = asked.find(request => request.reviewOnly)!
+  const evidence = JSON.parse(request.messages[0]!.content.split('\n\n').findLast(line => line.startsWith('{'))!)
+  expect(evidence).toMatchObject({ prompt, diff, reviewNotes: [
+    { text: widened, author: 'computer:remote/person:Phone', kind: 'send-back' },
+    { text: 'Run the related tests.', author: 'person:window' },
+    { text: older, author: 'person:window', kind: 'send-back' },
+  ] })
+})
+
 it('third reviewer round stays for the person', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   let calls = 0

@@ -56,6 +56,11 @@ if (!activeBoard && shotOptions.get('shot') === 'board' && density === 'full' &&
 }
 // Exercise the notice layout with both approval labels and already merged work.
 Object.assign(tasks[2]!, { statusAt: now - 3 * 60 * 60_000, result: 'Ready for your review.', worktree: '/demo/task-67' })
+if (shotOptions.has('reviewNote')) {
+  const task = tasks[2]!
+  task.notes = [{ id: 'person-note', text: 'You may also change src/main/core/sparky-desk.ts.', author: 'person:window', at: now, state: 'recorded', kind: 'send-back' }]
+  task.reviews = [{ id: 'review-note-round', projectId: project.id, taskId: task.id, round: 1, agentId: agents[1]!.id, agentName: 'Codex', nodeId: 'demo', nodeName: 'Mac Studio', state: 'approved', note: 'Checked the changes within the file scope you allowed.', createdAt: now, source: '' }]
+}
 if (shotOptions.get('shot') === 'board' && density && shotOptions.get('team') === 'minimized' && !shotOptions.has('maximized')) {
   const command = 'npm run measure-window-cpu'
   Object.assign(tasks[2]!, {
@@ -374,7 +379,7 @@ export function ShotBoard() {
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
       <ProjectBoard mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
-        {...(params.has('agentNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
+        {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} mergeStall={mergeStall} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
           updateNotice={updateShot && <SparkyUpdate computer={{ version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }} />}
