@@ -3,7 +3,7 @@ import { agentModel } from '../../shared/model'
 import { READ_CACHE_MS } from '../../shared/read-cache'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
-import { SparkyUpdate } from './nodes/LocalUpdate'
+import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore } from './work/activity-store'
 import { WorkNotice } from './work/WorkNotice'
 import { Toasts } from './Toasts'
@@ -1015,6 +1015,11 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             runtimes={runtimes}
             modelProblem={modelProblem}
             updateNotice={<SparkyUpdate computer={computer} />}
+            mergeUpdateNotice={<>
+              <MergeUpdateWait computer={computer} name={computer.name} />
+              {nodes.filter(node => node.state === 'online' && node.mergeUpdateWaitSince !== undefined)
+                .map(node => <MergeUpdateWait key={node.id} computer={node} name={node.name} />)}
+            </>}
             sparkyRecovery={sparky === undefined ? undefined : sparkyRecovery(sparky.id)}
             onModel={(runtime, model) => {
               if (sparky === undefined) return

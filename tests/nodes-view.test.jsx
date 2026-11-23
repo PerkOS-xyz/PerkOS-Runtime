@@ -134,6 +134,7 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   const computer = {
     name: 'Here', keepLatest: true, updatingTo: 'abcdef0',
     updatePendingSince: Date.now() - 45 * 60_000, updateWaitReason: 'merge gap',
+    mergeUpdateWaitSince: Date.now() - 3 * 60_000,
   }
   window.perkos.nodes.self.mockResolvedValue(computer)
   window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
@@ -141,9 +142,11 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   await render()
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
   expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
+  expect(card.textContent).toContain('Merges waiting for an update · 3 min')
   expect(card.textContent).not.toContain('Starts after this computer updates')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
+  expect(card.textContent).toContain('Merges waiting for an update · 4 min')
   const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
   await act(async () => button.click())
   expect(window.perkos.nodes.updateNow).toHaveBeenCalledOnce()

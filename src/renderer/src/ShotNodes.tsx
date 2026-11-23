@@ -75,6 +75,7 @@ if (shot.get('shot') === 'nodes') {
       self: async () => ({
         name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
+        ...(shot.has('mergeUpdateWait') ? { mergeUpdateWaitSince: now - 5 * 60_000, updateWaitReason: 'merge gap' as const, updateForcedUntil: undefined } : {}),
       }),
       link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),
       finishLink: async () => undefined,
