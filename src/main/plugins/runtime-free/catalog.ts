@@ -1,7 +1,7 @@
 /**
  * Free model providers that speak the OpenAI chat API. The list, base URLs and
  * key pages come from FreeLLMAPI (github.com/tashfeenahmed/freellmapi, MIT),
- * narrowed to providers with a lasting free tier and no card.
+ * primarily providers with a lasting free tier and no card.
  */
 
 export interface FreeProvider {
@@ -85,6 +85,15 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     keyPlaceholder: 'gsk_…',
     baseUrl: 'https://api.groq.com/openai/v1',
     prefer: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'qwen/qwen3-32b'],
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    summary: 'DeepSeek chat and reasoning models. API usage is billed by DeepSeek.',
+    keyUrl: 'https://platform.deepseek.com/api_keys',
+    keyPlaceholder: 'sk-…',
+    baseUrl: 'https://api.deepseek.com',
+    prefer: ['deepseek-chat', 'deepseek-reasoner'],
   },
   {
     id: 'cerebras',
