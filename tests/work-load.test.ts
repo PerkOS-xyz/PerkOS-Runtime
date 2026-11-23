@@ -176,8 +176,11 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
 })
 
 it('reports builder capacity using executing builds while queued work waits', () => {
-  const load = { pressure: false, read: () => ({ latest: null }) }
-  const work = { builderLimit: 3, ctx: { nodes: {}, get: () => load }, load: () => ({ agents: 1, queued: 9 }) } as unknown as Work
+  const load = { pressure: false }
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    builderLimit: 3, ctx: { nodes: {}, get: () => load }, load: () => ({ agents: 1, queued: 9 }),
+    mergeCheckStops: new Map(), peerMergeJobs: new Map(),
+  })
   expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 3, running: 1, queued: 9 })
   expect(Work.prototype.builderStatus.call(work).cores).toBeGreaterThan(0)
   // Memory pressure leaves no builder slot for a task another computer would send.
@@ -186,7 +189,7 @@ it('reports builder capacity using executing builds while queued work waits', ()
 })
 
 it('counts executing reviews once even while their dispatch is finishing', () => {
-  const work = {
+  const work: Work = Object.assign(Object.create(Work.prototype), {
     reviewing: new Set(['task-review', 'still-preparing']),
     runs: new Map([
       ['review-record', { review: true, state: { state: 'working' } }],
@@ -196,7 +199,8 @@ it('counts executing reviews once even while their dispatch is finishing', () =>
     ]),
     merging: new Set(['merging']),
     mergeBusy: new Set(['merging', 'another-merge']),
-  } as unknown as Work
+    mergeCheckStops: new Map(), peerMergeJobs: new Map(),
+  })
   Object.assign(work, { builderLimit: 3, ctx: { nodes: {}, get: () => undefined }, load: () => Work.prototype.load.call(work) })
   expect(Work.prototype.builderStatus.call(work)).toMatchObject({ limit: 3, running: 1, queued: 1 })
   expect(Work.prototype.load.call(work)).toEqual({ agents: 1, checks: 0, reviews: 1, merges: 2, queued: 1 })
