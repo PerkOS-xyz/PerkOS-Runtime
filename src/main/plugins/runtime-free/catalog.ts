@@ -25,8 +25,8 @@ export interface FreeProvider {
    * the provider's own entry for it, which says more than a name does: a price, or a free flag.
    */
   freeOnly?: (model: string, entry: unknown) => boolean
-  /** Preferred default models, best first. An entry matches exactly, or else as part of an id. */
-  prefer: string[]
+  /** Preferred ids, best first, or a selector for the models listed by the connection. */
+  prefer: string[] | ((models: readonly string[]) => string)
   headers?: Record<string, string>
   /** The bearer token a keyless provider accepts, for clients that always send one. */
   anonymousKey?: string
@@ -61,6 +61,18 @@ export function answersInText(entry: unknown): boolean {
 export function windowOf(entry: unknown): number | undefined {
   const candidates = [part(entry, 'context_length'), part(entry, 'context_window'), part(entry, 'max_context_length'), part(part(entry, 'top_provider'), 'context_length'), part(entry, 'inputTokenLimit'), part(part(entry, 'limit'), 'context')]
   return candidates.find((value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0)
+}
+
+function preferGemini(models: readonly string[]): string {
+  const candidates = models.flatMap(model => {
+    const match = /^gemini-(\d+(?:\.\d+)*)-(flash|pro)(?:-|$)/.exec(model)
+    const version = match?.[1]
+    return version === undefined ? [] : [{ model, version, flash: match?.[2] === 'flash' }]
+  })
+  candidates.sort((a, b) =>
+    Number(b.flash) - Number(a.flash) || b.version.localeCompare(a.version, 'en', { numeric: true }),
+  )
+  return candidates[0]?.model ?? pickDefault(models, ['gemini-2.5-flash', 'flash'])
 }
 
 export const FREE_PROVIDERS: FreeProvider[] = [
@@ -116,7 +128,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     stripPrefix: 'models/',
     freeOnly: model => /^(gemini|gemma)/.test(model),
-    prefer: ['gemini-2.5-flash', 'flash'],
+    prefer: preferGemini,
   },
   {
     id: 'mistral',
@@ -144,10 +156,11 @@ export const FREE_PROVIDERS: FreeProvider[] = [
 
 /**
  * @param models - the provider's models.
- * @param prefer - preferred ids, best first.
- * @returns the default model: the first exact match, else the first partial match, else the first model.
+ * @param prefer - preferred ids, best first, or a provider-specific selector.
+ * @returns the selected model, or for a list of preferences, the first exact match, partial match or listed model.
  */
-export function pickDefault(models: readonly string[], prefer: readonly string[]): string {
+export function pickDefault(models: readonly string[], prefer: readonly string[] | ((models: readonly string[]) => string)): string {
+  if (typeof prefer === 'function') return prefer(models)
   for (const wanted of prefer) if (models.includes(wanted)) return wanted
   for (const wanted of prefer) {
     const found = models.find(model => model.includes(wanted))
