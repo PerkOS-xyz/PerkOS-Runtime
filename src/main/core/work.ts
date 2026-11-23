@@ -6346,6 +6346,7 @@ async function resultMismatches(answer: string, folder: string | undefined, proo
     }
   }
   if (folder !== undefined && (noChanges || noPlanChanges || paths.size)) {
+    // Silent: an unreadable diff cannot establish a file mismatch, and proof claims can still be checked.
     const diff = await gitTaskDiff(folder, Infinity, true).catch(() => undefined)
     if (diff) {
       const changed = new Set(diff.files.flatMap(({ path, oldPath }) => oldPath === undefined ? [path] : [path, oldPath]))
