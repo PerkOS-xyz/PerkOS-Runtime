@@ -1,0 +1,107 @@
+[
+  {
+    "key": "identity",
+    "name": "Store repository identities and local checkout bindings",
+    "prompt": "Add the optional manifest and task target types, a local binding store and task repository resolver. Use project oplog settings for manifest metadata and validate whole-manifest updates, canonical roots, origin, duplicates, overlap, archive and active worktree constraints. Keep exposure gated. Create project-repositories.ts and its test. Store the primary ID with the manifest, separate bindings from shared Project responses, and serialize manifest commits against task reservations with a revision check. Allowed files: src/shared/contract.ts, src/main/core/projects.ts, src/main/core/board.ts, src/main/core/project-repositories.ts, tests/projects.test.ts, tests/board-sync.test.ts, tests/project-repositories.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Legacy folder and folderless projects round-trip. Verified bindings survive restart, remain local and reject wrong origins, aliases and stale edits. Board snapshots and replay preserve repository IDs. Concurrent edits cannot strand an unfinished card or replace its active checkout.",
+    "waits": []
+  },
+  {
+    "key": "task-target",
+    "name": "Validate task targets and explicit waits",
+    "prompt": "Wire repositoryId through taskPatch and the coordinator task tools. Validate task creation, edits and target locking in Projects, and check cycles across parents and outsideWaits. Preserve legacy callers. Carry the target into Coordinator.splitReview children and use the selected root for split inspection. Persist the repository lock and preserve it through cleared attempts and retries. Allowed files: src/shared/contract.ts, src/main/api.ts, src/main/core/projects.ts, src/main/core/board.ts, src/main/core/coordinator.ts, src/shared/tasks.ts, src/coordinator/tools.ts, tests/projects.test.ts, tests/coordinator-stdio.test.ts, tests/coordinator-split.test.ts, tests/outside-waits.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Task API and coordinator tests cover missing or invalid targets, locking, split inheritance and cross-repository waits including mixed-edge cycles and existing removed-predecessor handling. Resetting an attempt cannot unlock the target.",
+    "waits": [
+      "identity"
+    ]
+  },
+  {
+    "key": "build",
+    "name": "Start and check work in the task repository",
+    "prompt": "Use the task resolver in Work dispatch and build execution, including retry, setup, fresh checks, proof, task diff and agent work orders. Keep sibling checkouts outside the worktree scope and fail closed before commands on missing bindings, changed origin or foreign worktrees. Cover task folder and file reads as well as diff, and capture proof against the selected worktree. Allowed files: src/main/core/work.ts, src/main/core/work-orders.ts, src/main/core/project-repositories.ts, src/main/api.ts, tests/work.test.ts, tests/work-orders.test.ts, tests/scheduler.test.ts, tests/project-files.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "With distinct fixture checks and base branches, builds and retry checks use the selected repository only. Missing or changed checkout blocks both manual and auto-start, and cross-repository predecessors in Review hold their waiters. Task file views and proof use the same verified worktree as execution.",
+    "waits": [
+      "identity",
+      "task-target"
+    ]
+  },
+  {
+    "key": "publish",
+    "name": "Route pull requests and recovery by repository",
+    "prompt": "Scope publication, PR polling and retry, conflict repair, merged-task comparisons, post-merge refresh and Work.tidy to the verified task checkout and publication identity. Preserve approved-head and owner checks. Retain orphans whose repository cannot be proven. Revalidate checkout, target and ownership after asynchronous PR lookups. Allowed files: src/main/core/work.ts, src/main/core/project-repositories.ts, tests/merges.test.ts, tests/manual-merge.test.ts, tests/work.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Two repositories with identical branch and PR numbers reconcile and clean up independently. A mismatch prevents publication and cleanup, and restart preserves the task target. A stale lookup cannot update a card after repository or owner identity changes.",
+    "waits": [
+      "identity",
+      "build"
+    ]
+  },
+  {
+    "key": "merge",
+    "name": "Run repository-specific merge checks and approval",
+    "prompt": "Route prepareTaskMerge, recheckBase, acceptMerge and both reviewer and peer merge checks through the selected root. Partition merge candidates and reuse evidence by repository plus existing head, base and tree identity. Preserve existing merge policy. Partition recheckBase groups and probe timers by verified repository before fetching. Allowed files: src/main/core/work.ts, src/main/core/reviewer-merge.ts, src/main/core/merge-group.ts, tests/merge-group-e2e.test.ts, tests/merge-check-computer.test.ts, tests/reviewer-merge-work.test.ts, tests/merge-approval.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "An approved task checks and merges only its own remote, wrong head or repo stops merge, different repositories never share a group, and a missing merger checkout surfaces a wait. A successful base probe in one repository does not release a blocked card in another.",
+    "waits": [
+      "build",
+      "publish"
+    ]
+  },
+  {
+    "key": "peers",
+    "name": "Gate sharing and route only to capable computers",
+    "prompt": "Add repository-target capability to node-link and gate multi-repository manifest and task exchange in oplog-sync and linked operation permissions. Filter dispatch, move and peer check eligibility via checkout availability with receiving-host revalidation. Keep local mode available behind the release gate. Cover projects.list discovery and direct reads and mutations in addition to scope exchange. Keep the linked execution gate independent of local creation. Allowed files: src/shared/contract.ts, src/main/core/node-link.ts, src/main/core/oplog-sync.ts, src/main/link-permission.ts, src/main/api.ts, src/main/core/work.ts, src/main/plugins/router/hand.ts, src/main/core/sparky-proposals.ts, tests/oplog-sync.test.ts, tests/connections.test.ts, tests/router-handover.test.ts, tests/merge-check-computer.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "An upgraded observer without a checkout reads the board but cannot take work. An incompatible peer cannot sync or execute it after reconnect. The matching upgraded host can build and check it without exchanging local paths. Incompatible peers cannot discover or address the gated project through a direct call.",
+    "waits": [
+      "identity",
+      "task-target",
+      "build",
+      "publish",
+      "merge"
+    ]
+  },
+  {
+    "key": "sparky",
+    "name": "Give Sparky PM an explicit repository per proposed task",
+    "prompt": "Add the compact manifest and card targets to Sparky PM context. Carry repository IDs through ProposedAction, parseProposal, checkActions, preview and application. Ask on ambiguity, revalidate before acceptance and only infer file waits within a repository. Read supporting files from the verified target and retain cross-repository proposal-key waits. Use the existing proposal row text for the repository label and keep the manifest within the prompt budget. Allowed files: src/shared/sparky-proposal.ts, src/shared/file-waits.ts, src/main/core/sparky-desk.ts, src/main/core/sparky-proposals.ts, tests/sparky-proposal.test.ts, tests/sparky-desk.test.ts, tests/file-waits.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "A three-repository brief produces three correctly scoped cards with explicit waits. Ambiguous and stale targets are held. Identical filenames in different repositories create no inferred wait and context contains no secondary local paths. Acceptance after a target is archived fails before creating any cards.",
+    "waits": [
+      "peers"
+    ]
+  },
+  {
+    "key": "board",
+    "name": "Show and choose the repository on the board",
+    "prompt": "Add the repository selector to TaskDialog and carry it through save and start. Display target labels on regular and compact cards, task detail and predecessor links. Show unavailable and archived targets and label the primary workspace. Display the lock from persisted task state and use repository identity for labels when short names collide. Allowed files: src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/CompactTask.tsx, src/renderer/src/work/Dialogs.tsx, tests/compact-board.test.jsx, tests/task-dialog.test.jsx, tests/shot-board.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Both layouts and the dialog show the right repository for three cards, changing a target is disabled once locked, cross-repository waits open the right card, and the legacy single-folder flow is unchanged. Cards with identical short repository names remain distinguishable.",
+    "waits": [
+      "identity",
+      "task-target"
+    ]
+  },
+  {
+    "key": "settings",
+    "name": "Manage repositories in Project settings",
+    "prompt": "Expose a local-window repository settings API and add repository rows, checkout attach and repair, archive, and read-only state to ProjectSettings. Reuse the checked binding write service, show row-level errors and keep the primary workspace explicit. Enable controls only for repository-aware projects. Route primary workspace changes through the same checked service and reject legacy folder setter calls on these projects. Allowed files: src/shared/contract.ts, src/shared/client.ts, src/main/api.ts, src/main/link-permission.ts, src/main/core/projects.ts, src/renderer/src/work/ProjectSettings.tsx, tests/project-settings.test.jsx, tests/api-folders.test.ts, tests/projects.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "A person can add and repair a checkout on this computer. Invalid, duplicate, in-use and stale changes fail without partial writes, and linked readers cannot inspect or change local paths. Clearing or replacing the primary via a legacy setter cannot bypass repository checks.",
+    "waits": [
+      "identity",
+      "task-target",
+      "build",
+      "peers"
+    ]
+  },
+  {
+    "key": "wizard",
+    "name": "Create a multi-repository project from the desk wizard",
+    "prompt": "Add instance checkout answers through WizardState, DeskAnswers and desks.create. Reuse picker and inspection, validate every row before creating anything, preserve legacy desk descriptors and export, and show the repository list in the summary. Enable creation once the runtime, board and settings gates are ready. Write repositories through Projects before auto-run and use Desks.look for row inspection. Turn on local creation only after the earlier acceptance checks pass. Allowed files: src/shared/desk-wizard.ts, src/shared/desks.ts, src/shared/contract.ts, src/main/api.ts, src/main/plugins/desks/index.ts, src/main/core/projects.ts, src/renderer/src/desks/DeskWizard.tsx, tests/desks-create.test.ts, tests/desks.test.ts, tests/desk-wizard.test.jsx, tests/desk-export.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Create Desk Templates with Runtime, API and Admin checkouts. Invalid input leaves no project or agents, and a desk with one folder or no folder still creates successfully. An upgraded linked node remains gated independently of local creation.",
+    "waits": [
+      "identity",
+      "task-target",
+      "build",
+      "peers",
+      "sparky",
+      "board",
+      "settings"
+    ]
+  }
+]
