@@ -128,7 +128,7 @@ const BLOCK = [
   'Use the arrow keys and press Enter, or type a command:',
   '> code     show a new pairing code',
   '  sign-in  sign this computer in to PerkOS Cloud from your phone (optional)',
-  '  status   PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+  '  status   PerkOS Cloud, Claude Code, Codex, Grok, and DeepSeek Harness',
   '  connect  let agents here use a subscription',
   '  help     every command',
 ]
@@ -159,7 +159,7 @@ describe('the console where the arrow keys choose', () => {
       '',
       'Use the arrow keys and press Enter, or type a command:',
       '> code      show a new pairing code',
-      '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+      '  status    PerkOS Cloud, Claude Code, Codex, Grok, and DeepSeek Harness',
       '  connect   let agents here use a subscription',
       '  sign-out  sign this computer out of PerkOS Cloud',
       '  help      every command',
@@ -169,7 +169,7 @@ describe('the console where the arrow keys choose', () => {
   it('moves the mark with the arrows', () => {
     const { terminal, press } = start()
     press(DOWN, DOWN)
-    expect(terminal.visible().filter(line => line.startsWith('>'))).toEqual(['> status   PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok'])
+    expect(terminal.visible().filter(line => line.startsWith('>'))).toEqual(['> status   PerkOS Cloud, Claude Code, Codex, Grok, and DeepSeek Harness'])
     press(UP, UP, UP)
     expect(terminal.visible().filter(line => line.startsWith('>'))).toEqual(['> help     every command'])
   })
@@ -323,7 +323,7 @@ describe('the console where the arrow keys choose', () => {
     expect(terminal.all()).toContain('Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).')
     expect(terminal.visible().slice(-5)).toEqual([
       '> code      show a new pairing code',
-      '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+      '  status    PerkOS Cloud, Claude Code, Codex, Grok, and DeepSeek Harness',
       '  connect   let agents here use a subscription',
       '  sign-out  sign this computer out of PerkOS Cloud',
       '  help      every command',
