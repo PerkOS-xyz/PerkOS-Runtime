@@ -11,7 +11,7 @@ import { withoutUnseen } from './unseen'
 
 export type SparkyAction =
   | { kind: 'open'; projectId: string; orgId: string; name: string }
-  | { kind: 'start'; deskId: string; deskName: string; name?: string; goal?: string }
+  | { kind: 'start'; deskId: string; deskName: string; name?: string; goal?: string; folder?: string }
 
 /** A project as Home knows it. */
 export interface KnownProject { projectId: string; orgId: string; name: string }
@@ -53,15 +53,18 @@ const unfilled = (value: string | undefined): boolean => {
 /** One layer of what a model may keep around a value it filled in: the form's brackets, escaped or not, or Markdown's marks. */
 const LAYER = /^(?:\\?<([^<>]*?)\\?>|\[([^[\]]*)\]|`([^`]*)`|\*{1,3}([^*]*)\*{1,3}|_{1,2}([^_]*)_{1,2})$/
 /** A value without the layers around it: "<Bakery site>" and "**`Bakery site`**" are Bakery site. */
-const unwrapped = (value: string | undefined, most: number): string | undefined => {
+const unwrapped = (value: string | undefined, most: number, clean = tidy): string | undefined => {
   let now = value
   // Every layer taken off shortens it, so this ends.
   for (;;) {
     const inner = now === undefined ? null : LAYER.exec(now)
     if (inner === null) return now
-    now = tidy(inner.slice(1).find(part => part !== undefined), most)
+    now = clean(inner.slice(1).find(part => part !== undefined), most)
   }
 }
+/** A path keeps its internal spaces and trailing dots, which may belong to the folder name. */
+const tidyFolder = (value: string | undefined): string | undefined =>
+  (value ?? '').trim().replace(/^(["'])(.*)\1$/, '$2') || undefined
 /**
  * The form he was shown, repeated with a blank left in it, in any letter case: "action: start Development | <name> |
  * <goal>". It is his line, it proposes nothing, and it is never shown. Told from the line alone, so that it is
@@ -83,6 +86,7 @@ export function actionBrief(desks: readonly DeskCard[]): string {
     'You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.',
     'When the person wants to open one of the projects above, end your answer with one line of exactly this form: ACTION: open <the project\'s name>',
     desks.length === 0 ? '' : 'When they want to start a new project and you have agreed on a name and a goal, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+    desks.length === 0 ? '' : 'If the person gave an absolute folder path, append it as a fourth field after another |. Copy the path exactly. Otherwise leave that field out.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')
 }
@@ -129,12 +133,15 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
   const desk = named(deskName, 60, wanted => desks.filter(each => same(each.name, wanted) || same(each.id, wanted)))[0]
   if (desk === undefined) return undefined
   const givenName = tidy(name, 120)
-  const givenGoal = tidy(goal.join('|'), 1000)
+  // Goals may contain pipes, so only an absolute path at the end counts as a folder.
+  const lastField = goal.length > 1 ? unwrapped(tidyFolder(goal.at(-1)), 0, tidyFolder) : undefined
+  const folder = lastField !== undefined && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(lastField) ? lastField : undefined
+  const givenGoal = tidy((folder === undefined ? goal : goal.slice(0, -1)).join('|'), 1000)
   // A small model may repeat the form it was shown instead of filling it in: that proposes no project.
   if (unfilled(givenName) || unfilled(givenGoal)) return undefined
   const projectName = unwrapped(givenName, 120)
   const projectGoal = unwrapped(givenGoal, 1000)
-  return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }) }
+  return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }), ...(projectGoal === undefined ? {} : { goal: projectGoal }), ...(folder === undefined ? {} : { folder }) }
 }
 
 /**
