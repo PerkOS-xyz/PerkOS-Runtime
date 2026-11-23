@@ -1077,7 +1077,9 @@ export class SparkyDesk extends Service {
     }])
     const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
       if (action !== undefined) return { rows: [{ projectId, action, delegate: undefined }] }
-      const questionSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)])
+      const waitMs = Math.min(180_000, 60_000 + 30 * (request.length + delegate.brief.length))
+      const deadline = AbortSignal.timeout(waitMs)
+      const questionSignal = AbortSignal.any([signal, deadline])
       try {
         questionSignal.throwIfAborted()
         const project = this.projectOf(projectId)
@@ -1109,8 +1111,26 @@ export class SparkyDesk extends Service {
         return { rows: actions.map(action => ({ projectId, action, delegate })) }
       } catch (error) {
         signal.throwIfAborted()
-        const reason = questionSignal.aborted ? 'timed out' : (error instanceof Error ? error.message : String(error))
         const name = parts.find(part => part.key === delegate.key)!.name
+        if (deadline.aborted) {
+          const subject = withoutUnseen(request.replace(/\s+/g, ' ')).trim() || delegate.brief
+          const title = 'Plan: ' + subject
+          const action: ProposedAction = {
+            kind: 'create',
+            name: title.length <= 120 ? title : title.slice(0, 119).replace(/[\uD800-\uDBFF]$/, '') + '…',
+            prompt: [
+              'Write a design doc and an ordered task list for this project’s part of the request.',
+              'Include dependencies and acceptance criteria for the tasks. Leave implementation for those tasks.',
+              'Project brief: ' + delegate.brief,
+              'Original request: ' + request,
+            ].join('\n\n'),
+          }
+          return {
+            rows: [{ projectId, action, delegate }],
+            note: name + ' — Sparky Admin wrote the planning task for “' + delegate.brief + '” because its Sparky PM did not answer in time.',
+          }
+        }
+        const reason = error instanceof Error ? error.message : String(error)
         return { rows: [], note: name + ': its Sparky PM did not write its part (' + reason.replace(/\s+/g, ' ') + ').' }
       }
     }))
