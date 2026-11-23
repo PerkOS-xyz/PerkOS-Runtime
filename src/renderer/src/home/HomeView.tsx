@@ -9,6 +9,7 @@ import { actionLabel, readAction, withoutAction, type ProjectSeed, type SparkyAc
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { SPARKY_ADMIN, SPARKY_PM } from '../../../shared/sparky-roles'
+import { REPLACED_PROPOSAL } from '../../../shared/sparky-status'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -116,27 +117,69 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   const elsewhere = onDevice && read !== undefined && read.kind !== 'open'
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
   const deciding = useRef(false)
-  const [decided, setDecided] = useState<string>()
+  const [pendingDecision, setPendingDecision] = useState<string>()
   const [decisionError, setDecisionError] = useState<string>()
-  const lastAnswer = history.findLast(message => message.role === 'assistant')
+  const [unavailable, setUnavailable] = useState<ReadonlyMap<string, string>>(new Map())
+  const chatId = sparky?.id
+  const closedProposal = 'This proposal is no longer available. Ask Sparky again.'
+  useEffect(() => {
+    if (onDevice || chatId === undefined || !history.some(message => message.card?.kind === 'proposal' && message.card.available)) return
+    const chats = window.perkos.chats
+    if (chats === undefined) return
+    let generation = 0
+    const refresh = (): void => {
+      const request = ++generation
+      void chats.history(chatId).then(messages => {
+        if (request !== generation) return
+        const reasons = new Map<string, string>()
+        const ids = new Set(messages.map(message => message.id))
+        for (const message of messages) {
+          if (message.id === undefined || message.card?.kind !== 'proposal' || message.card.available) continue
+          reasons.set(message.id, message.card.unavailableReason
+            ?? (ids.has('result-' + message.id) ? 'This card was already decided.' : closedProposal))
+        }
+        setUnavailable(reasons)
+      }, () => undefined)
+    }
+    refresh()
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'projects') refresh()
+    })
+    return () => { generation++; off() }
+  }, [chatId, history, onDevice, decisionError])
+
+  const resultIds = new Set(history.map(message => message.id))
+  const replacedIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' ? message.card.replaces ?? [] : []))
   const cardWasDecided = (answer: ChatMessage): boolean => answer.card?.kind === 'proposal'
-    && (!answer.card.available || answer.id === undefined || answer.id === decided
-      || history.some(message => message.id === 'result-' + answer.id))
-  const taskProposalId = !onDevice && lastAnswer?.card?.kind === 'proposal'
-    && !cardWasDecided(lastAnswer) ? lastAnswer.id : undefined
-  const blockedReason = live === undefined ? undefined : 'Wait for Sparky to finish answering.'
+    && (resultIds.has('result-' + answer.id) || (!answer.card.available && answer.card.unavailableReason === undefined))
+  const unavailableReason = (message: ChatMessage): string | undefined => {
+    if (message.card?.kind !== 'proposal') return undefined
+    const { id } = message
+    if (id !== undefined && replacedIds.has(id)) return REPLACED_PROPOSAL
+    if (message.card.unavailableReason !== undefined) return message.card.unavailableReason
+    const refreshedReason = id === undefined ? undefined : unavailable.get(id)
+    if (id !== undefined && resultIds.has('result-' + id)) return refreshedReason ?? 'This card was already decided.'
+    if (refreshedReason !== undefined) return refreshedReason
+    if (onDevice) return 'Choose Do it or Cancel on the computer running PerkOS.'
+    if (id === undefined || !message.card.available) return closedProposal
+    return undefined
+  }
+  const activeIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' && message.id !== undefined
+    && unavailableReason(message) === undefined ? [message.id] : []))
+  const blockedReason = live !== undefined ? 'Wait for Sparky to finish answering.'
+    : pendingDecision !== undefined ? 'Wait for the proposal decision to finish.' : undefined
   const decide = (id: string, accept: boolean): boolean => {
-    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return false
+    if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return false
     deciding.current = true
-    setDecided(id)
+    setPendingDecision(id)
     setDecisionError(undefined)
     void window.perkos.home.decideProposal(id, accept, 'button')
       .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
-      .finally(() => { deciding.current = false })
+      .finally(() => { deciding.current = false; setPendingDecision(undefined) })
     return true
   }
   const spokenSend = (text: string, id: string): string | undefined => {
-    if (id !== taskProposalId || blockedReason !== undefined || deciding.current) return undefined
+    if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return undefined
     void say(text, id)
     return 'result-' + id
   }
@@ -160,8 +203,9 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   }
   // Keep the transcript folded until the person says or opens something.
   const [talking, setTalking] = useState(false)
+  const hasOpenProposal = activeIds.size > 0
   const projectProposal = proposal?.kind === 'create' ? lastMessage?.content : undefined
-  useEffect(() => { if (live !== undefined || taskProposalId !== undefined || projectProposal !== undefined) setTalking(true) }, [live, taskProposalId, projectProposal])
+  useEffect(() => { if (live !== undefined || hasOpenProposal || projectProposal !== undefined) setTalking(true) }, [live, hasOpenProposal, projectProposal])
   const alone = sparky !== undefined && !talking && live === undefined && waitingForSparky(history).size === 0
   const say = (text: string, proposalId?: string): void | Promise<boolean> => {
     setTalking(true)
@@ -368,7 +412,9 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
                     onOpenProject={onOpenProject} onStartDesk={onStartDesk} />
                 }
                 if (message.card?.kind !== 'proposal') return undefined
-                return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && id === taskProposalId}
+                const reason = unavailableReason(message)
+                return <ProposalCard proposal={reason === undefined ? message.card : { ...message.card, unavailableReason: reason }}
+                  at={message.at} active={id !== undefined && activeIds.has(id)}
                   blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
               }}
               onSend={say}
