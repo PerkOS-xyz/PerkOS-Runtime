@@ -1500,6 +1500,7 @@ export interface ComputerVersion {
   updatePending?: boolean
   updateForcedUntil?: number
   updatePendingSince?: number
+  mergeUpdateWaitSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
   updateError?: string

@@ -938,6 +938,30 @@ it('keeps the drain deadline when a newer target arrives and builds that target'
   expect(f.run).toHaveBeenCalledWith(expect.any(String), 'git', ['pull', '--ff-only', expect.any(String), latest])
 })
 
+it('keeps a due merge gap across newer main tips and builds the latest tip when quiet', async () => {
+  let busy = true
+  const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => busy, {
+    canTakeGap: () => busy, checkingMerges: () => busy,
+  })
+  await f.updater.check(true)
+  advanceClock(600_000)
+  f.newer('first-merge')
+  await f.updater.check(true, true)
+  expect(f.updater.takingGap).toBe(true)
+  f.updater.holdMergeCheck('next')
+  const heldSince = Date.now()
+  advanceClock(60_000)
+  const latest = f.newer('second-merge')
+  await f.updater.check(true, true)
+  expect(f.updater.status.mergeUpdateWaitSince).toBe(heldSince)
+  expect(f.updater.takingGap).toBe(true)
+  expect(f.run).not.toHaveBeenCalledWith(expect.any(String), 'npm', ['run', 'build'])
+  busy = false
+  await f.updater.workFinished()
+  expect(f.run).toHaveBeenCalledWith(expect.any(String), 'git', ['pull', '--ff-only', f.root, latest])
+  expect(f.updater.status.mergeUpdateWaitSince).toBeUndefined()
+})
+
 it('uses the oldest unapplied commit age to bound settling after restart', async () => {
   const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true)
   const original = f.run.getMockImplementation()!

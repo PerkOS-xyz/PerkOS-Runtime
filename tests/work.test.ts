@@ -1921,6 +1921,57 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it.each([false, true])('reconciles hand merges and holds open PRs with a reserved gap: %s', async takingGap => {
+    const merged = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
+    const open = { state: 'OPEN', number: 2, url: 'https://github.com/test/repo/pull/2' }
+    const view = vi.fn(async (_folder: string, url: string) => url === merged.url ? merged : open)
+    const github = vi.fn()
+    const ctx = await core({ view } as unknown as PullRequests, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const finished = task('Merged by hand')
+      const pending = task('Still open')
+      ctx.projects.setFolder(finished.projectId, dataDir)
+      ctx.projects.setMerger(finished.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      ctx.projects.record(finished.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: merged.url })
+      ctx.projects.record(pending.id, { status: 'Review', dispatchState: 'awaiting_merge', pr: open.url })
+      const holdMergeCheck = vi.fn()
+      Object.assign(ctx.nodes, { updater: {
+        draining: true, takingGap, holdForGap: () => takingGap, holdMergeCheck, check: vi.fn(async () => {}),
+      } })
+      expect(await ctx.work.checkMerges()).toBe(1)
+      expect(ctx.projects.task(finished.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged' } })
+      expect(ctx.projects.task(pending.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge' })
+      expect(holdMergeCheck.mock.calls).toEqual([[pending.id]])
+      expect(github).not.toHaveBeenCalled()
+    } finally { ctx.nodes.updater = undefined; await ctx.fiber.dispose() }
+  })
+
+  it.each([false, true])('records a closed and merged PR through the merger API during a drain (remote owner: %s)', async remote => {
+    const pr = 'https://github.com/test/repo/pull/1'
+    const github = vi.fn(async () => JSON.stringify({ state: 'closed', merged: true, head: { sha: 'head' } }))
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx)
+      const item = task('Manual merge')
+      ctx.projects.setMerger(item.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Scout' })
+      if (remote) ctx.projects.reassign(item.id, { ownerNode: 'another-computer', ownerName: 'Laptop', agentId: 'other-agent', agentName: 'Other agent' })
+      const owns = vi.spyOn(ctx.projects, 'owns').mockReturnValue(true)
+      try {
+        ctx.projects.record(item.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr, pushRepo: 'test/repo', approvedHead: 'head' })
+      } finally { owns.mockRestore() }
+      const holdMergeCheck = vi.fn()
+      Object.assign(ctx.nodes, { updater: { draining: true, holdMergeCheck } })
+      expect(await ctx.work.checkMerges()).toBe(remote ? 0 : 1)
+      expect(ctx.projects.task(item.id)).toMatchObject({
+        status: remote ? 'Review' : 'Done',
+        mergeRequest: { state: 'merged', pr, head: 'head' },
+      })
+      expect(github.mock.calls).toEqual([[['api', 'repos/test/repo/pulls/1']]])
+      expect(holdMergeCheck).not.toHaveBeenCalled()
+    } finally { ctx.nodes.updater = undefined; await ctx.fiber.dispose() }
+  })
+
   it('defers a remote reviewer merge to its reachable owner until it reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
