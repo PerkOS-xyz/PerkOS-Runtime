@@ -1,5 +1,5 @@
 import { NodeFingerprint } from './NodeFingerprint'
-import { LocalUpdate } from './LocalUpdate'
+import { LocalUpdate, MergeUpdateWait } from './LocalUpdate'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
@@ -343,6 +343,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <h2 title={node.versionCommit}>{computerLabel(node.name, node)}</h2>
                 <span>{buildStatus(node.version, latestBuild)}</span>
                 <span>{nodeLine(node)}</span>
+                {node.state === 'online' && <MergeUpdateWait computer={node} />}
                 <span>{encryptionLine(node)}</span>
                 <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}

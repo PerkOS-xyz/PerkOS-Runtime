@@ -1,11 +1,8 @@
-import { mkdtemp } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import type { CheckCache } from './check-cache'
 import { checkLine, type CheckTurn } from './check-line'
 import { git } from './git'
 import { checkJournal, runChecks, type Check } from './proof'
-import { removeRunTemp } from './run-temp'
+import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 export interface MergeChain {
@@ -99,7 +96,7 @@ export async function checkGroup(input: {
   const { folder, projectRoot, base, chain, checks, full, checkMinutes, cache, turn } = input
   const { signal, log, fields } = turn
   signal?.throwIfAborted()
-  const temporary = await mkdtemp(join(tmpdir(), 'perkos-merge-group-'))
+  const temporary = await makeMergeTemp('perkos-merge-group-')
   try {
     const added = await git(folder, ['worktree', 'add', '--detach', temporary, chain.commit], undefined, signal)
     signal?.throwIfAborted()
@@ -108,7 +105,7 @@ export async function checkGroup(input: {
     return await checkLine.run({ ...turn, kind: 'merge' }, async ({ workers }) => {
       const journal = (phase: 'setup' | 'merge') => checkJournal(log, fields ?? {}, { kind: 'merge', phase, tree: chain.tree })
       const setup = await runWorktreeSetup({
-        projectRoot, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
+        projectRoot, worktreePath: temporary, signal, implicitNpm: true, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
       signal?.throwIfAborted()
       if (setup === 'skipped') return false
@@ -124,9 +121,7 @@ export async function checkGroup(input: {
       return (await git(temporary, ['diff', '--quiet'], undefined, signal)).code === 0
     })
   } finally {
-    try { await git(folder, ['worktree', 'remove', '--force', temporary]) }
-    catch { /* Remove the directory even if Git cannot unregister it. */ }
-    await removeRunTemp(temporary, fields)
+    await removeMergeTemp(temporary, log, fields, () => git(folder, ['worktree', 'remove', '--force', temporary]))
     signal?.throwIfAborted()
   }
 }

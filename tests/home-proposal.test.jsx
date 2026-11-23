@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeView } from '../src/renderer/src/home/HomeView'
+import { MergeUpdateWait } from '../src/renderer/src/nodes/LocalUpdate'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
@@ -34,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -44,6 +45,14 @@ async function talk(history, live, more) {
 }
 const alone = () => container.querySelector('main').dataset.alone
 const buttons = () => [...container.querySelectorAll('.home-start')].map(each => each.textContent)
+
+it('shows a linked merger’s update wait with Sparky’s conversation closed', async () => {
+  const computer = { mergeUpdateWaitSince: Date.now() - 5 * 60_000 }
+  await home([], undefined, { mergeUpdateNotice: <MergeUpdateWait computer={computer} name="Mac Studio" /> })
+  expect(container.querySelector('.home-dashboard [role="status"]').textContent).toBe('Mac Studio · Merges waiting for an update · 5 min')
+  await home([], undefined, { mergeUpdateNotice: <MergeUpdateWait computer={{}} name="Mac Studio" /> })
+  expect(container.textContent).not.toContain('Merges waiting for an update')
+})
 
 it('shows the dashboard beside Sparky and opens the talk with the first word', async () => {
   await home(said('It is two tasks from done.\nACTION: open Cafe site'))
@@ -354,7 +363,7 @@ it('hides the idle-builder notice when refreshed workload has no idle reason', a
   expect(container.querySelector('.builder-idle-notice')).toBeNull()
 })
 
-it('shows global totals, project flow and computer gauges at the load thresholds', async () => {
+it('shows global totals, project focus and computer gauges at the load thresholds', async () => {
   const baseline = summary.projects[0]
   const projects = [
     { ...baseline, total: 8, done: 3, doneToday: 2, review: 2, working: 2, home: { mergedToday: 3, pullRequests: 1, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } },
@@ -376,9 +385,10 @@ it('shows global totals, project flow and computer gauges at the load thresholds
     ['Needs you', '0', 'Nothing waiting'], ['Building', '2', 'On 2 computers'],
     ['In review', '2', '1 pull request open'], ['Merged today', '3', undefined],
   ])
-  expect(rows('.home-flow-counts li').map(row => row.textContent)).toEqual(['Waiting 1', 'Building 2', 'Review 2', 'Done 3'])
-  expect(rows('.home-segments i').map(segment => segment.style.flexGrow)).toEqual(['1', '2', '2', '3'])
-  expect(query('.home-focus-meta').textContent).toBe('38%3/8 done2 done todayNo problems')
+  expect(rows('.home-project-focus p').map(line => line.textContent)).toEqual([
+    '2 tasks building · 2 tasks in review', '2 tasks finished today', '3 of 8 finished overall',
+  ])
+  expect(query('.home-project-focus .home-chip').textContent).toBe('No problems')
   expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
   expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
   expect(query('.home-slots').textContent).toBe('1 of 3 builders busy · 3 allowed (Auto)')
@@ -405,7 +415,7 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(document.getElementById(chart.getAttribute('aria-labelledby')).textContent).toBe('38% done. Done 3, Review 2, Building 2, Waiting 1.')
   expect(query('[aria-label="Active projects"] p').textContent).toBe('2 projects with no tasks')
   await act(async () => { const select = query('[aria-label="Focus project"]'); select.value = 'p2'; select.dispatchEvent(new Event('change', { bubbles: true })) })
-  expect(query('.home-focus-meta .home-chip').textContent).toBe('2 failed · 1 merge blocked')
+  expect(query('.home-project-focus .home-chip').textContent).toBe('2 failed · 1 merge blocked')
   expect(query('.home-building')).toBeNull()
   expect(workload).toHaveBeenCalledTimes(1)
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')

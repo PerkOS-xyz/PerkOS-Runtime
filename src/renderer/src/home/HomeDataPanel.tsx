@@ -13,11 +13,13 @@ const percent = ({ done, total }: ProjectProgress) => total === 0 ? 0 : Math.rou
 const width = (value: number) => ({ '--progress': `${value}%` } as CSSProperties)
 const plural = (value: number, noun: string) => `${value} ${noun}${value === 1 ? '' : 's'}`
 const activeProjectLimit = 6
+const waitingCount = ({ total, done, review, working }: ProjectProgress) => Math.max(0, total - done - review - working)
 
-function taskCounts({ done, review, working, total }: ProjectProgress) {
+function taskCounts(project: ProjectProgress) {
+  const { done, review, working } = project
   return [
     ['Done', done], ['Review', review], ['Building', working],
-    ['Waiting', Math.max(0, total - done - review - working)],
+    ['Waiting', waitingCount(project)],
   ] as const
 }
 
@@ -95,17 +97,34 @@ function ComputerGauge({ computer, isLocal, tasks, onOpen, onOpenItem }: {
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
+export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
   computers: Computer[] | 'failed' | undefined
   openTaskGroups: HomeWorkload['openTaskGroups'] | undefined
   graph: HomeSummary['graph'] | undefined
   now: number
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
+  rulesToReview?: HomeSummary['rulesToReview']
   onOpenProject: (id: string, orgId: string) => void
   onOpenItem: (item: Waiting) => void
   onOpenNodes: ((id: string) => void) | undefined
 }) {
+  const [ruleBusy, setRuleBusy] = useState(false)
+  const [ruleError, setRuleError] = useState('')
+  const hasRules = rulesToReview.length > 0
+  const visibleWaiting = 3 - Number(hasRules)
+  const decideRule = async ({ projectId, id }: NonNullable<HomeSummary['rulesToReview']>[number], accept: boolean) => {
+    setRuleBusy(true)
+    setRuleError('')
+    try {
+      if (accept) await window.perkos.coordination.act(projectId, id)
+      else await window.perkos.coordination.done(projectId, id)
+    } catch (error) {
+      setRuleError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setRuleBusy(false)
+    }
+  }
   const [selected, setSelected] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [showAllProjects, setShowAllProjects] = useState(false)
@@ -151,13 +170,15 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
   const age = (item: Waiting) => Math.max(0, now - item.since)
   const total = (count: (project: ProjectProgress) => number) => projects.reduce((sum, project) => sum + count(project), 0)
   const builders = new Set(projects.flatMap(project => (project.building ?? []).map(task => task.ownerNode ?? readings[0]?.id ?? '')))
+  const oldest = Math.min(ordered[0]?.since ?? Infinity, ...rulesToReview.map(rule => rule.since))
   const headlines = [
-    ['Needs you', waiting.length, ordered[0] === undefined ? 'Nothing waiting' : `Oldest · ${duration(age(ordered[0]))}`],
+    ['Needs you', waiting.length + Number(hasRules), oldest === Infinity ? 'Nothing waiting' : `Oldest · ${duration(Math.max(0, now - oldest))}`],
     ['Building', total(project => project.working), `On ${plural(builders.size, 'computer')}`],
     ['In review', total(project => project.review), `${plural(total(project => project.home?.pullRequests ?? 0), 'pull request')} open`],
     ['Merged today', total(project => project.home?.mergedToday ?? 0), ''],
   ] as const
-  const flow = focus === undefined ? [] : taskCounts(focus).toReversed()
+  const building = focus?.building?.[0]
+  const queued = focus === undefined ? 0 : waitingCount(focus)
   const problems = focus?.home?.problems
   const issues = problems === undefined ? [] : ([
     [problems.failed, 'failed'], [problems.sentBack, 'sent back'], [problems.mergeBlocked, 'merge blocked'],
@@ -171,8 +192,22 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
     </dl>
     <section aria-label="Needs you">
       <h2>Needs you</h2>
-      {ordered.length === 0 ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
-        {ordered.slice(0, expanded ? undefined : 3).map(item => {
+      {ordered.length === 0 && !hasRules ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
+        {hasRules && <li className="home-rules">
+          <details>
+            <summary>Rules to review ({rulesToReview.length})</summary>
+            {rulesToReview.map(rule => <div key={rule.id}>
+              <p>{rule.rule}</p>
+              <small>{projectNames.get(rule.projectId) ?? rule.projectId} · {rule.tasks.join(', ')}</small>
+              <div>
+                <button type="button" disabled={ruleBusy} onClick={() => void decideRule(rule, true)}>Accept</button>
+                <button type="button" disabled={ruleBusy} onClick={() => void decideRule(rule, false)}>Reject</button>
+              </div>
+            </div>)}
+            {ruleError && <p role="alert">{ruleError}</p>}
+          </details>
+        </li>}
+        {ordered.slice(0, expanded ? undefined : visibleWaiting).map(item => {
           const project = projectNames.get(item.projectId) ?? item.projectId
           const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
           const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' :
@@ -194,36 +229,40 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
           </li>
         })}
       </ul>}
-      {ordered.length > 3 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-        {expanded ? 'Show fewer' : `${ordered.length - 3} more`}
+      {ordered.length > visibleWaiting && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Show fewer' : `${ordered.length - visibleWaiting} more`}
       </button>}
     </section>
-    <section aria-label="Project focus">
+    <section className="home-project-focus" aria-label="Project focus">
       <header><h2>Project focus</h2>
         {focus !== undefined && <select aria-label="Focus project" value={focus.projectId} onChange={event => setSelected(event.target.value)}>
           {projects.map(project => <option key={project.projectId} value={project.projectId}>{project.name}</option>)}
         </select>}
       </header>
       {focus === undefined ? <p>No projects yet.</p> : <>
-        <div className="home-focus-meta">
-          <b>{percent(focus)}%</b><span><b>{focus.done}/{focus.total}</b> done</span>
-          <span><b>{focus.doneToday ?? 0}</b> done today</span>
-          <span className="home-chip" data-kind={issues.length ? 'issues' : 'healthy'}>
-            {issues.length ? issues.map(([count, label]) => `${count} ${label}`).join(' · ') : 'No problems'}
-          </span>
+        <span className="home-chip" data-kind={issues.length ? 'issues' : 'healthy'}>
+          {issues.length ? issues.map(([count, label]) => `${count} ${label}`).join(' · ') : 'No problems'}
+        </span>
+        <div className="home-focus-summary">
+          <h3>Happening now</h3>
+          <p>{focus.working > 0
+            ? `${plural(focus.working, 'task')} building · ${focus.review > 0 ? plural(focus.review, 'task') : 'none'} in review`
+            : focus.review > 0 ? `${plural(focus.review, 'task')} in review. No tasks building.` : 'No work in progress.'}</p>
+          {focus.working === 0 && queued > 0 && <p className="home-focus-secondary">{plural(queued, 'task')} queued.</p>}
+          {building !== undefined && <div className="home-building">
+            <button type="button" onClick={() => onOpenItem({ projectId: focus.projectId, orgId: focus.orgId, taskId: building.id,
+              name: building.name, reason: 'Building', since: focus.at, action: 'open' })}>
+              {building.code && <><code>{building.code}</code>{' '}</>}{building.name}
+            </button>
+            <small>{building.agentName ?? 'Unassigned'} · {names.get(building.ownerNode ?? '') ?? building.ownerName ?? building.ownerNode ?? 'Computer unknown'}</small>
+          </div>}
         </div>
-        <div className="home-segments" aria-hidden="true">{flow.map(([label, count]) => count > 0 &&
-          <i key={label} data-step={label} style={{ flexGrow: count }} />)}</div>
-        <ol className="home-flow-counts" aria-label="Task flow">{flow.map(([label, count]) =>
-          <li key={label} data-step={label}><i aria-hidden="true" />{label} <b>{count}</b></li>)}</ol>
-        {(focus.building?.length ?? 0) > 0 && <>
-          <h3>Building now</h3>
-          <ul className="home-building">{focus.building?.map(task => <li key={task.id}>
-            <button type="button" onClick={() => onOpenItem({ projectId: focus.projectId, orgId: focus.orgId, taskId: task.id,
-              name: task.name, reason: 'Building', since: focus.at, action: 'open' })}><code>{task.code}</code> {task.name}</button>
-            <small>{task.agentName ?? 'Unassigned'} · {names.get(task.ownerNode ?? '') ?? task.ownerName ?? task.ownerNode ?? 'Computer unknown'}</small>
-          </li>)}</ul>
-        </>}
+        <div className="home-focus-summary">
+          <h3>Finished</h3>
+          <p>{focus.doneToday > 0 ? plural(focus.doneToday, 'task') : 'No tasks'} finished today</p>
+          <p className="home-focus-secondary">{focus.done} of {focus.total} finished overall</p>
+          <button type="button" onClick={() => onOpenProject(focus.projectId, focus.orgId)}>See project tasks</button>
+        </div>
       </>}
     </section>
     <section aria-label="Computers">

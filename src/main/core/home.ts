@@ -372,6 +372,9 @@ export class Home extends Service {
       const target = member === undefined ? undefined : agentNode(member.id)
       if (target !== undefined) links.push({ source: `chat:${chatId}`, target, kind: 'talked with' })
     }
-    return { chats, projects: progress, agents, review, graph: { nodes, links } }
+    const coordinator = this.ctx.get('coordinator')
+    const rulesToReview = projects.flatMap(project =>
+      (coordinator?.rulesToReview(project.id) ?? []).map(rule => ({ ...rule, projectId: project.id })))
+    return { chats, projects: progress, agents, review, rulesToReview, graph: { nodes, links } }
   }
 }

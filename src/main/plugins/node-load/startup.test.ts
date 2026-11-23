@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -21,6 +21,13 @@ vi.mock('electron', () => ({
 
 it('starts the core and serves the Nodes API without the load plugin', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-no-load-'))
+  const temporary = join(dataDir, 'tmp')
+  const leftover = join(temporary, 'perkos-merge-ABC123')
+  mkdirSync(leftover, { recursive: true })
+  writeFileSync(join(leftover, 'scratch'), 'leftover')
+  vi.stubEnv('TMPDIR', temporary)
+  vi.stubEnv('TMP', temporary)
+  vi.stubEnv('TEMP', temporary)
   const checks = vi.spyOn(Checks.prototype, 'run').mockResolvedValue(undefined)
   try {
     const { ctx, remote } = await startCore({
@@ -28,6 +35,9 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
       remote: { webRoot: join(dataDir, 'web') },
     })
     try {
+      expect(existsSync(leftover)).toBe(false)
+      const { entries } = await ctx.log.query({ eventPrefix: 'merge.temp_removed' })
+      expect(entries).toMatchObject([{ data: { path: leftover, bytes: 8 } }])
       const window = { isDestroyed: () => false, webContents: { send: vi.fn() } } as unknown as BrowserWindow
       const disconnect = connectBridge(ctx, window)
       try {
@@ -45,6 +55,7 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
     }
   } finally {
     checks.mockRestore()
+    vi.unstubAllEnvs()
     setHostFolder(undefined)
     rmSync(dataDir, { recursive: true, force: true })
   }

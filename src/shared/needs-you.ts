@@ -65,7 +65,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   const questions = new Map<string, CoordinationMessage>()
   const items: NeedsYouItem[] = []
   for (const message of messages) {
-    if (message.to !== 'person' || message.ok === true) continue
+    if (message.to !== 'person' || message.ok === true || message.action?.kind === 'accept-rule') continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
     if (task?.status === 'Done' || (task !== undefined && personApprovalLine(task) !== undefined)) continue
     if (task !== undefined) {

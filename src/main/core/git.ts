@@ -15,7 +15,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { removeRunTemp, removeRunTempSync } from './run-temp'
+import { folderBytes, removeRunTemp, removeRunTempSync } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
@@ -529,7 +529,7 @@ const signInToGitHub = (repo: string): string => `GitHub did not let this comput
  * @param args - `fetch [--no-tags] [--prune] origin [refspec...]`, `ls-remote [--symref] origin [ref...]` or
  * `pull --ff-only`.
  */
-async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal): Promise<Run> {
+async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: number, signal?: AbortSignal, published?: { pushRepo?: string }): Promise<Run> {
   const [command, ...rest] = args
   const flags = rest.filter(arg => arg.startsWith('-'))
   const words = rest.filter(arg => !arg.startsWith('-'))
@@ -560,7 +560,10 @@ async function fromOrigin(folder: string, args: readonly string[], timeoutMs?: n
     git(folder, ['config', '--get', 'extensions.refstorage']),
   ])
   if (common.code !== 0) return common
-  const address = origin.code === 0 ? originAddress(origin.stdout, folder) : undefined
+  const pushUrl = published?.pushRepo === undefined ? undefined : `https://github.com/${published.pushRepo}.git`
+  if (pushUrl !== undefined && githubRepo(pushUrl) !== published?.pushRepo) return refused('Invalid task push destination.')
+  const address = pushUrl !== undefined ? originAddress(pushUrl, folder) : origin.code === 0 ? originAddress(origin.stdout, folder) : undefined
+  if (published !== undefined && !address?.github) return refused('Worktree cleanup needs a GitHub repository.')
   if (address === undefined) return refused(origin.code === 0 ? 'This project\'s origin is not an address this computer brings from. Set it to a web or ssh address, or a folder.' : 'This project has no origin to bring from.')
   // How the repository keeps its objects and refs, which the clean folder has to say too. Only the known ways.
   const hash = objectFormat.stdout.trim().toLowerCase()
@@ -716,6 +719,22 @@ export async function baseBranch(folder: string): Promise<string | undefined> {
     if ((await git(folder, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`])).code === 0) return name
   }
   return undefined
+}
+
+/** Fetch and pin the base commit used for one build. */
+export async function gitBuildBase(folder: string, signal: AbortSignal): Promise<{ ref: string; commit: string } | undefined> {
+  const origin = await git(folder, ['config', '--get', 'remote.origin.url'], undefined, signal)
+  if (origin.code !== 0 && origin.code !== 1) throw failure(origin, 'Git could not read origin.')
+  const base = (await baseBranch(folder)) ?? (origin.code === 0 ? await defaultBranch(folder) : undefined)
+  const head = base === undefined ? 'HEAD' : 'refs/heads/' + base
+  const ref = origin.code === 0 ? 'refs/remotes/origin/' + (base ?? 'main') : head
+  if (origin.code === 0) {
+    const fetched = await git(folder, ['fetch', '--no-tags', 'origin', '+' + head + ':' + ref], NETWORK_MS, signal)
+    if (fetched.code !== 0) throw failure(fetched, 'Git could not fetch the build base.')
+  }
+  const commit = await gitFresh(folder, ['rev-parse', '--verify', ref + '^{commit}'], undefined, signal)
+  if (commit.code !== 0 && ref !== 'HEAD') throw failure(commit, 'Git could not read the build base.')
+  return commit.code === 0 ? { ref: ref.replace(/^refs\/(?:remotes|heads)\//, ''), commit: commit.stdout.trim() } : undefined
 }
 
 /** Check the task branch against current main without changing either local branch. */
@@ -1029,17 +1048,20 @@ async function resolveShotConflict(folder: string): Promise<boolean> {
  * @param keepConflicts - leave a merge with conflicts open in the folder, its markers in the files, for the builder
  *   to resolve there; `gitFinishMerge` records it afterwards. A builder often cannot run git itself.
  */
-export async function gitMergeBase(folder: string, keepConflicts = false): Promise<MergeBaseResult> {
+export async function gitMergeBase(folder: string, keepConflicts = false, checkedBase?: string): Promise<MergeBaseResult> {
   ensureFolder(folder)
   const status = await gitStatus(folder)
   if (!status.repo) throw new Error('This folder is not a git repository.')
   if (status.files.length > 0) return { kind: 'dirty' }
   const base = (await baseBranch(folder)) ?? 'main'
-  if ((await git(folder, ['check-ref-format', `refs/heads/${base}`])).code !== 0) throw new Error('The base branch has an invalid name.')
-  const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], NETWORK_MS)
-  if (fetched.code !== 0) throw failure(fetched, `Git could not fetch the latest ${base}.`)
-  if ((await git(folder, ['merge-base', '--is-ancestor', `origin/${base}`, 'HEAD'])).code === 0) return { kind: 'current' }
-  const merged = await git(folder, ['merge', '--no-edit', '-m', `Merge the latest ${base} into this task`, `origin/${base}`])
+  if (checkedBase === undefined) {
+    if ((await git(folder, ['check-ref-format', `refs/heads/${base}`])).code !== 0) throw new Error('The base branch has an invalid name.')
+    const fetched = await git(folder, ['fetch', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], NETWORK_MS)
+    if (fetched.code !== 0) throw failure(fetched, `Git could not fetch the latest ${base}.`)
+  }
+  const target = checkedBase ?? `origin/${base}`
+  if ((await git(folder, ['merge-base', '--is-ancestor', target, 'HEAD'])).code === 0) return { kind: 'current' }
+  const merged = await git(folder, ['merge', '--no-edit', '-m', `Merge the latest ${base} into this task`, target])
   if (merged.code === 0) return { kind: 'merged' }
   const files = (await git(folder, ['diff', '--name-only', '--diff-filter=U'])).stdout.split('\n').map(line => line.trim()).filter(Boolean)
   if (files.includes(SHOT_MANIFEST)) {
@@ -1745,9 +1767,10 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
  * The base is recorded in git config as `branch.<branch>.perkos-base`.
  * @param options.name - the task's name; the branch is `perkos/<slug of name>-<shortId>`.
  * @param options.branch - the task's existing branch, when it has one.
+ * @param options.startAt - a base commit already fetched and checked before dispatch.
  * @returns the worktree's folder, its branch, and the ref it started from.
  */
-export async function worktreeAdd(options: { repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string }): Promise<{ worktreePath: string; branch: string; baseRef: string }> {
+export async function worktreeAdd(options: { repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string; startAt?: { ref: string; commit: string } }): Promise<{ worktreePath: string; branch: string; baseRef: string }> {
   const { repoPath } = options
   ensureFolder(repoPath)
   const task = safeId(options.taskId)
@@ -1758,9 +1781,9 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
     const stored = existing ? await git(repoPath, ['config', '--get', `branch.${branch}.perkos-base`]) : undefined
     let baseRef = stored?.code === 0 && stored.stdout.trim() !== '' ? stored.stdout.trim() : undefined
     if (baseRef === undefined) {
-      baseRef = 'HEAD'
+      baseRef = options.startAt?.ref ?? 'HEAD'
       const remotes = await git(repoPath, ['remote'])
-      if (remotes.code === 0 && remotes.stdout.split('\n').some(each => each.trim() === 'origin')) {
+      if (options.startAt === undefined && remotes.code === 0 && remotes.stdout.split('\n').some(each => each.trim() === 'origin')) {
         // An existing branch is not cut again, so it needs no fresh fetch for its tip.
         const fetched = await git(repoPath, ['fetch', '--prune', 'origin'], NETWORK_MS)
         if (fetched.code !== 0 && !existing) throw failure(fetched, 'Git could not fetch from origin.')
@@ -1776,7 +1799,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
       const added = await git(repoPath, ['worktree', 'add', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw failure(added, 'Git could not recreate the worktree on its branch.')
     } else {
-      const added = await git(repoPath, ['worktree', 'add', '-b', branch, worktreePath, baseRef], NETWORK_MS)
+      const added = await git(repoPath, ['worktree', 'add', '-b', branch, worktreePath, options.startAt?.commit ?? baseRef], NETWORK_MS)
       if (added.code !== 0) {
         // It may have made the branch before failing; leave nothing behind.
         await git(repoPath, ['branch', '-D', branch])
@@ -1786,7 +1809,7 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
     // Keep an immutable comparison for Done: origin/main and HEAD can move after merge.
     const start = await git(repoPath, ['config', '--get', `branch.${branch}.perkos-start`])
     if (start.stdout.trim() === '') {
-      const commit = await git(repoPath, ['rev-parse', '--verify', `${baseRef}^{commit}`])
+      const commit = await git(repoPath, ['rev-parse', '--verify', (options.startAt?.commit ?? baseRef) + '^{commit}'])
       if (commit.code === 0) await git(repoPath, ['config', `branch.${branch}.perkos-start`, commit.stdout.trim()])
     }
     await git(repoPath, ['config', `branch.${branch}.perkos-base`, baseRef])
@@ -1795,14 +1818,14 @@ export async function worktreeAdd(options: { repoPath: string; dataDir: string; 
 }
 
 /**
- * Take a task's worktree away. The branch stays unless asked: it may hold work not pushed yet.
+ * Take a clean task worktree away. The branch stays unless asked: it may hold work not pushed yet.
  * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
  */
 export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
   const { repoPath, worktreePath, branch, deleteBranch = false } = options
   ensureFolder(repoPath)
   await serialized(repoPath, async () => {
-    const removed = await git(repoPath, ['worktree', 'remove', '--force', worktreePath])
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
     // A folder already gone is fine; prune below clears git's record of it.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
     await git(repoPath, ['worktree', 'prune'])
@@ -1810,6 +1833,43 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
       const deleted = await git(repoPath, ['branch', '-D', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
+  })
+}
+
+/** Remove a clean task checkout whose exact commit has reached GitHub. */
+export async function removePublishedWorktree(options: {
+  repoPath: string
+  worktreePath: string
+  mergedHead?: string
+  pushRepo?: string
+  current: () => boolean
+}): Promise<{ bytes: number | null; branch: string } | undefined> {
+  const { repoPath, worktreePath, mergedHead, pushRepo, current } = options
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
+  const [branch, head, status] = await Promise.all([
+    gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+    gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+    git(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+  ])
+  const ref = branch.stdout.trim()
+  const oid = head.stdout.trim()
+  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
+  if (oid !== mergedHead) {
+    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
+    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+  }
+  // Silent: Size is only for the removal log.
+  const bytes = await folderBytes(worktreePath).catch(() => null)
+  return serialized(repoPath, async () => {
+    const [latest, latestBranch] = await Promise.all([
+      gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+      gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+    ])
+    if (latest.code !== 0 || latest.stdout.trim() !== oid || latestBranch.code !== 0 || latestBranch.stdout.trim() !== ref || !current()) return
+    // Git also checks tracked and untracked files at removal time.
+    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+    if (removed.code !== 0) return
+    return { bytes, branch: ref.slice('refs/heads/'.length) }
   })
 }
 
