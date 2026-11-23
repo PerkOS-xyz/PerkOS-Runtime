@@ -1,4 +1,4 @@
-import type { ApprovalView, ChatMessage, CoordinationMessage, LiveTurnView, Project, ProjectPlan, Task } from './contract'
+import type { ApprovalView, ChatMessage, CoordinationMessage, InboxProposal, LiveTurnView, Project, ProjectPlan, Task } from './contract'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
 import { manualMergeLine } from './review'
@@ -47,7 +47,7 @@ type QuestionRow = ProjectRowBase & { kind: 'question'; task?: Task; message: Co
 type ProjectRow = TaskRow | QuestionRow | (ProjectRowBase & { kind: 'plan'; plan: ProjectPlan })
 type ConversationRowBase = InboxRowBase & { chatId: string; project?: InboxProject }
 type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; botId: string; approval: ApprovalView }
-type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal: Extract<SparkyCard, { kind: 'proposal' }> }
+type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal?: Extract<SparkyCard, { kind: 'proposal' }>; label?: InboxProposal['label'] }
 export type InboxRow = ProjectRow | ApprovalRow | ProposalRow
 
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
@@ -83,6 +83,16 @@ export function projectConversationInbox(conversations: readonly InboxConversati
     }
   }
   return rows.sort(compareInboxRows)
+}
+
+export function projectInboxProposal(
+  { chatId, proposalId, at, card, label }: InboxProposal,
+  source: Pick<InboxConversationSnapshot, 'sourceNode' | 'sourceName' | 'project'>,
+): ProposalRow {
+  return {
+    ...source, kind: 'proposal', chatId, proposalId, label, proposal: card, since: at,
+    id: 'chat:' + JSON.stringify(['proposal', source.sourceNode, chatId, proposalId]),
+  }
 }
 
 function taskActions(project: InboxProject, task: Task, item: NeedsYouItem, today: number): InboxTaskAction[] {
