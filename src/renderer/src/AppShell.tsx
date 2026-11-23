@@ -53,12 +53,20 @@ export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded,
   const inboxLabel = `Inbox, ${inboxCount} pending ${inboxCount === 1 ? 'decision' : 'decisions'}`
   const railTab = (item: typeof TABS[number]) => {
     const { id, label, Icon } = item
+    if (id === 'inbox') {
+      return <button key={id} type="button" className="rail-tab"
+        aria-label={inboxLabel} aria-current={tab === id ? 'page' : undefined} title={inboxLabel} onClick={() => onNavigate(id)}>
+        <Icon aria-hidden="true" />
+        <span>{label}</span>
+        {inboxCount > 0 && <span className="rail-count rail-inbox-count" aria-hidden="true">{inboxCount}</span>}
+      </button>
+    }
+    const { key } = item
     return <button key={id} type="button" className="rail-tab"
-      aria-label={id === 'inbox' ? inboxLabel : id === 'my-tasks' || id === 'my-agents-work' ? label : undefined}
-      aria-current={tab === id ? 'page' : undefined} title={'key' in item ? `${label} (${SHORTCUT}${item.key})` : inboxLabel} onClick={() => onNavigate(id)}>
+      aria-label={id === 'my-tasks' || id === 'my-agents-work' ? label : undefined}
+      aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
       <span>{label}</span>
-      {id === 'inbox' && inboxCount > 0 && <span className="rail-count rail-inbox-count" aria-hidden="true">{inboxCount}</span>}
       {id === 'agents' && <span className="rail-count">{agentCount}</span>}
       {/* The one sign, from anywhere in the app, that a project waits for the person. */}
       {id === 'projects' && projectsWaiting > 0 && <span className="rail-waiting" role="img" aria-label={`${projectsWaiting} ${projectsWaiting === 1 ? 'project waits' : 'projects wait'} for you`} title={`${projectsWaiting} ${projectsWaiting === 1 ? 'project waits' : 'projects wait'} for you`} />}
