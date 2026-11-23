@@ -663,14 +663,13 @@
   --shadow-style: initial;
   --control-radius: initial;
   --bar-fill: initial;
-  --brand-gradient: initial;
   --bar-button-line: initial;
   --canvas-overlay: initial;
   --accent-fill: initial;
   --accent-fill-ink: initial;
   --text-muted-surface-2: initial;
 }
-.theme-preview { display: grid; align-items: center; background: var(--bg); border: var(--outline-weight, 1px) solid var(--line-strong); border-radius: var(--control-radius, 8px); }
+.theme-preview { --brand-gradient: initial; display: grid; align-items: center; background: var(--bg); border: var(--outline-weight, 1px) solid var(--line-strong); border-radius: var(--control-radius, 8px); }
 span.theme-preview {
   width: 100%;
   aspect-ratio: 16 / 10;
@@ -681,7 +680,7 @@ span.theme-preview {
   padding: 4px;
   overflow: hidden;
 }
-.theme-preview-rail { grid-area: 1 / 1 / -1 / 2; display: grid; justify-items: center; align-content: start; gap: 6px; padding-top: 8px; background: var(--surface); border-radius: var(--control-radius, 4px); }
+.theme-preview-rail { grid-area: 1 / 1 / -1 / 2; display: grid; justify-items: center; align-content: start; gap: 6px; padding-top: 8px; background: var(--bar-fill, var(--surface)); border-radius: var(--control-radius, 4px); }
 .theme-preview-rail > span { width: 38%; aspect-ratio: 1; background: var(--line-strong); border-radius: 2px; }
 .theme-preview-rail > span:first-child { background: var(--ember); }
 .theme-preview-topbar, .theme-preview-mark { grid-area: 1 / 2; }
