@@ -234,13 +234,15 @@ export class Scheduler extends Service {
     const started: string[] = []
     const capacity = this.ctx.work.builderStatus()
     let free = capacity.limit - capacity.running - capacity.queued
-    const slotAvailable = (task: Task, current = this.ctx.projects.task(task.id)): boolean => {
-      if (current?.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self)) return false
+    const slotAvailable = (task: Task, current = this.ctx.projects.task(task.id), bound = false): boolean => {
+      if (!current || (bound ? !this.ctx.projects.owns(current)
+        : current.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self))) return false
       if (free > 0) return true
-      if (current.waitNotice === undefined) {
-        const occupied = capacity.running + capacity.queued + started.length
-        this.ctx.projects.record(task.id, { waitNotice: `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)` })
-        this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: capacity.queued + started.length } })
+      const occupied = capacity.limit - free
+      const waitNotice = `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
+      if (current.waitNotice === undefined || (bound && current.waitNotice !== waitNotice)) {
+        this.ctx.projects.record(task.id, { waitNotice })
+        this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
       return false
     }
@@ -249,7 +251,8 @@ export class Scheduler extends Service {
     for (const id of this.holding.keys()) if (!projects.some(project => project.id === id && project.autoRun)) this.release(id, [])
     for (const project of projects) {
       if (this.disposed) break
-      if (!updating) for (const task of this.ctx.projects.board(project.id)) {
+      const bound = this.ctx.projects.boardColumns(project.id) !== undefined
+      if (!updating && !bound) for (const task of this.ctx.projects.board(project.id)) {
         if (task.ownerNode !== self || task.pin === undefined || task.pin.nodeId === self
           || !['Backlog', 'In progress'].includes(task.status) || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const node = this.ctx.get('roster')?.list().find(each => each.nodeId === task.pin!.nodeId)
@@ -263,7 +266,7 @@ export class Scheduler extends Service {
       }
       const board = this.ctx.projects.board(project.id)
       const waiting = waitingFor(board)
-      if (!updating) for (const task of board) {
+      if (!updating && !bound) for (const task of board) {
         const retry = task.dispatchState === 'command_retry'
         if (task.ownerNode !== self || task.status !== 'Backlog' || (!retry && task.dispatchState !== undefined)
           || (waiting.get(task.id)?.length ?? 0) > 0 || (retry && this.ctx.work.states().some(run => run.taskId === task.id))) continue
@@ -285,7 +288,8 @@ export class Scheduler extends Service {
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
-      const eligible = board.filter(task => task.ownerNode === self && task.status === 'Backlog' && task.dispatchState === undefined)
+      const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
+      const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
       for (const task of eligible) {
@@ -300,7 +304,7 @@ export class Scheduler extends Service {
       }
       if (!updating && free > 0) {
         for (const task of board) {
-          if (task.ownerNode === self && task.status === 'Backlog' && task.waitNotice !== undefined
+          if (local(task) && task.status === 'Backlog' && task.waitNotice !== undefined
             && (hold.held || task.dispatchState !== undefined || (waiting.get(task.id)?.length ?? 0) > 0)) {
             this.ctx.projects.record(task.id, { waitNotice: null })
           }
@@ -315,6 +319,12 @@ export class Scheduler extends Service {
       const taken = new Set<string>()
       for (const task of ready) {
         if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
+        if (bound) {
+          const stage = this.ctx.work.startReadyStage(task.id, () => slotAvailable(task, undefined, true))
+          if (stage === 'build') free -= 1
+          if (stage !== undefined) started.push(task.id)
+          continue
+        }
         try {
           const current = this.ctx.projects.task(task.id)
           if (current?.ownerNode !== self) continue

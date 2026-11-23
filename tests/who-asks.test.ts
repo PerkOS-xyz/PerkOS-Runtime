@@ -17,6 +17,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Terminals } from '../src/main/core/terminals'
 import { NOT_SAID, RemoteAccess } from '../src/main/remote'
@@ -334,6 +335,36 @@ describe('over the link itself', () => {
     }
     return { socket, ask }
   }
+
+  it('reads decisions only for an authenticated linked desktop window with project access', async () => {
+    await ctx.plugin(SparkyDesk, { dataDir })
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    const browser = await connect({ name: 'Browser' })
+    const coordinator = await connect({ name: 'MCP', scope: 'coordinate', mcp: true })
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Shared board' })
+      const other = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Private board' })
+      remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: [project.id], may: ['see state'] })
+      const method = 'projects.sparky.decisions'
+      const desktopOnly = 'Open project decisions in a PerkOS Runtime desktop window.'
+      expect(await laptop.ask(AT_THE_WINDOW, method, project.id)).toEqual({ id: expect.any(Number), result: { at: expect.any(Number), items: [] } })
+      expect((await laptop.ask(AT_THE_WINDOW, method, other.id)).error).toContain('not allowed to see state')
+      for (const asking of [PHONE, LOOKING, BY_ITSELF, undefined, { for: { kind: 'coordinator', name: 'MCP' }, scope: 'coordinate' }]) {
+        expect((await laptop.ask(asking, method, project.id)).error).toBe(desktopOnly)
+      }
+      for (const asking of [AGENT, REVIEWER]) {
+        expect((await laptop.ask(asking, method, project.id)).error).toBe(NOT_FOR_AN_AGENT)
+      }
+      for (const device of [browser, coordinator]) {
+        expect((await device.ask(AT_THE_WINDOW, method, project.id)).error).toBe(desktopOnly)
+        expect((await device.ask(AT_THE_WINDOW, 'nodes.call', 'laptop-node', method, [project.id])).error).toBe(desktopOnly)
+      }
+    } finally {
+      laptop.socket.close()
+      browser.socket.close()
+      coordinator.socket.close()
+    }
+  })
 
   it('checks every action group against the current grant on the same connection', async () => {
     const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })

@@ -270,9 +270,11 @@ it('counts newly dispatched reviews while queued and running', async () => {
     ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
     await expect.poll(() => ctx.work.states().length).toBe(1)
     expect(ctx.work.states()[0]?.state).toBe('queued')
+    expect(ctx.work.states()[0]).not.toHaveProperty('startedAt')
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
     releaseStart(false)
     await expect.poll(() => asked.length).toBe(1)
+    expect(ctx.work.states()[0]).toMatchObject({ state: 'working', phase: 'review', startedAt: expect.any(Number) })
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
     ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
     expect(ctx.work.drainForUpdate(true)).toEqual([])
