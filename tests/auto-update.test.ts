@@ -75,7 +75,7 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
+type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'batchMinutes' | 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
 
 async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
@@ -101,7 +101,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
     return ''
   })
   const log = vi.fn()
-  const updater = new AutoUpdate({ ...timing, ...sparky, port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
+  const updater = new AutoUpdate({ batchMinutes: 0, ...timing, ...sparky, port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
@@ -234,10 +234,60 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const log = vi.fn()
   const relaunch = vi.fn()
   const published = vi.fn()
-  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, ...options })
+  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
+
+it.each([undefined, 12])('batches automatic updates with batchMinutes=%s', async batchMinutes => {
+  const { updater, relaunch, target } = await setup(false, undefined, { batchMinutes })
+  const period = (batchMinutes ?? 60) * 60_000
+  await updater.check(true)
+  expect(updater.status.updatePlannedAt).toBe(Date.now() + period)
+  advanceClock(period - 1)
+  expect(await updater.beforeWork()).toBe(false)
+  expect(relaunch).not.toHaveBeenCalled()
+  advanceClock(1)
+  await updater.check(true)
+  expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target }))
+
+  const restarted = await policySetup(target, true, undefined, () => false, { batchMinutes })
+  advanceClock(3 * 60_000)
+  await restarted.updater.check(true)
+  advanceClock(period - 1)
+  await restarted.updater.check(true)
+  expect(restarted.run).not.toHaveBeenCalledWith(expect.any(String), 'npm', ['run', 'build'])
+})
+
+it.each([true, false])('keeps builders starting before the batch and keeps one drain when main moves (quiet in window: %s)', async quietInWindow => {
+  let busy = true
+  const { updater, newer, run, log, root } = await policySetup('old', false, undefined, () => busy, { batchMinutes: 12 })
+  expect(await updater.beforeWork()).toBe(false)
+  const planned = updater.status.updatePlannedAt
+  advanceClock(6 * 60_000)
+  const target = newer('batched-tip')
+  expect(await updater.beforeWork()).toBe(false)
+  expect(updater.status.updatePlannedAt).toBe(planned)
+  advanceClock(6 * 60_000 - 1)
+  expect(await updater.beforeWork()).toBe(false)
+  advanceClock(1)
+  expect(await updater.beforeWork()).toBe(true)
+  expect(updater.status.updateDraining).toBe(true)
+
+  advanceClock(60_000)
+  const latest = newer('later-tip')
+  await updater.check(true, true)
+  expect(updater.status.updatingTo).toBe(target.slice(0, 7))
+  expect(log.mock.calls.filter(([event]) => event === 'update.draining')).toHaveLength(1)
+  if (!quietInWindow) {
+    advanceClock(4 * 60_000)
+    expect(await updater.beforeWork()).toBe(false)
+    expect(log).toHaveBeenCalledWith('update.deferred', { target, drainedMs: 5 * 60_000 })
+  }
+  busy = false
+  await updater.workFinished()
+  expect(run).toHaveBeenCalledWith(expect.any(String), 'git', ['pull', '--ff-only', root, quietInWindow ? target : latest])
+})
 
 it('acknowledges an idle update before the build completes, bypassing the quiet period', async () => {
   const f = await setup(false, undefined, { settleMs: 600_000 })

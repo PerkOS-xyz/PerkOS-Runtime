@@ -33,6 +33,19 @@ function buttons(text) { return [...container.querySelectorAll('button')].filter
 async function click(text, index = 0) { await act(async () => buttons(text)[index].click()) }
 function expectNoWrites() { for (const mock of Object.values(api)) expect(mock).not.toHaveBeenCalled() }
 
+it('confirms the displayed shared repository revision when using the local checkout origin', async () => {
+  api.shareRepository = vi.fn().mockRejectedValueOnce(new Error('The checkout origin is not a supported GitHub address.'))
+    .mockResolvedValueOnce(project)
+  await render({ project: { ...project, repository: { owner: 'cafe', name: 'website', revision: 2 } } })
+  const setting = field('Shared GitHub repository')
+  expect(setting.textContent).toContain('cafe/website')
+  await click('Use this checkout’s origin')
+  expect(api.shareRepository).toHaveBeenLastCalledWith('p', 2)
+  expect(setting.querySelector('[role="status"]').textContent).toContain('not a supported GitHub address')
+  await click('Use this checkout’s origin')
+  expect(setting.querySelector('[role="status"]').textContent).toBe('GitHub repository shared.')
+})
+
 it('exports the project audit and reports a saved file', async () => {
   let finishSave
   const saved = new Promise(resolve => { finishSave = resolve })
