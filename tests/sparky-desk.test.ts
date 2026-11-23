@@ -215,34 +215,58 @@ describe('Sparky recovery', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps the request after a timeout and discards a late answer', async () => {
+  it('saves timeout findings and continues the original request with the draft', async () => {
     const ctx = await core()
     try {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const sparky = sparkyOf(ctx.bots.list())!
+      const { project } = stuck(ctx)
       const id = 'slow'
+      let resumed: RuntimeChatRequest | undefined
       let begin!: () => void
       let release!: () => void
       const started = new Promise<void>(resolve => { begin = resolve })
       const delayed = new Promise<void>(resolve => { release = resolve })
       ctx.runtimes.add({
         ...echo, id, status: async () => ({ ...await echo.status(), id }),
-        async *chat() {
+        async *chat(request) {
+          if (request.bot.instructions.includes('Continue the original request')) {
+            resumed = request
+            yield { type: 'text', delta: 'Checkout still needs a regression check.' }
+            return
+          }
+          yield { type: 'text', delta: 'Checkout failed its review checks.\n\nPROPOSE: [{"kind":"create","name":"Check checkout"}]' }
           begin()
           await delayed
           yield { type: 'text', delta: 'This answer arrived too late' }
         },
       })
       ctx.bots.update(sparky.id, { runtime: id })
-      ctx.sparkyDesk.sendHome('What happened today?')
+      await ctx.runtimes.refresh()
+      const question = 'What happened with Checkout page?'
+      ctx.sparkyDesk.send(project.id, question)
       await started
       await vi.advanceTimersByTimeAsync(120_000)
-      const history = () => ctx.chats.history(sparky.id)
-      expect(history().at(-1)?.sparkyFailure?.kind).toBe('timeout')
+      const history = () => ctx.sparkyDesk.history(project.id)
+      const timeout = history().at(-1)
+      expect(timeout?.sparkyFailure?.kind).toBe('timeout')
+      expect(timeout?.content).toContain('Checkout page (Review)')
+      expect(timeout?.content).toContain('Checkout failed its review checks.')
+      expect(timeout?.content).toContain('Create Check checkout')
+      expect(timeout?.content).toContain('What’s left')
+      expect(timeout?.card).toBeUndefined()
       release()
       await vi.advanceTimersByTimeAsync(0)
       expect(history().map(message => message.role)).toEqual(['user', 'assistant'])
       expect(waitingForSparky(history()).size).toBe(1)
+
+      ctx.sparkyDesk.retry('sparky-' + project.id, timeout!.replyTo!)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(resumed?.bot.instructions).toContain('Checkout failed its review checks.')
+      expect(resumed?.bot.instructions).toContain('Check checkout')
+      expect(resumed?.messages.at(-1)?.content).toBe(question)
+      expect(history().map(message => message.role)).toEqual(['user', 'assistant', 'assistant'])
+      expect(waitingForSparky(history()).size).toBe(0)
     } finally { await ctx.fiber.dispose() }
   })
 

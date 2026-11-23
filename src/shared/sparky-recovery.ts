@@ -14,9 +14,15 @@ export interface SparkyModelChoice {
   model?: string
 }
 
+export interface SparkyCheckpoint {
+  tasks: string[]
+  draft: string
+}
+
 export interface SparkyFailure extends SparkyProblem {
   runtime: string
   model: string
+  checkpoint?: SparkyCheckpoint
   checkedUnavailable?: true
   alternative?: SparkyModelChoice & { label: string }
 }
