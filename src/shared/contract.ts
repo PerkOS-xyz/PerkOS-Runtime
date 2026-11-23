@@ -407,6 +407,42 @@ export interface Routine {
 
 export type RoutineDraft = Omit<Routine, 'id' | 'projectId' | 'createdAt' | 'lastRunAt' | 'lastTaskId'> & { id?: string }
 
+export type ListenerSource = { kind: 'local-webhook' }
+export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerField = 'event' | 'environment'
+
+export interface Listener {
+  id: string
+  projectId: string
+  ownerNode: string
+  name: string
+  source: ListenerSource
+  rule: string
+  action: ListenerAction
+  enabled: boolean
+  createdAt: number
+}
+
+export type ListenerDraft = Pick<Listener, 'name' | 'source' | 'rule' | 'action'> & { id?: string }
+
+export interface ListenerEvent {
+  source: ListenerSource['kind']
+  fields: Partial<Record<ListenerField, string>>
+}
+
+export type ListenerOutcome =
+  | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
+  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'handed-off'; taskId: string }
+
+export interface ListenerRun {
+  id: string
+  projectId: string
+  listenerId: string
+  receivedAt: number
+  outcome: ListenerOutcome
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string

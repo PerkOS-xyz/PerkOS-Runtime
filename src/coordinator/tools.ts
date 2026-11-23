@@ -62,6 +62,8 @@ export const tools = [
   tool('task_capture', 'Read a proof capture as a PNG image. Use the image ID from task_captures.', { project: string, task: string, image: string }, ['project', 'task', 'image']),
   tool('sparky_questions', 'Read unanswered questions for the person, excluding rule proposals by default. Pass rules: true to read only open rule proposals.', { project: string, rules: { type: 'boolean' } }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
+  tool('sparky_chat', 'Message Sparky Admin or a project’s Sparky. Requires May work on tasks. Waits 120 seconds by default, up to 600 seconds.', { project: string, message: string, wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 120 } }, ['message']),
+  tool('sparky_confirm', 'Choose Do it or Cancel on a Sparky proposal. Requires May work on tasks. Cards with approval, merge or deletion actions stay with the person at the window.', { project: string, proposal: string, choice: { ...string, enum: ['do', 'cancel'] } }, ['proposal', 'choice']),
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),
@@ -221,6 +223,11 @@ export async function callTool(client: Coordinator, name: string, input: Record<
       .map(m => ({ id: m.id, task: m.taskId, text: m.text, action: m.action }))
   }
   if (name === 'sparky_answer') { await client.call('coordination.act', [input.project, input.message]); return 'Answer sent.' }
+  if (name === 'sparky_chat') {
+    const seconds = (input.wait_seconds as number | undefined) ?? 120
+    return client.call('sparky.chat', [input.project, input.message, seconds], seconds * 1000 + 5000)
+  }
+  if (name === 'sparky_confirm') return client.call('sparky.confirm', [input.project, input.proposal, input.choice])
   const outsideWaits = (input.outsideWaits as string[] | undefined)?.map(wait => {
     const [projectId, task, extra] = wait.split('/')
     if (!projectId?.trim() || !task?.trim() || extra !== undefined) {

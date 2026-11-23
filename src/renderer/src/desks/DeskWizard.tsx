@@ -136,7 +136,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
 /**
  * The wizard of one desk: its steps, then a last screen that says what will be made. Every answer lands only
  * where the desk's file allows, and the core checks them again before making anything.
- * @param seed - a name and a goal already talked through with Sparky.
+ * @param seed - a name, goal and folder already talked through with Sparky.
  */
 const loadDesk = (id: string): Promise<Desk> => window.perkos.desks.get(id)
 
@@ -146,7 +146,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   org: Org
   bots: Bot[]
   runtimes: RuntimeStatus[]
-  seed?: { name?: string; goal?: string } | undefined
+  seed?: { name?: string; goal?: string; folder?: string } | undefined
   onCreated: (project: Project) => void
   onClose: () => void
 }) {
@@ -156,7 +156,9 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   const [step, setStep] = useState(0)
   const [error, setError] = useState<string | undefined>()
   const [busy, setBusy] = useState(false)
-  const [typing, setTyping] = useState<string | undefined>()
+  const [folderPath, setFolderPath] = useState(seed?.folder ?? '')
+  const [folderExample, setFolderExample] = useState<string | undefined>()
+  const [looking, setLooking] = useState(false)
   const [typedName, setTypedName] = useState(seed?.name !== undefined && seed.name.trim() !== '')
   // Escape does not throw away a project that is being made.
   const modal = useModal(() => { if (!busy) onClose() })
@@ -168,11 +170,19 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
 
   useEffect(() => {
     let live = true
-    getDesk(deskId).then(found => {
+    getDesk(deskId).then(async found => {
       if (!live) return
       setDesk(found)
       setState(startState(found, bots, runtimes, org.id, seed))
-    }, (failure: unknown) => { if (live) setError(reason(failure)) })
+      if (!seed?.folder || !found.steps.some(item => item.questions.some(question => question.kind === 'folder'))) return
+      setLooking(true)
+      try {
+        const look = await window.perkos.desks.look(seed.folder)
+        if (live) took(found, look)
+      } finally {
+        if (live) setLooking(false)
+      }
+    }).catch((failure: unknown) => { if (live) setError(reason(failure)) })
     return () => { live = false }
     // Read once: the answers the person gives must not be replaced when the lists behind them refresh.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -191,17 +201,31 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     return () => window.clearTimeout(timer)
   }, [desk, step, last])
   const problem = desk === undefined || state === undefined || step >= last ? undefined : stepProblem(desk, step, state, bots, org.id)
+  const folderNeedsLookup = desk?.steps[step]?.questions.some(each => each.kind === 'folder') === true
+    && folderPath !== (state?.look?.folder ?? '')
   const blocked = desk === undefined || state === undefined ? undefined : firstProblem(desk, state, bots, org.id)
   const lines = useMemo(() => (desk === undefined || state === undefined ? undefined : summary(desk, state, bots, runtimes, org.name)), [desk, state, bots, runtimes, org.name])
 
-  const took = (look: DeskLook | undefined): void => {
-    if (look === undefined || desk === undefined) return
-    setTyping(undefined)
-    setState(current => (current === undefined ? current : withLook(desk, current, look, typedName)))
+  const took = (found: Desk, look: DeskLook | undefined): void => {
+    if (look === undefined) return
+    setFolderPath(look.folder)
+    setState(current => (current === undefined ? current : withLook(found, current, look, typedName)))
   }
-  const pickFolder = (): void => {
+  const checkFolder = (read: () => Promise<void>): void => {
+    if (looking) return
     setError(undefined)
-    void chooseFolder(async () => { took(await window.perkos.desks.pickFolder()) }, setTyping).catch((failure: unknown) => setError(reason(failure)))
+    setLooking(true)
+    void read().catch((failure: unknown) => setError(reason(failure))).finally(() => setLooking(false))
+  }
+  const pickFolder = (found: Desk, questionId: string): void => {
+    checkFolder(() => chooseFolder(async () => { took(found, await window.perkos.desks.pickFolder()) }, example => {
+      setFolderExample(example)
+      document.getElementById('desk-' + questionId + '-path')?.focus()
+    }))
+  }
+  const lookUpFolder = (found: Desk): void => {
+    if (folderPath.trim() === '') return
+    checkFolder(async () => { took(found, await window.perkos.desks.look(folderPath)) })
   }
   const create = (): void => {
     if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
@@ -231,13 +255,18 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     if (each.kind === 'folder') {
       return (
         <div className="field" key={each.id}>
-          <label>{each.label}</label>
-          {typing !== undefined
-            ? <FolderTyped example={typing} onLook={async path => { took(await window.perkos.desks.look(path)) }} onCancel={() => setTyping(undefined)} />
-            : <div className="desk-folder">
-              <code title={state.look?.folder}>{state.look?.folder ?? 'No folder chosen'}</code>
-              <button type="button" className="ghost" onClick={pickFolder}><FolderOpen size={14} aria-hidden="true" />{state.look === undefined ? 'Choose folder' : 'Change'}</button>
-            </div>}
+          <label htmlFor={`desk-${each.id}-path`}>{each.label}</label>
+          <div className="desk-folder">
+            <input id={`desk-${each.id}-path`} type="text" value={folderPath} placeholder={folderExample ?? 'Absolute folder path'} readOnly={looking}
+              autoCapitalize="off" autoCorrect="off" spellCheck={false}
+              onChange={event => { setFolderPath(event.target.value); setError(undefined) }}
+              onKeyDown={event => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); lookUpFolder(desk) }
+              }} />
+            <button type="button" className="ghost" disabled={looking || folderPath.trim() === ''} onClick={() => lookUpFolder(desk)}>{looking ? 'Looking…' : 'Use it'}</button>
+            <button type="button" className="ghost" disabled={looking} onClick={() => pickFolder(desk, each.id)}><FolderOpen size={14} aria-hidden="true" />{state.look === undefined ? 'Choose folder' : 'Change'}</button>
+          </div>
+          {state.look !== undefined && <div className="desk-folder"><code title={state.look.folder}>{state.look.folder}</code></div>}
           {each.help !== undefined && <span className="field-hint">{each.help}</span>}
         </div>
       )
@@ -314,7 +343,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
           {problem !== undefined && <span className="desk-problem" role="status">{problem}</span>}
           {step > 0 && <button type="button" className="ghost" onClick={() => setStep(step - 1)}>Back</button>}
           {step < last
-            ? <button key="next" type="button" className="primary" disabled={desk === undefined || problem !== undefined} onClick={() => setStep(step + 1)}>Next</button>
+            ? <button key="next" type="button" className="primary" disabled={desk === undefined || problem !== undefined || looking || folderNeedsLookup} onClick={() => setStep(step + 1)}>Next</button>
             : <button key="create" type="button" className="primary" disabled={busy || blocked !== undefined || !armed} onClick={create}>{busy ? 'Creating…' : 'Create project'}</button>}
         </div>
       </div>
@@ -328,28 +357,6 @@ function SummaryGroup({ title, lines }: { title: string; lines: Array<{ label: s
       <h3>{title}</h3>
       <dl>{lines.map(line => <div key={line.label} data-more={line.more === true}><dt>{line.label}</dt><dd>{line.value}{line.more === true && <small>Your choice</small>}</dd></div>)}</dl>
     </section>
-  )
-}
-
-/** A folder typed by its path, where there is no folder picker. The computer that owns the folder checks it. */
-function FolderTyped({ example, onLook, onCancel }: { example: string; onLook: (path: string) => Promise<void>; onCancel: () => void }) {
-  const [path, setPath] = useState('')
-  const [problem, setProblem] = useState<string | undefined>()
-  const [busy, setBusy] = useState(false)
-  const look = (): void => {
-    setBusy(true)
-    setProblem(undefined)
-    onLook(path).catch((failure: unknown) => setProblem(reason(failure))).finally(() => setBusy(false))
-  }
-  return (
-    <div className="desk-folder-typed">
-      <div className="desk-folder">
-        <input type="text" value={path} placeholder={example} aria-label="The folder's full path on the computer" autoFocus onChange={event => setPath(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); look() } }} />
-        <button type="button" className="ghost" disabled={busy || path.trim() === ''} onClick={look}>{busy ? 'Looking…' : 'Use it'}</button>
-        <button type="button" className="ghost" onClick={onCancel}>Cancel</button>
-      </div>
-      {problem !== undefined && <span className="error-line" role="alert">{problem}</span>}
-    </div>
   )
 }
 
