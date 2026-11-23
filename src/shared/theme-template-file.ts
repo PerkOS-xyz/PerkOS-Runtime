@@ -1,5 +1,5 @@
 import { compileThemeTemplate, validateTheme } from '../renderer/public/theme-palette.js'
-import { validateThemeTemplateImage } from './theme-template-images'
+import { prepareThemeTemplateImage, validateThemeTemplateImage } from './theme-template-images'
 import type { ThemeImageDecoder } from './theme-template-images'
 import type { PortableThemeFile, ThemeTemplate, ThemeTemplateImage } from './themes'
 
@@ -43,6 +43,26 @@ export async function parseThemeTemplateFile(
     if (bytes.byteLength > MAX_LEGACY_THEME_BYTES) throw new Error('Version 1 theme files must be 32 KiB or smaller.')
     return validateTheme(file)
   }
+  const template = readThemeTemplate(file)
+  const images = [['Logo', template.logo], ['Sparky', template.sparky], ['Network header logo', template.networkHeader?.logo]] as const
+  for (const [field, image] of images) {
+    if (image === undefined) continue
+    try {
+      await validateThemeTemplateImage(image, decode)
+    } catch (error) {
+      throw new Error(field + ': ' + (error instanceof Error ? error.message : String(error)), { cause: error })
+    }
+  }
+  return template
+}
+
+/** Read a portable theme in runtimes without a bitmap decoder. */
+export function readThemeTemplate(value: unknown): ThemeTemplate {
+  const file = record(value, 'Theme file')
+  const text = JSON.stringify(file)
+  if (text.length > MAX_THEME_TEMPLATE_BYTES || new TextEncoder().encode(text).length > MAX_THEME_TEMPLATE_BYTES) {
+    throw new Error('Theme files must be 544 KiB or smaller.')
+  }
   if (file.version !== 2) throw new Error('Unsupported theme format version.')
 
   // The compiler owns the color, contrast, scheme and theme-name rules.
@@ -56,16 +76,16 @@ export async function parseThemeTemplateFile(
   if (bar !== undefined) template.colors.bar = bar
   if (gradient !== undefined) template.colors.gradient = gradient
 
-  async function image(value: unknown, field: string): Promise<ThemeTemplateImage> {
+  function image(value: unknown, field: string): ThemeTemplateImage {
     try {
-      return await validateThemeTemplateImage(value, decode)
+      return prepareThemeTemplateImage(value).image
     } catch (error) {
       throw new Error(field + ': ' + (error instanceof Error ? error.message : String(error)), { cause: error })
     }
   }
 
-  if (file.logo !== undefined) template.logo = await image(file.logo, 'Logo')
-  if (file.sparky !== undefined) template.sparky = await image(file.sparky, 'Sparky')
+  if (file.logo !== undefined) template.logo = image(file.logo, 'Logo')
+  if (file.sparky !== undefined) template.sparky = image(file.sparky, 'Sparky')
   if (file.networkHeader !== undefined) {
     const header = record(file.networkHeader, 'Network header')
     const name = requiredText(header.name, 'Network header name')
@@ -74,7 +94,7 @@ export async function parseThemeTemplateFile(
     const reviewedAt = requiredText(header.reviewedAt, 'Network header review date')
     if (!Array.isArray(header.notices)) throw new Error('Network header notices must be an array.')
     const notices = header.notices.map(notice => requiredText(notice, 'Network header notice'))
-    template.networkHeader = { name, source, terms, reviewedAt, notices, logo: await image(header.logo, 'Network header logo') }
+    template.networkHeader = { name, source, terms, reviewedAt, notices, logo: image(header.logo, 'Network header logo') }
   }
   return template
 }

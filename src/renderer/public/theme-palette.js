@@ -315,6 +315,16 @@ export function parseTheme(text, bytes) {
   return validateTheme(data)
 }
 
+export function mapThemeImages(theme, map) {
+  const { logo, sparky, networkHeader, ...colors } = theme
+  return {
+    ...colors,
+    ...(logo === undefined ? {} : { logo: map(logo) }),
+    ...(sparky === undefined ? {} : { sparky: map(sparky) }),
+    ...(networkHeader === undefined ? {} : { networkHeader: { ...networkHeader, logo: map(networkHeader.logo) } }),
+  }
+}
+
 export function validateProjectTheme(value) {
   if (value == null) return value
   if (typeof value === 'string') {
