@@ -1,0 +1,78 @@
+[
+  {
+    "key": "schema",
+    "name": "Define the optional desk workflow and validate its seat references.",
+    "prompt": "Add a versioned Desk.columns descriptor, validate stage order, identifiers and required owners in readDesk, and check seat answers in checkAnswers. Keep descriptors without columns on the existing default. Allowed files: src/shared/desks.ts, tests/desks.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests round-trip both formats and reject duplicate columns, invalid order, missing or optional owner seats and unsupported formats.",
+    "waits": []
+  },
+  {
+    "key": "state",
+    "name": "Represent workflow evidence and resolve the visible column.",
+    "prompt": "Add optional task planning and review evidence, a shared resolver and staged main-process write helpers. Decode and publish evidence through existing snapshots and deltas. Gate custom task creation and general mutations while keeping column descriptors inert until rollout. Allowed files: src/shared/contract.ts, src/shared/board-columns.ts, src/main/core/board.ts, src/main/core/projects.ts, tests/board.test.ts, tests/projects.test.ts, tests/board-sync.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover unchanged legacy rows, evidence round trips through board sync, effective placement and refusal of edits or initial statuses that skip gates.",
+    "waits": []
+  },
+  {
+    "key": "plan",
+    "name": "Run task planning in the bound planner seat.",
+    "prompt": "Add a task-only planning run with a bounded tool-free prompt, strict reply validation, attempt and revision checks, and safe stop, retry and recovery. Apply a single accepted brief to build inputs and retain split proposals for confirmation. Allowed files: src/main/core/work.ts, src/main/core/projects.ts, tests/work.test.ts, tests/projects.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover the selected planner, accepted brief, clarification, invalid output, stop, restart and late replies. Planning creates no worktree and uses no builder slot.",
+    "waits": [
+      "state"
+    ]
+  },
+  {
+    "key": "split",
+    "name": "Confirm a proposed split and create its ordered build cards.",
+    "prompt": "Expose a local person-only split confirmation using the existing API authorization pattern. Materialize deterministic children and update the original final slice in one transaction, preserving waits, identity and planned file scopes. Allowed files: src/main/core/projects.ts, src/shared/contract.ts, src/main/api.ts, tests/projects.test.ts, tests/board-columns-api.test.ts, src/shared/client.ts, src/main/link-permission.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover authorization, dependency preservation, stale and duplicate confirmation and rollback on failure.",
+    "waits": [
+      "state",
+      "plan"
+    ]
+  },
+  {
+    "key": "dispatch",
+    "name": "Dispatch planning and building through the bound seats.",
+    "prompt": "Route scheduler and manual starts through the same stage checks, including recovery and placement. Guard direct project-plan materialization and preserve legacy dispatch. Allowed files: src/main/core/work.ts, src/main/core/scheduler.ts, src/main/core/projects.ts, src/main/core/plan.ts, tests/work.test.ts, tests/scheduler.test.ts, tests/projects.test.ts, tests/plan.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover builder capacity, unavailable seats, manual and automatic start, recovery, direct project-plan materialization and wrong-seat prevention.",
+    "waits": [
+      "state",
+      "plan",
+      "split"
+    ]
+  },
+  {
+    "key": "review",
+    "name": "Route review to its seat and hold publication for human approval.",
+    "prompt": "Scope reviewer selection and park approved evidence for human action. Guard approval, merge retries and incompatible project settings. Preserve legacy reviewer auto-ship. Allowed files: src/main/core/work.ts, src/main/core/projects.ts, tests/work.test.ts, tests/projects.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover the assigned reviewer, send-back, review invalidation, human-only shipping, merge retry and legacy reviewer auto-ship.",
+    "waits": [
+      "state",
+      "plan",
+      "split",
+      "dispatch"
+    ]
+  },
+  {
+    "key": "board",
+    "name": "Show the desk columns using the existing board and card controls.",
+    "prompt": "Use the stage resolver for custom grouping and labels. Use existing form, notice and action patterns for planning review, split confirmation, retries and approval. Keep default rendering and parameterize only the grid track count. Allowed files: src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/Dialogs.tsx, src/renderer/src/work/CompactTask.tsx, src/renderer/src/styles.css, tests/compact-board.test.jsx, tests/board-columns-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover default column headings and behavior, desk order and ownership, custom entry, forbidden drag or status changes, plan confirmation and Approve actions in full and compact views, and archived read-only cards.",
+    "waits": []
+  },
+  {
+    "key": "rollout",
+    "name": "Enable custom desks for new local projects and preserve them on export.",
+    "prompt": "Enable custom columns only after the other changes. Verify filled seat identities before activation, enforce local-only creation, adoption, project link and oplog access boundaries, and export columns with portable seat IDs. Keep catalogue defaults intact. Allowed files: src/main/plugins/desks/index.ts, src/main/core/projects.ts, src/main/api.ts, src/shared/desk-export.ts, tests/desks-create.test.ts, tests/projects.test.ts, tests/desk-export.test.ts, tests/board-columns-api.test.ts, src/main/core/oplog-sync.ts, src/main/link-permission.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests create and reload a custom desk, reject incompatible or shared activation and scope access, preserve legacy creation, and round-trip exported column references without private IDs.",
+    "waits": [
+      "state",
+      "plan",
+      "split",
+      "dispatch",
+      "review"
+    ]
+  }
+]
