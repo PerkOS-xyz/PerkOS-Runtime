@@ -32,9 +32,10 @@ it.each([undefined, 'session-1'])('sends the task on stdin with workspace-write 
   expect(JSON.stringify([chat, agent])).not.toContain(fakeKey)
 })
 
-it('reports that model selection is unavailable for headless turns', () => {
-  expect(() => DSH.chat({ ...turn, model: 'deepseek-reasoner' })).toThrow('Model selection is unavailable')
-  expect(() => DSH.agent?.({ ...turn, model: 'deepseek-reasoner' })).toThrow('Model selection is unavailable')
+it('uses the headless profile when the agent has a configured model', () => {
+  const input = { ...turn, model: 'deepseek-reasoner' }
+  expect(DSH.chat(input)).toEqual(DSH.chat(turn))
+  expect(DSH.agent?.(input)).toEqual(DSH.agent?.(turn))
 })
 
 it.each(['completed', { kind: 'completed' }])('emits the final answer once from headless events with reason %j', reason => {

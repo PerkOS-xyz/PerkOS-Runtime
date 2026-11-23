@@ -436,7 +436,7 @@ const DOES = {
     ? 'show a QR code to sign in to PerkOS Cloud with your phone (optional)'
     : 'sign this computer in to PerkOS Cloud from your phone (optional)'),
   signOut: 'sign this computer out of PerkOS Cloud',
-  status: 'PerkOS Cloud, Claude Code, Codex, Grok, and DeepSeek Harness',
+  status: 'PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
   connect: 'let agents here use a subscription',
   help: 'every command',
 } as const

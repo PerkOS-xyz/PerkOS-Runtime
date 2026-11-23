@@ -741,8 +741,7 @@ export const GROK: Vendor = {
 
 const DSH_KEY = 'DEEPSEEK_API_KEY'
 
-function dshTurn({ system, prompt, model }: ChatInput, permissions: readonly string[] = []) {
-  if (model !== '') throw new Error('Model selection is unavailable for DeepSeek Harness. Use the default model from the headless profile.')
+function dshTurn({ system, prompt }: ChatInput, permissions: readonly string[] = []) {
   // The subscription launcher passes neither a session ID nor a Git directory.
   return { args: ['--profile', 'headless', '--json', ...permissions, '-'], stdin: `${system}\n\n${prompt}` }
 }
