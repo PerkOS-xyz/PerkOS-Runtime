@@ -187,7 +187,7 @@ it('keeps computer, phone and MCP codes separate through opening and redemption'
   const url = 'http://127.0.0.1:' + home.port
   const phone = remote.pair().pairing!
   const invitation = remote.invite(url)
-  const agent = remote.pairAgent()
+  const agent = remote.pairAgent('coordinate')
   expect(new Set([phone.code, agent.code, invitation.code]).size).toBe(3)
   expect(remote.status().pairing).toEqual(phone)
   expect(remote.currentInvitation()).toEqual(invitation)
@@ -199,7 +199,7 @@ it('keeps computer, phone and MCP codes separate through opening and redemption'
   expect((await pair(agent.code)).status).toBe(403)
   expect((await pair(phone.code)).status).toBe(200)
   expect((await pair(agent.code, true)).status).toBe(200)
-  expect(remote.testAgent(agent.id)).toBe(true)
+  expect(remote.connectedAgents()).toMatchObject([{ name: 'MCP client', permission: 'coordinate' }])
   expect(remote.currentInvitation()).toEqual(invitation)
   const pending = await laptop.ctx.nodes.link(url, invitation.code)
   expect(remote.currentInvitation()).toBeUndefined()

@@ -28,8 +28,8 @@ contextBridge.exposeInMainWorld('perkos', api)
 
 contextBridge.exposeInMainWorld('runtimeAgentConnection', {
   launch: () => call('mcp.launch'),
-  pair: () => call('mcp.pair'),
-  test: id => call('mcp.test', id),
+  pair: (permission, projectId) => call('mcp.pair', permission, projectId),
+  list: () => call('mcp.list'),
 } satisfies AgentConnection)
 
 // Desktop lifecycle stays separate from the API exposed to linked computers.

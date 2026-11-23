@@ -6,7 +6,7 @@ import type { CoreEvent } from '../shared/contract'
 import { linkedTimeout } from '../shared/linked-timeout'
 
 type Milestone = Extract<CoreEvent, { type: 'task/milestone' }>
-const PAIR = 'Pair first: open a code in Settings, Devices.'
+const PAIR = 'Pair first using the invitation prompt from Settings → Devices.'
 export class Coordinator {
   private socket?: WebSocket
   private connecting?: Promise<void>
@@ -23,13 +23,13 @@ export class Coordinator {
   private reset = 0
   constructor(private readonly port = 3170, private readonly file = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'perkos', 'coordinator.json'), private readonly defaultName = 'Claude coordinator') {}
   async pair(code: string, name = this.defaultName): Promise<string> {
-    if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit code from Settings, Devices.')
+    if (!/^(?:\d{6}|agent-[A-Za-z0-9_-]{43})$/.test(code)) throw new Error('Use the invitation key from Settings or the six-digit device code.')
     let response: Response
     try { response = await fetch(`http://127.0.0.1:${this.port}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, scope: 'coordinate', mcp: true }), signal: AbortSignal.timeout(10000) }) }
     catch { throw new Error('Open PerkOS and enable access in Settings, Devices, then try again.') }
-    if (!response.ok) throw new Error('Open a new code in Settings, Devices, then pair again.')
-    const data = await response.json() as { token: string }
-    if (typeof data.token !== 'string') throw new Error('Update PerkOS, then pair again.')
+    const data = await response.json().catch(() => undefined) as { token?: string; error?: string } | undefined
+    if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : 'Copy a new invitation prompt in Settings.')
+    if (typeof data?.token !== 'string') throw new Error('Update PerkOS, then pair again.')
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
     const saved = await open(this.file, 'w', 0o600)
     try { await saved.chmod(0o600); await saved.writeFile(JSON.stringify({ token: data.token })) }
