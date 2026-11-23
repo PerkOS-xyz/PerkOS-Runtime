@@ -1349,12 +1349,14 @@ export class Projects extends Service {
     return task.ownerNode === undefined || task.ownerNode === this.ctx.nodes.self().id
   }
 
-  taskPlanner(task: Task) {
+  taskStage(task: Task) {
     const columns = this.boardColumns(task.projectId)
-    if (resolveBoardColumn(task, columns).kind !== 'plan') return undefined
-    const column = columns?.find(each => each.kind === 'plan')
-    if (column?.kind !== 'plan') return undefined
-    return this.desk(task.projectId).team?.find(each => each.seat === column.seat)
+    const stage = resolveBoardColumn(task, columns)
+    const column = columns?.find(each => each.id === stage.columnId)
+    const seat = column && 'seat' in column
+      ? this.desk(task.projectId).team?.find(each => each.seat === column.seat)
+      : undefined
+    return { ...stage, seat }
   }
 
   planningRevision(task: Task): string {
@@ -1489,7 +1491,38 @@ export class Projects extends Service {
       || (record.agentId !== undefined && record.agentId !== current.agentId))) {
       throw new Error('Use the board workflow actions to move or assign this task.')
     }
-    const fields: Record<string, unknown> = {}
+    return this.writeWork(current, record, by, merge)
+  }
+
+  /** Persist build transitions, binding ownership only as a checked build enters the queue. */
+  recordBuild(id: string, record: WorkRecord & { status: 'Backlog' | 'In progress' | 'Review' }, by?: Initiator): Task {
+    const task = this.task(id)
+    if (!task || !this.owns(task)) throw new Error('This task is unavailable on this computer.')
+    const stage = this.taskStage(task)
+    if (stage.kind === 'legacy') return this.record(id, record, by)
+    if (record.agentId !== undefined || record.agentName !== undefined) throw new Error('Builds use the assigned builder seat.')
+    if (record.status === 'Backlog' && (task.status === 'In progress' || task.status === 'Backlog')) {
+      return this.writeWork(task, record, by)
+    }
+    const seat = stage.seat
+    if (stage.kind !== 'build' || !seat || seat.nodeId !== this.ctx.nodes.self().id) {
+      throw new Error('This task is unavailable to the builder seat on this computer.')
+    }
+    const assigned = task.agentId === seat.agentId && task.ownerNode === seat.nodeId
+    if (task.status === 'In progress' || task.branch !== undefined || task.worktree !== undefined || record.status === 'Review') {
+      if (!assigned) throw new Error('The build assignment no longer matches the builder seat.')
+    }
+    if (record.status === 'Review') {
+      if (task.status !== 'In progress') throw new Error('This build is no longer in progress.')
+      return this.writeWork(task, record, by)
+    }
+    return this.writeWork(task, { ...record, agentId: seat.agentId, agentName: seat.agentName }, by, undefined,
+      { ownerNode: seat.nodeId, ownerName: this.ctx.nodes.self().name, pin: null, placement: null })
+  }
+
+  private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {
+    const { id } = current
+    const fields: Record<string, unknown> = { ...assignment }
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
