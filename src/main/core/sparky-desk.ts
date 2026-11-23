@@ -30,7 +30,7 @@ import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { sparkyPmSentence } from '../../shared/sparky-roles'
 import { FINISH_REVIEW, homeProposalBrief, InvalidTaskName, parseHomeProposal, parseProposal, type ProposedAction, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, routineSchedule, splitProposal, taskNameRule } from '../../shared/sparky-proposal'
 import { personOnlySettings } from '../../shared/sparky-settings'
-import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
+import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, REPLACED_PROPOSAL, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls } from '../merge-stall'
@@ -537,7 +537,7 @@ export class SparkyDesk extends Service {
       const slot = stored[scope]?.id === id ? scope : scope + ':' + id
       const proposal = stored[slot]
       if (replaced.has(id)) {
-        states.set(id, { reason: 'Replaced by the newer proposal below' })
+        states.set(id, { reason: REPLACED_PROPOSAL })
         if (proposal !== undefined) {
           delete stored[slot]
           retired = true
@@ -1534,14 +1534,16 @@ export class SparkyDesk extends Service {
       const pending: PendingProposal = { ...rest, id, checked, taskSnapshots: tasks.map(taskSnapshot),
         ...(cycleId === undefined ? {} : { cycleId }) }
       let replaces: string[] = []
-      if (home) {
+      let slot = scope
+      if (home && scope.startsWith('home:')) {
+        slot = scope + ':' + id
         const history = this.ctx.chats.history(scope.slice('home:'.length))
         const targets = homeActionTargets(pending)
         replaces = [...this.homeProposals(scope, history)].flatMap(([earlier, { proposal }]) =>
           proposal !== undefined && homeActionTargets(proposal) === targets ? [earlier] : [])
         pending.taskCodes = tasks.map(task => task?.code ?? null)
       }
-      this.saveProposal(home ? scope + ':' + id : scope, pending)
+      this.saveProposal(slot, pending)
       const copyDetails = new Set(checked.filter(action => action.call[0] === 'bots.copy' || action.call[0] === 'nodes.call').map(action => action.label))
       const buttonOnly = checked.some(action => action.call[0] === FINISH_REVIEW)
       const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'

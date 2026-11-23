@@ -8,6 +8,7 @@ import { actionLabel, readAction, withoutAction } from '../../../shared/sparky-a
 import { waitingForSparky, type SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { SPARKY_ADMIN, SPARKY_PM } from '../../../shared/sparky-roles'
+import { REPLACED_PROPOSAL } from '../../../shared/sparky-status'
 import { sparkyHeadline } from '../../../shared/sparky-headline'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -115,6 +116,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const [decisionError, setDecisionError] = useState<string>()
   const [unavailable, setUnavailable] = useState<ReadonlyMap<string, string>>(new Map())
   const chatId = sparky?.id
+  const closedProposal = 'This proposal is no longer available. Ask Sparky again.'
   useEffect(() => {
     if (onDevice || chatId === undefined || !history.some(message => message.card?.kind === 'proposal' && message.card.available)) return
     const chats = window.perkos.chats
@@ -125,10 +127,11 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
       void chats.history(chatId).then(messages => {
         if (request !== generation) return
         const reasons = new Map<string, string>()
+        const ids = new Set(messages.map(message => message.id))
         for (const message of messages) {
-          if (message.id !== undefined && message.card?.kind === 'proposal' && message.card.unavailableReason !== undefined) {
-            reasons.set(message.id, message.card.unavailableReason)
-          }
+          if (message.id === undefined || message.card?.kind !== 'proposal' || message.card.available) continue
+          reasons.set(message.id, message.card.unavailableReason
+            ?? (ids.has('result-' + message.id) ? 'This card was already decided.' : closedProposal))
         }
         setUnavailable(reasons)
       }, () => undefined)
@@ -147,13 +150,13 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const unavailableReason = (message: ChatMessage): string | undefined => {
     if (message.card?.kind !== 'proposal') return undefined
     const { id } = message
-    if (id !== undefined && replacedIds.has(id)) return 'Replaced by the newer proposal below'
+    if (id !== undefined && replacedIds.has(id)) return REPLACED_PROPOSAL
     if (message.card.unavailableReason !== undefined) return message.card.unavailableReason
     const refreshedReason = id === undefined ? undefined : unavailable.get(id)
     if (id !== undefined && resultIds.has('result-' + id)) return refreshedReason ?? 'This card was already decided.'
     if (refreshedReason !== undefined) return refreshedReason
     if (onDevice) return 'Choose Do it or Cancel on the computer running PerkOS.'
-    if (id === undefined || !message.card.available) return 'This proposal is no longer available. Ask Sparky again.'
+    if (id === undefined || !message.card.available) return closedProposal
     return undefined
   }
   const activeIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' && message.id !== undefined

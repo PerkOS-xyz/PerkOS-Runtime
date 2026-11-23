@@ -117,6 +117,8 @@ export interface NewsItem {
   pr?: string
 }
 
+export const REPLACED_PROPOSAL = 'Replaced by the newer proposal below'
+
 /** What the app drew as cards in a Sparky chat. The model never reads these. */
 export type SparkyCard =
   | { kind: 'status'; status: SparkyStatus }

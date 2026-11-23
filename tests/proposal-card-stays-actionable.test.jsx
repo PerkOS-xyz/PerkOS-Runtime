@@ -74,3 +74,14 @@ it('names a task that changed while the card was open', async () => {
   expect(buttons(cards()[0])).toEqual([])
   expect(reason(cards()[0])).toBe(changed)
 })
+
+it('closes a decided card when refreshed history arrives before the transcript updates', async () => {
+  const first = proposal('first')
+  window.perkos.chats = { history: async () => [
+    proposal('first', { available: false }),
+    { id: 'result-first', role: 'assistant', content: 'Cancelled', at: 2 },
+  ] }
+  await render([first])
+  expect(buttons(cards()[0])).toEqual([])
+  expect(reason(cards()[0])).toBe('This card was already decided.')
+})
