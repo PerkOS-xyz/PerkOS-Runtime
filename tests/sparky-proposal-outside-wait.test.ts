@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -10,9 +10,35 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { checkActions } from '../src/main/core/sparky-proposals'
 import { sparkyOf } from '../src/shared/setup'
 import { parseHomeProposal, parseProposal } from '../src/shared/sparky-proposal'
 import { sharedData } from './shared-data'
+
+it('keeps the code-derived scope from the task draft when confirming it', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'perkos-sparky-scope-'))
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Orgs, { dataDir: folder })
+    await ctx.plugin(Bots, { dataDir: folder })
+    await sharedData(ctx, folder)
+    await ctx.plugin(Projects, { dataDir: folder })
+    const made = ctx.projects.create({ name: 'Project', orgId: ctx.orgs.active() })
+    const project = ctx.projects.setFolder(made.id, folder)
+    writeFileSync(join(folder, 'shared.ts'), 'export type Shared = string')
+    writeFileSync(join(folder, 'caller.ts'), 'import type { Shared } from "./shared"')
+    const actions = parseProposal(JSON.stringify([{ kind: 'create', name: 'Update Shared', files: ['shared.ts'] }]))
+    const preview = checkActions(project, [], [], actions)
+    const files = ['shared.ts', 'caller.ts']
+    expect(preview[0]?.call).toEqual(['tasks.create', expect.objectContaining({ files })])
+    writeFileSync(join(folder, 'later.ts'), 'import type { Shared } from "./shared"')
+    expect(checkActions(project, [], [], actions, new Map(), false, preview)[0]?.call)
+      .toEqual(['tasks.create', expect.objectContaining({ files })])
+  } finally {
+    await ctx.fiber.dispose()
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
 
 it('accepts outside waits only on Home updates and validates the list', () => {
   const change = { kind: 'update', task: 'TASK-3', outsideWaits: ['api/TASK-6'] }
