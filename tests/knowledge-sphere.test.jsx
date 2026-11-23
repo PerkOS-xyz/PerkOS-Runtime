@@ -175,9 +175,18 @@ it('lays out reproducible 3D clusters around a fixed center within a unit radius
   }
 })
 
-it('caps the drawn category radius and reuses a large layout until data changes', () => {
+it('caps the drawn category radius and reuses a large layout until data changes', async ({ onTestFinished }) => {
   const simulate = vi.mocked(forces.forceSimulation)
   simulate.mockClear()
+  const { forceSimulation } = await vi.importActual('d3-force-3d')
+  onTestFinished(() => { simulate.mockReset() })
+  // One tick gives this rendering and cache test coordinates without settling the full graph.
+  simulate.mockImplementation((positions, dimensions) => {
+    const simulation = forceSimulation(positions, dimensions)
+    const tick = simulation.tick
+    simulation.tick = () => tick(1)
+    return simulation
+  })
   const center = { scope: globalScope, notes: categoryNotes('Decisions', 300) }
   const satellites = [{ scope, notes: [...categoryNotes('Guides', 200), ...categoryNotes('Research', 200)] }]
   const render = data => root.render(<BrainGraph center={data} satellites={satellites} onCategory={() => {}} onNote={() => {}} />)

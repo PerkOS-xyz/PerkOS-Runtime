@@ -1055,7 +1055,7 @@ describe('who asks, said with each call to a linked computer', () => {
     await until(() => laptop.ctx.nodes.list()[0]?.builderLimitEditable === true)
     await expect(call(nodeId, 'nodes.setBuilderLimit', [4])).resolves.toBe(4)
     await expect(call(nodeId, 'nodes.builderStatus', [])).resolves.toEqual({ setting: 4 })
-    await expect(call(nodeId, 'nodes.setBuilderLimit', [9])).rejects.toThrow('Choose Auto or 1 to 8')
+    await expect(call(nodeId, 'nodes.setBuilderLimit', [26])).rejects.toThrow('Choose Auto or 1 to 25 builder runs.')
     const phoneCall = createApi(laptop.ctx, paired('Phone', 'act')).handlers['nodes.call']!
     expect(() => phoneCall(nodeId, 'nodes.setBuilderLimit', [2])).toThrow(NOT_FROM_A_DEVICE)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.setBuilderLimit', [2], BY_ITSELF)).rejects.toThrow()

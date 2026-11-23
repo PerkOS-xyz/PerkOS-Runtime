@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, deskCard, deskSparky, newerDesk, parseDownloadedDesk, readDesk, serializeDeskForPublish } from '../src/shared/desks'
+import { DESK_COLUMNS_FORMAT, DESK_FORMAT, DeskError, POWER_TARGETS, SPARKY_GREETING, SPARKY_GROUPS, checkAnswers, deskCard, deskSparky, newerDesk, parseDownloadedDesk, readDesk, serializeDeskForPublish } from '../src/shared/desks'
 
 const file = (): Record<string, unknown> => JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.find((desk: { id: string }) => desk.id === 'development') as Record<string, unknown>
 /** The Development desk with one thing changed, as a desk from somewhere else might arrive. */
@@ -76,6 +76,90 @@ describe('the Development desk shipped with the app', () => {
     expect(newerDesk(one, readDesk(file()))).toBe(one)
     // Another desk never replaces this one, whatever its version.
     expect(newerDesk(one, readDesk(changed(each => { each.id = 'research'; each.version = 9 })))).toBe(one)
+  })
+})
+
+describe('desk workflow columns', () => {
+  const workflow = () => {
+    const desk = readDesk(file())
+    return {
+      ...desk,
+      format: DESK_COLUMNS_FORMAT,
+      seats: desk.seats.map(seat => seat.id === 'builder' ? seat : { ...seat, optional: false }),
+      columns: [
+        { id: 'plan', label: 'Plan', kind: 'plan', seat: 'second-builder' },
+        { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+        { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+        { id: 'approve', label: 'Approve', kind: 'approve' },
+        { id: 'done', label: 'Done', kind: 'done' },
+      ],
+    }
+  }
+
+  it('round-trips the legacy descriptor and workflows with and without Plan', () => {
+    const desk = workflow()
+    const { columns, ...withoutColumns } = desk
+    for (const descriptor of [readDesk(file()), withoutColumns]) {
+      const downloaded = parseDownloadedDesk(serializeDeskForPublish(descriptor))
+      expect(downloaded).toEqual(descriptor)
+      expect(downloaded).not.toHaveProperty('columns')
+    }
+    for (const stages of [columns, columns.slice(1)]) {
+      const descriptor = { ...desk, columns: stages }
+      expect(parseDownloadedDesk(serializeDeskForPublish(descriptor))).toEqual(descriptor)
+    }
+  })
+
+  it('rejects unsupported formats and columns in the legacy format', () => {
+    expect(refuses({ ...workflow(), format: DESK_COLUMNS_FORMAT + 1 })).toMatch(/newer PerkOS Runtime/)
+    expect(refuses({ ...workflow(), format: DESK_FORMAT })).toMatch(/requires desk format 2/)
+  })
+
+  it.each([
+    [{ id: 'plan' }, /id: "plan" is listed twice/],
+    [{ label: 'plan' }, /label: "plan" is listed twice/],
+    [{ id: 'Build stage' }, /id: must be lower case/],
+    [{ kind: 'plan' }, /expected "build"/],
+    [{ kind: 'ship' }, /The stage "ship"/],
+    [{ seat: undefined }, /seat: must be lower case/],
+    [{ seat: 'unknown' }, /there is no seat "unknown"/],
+    [{ seat: 'reviewer' }, /Build and Review must use different seats/],
+  ])('rejects an invalid Build column (%j)', (change, message) => {
+    const desk = workflow()
+    Object.assign(desk.columns[1]!, change)
+    expect(refuses(desk)).toMatch(message)
+  })
+
+  it('requires a reviewer, required seat owners and implicit Approve and Done owners', () => {
+    const desk = workflow()
+    desk.seats[1]!.optional = true
+    expect(refuses(desk)).toMatch(/"reviewer" must be a required seat/)
+    desk.seats[1]!.optional = false
+    desk.seats[1]!.role = 'builder'
+    expect(refuses(desk)).toMatch(/must have the reviewer role/)
+    desk.seats[1]!.role = 'reviewer'
+    for (const column of desk.columns.slice(3)) {
+      column.seat = 'builder'
+      expect(refuses(desk)).toMatch(/this stage has a fixed owner/)
+      delete column.seat
+    }
+    expect(refuses({ ...desk, columns: desk.columns.slice(0, 3) })).toMatch(/with optional Plan first/)
+  })
+
+  it('checks that each workflow seat is filled and existing agents are distinct', () => {
+    const desk = readDesk(workflow())
+    const seats = {
+      builder: { agentId: 'builder-agent' },
+      reviewer: { create: { name: 'Reviewer', runtime: 'local' } },
+      'second-builder': { agentId: 'planner-agent' },
+    }
+    const values = { folder: '/project', name: 'Project', goal: 'Build the project' }
+    expect(checkAnswers(desk, { values, seats }).seats).toEqual(seats)
+    for (const [seat, label] of [['builder', 'Build'], ['reviewer', 'Review'], ['second-builder', 'Plan']]) {
+      const incomplete = Object.fromEntries(Object.entries(seats).filter(([key]) => key !== seat))
+      expect(() => checkAnswers(desk, { values, seats: incomplete })).toThrow(`${label}: needs an agent in the "${seat}" seat.`)
+    }
+    expect(() => checkAnswers(desk, { values, seats: { ...seats, reviewer: seats.builder } })).toThrow('same agent in two seats')
   })
 })
 
@@ -156,7 +240,7 @@ describe('a desk that asks for more than a desk may', () => {
     // A value that cannot even turn into text is refused with a sentence, like any other.
     expect(refuses(changed(each => { each.tier = { toString: 1, valueOf: 1 } }))).toMatch(/tier: .*must be text/)
     expect(refuses(changed(each => { question(each, 'checks').shows = { toString: 1, valueOf: 1 } }))).toMatch(/must be text/)
-    expect(refuses(changed(each => { each.format = DESK_FORMAT + 1 }))).toMatch(/this desk was made for a newer PerkOS Runtime/)
+    expect(refuses(changed(each => { each.format = DESK_COLUMNS_FORMAT + 1 }))).toMatch(/this desk was made for a newer PerkOS Runtime/)
     for (const value of [null, [], 'desk', 7]) expect(refuses(value)).toMatch(/The desk: must be a JSON object/)
     expect(refuses(changed(each => { each.version = 1.5 }))).toMatch(/version: must be a whole number/)
     expect(refuses(changed(each => { each.version = '2' }))).toMatch(/version: must be a whole number/)
