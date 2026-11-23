@@ -4,21 +4,30 @@ The first priorities are recovering from a failed model connection, understandin
 
 ## Screens reviewed
 
-I checked the eight desktop captures attached to this task against the visible screen headings and PNG dimensions. Find the files in `.perkos/proof/`. Settings shares a section rail across six captured views. Themes opens a standalone page and Health opens under Activity.
+I checked the eight desktop captures attached to this task against the visible screen headings and PNG dimensions. Each capture is cited by screen name and proof folder. Settings shares a section rail across six captured views. Themes opens a standalone page and Health opens under Activity.
 
-| Screen | Desktop view | Size | Capture filename |
+| Screen | Desktop view | Size | Proof folder |
 | --- | --- | --- | --- |
-| Settings menu and section rail | `settings` (rail) | 1440×900 | `shot-fa0ac9a8-500d-42c9-8d0c-a07b881a7960.png` |
-| General | `settings` | 1440×900 | `shot-fa0ac9a8-500d-42c9-8d0c-a07b881a7960.png` |
-| This computer | `settings-computer` | 1440×900 | `shot-0e408125-4952-41a5-9cc0-e31a979acf1f.png` |
-| Models and runtimes | `settings-models` | 1440×900 | `shot-31284207-aea4-4eda-a5cd-36e6b067cbc7.png` |
-| Voice | `settings-voice` | 1024×700 | `shot-46e8f459-97e9-4c54-9eec-022dbb833f99.png` |
-| Devices | `devices` | 1024×700 | `shot-18303d8d-d915-445b-91e1-b04ff8869ad8.png` |
-| Themes | `themes-stellar` | 1440×900 | `shot-b839f4b2-c47b-4a0a-9e1e-8a79b74efc00.png` |
-| Account | `account` | 1024×700 | `shot-c7143d22-a6b0-4caa-9159-153f08688e93.png` |
-| Health | `health` | 1024×700 | `shot-a3a69e5e-e9d5-4810-a88e-81e4853df7cf.png` |
+| General and Settings section rail | `settings` | 1440×900 | `.perkos/proof/` |
+| This computer | `settings-computer` | 1440×900 | `.perkos/proof/` |
+| Models and runtimes | `settings-models` | 1440×900 | `.perkos/proof/` |
+| Voice | `settings-voice` | 1024×700 | `.perkos/proof/` |
+| Devices | `devices` | 1024×700 | `.perkos/proof/` |
+| Themes | `themes-stellar` | 1440×900 | `.perkos/proof/` |
+| Account | `account` | 1024×700 | `.perkos/proof/` |
+| Health | `health` | 1024×700 | `.perkos/proof/` |
 
-The captures use PerkOS except for Themes, which uses Stellar. Both requested sizes are represented across the set. A PerkOS Light Settings capture and a same-screen comparison across themes and sizes are missing. The desktop proof succeeded for all eight listed views. In this workspace, a separate local invocation of the screenshot tool aborted before writing a PNG. The registered views provide no open Settings menu or PerkOS Light Settings fixture.
+The captured theme is default PerkOS for every row except Themes, which uses Stellar.
+
+## Screens and states still without a capture
+
+- Open Settings menu. General shows the section rail. Menu findings come from `UserMenu.tsx`.
+- Models and runtimes with Claude Code connection, Codex sign-in or expanded More actions, Grok connection, and the open Groq API key form.
+- Default PerkOS at 1440×900. Voice, Devices, Themes, Account and Health.
+- Default PerkOS at 1024×700. General and its section rail, This computer, Models and runtimes, and Themes.
+- PerkOS Light at both sizes. All eight sections and the open Settings menu.
+- Stellar at 1440×900. The open Settings menu and all sections except Themes.
+- Stellar at 1024×700. All eight sections and the open Settings menu.
 
 The Models image shows Codex signed out, a built-in model downloading and the closed Groq key form. Claude Code, Grok and the open key form were reviewed in the components, as were menu behavior, loading and failure paths. Groq uses an API key for hosted models. Grok uses a subscription through its own program. Static images establish density, labels and visible controls. Keyboard traversal, measured contrast and movement during state changes still need live verification. Settings sections have a 420 ms entrance and provider cards are staggered by 45 ms. Include these entrances in the focus and reduced-motion checks.
 
