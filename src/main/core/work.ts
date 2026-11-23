@@ -1666,6 +1666,7 @@ export class Work extends Service {
   states(): WorkState[] {
     return [...this.runs.values()].map(run => ({
       ...run.state,
+      ...(run.started === undefined ? {} : { startedAt: run.started.at }),
       ...(this.checkingForUpdate.has(run.state.taskId) ? { phase: 'checks' as const } : {}),
     }))
   }
