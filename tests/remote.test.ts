@@ -2,6 +2,8 @@ import { legacyComputer } from './link-fixture'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
+import { projectBuilders } from '../src/main/core/runtime'
+import { WorkOrders } from '../src/main/core/work-orders'
 import { sharedData } from './shared-data'
 import { execFile } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -263,6 +265,9 @@ describe('remote access', () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Invited board' })
+    const otherBoard = ctx.projects.create({ orgId: project.orgId, name: 'Other board' })
+    const orders = new WorkOrders()
+    ctx.provide('workOrders', orders)
     await remote.enable()
     const invitation = remote.pairAgent(permission, project.id)
     const paired = await redeem(invitation.code)
@@ -274,14 +279,24 @@ describe('remote access', () => {
     expect(remote.status().devices[0]?.buildTasks).toBe(permission === 'work' ? true : undefined)
     expect(remote.connectedAgents()).toEqual([{
       id: deviceId, name: 'Codex agent', permission, projectId: permission === 'work' ? project.id : undefined,
-      lastCallAt: expect.any(Number), manageAgents: undefined, removeProjects: undefined,
+      lastCallAt: undefined, manageAgents: undefined, removeProjects: undefined,
     }])
     const builder = ctx.bots.list().find(bot => bot.model === deviceId)
-    if (permission === 'work') expect(builder).toMatchObject({ runtime: 'session', orgId: project.orgId })
-    else expect(builder).toBeUndefined()
+    let taskId: string | undefined
+    let released: Promise<unknown> | undefined
+    if (permission === 'work') {
+      expect(builder).toMatchObject({ runtime: 'session', orgId: project.orgId })
+      const newBoard = ctx.projects.create({ orgId: project.orgId, name: 'Board created after pairing' })
+      expect(projectBuilders(ctx, ctx.projects.project(project.id)!).candidates).toContainEqual(builder)
+      for (const board of [otherBoard, newBoard]) {
+        expect(projectBuilders(ctx, ctx.projects.project(board.id)!).candidates).not.toContainEqual(builder)
+      }
+      taskId = ctx.projects.createTask({ projectId: project.id, name: 'Assigned work', agentId: builder!.id }).id
+      released = orders.offer({ agentId: builder!.id, folder: dataDir, prompt: 'Assigned work' }).catch(error => error)
+    } else expect(builder).toBeUndefined()
     expect((await fetch(base + '/auth', bearer(token))).status).toBe(204)
 
-    const lastCall = remote.connectedAgents()[0]!.lastCallAt!
+    expect(remote.connectedAgents()[0]?.lastCallAt).toBeUndefined()
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
     await new Promise(resolve => socket.once('open', resolve))
     const reply = new Promise<{ result: { scope: string } }>(resolve => socket.on('message', raw => {
@@ -290,12 +305,17 @@ describe('remote access', () => {
     }))
     socket.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] }))
     expect((await reply).result.scope).toBe(permission === 'view' ? 'view' : 'coordinate')
-    expect(remote.connectedAgents()[0]!.lastCallAt).toBeGreaterThan(lastCall)
+    expect(remote.connectedAgents()[0]?.lastCallAt).toEqual(expect.any(Number))
     const closed = new Promise(resolve => socket.once('close', resolve))
     remote.revoke(deviceId)
     expect(await closed).toBe(4401)
     expect(remote.connectedAgents()).toEqual([])
     expect((await fetch(base + '/auth', bearer(token))).status).toBe(401)
+    if (builder !== undefined) {
+      expect(ctx.bots.get(builder.id)).toBeUndefined()
+      expect(ctx.projects.task(taskId!)?.agentId).toBeUndefined()
+      expect(await released).toEqual(new Error('The local agent connection was revoked.'))
+    }
   })
 
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {

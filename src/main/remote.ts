@@ -295,6 +295,8 @@ export class RemoteAccess {
   private readonly sessions = new Map<string, Session>()
   private ticker: NodeJS.Timeout | undefined
   private readonly stopEvents: () => void
+  private readonly stopAgentProjects: () => void
+  private updatingAgentProjects = false
   /** Stops listening to the account, for the computers let in by it. */
   private readonly stopAccount: Array<() => void>
 
@@ -320,6 +322,7 @@ export class RemoteAccess {
     this.saveReplay()
     this.port = options.port ?? REMOTE_PORT
     this.stopEvents = forwardEvents(ctx, (event, snapshot) => this.publish(event, snapshot))
+    this.stopAgentProjects = ctx.on('projects/changed', () => this.scopeAgentBuilders())
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       ctx.on('tasks/changed', (projectId, tasks) => this.countDone(projectId, tasks)),
@@ -730,6 +733,7 @@ export class RemoteAccess {
 
   /** Start serving when the saved setting (or `forceOn`) says so. */
   async start(): Promise<void> {
+    this.scopeAgentBuilders()
     this.watchPermissionLimits()
     this.watchChats()
     if (this.options.forceOn === true || this.enabledSetting()) await this.listen()
@@ -860,10 +864,22 @@ export class RemoteAccess {
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
-    if (removed?.buildTasks === true) {
+    if (removed?.mcp === true) {
       const orders = this.ctx.get('workOrders')
+      const projects = this.ctx.get('projects')
+      const self = this.ctx.get('nodes')?.self()
       for (const bot of this.ctx.bots.list()) {
-        if (bot.runtime === 'session' && bot.model === deviceId) orders?.release(bot.id, 'The local agent connection was revoked.')
+        if (bot.runtime !== 'session' || bot.model !== deviceId) continue
+        this.ctx.bots.remove(bot.id)
+        orders?.release(bot.id, 'The local agent connection was revoked.')
+        if (projects === undefined || self === undefined) continue
+        for (const project of projects.list()) {
+          if (projects.boardColumns(project.id)) continue
+          for (const task of projects.board(project.id)) {
+            if (task.agentId !== bot.id || !projects.owns(task) || (task.status !== 'Backlog' && task.status !== 'In progress')) continue
+            projects.reassign(task.id, { ownerNode: self.id, ownerName: self.name, pin: null, placement: null })
+          }
+        }
       }
     }
     for (const client of this.sockets.clients) {
@@ -1069,6 +1085,7 @@ export class RemoteAccess {
   async dispose(): Promise<void> {
     clearTimeout(this.permissionTimer)
     this.stopEvents()
+    this.stopAgentProjects()
     this.stopWatchingChats?.()
     for (const stop of this.stopAccount) stop()
     await this.stop()
@@ -1446,7 +1463,6 @@ export class RemoteAccess {
         send({ id, result: accepted })
         return
       }
-      if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       const startedWith = grant
       let permission: ReturnType<RemoteAccess['authorizeLink']> | undefined
       try {
@@ -1477,6 +1493,7 @@ export class RemoteAccess {
         send({ id, error: `Unknown call ${method}.` })
         return
       }
+      if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       Promise.resolve()
         .then(() => timed(`remote.call.${method}`, () => handler(...values)))
         .then(result => {
@@ -1718,6 +1735,27 @@ export class RemoteAccess {
    * Let a device in: give it its own token and write it down.
    * @returns what it is answered: its token, and which node this is.
    */
+  private scopeAgentBuilders(pending?: Device): void {
+    const projects = this.ctx.get('projects')
+    const nodeId = this.ctx.get('nodes')?.self().id
+    if (projects === undefined || nodeId === undefined || this.updatingAgentProjects) return
+    const scopes = new Map(this.devices().map(device => [device.id, device.workProjectId]))
+    if (pending !== undefined) scopes.set(pending.id, pending.workProjectId)
+    const bots = this.ctx.bots.list().filter(bot => bot.runtime === 'session' && scopes.get(bot.model) !== undefined)
+    if (bots.length === 0) return
+    this.updatingAgentProjects = true
+    try {
+      for (const project of projects.list()) {
+        const current = project.excludedBuildAgents ?? []
+        const missing = bots.filter(bot => bot.orgId === project.orgId && scopes.get(bot.model) !== project.id)
+          .map(bot => nodeId + ':' + bot.id).filter(id => !current.includes(id))
+        if (missing.length > 0) projects.update(project.id, { excludedBuildAgents: [...current, ...missing] })
+      }
+    } finally {
+      this.updatingAgentProjects = false
+    }
+  }
+
   private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string; tls: boolean },
     coordinate = false, mcp = false, invitation?: { permission: AgentPermission; projectId?: string }): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
     const devices = this.devices()
@@ -1736,10 +1774,7 @@ export class RemoteAccess {
       if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
     } else if (coordinate) device.scope = 'coordinate'
     if (mcp) device.mcp = true
-    if (invitation !== undefined) {
-      device.invitedAgent = true
-      device.lastCallAt = device.pairedAt
-    }
+    if (invitation !== undefined) device.invitedAgent = true
     if (invitation?.permission === 'view') device.scope = 'view'
     if (invitation?.permission === 'work') {
       device.buildTasks = true
@@ -1751,6 +1786,7 @@ export class RemoteAccess {
       name: device.name, role: 'builder', runtime: 'session', model: device.id, instructions: '', orgId: project.orgId,
     })
     try {
+      if (bot !== undefined) this.scopeAgentBuilders(device)
       writeJson(this.devicesFile, [...devices.filter(each => !gone.has(each.id)), device])
     } catch (error) {
       if (bot !== undefined) this.ctx.bots.remove(bot.id)
