@@ -4,14 +4,16 @@ The project picker scopes every answer to the selected project.
 
 ## What I want to know when I open Home
 
-Screenshot 1 in the app’s proof is the 1280 × 800 Home capture from `npm run shot -- --view home`. Project focus occupies x 279–783 and y 480–800, directly below Needs you, with **Runtime changes** selected.
+Screenshots 3 and 4 in the app’s `npm run shot` proof are the 1440 × 1050 `home-knowledge-maximized` views. The Knowledge graph dialog covers the Project focus card in both. The Home totals remain visible above it.
 
-| Question | What Screenshot 1 shows | What the card answers |
+An earlier 1280 × 800 `npm run shot` Home capture (`shot-313ae982-3e29-4738-a3d9-562ff783cba2.png` in the local proof folder) shows the card unobstructed with **Runtime changes** selected. The saved card detail comes from x 271, y 476 of that image.
+
+| Question | What Screenshots 3 and 4 show | What the earlier Home capture shows about Project focus |
 | --- | --- | --- |
-| What is my project doing right now? | “Building now” shows five named tasks, TASK-8 through TASK-12. The first three show Ada · PerkOS and the last two show Scout · Mac mini. The legend shows “Building 5” and “Review 3”. | The build list names the work and its owners. Review is visible as a count only. Both sit below the completion figures and flow bar. |
-| Is anything stuck or waiting for me? | Project focus says “No problems” and “Waiting 7”. Directly above it, Needs you shows Runtime changes task TASK-22 awaiting review for 2 h and TASK-23 awaiting a decision for 1 h, with “Open task” and “Open PR” actions. | The selected project has at least two visible requests despite the reassuring chip. “Waiting 7” gives no reason, owner or next action for those seven tasks. |
-| Is it moving? | The top line leads with “58%” and “21/36 done”, followed by “21 done today”. Five entries appear under “Building now”. | Today's completions and running builds show activity. The percentage and fraction repeat the same overall progress and take the first two positions. |
-| What finished? | “21 done today” and “Done 21” give counts. The only task buttons in the card are under “Building now”. | The card tells me how many finished. Finding which tasks finished requires leaving the card, which offers no completion link. |
+| What is my project doing right now? | Home shows “Building 7” across two computers and “In review 3”. The selected project’s work is obscured. | “Building now” names five tasks, TASK-8 through TASK-12, and shows their agents and computers. “Review 3” gives a count only. Both sit below the completion figures and flow bar. |
+| Is anything stuck or waiting for me? | “Needs you 4” and “Oldest · 27 h” are visible at the top of Home. The request rows and project status are obscured. | Project focus says “No problems” and “Waiting 7”. Directly above it, Needs you shows Runtime changes task TASK-22 awaiting review for 2 h and TASK-23 awaiting a decision for 1 h, with “Open task” and “Open PR” actions. The card omits both requests and gives the seven waiting tasks no reason or next action. |
+| Is it moving? | “Building 7” and “Merged today 4” show Home-wide activity. | “21 done today” and five running builds show recent and current activity for Runtime changes. “58%” and “21/36 done” lead the card and repeat the same overall progress. |
+| What finished? | “Merged today 4” gives a Home-wide count without task names. | “21 done today” and “Done 21” give project counts. The card lists only building tasks and provides no shortcut to finished work. |
 
 [Card renderer](../../src/renderer/src/home/HomeDataPanel.tsx) · [Issue counting](../../src/main/core/home.ts) · [Home data contract](../../src/shared/contract.ts)
 
