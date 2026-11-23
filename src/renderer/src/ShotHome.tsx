@@ -132,6 +132,10 @@ export function ShotHome() {
   const composer = params.has('composerWidth')
   const speaker = recovery ? { ...sparky, runtime: signedOutModel.id } : sparky
   const history: ChatMessage[] = recovery ? recoveryHistory : params.get('chat') === 'open' ? [
+    ...(!composer ? [{
+      role: 'assistant' as const, content: 'Customer research finished its part of "Review customer feedback".',
+      at: Date.now() - 120_000, source: 'PerkOS Runtime', sparkyProjectName: research.name,
+    }] : []),
     { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
     composer
       ? { role: 'assistant', content: 'I can help check the local model limits.', at: Date.now() }

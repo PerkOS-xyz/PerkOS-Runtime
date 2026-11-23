@@ -55,8 +55,9 @@ export function watchRequests(ctx: Context, dataDir: string): void {
         const sparky = sparkyOf(ctx.bots.list())
         if (sparky === undefined) return
         const projects = new Map(ctx.projects.list().map(project => [project.id, project]))
-        const post = (key: string[], content: string) => ctx.chats.postOnce(sparky.id, {
+        const post = (key: string[], content: string, sparkyProjectName?: string) => ctx.chats.postOnce(sparky.id, {
           id: 'request-report-' + JSON.stringify(key), role: 'assistant', source: 'PerkOS Runtime', at: Date.now(), content,
+          ...(sparkyProjectName === undefined ? {} : { sparkyProjectName }),
         })
         for (const request of requests) {
           let finished = 0
@@ -65,7 +66,7 @@ export function watchRequests(ctx: Context, dataDir: string): void {
             if (project === undefined) continue
             const board = ctx.projects.board(project.id)
             const report = (outcome: 'finished' | 'needs-person', content: string, taskId?: string) => {
-              post([request.id, part.key, outcome, ...(taskId === undefined ? [] : [taskId])], content)
+              post([request.id, part.key, outcome, ...(taskId === undefined ? [] : [taskId])], content, project.name)
               if (taskId === undefined) part.reportedFinished = true
               else (part.reportedNeedsPerson ??= []).push(taskId)
               store.save(request)

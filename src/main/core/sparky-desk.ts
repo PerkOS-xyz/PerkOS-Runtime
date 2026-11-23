@@ -243,6 +243,8 @@ function taskContext(project: Project, board: readonly Task[], named: readonly T
   const namedRows = named.map(task => {
     const full = JSON.stringify({
       ...record(task), prompt: task.prompt, acceptance: task.acceptance ?? '',
+      files: task.files,
+      error: task.error?.slice(0, 600), waitNotice: task.waitNotice?.slice(0, 600),
       waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
       outsideWaits: outsideWaitRefs?.(task),
     })
@@ -968,7 +970,7 @@ export class SparkyDesk extends Service {
         const question = (text + '\n' + recent).toLowerCase()
         const boards = projects.map(project => {
           const board = this.ctx.projects.board(project.id)
-          return { project, board, named: namedTasks(board, recent) }
+          return { project, board, named: namedTasks(board, text + '\n' + recent) }
         })
         const relevant = boards.filter(({ project, named }) => named.length > 0
           || question.includes(project.name.toLowerCase()) || question.includes(project.id.toLowerCase()))
@@ -1291,13 +1293,14 @@ export class SparkyDesk extends Service {
   }
 
   private async expandDelegates(
-    entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal,
+    entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal, asking: Asking | null,
   ) {
     const parts = entries.flatMap(({ projectId, delegate }, index) => delegate === undefined ? [] : [{
       ...delegate, name: this.requestProjectName(projectId), index,
     }])
     const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
       if (action !== undefined) return { rows: [{ projectId, action, delegate: undefined }] }
+      const existing = delegate.mode === 'existing'
       const waitMs = Math.min(180_000, 60_000 + 30 * (request.length + delegate.brief.length))
       const deadline = AbortSignal.timeout(waitMs)
       const questionSignal = AbortSignal.any([signal, deadline])
@@ -1305,27 +1308,47 @@ export class SparkyDesk extends Service {
         questionSignal.throwIfAborted()
         const project = this.projectOf(projectId)
         const board = this.ctx.projects.board(projectId)
-        const tasks = taskContext(project, board, namedTasks(board, request + '\n' + delegate.brief))
+        const briefTasks = existing ? namedTasks(board, delegate.brief) : []
+        const named = briefTasks.length > 0 ? briefTasks : namedTasks(board, request + '\n' + delegate.brief)
+        const tasks = taskContext(project, board, named)
+        const evidence = existing
+          ? await untilStopped(namedTaskRunEvidence(this.ctx, named, asking), questionSignal)
+          : ''
+        questionSignal.throwIfAborted()
         const otherParts = parts.filter(part => part.key !== delegate.key)
           .map(part => part.key + ': ' + part.name + ', ' + part.brief)
         const prompt = [
           sparkyPmSentence(project.name),
           project.goal ? 'Project goal: ' + project.goal : '',
           this.projectKnowledge(projectId, request + '\n' + delegate.brief),
-          tasks.open, tasks.named,
+          tasks.open, tasks.named, evidence,
           this.actionContext(project, peers),
           proposalBrief,
           'Sparky Admin hands this project a part of a larger request.',
           'Request: ' + request,
           'Your part: ' + delegate.brief,
           'Other parts: ' + (otherParts.join('\n') || 'None.'),
-          'Write the tasks of your part as a proposal for this project only. Use up to 12 create actions.',
+          existing ? [
+            'Handle only your part on this project. Use the supplied board and run evidence. Do not run shell commands or read the app database or GitHub.',
+            mergeBlockBrief,
+            'Give a concise answer about what you found. If changes are requested, use PROPOSE with up to 12 update, send-back or note actions for existing tasks in this project. Put updates before send-backs. For an informational request, reply with text alone.',
+          ].join('\n') : 'Write the tasks of your part as a proposal for this project only. Use up to 12 create actions.',
         ].filter(Boolean).join('\n\n')
         const work = this.ctx.get('work')
         if (work === undefined) throw new Error('the planning service is unavailable')
         const reply = await untilStopped(work.consult(prompt, questionSignal), questionSignal)
         questionSignal.throwIfAborted()
-        const { json } = splitProposal(reply)
+        const { text, json } = splitProposal(reply)
+        if (existing) {
+          const actions = json === undefined ? [] : parseProposal(json)
+          if (actions.length > 12 || actions.some(action =>
+            action.kind !== 'update' && action.kind !== 'send-back' && action.kind !== 'note')) {
+            throw new Error('expected up to 12 update, send-back or note actions')
+          }
+          if (actions.length === 0 && text.trim() === '') throw new Error('empty reply')
+          return { rows: actions.map(action => ({ projectId, action, delegate: undefined })),
+            ...(text.trim() && { note: project.name + ': ' + text.trim() }) }
+        }
         if (json === undefined) throw new Error('no proposal in the reply')
         const actions = parseProposal(json).filter(action => action.kind === 'create').slice(0, 12)
         if (actions.length === 0) throw new Error('no new tasks in the reply')
@@ -1333,7 +1356,7 @@ export class SparkyDesk extends Service {
       } catch (error) {
         signal.throwIfAborted()
         const name = parts.find(part => part.key === delegate.key)!.name
-        if (deadline.aborted) {
+        if (deadline.aborted && !existing) {
           const subject = withoutUnseen(request.replace(/\s+/g, ' ')).trim() || delegate.brief
           const title = 'Plan: ' + subject
           const action: ProposedAction = {
@@ -1351,7 +1374,8 @@ export class SparkyDesk extends Service {
             note: name + ' — Sparky Admin wrote the planning task for “' + delegate.brief + '” because its Sparky PM did not answer in time.',
           }
         }
-        const reason = error instanceof Error ? error.message : String(error)
+        const reason = deadline.aborted ? 'the reply timed out' : error instanceof Error ? error.message : String(error)
+        if (existing) return { rows: [], note: name + ': its Sparky PM could not handle its part (' + reason.replace(/\s+/g, ' ') + ').' }
         return { rows: [], note: name + ': its Sparky PM did not write its part (' + reason.replace(/\s+/g, ' ') + ').' }
       }
     }))
@@ -1422,12 +1446,14 @@ export class SparkyDesk extends Service {
           return parse(JSON.stringify(raw))
         }
       })()
-      const expanded = parsed.entries === undefined ? undefined : await this.expandDelegates(parsed.entries, request, held, signal)
+      const expanded = parsed.entries === undefined ? undefined : await this.expandDelegates(parsed.entries, request, held, signal, asking)
       signal.throwIfAborted()
       const homeActions = expanded?.rows
       const actions = parsed.actions ?? homeActions!.map(({ action }) => action)
       const notes = expanded?.notes ?? []
-      if (actions.length === 0) return { ...message, content: ['No proposal was made.', ...notes].join('\n\n') }
+      const existingHandoff = parsed.entries?.some(entry => entry.delegate?.mode === 'existing') === true
+      if (actions.length === 0) return { ...message, content: existingHandoff && notes.length > 0
+        ? notes.join('\n\n') : ['No proposal was made.', ...notes].join('\n\n') }
       const peers = await this.currentPeers(held, asking)
       const [action] = actions
       if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
@@ -1469,12 +1495,15 @@ export class SparkyDesk extends Service {
           if (call[0] === 'tasks.sendBack' && sendBacks.has(call[1])) actions.splice(index, 1)
         }
         const hasOnlyFixes = fixes.length === actions.length
+        const explicitSendBacks = new Set(plan.targets === undefined ? [] : checked.flatMap(({ call }) =>
+          call[0] === 'tasks.sendBack' ? [call[1]] : []))
         for (const [task, { projectId, notes }] of sendBacks) {
+          if (explicitSendBacks.has(task)) continue
           actions.push({ kind: 'send-back', task, note: [...notes].join(' ').slice(0, MOST_FEEDBACK) })
           plan.targets?.push({ projectId, cycleId: this.projectOf(projectId).currentCycleId })
         }
         checked = this.checkProposal(scope, plan, peers)
-        if (fix !== undefined && hasOnlyFixes && fixes.length === sendBacks.size && fixes.every(repair => repair.automatic
+        if (!existingHandoff && fix !== undefined && hasOnlyFixes && fixes.length === sendBacks.size && fixes.every(repair => repair.automatic
           && this.projectOf(repair.task.projectId).fixStoppedTasks === true)) {
           const result = await this.applyStopFixes(id, fixes, checked, fix)
           if (result !== undefined) return { ...message, id, content: result }
@@ -1496,7 +1525,7 @@ export class SparkyDesk extends Service {
       }
       const displayed = parsed.entries?.some(entry => entry.delegate !== undefined)
         ? [...new Set(parsed.entries.map(entry => entry.projectId))].flatMap(projectId =>
-          checked.filter((_, index) => homeActions?.[index]?.projectId === projectId))
+          checked.filter((_, index) => plan.targets?.[index]?.projectId === projectId))
         : checked
       const rows = home ? displayed.flatMap(action => proposalRows([action])) : proposalRows(checked)
       const { cycleId, ...rest } = plan
