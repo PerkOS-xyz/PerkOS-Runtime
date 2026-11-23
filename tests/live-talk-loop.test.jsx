@@ -125,6 +125,23 @@ it.each([
   }
 })
 
+it('signs live and saved Home replies with the Sparky role and project', async () => {
+  vi.stubGlobal('perkos', { desks: { list: async () => [] } })
+  const history = [
+    { role: 'assistant', content: 'Here is the plan.', source: 'fake', at: 0 },
+    { role: 'assistant', content: 'Ready for review.', sparkyProjectName: 'Cafe site', at: 0 },
+    { id: 'request-report-["request","docs","finished"]', role: 'assistant', content: 'Docs finished its part of "Update Home".', source: 'PerkOS Runtime', at: 0 },
+  ]
+  try {
+    await act(async () => root.render(<HomeView profile={{ name: 'Ana' }} sparky={sparky} bots={[sparky]} orgs={[]} runtimes={[]} firstDay history={history} live={turn} onSend={sent} />))
+    expect([...container.querySelectorAll('.msg-author')].map(label => label.firstChild.textContent)).toEqual([
+      'Sparky Admin', 'Sparky PM · Cafe site', 'Sparky PM · Docs', 'Sparky Admin',
+    ])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it('restores separate Home and project drafts after the renderer is recreated', async () => {
   const saved = new Map()
   const bridge = () => ({
