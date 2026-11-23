@@ -1800,8 +1800,22 @@ export interface FolderInfo {
   example: string
 }
 
+/** Pending on the computer that answered the read. Only its own window receives the card. */
+export type InboxProposal = {
+  proposalId: string
+  chatId: string
+  botId: string
+  projectId?: string
+  at: number
+  label: 'Sparky proposal pending'
+  card?: Extract<import('./sparky-status').SparkyCard, { kind: 'proposal' }>
+}
+
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
+  inbox: {
+    proposals(): Promise<InboxProposal[]>
+  }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   windows: { open(projectId: string): Promise<void> }

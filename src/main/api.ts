@@ -206,7 +206,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
-  'chats.history', 'chats.live', 'chats.folder', 'chats.access',
+  'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
@@ -884,6 +884,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
     // its own rule: here Sparky only answers and the chat only says what was done.
+    'inbox.proposals': () => {
+      const atWindow = host.local && host.peer === undefined
+      if (!atWindow && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.sparkyDesk.pendingProposals(atWindow)
+    },
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
     'projects.sparky.send': (id, message, spokenProposalId) => {
       const projectId = text(id, 'project')
