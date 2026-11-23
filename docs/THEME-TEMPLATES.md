@@ -71,6 +71,23 @@ Show catalogue cards under Networks alongside built-ins with a Published label a
 
 `BuiltInTheme.mark` references a bundled asset. `src/shared/trademarks.ts` exposes `themeNotices` and `stellarNotices`. `src/renderer/src/assets/theme-marks/NOTICE.md` records provenance, review date and display rules for `stellar-logo-white.png`. Apply the same review to each published mark: preserve proportions, color and clear space, choose an approved variant for the bar color, and display it separately from the app logo and project title. Keep it modest and avoid implying affiliation or endorsement. Display the required notices near the first or most prominent use and in credits, including native About where applicable. Tile notices appear on focus or selection. For Stellar, carry both the Stellar Development Foundation trademark attribution and the independent software / no affiliation, sponsorship or endorsement notice from `stellarNotices`. Carry notices with local copies and exports. People must have rights to the marks they supply; when rights are unverified, publish only the palette with the header off.
 
+## Theme Studio desk
+
+[Theme Studio](desks/theme-studio.json) is a public format-1 desk descriptor. Once it is published to the desk catalogue, select it when creating a project, choose a work folder, and seat a Codex agent as the Theme designer and another as the Theme reviewer. A second Codex designer can take a separate brief. Choose agent review in the app's review setting to route completed work to the reviewer. Sparky watches design and review progress. The wizard asks about the intended brand, network or person, the light or dark look, and the logo source and usage terms in one brief because the desk format allows one answer for `project.goal`.
+
+For the first catalogue release, create one project from this desk and give it the shared goal of preparing the network collection. Add these six tasks to its board. Each designer starts from the corresponding `builtInThemes` entry in `src/renderer/public/theme-palette.js` and records the chosen scheme and mark terms in the task brief.
+
+| Board task | Built-in palette reference |
+| --- | --- |
+| Design the Base template | `base` |
+| Design the Solana template | `solana` |
+| Design the Stellar template | `stellar` |
+| Design the Robinhood Chain template | `robinhood-chain` |
+| Design the Stacks template | `stacks` |
+| Design the Ethereum template | `ethereum` |
+
+Each task delivers one version 2 `.perkos-theme.json` file, board and chat previews, contrast results, and a record of the mark source, terms and required notices or the decision to leave the header off. The reviewer checks those deliverables and records approval per task. Once the template catalogue and Admin editor are available, a publisher opens one draft per approved template and publishes each through PerkOS Admin.
+
 ## Ordered build tasks
 
 Paths are repo-relative. API and Admin paths are proposed integration points because those source trees are outside this checkout. Tests ship with each step.
