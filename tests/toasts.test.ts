@@ -13,11 +13,12 @@ describe('toastOf', () => {
     ['done', 'P-1 is done', false],
     ['sent-back', 'P-1 was sent back', false],
     ['failed', 'P-1 stopped', true],
-    ['question', 'P-1 needs you', true],
+    ['question', 'P-1 needs you', false],
   ] as const)('shows %s', (milestone, title, sticky) => {
     expect(toastOf({ ...event, milestone })).toEqual({
       id: 'project:task', projectId: 'project', taskId: 'task',
       title, body: event.name, sticky, at: event.at,
+      ...(milestone === 'question' ? { durationMs: 15_000 } : {}),
     })
   })
 
@@ -67,8 +68,8 @@ describe('addToast', () => {
     expect(list).toEqual([first, second, third])
   })
 
-  it('appends and drops the oldest non-sticky toast at the default limit', () => {
-    expect(addToast([first, second, third], fourth)).toEqual([first, third, fourth])
+  it('appends and drops the oldest toast at the default limit', () => {
+    expect(addToast([first, second, third], fourth)).toEqual([second, third, fourth])
   })
 
   it('drops the oldest toast when all are sticky', () => {
