@@ -88,7 +88,10 @@ const untouched = (ctx: Context, agents: number): void => {
 describe('the desks this computer has', () => {
   it('lists the Development desk shipped with the app and hands it over whole', async () => {
     const ctx = await core()
-    expect(ctx.desks.list()).toEqual([expect.objectContaining({ id: 'development', name: 'Development', tier: 'public', version: 1, seats: 3 })])
+    expect(ctx.desks.list()).toEqual([
+      expect.objectContaining({ id: 'development', name: 'Development', tier: 'public', version: 1, seats: 3 }),
+      expect.objectContaining({ id: 'theme-studio', name: 'Theme Studio', tier: 'public', version: 1, seats: 3 }),
+    ])
     expect(ctx.desks.get('development').steps.map(step => step.id)).toEqual(['code', 'project', 'team', 'reach'])
     expect(() => ctx.desks.get('trading')).toThrow('This computer does not have that desk.')
     await ctx.fiber.dispose()
