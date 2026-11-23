@@ -1348,6 +1348,20 @@ export class Projects extends Service {
     return task.ownerNode === undefined || task.ownerNode === this.ctx.nodes.self().id
   }
 
+  taskPlanner(task: Task) {
+    const columns = this.boardColumns(task.projectId)
+    if (resolveBoardColumn(task, columns).kind !== 'plan') return undefined
+    const column = columns?.find(each => each.kind === 'plan')
+    if (column?.kind !== 'plan') return undefined
+    return this.desk(task.projectId).team?.find(each => each.seat === column.seat)
+  }
+
+  planningRevision(task: Task): string {
+    return createHash('sha256').update(JSON.stringify([
+      task.name, task.prompt, task.acceptance, task.files, task.parents, task.outsideWaits,
+    ])).digest('hex')
+  }
+
   /** Write the planner evidence and apply an accepted brief in the same write. */
   recordTaskPlanning(id: string, expected: Task['planning'], result: TaskPlanning): Task {
     const task = this.task(id)
@@ -1356,9 +1370,11 @@ export class Projects extends Service {
       || resolveBoardColumn(task, this.boardColumns(task.projectId)).kind !== 'plan') {
       throw new Error('This task is unavailable for planning.')
     }
-    if (!planning || planning.request !== task.prompt || !isDeepStrictEqual(task.planning, expected)
-      || (planning.state !== 'running' && (expected?.state !== 'running'
-        || planning.attemptId !== expected.attemptId || planning.revision !== expected.revision))) {
+    if (!planning || planning.request !== task.prompt || planning.revision !== this.planningRevision(task)
+      || !isDeepStrictEqual(task.planning, expected)
+      || (planning.state === 'running'
+        ? expected?.state === 'running' || expected?.state === 'split' || planning.attemptId === expected?.attemptId
+        : expected?.state !== 'running' || planning.attemptId !== expected.attemptId || planning.revision !== expected.revision)) {
       throw new Error('The planning evidence is invalid or out of date.')
     }
     this.ctx.oplog.write(projectScope(task.projectId), TASK, id, {
