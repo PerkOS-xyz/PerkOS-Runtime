@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -199,6 +199,32 @@ describe('a project\'s shared plan', () => {
       expect(ctx.projects.board(project.id)).toEqual([])
       expect(ctx.plans.get(project.id)).toMatchObject({ id: draft.id, state: 'plan_proposed' })
       expect(ctx.projects.project(project.id)?.autoRun).not.toBe(true)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('adds consumers and their tests to a draft that changes a shared type', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Bookings', goal: '' })
+      const folder = folders.at(-1)!
+      mkdirSync(join(folder, 'src'))
+      mkdirSync(join(folder, 'tests'))
+      writeFileSync(join(folder, 'tsconfig.json'), JSON.stringify({ compilerOptions: { paths: { '#booking': ['./src/index.ts'] } } }))
+      writeFileSync(join(folder, 'src', 'booking.ts'), 'export interface Booking { seats: number }')
+      writeFileSync(join(folder, 'src', 'index.ts'), 'export type { Booking } from "./booking"')
+      writeFileSync(join(folder, 'src', 'page.tsx'), 'import type { Booking as Row } from "#booking"; export const seats = (row: Row) => row.seats')
+      writeFileSync(join(folder, 'tests', 'page.test.ts'), 'import { seats } from "../src/page"')
+      writeFileSync(join(folder, 'src', 'unrelated.ts'), '// import type { Booking } from "./booking"')
+      const consumers = Array.from({ length: 31 }, (_, index) => `src/consumer-${index}.ts`)
+      for (const file of consumers) writeFileSync(join(folder, file), 'import type { Booking } from "./booking.js"')
+      ctx.projects.setFolder(project.id, folder)
+      draftReply = JSON.stringify({ tasks: [{ name: 'Require a date on Booking', files: ['src/booking.ts'] }] })
+
+      const plan = await ctx.plans.draft(project.id)
+      const expected = ['src/booking.ts', 'src/index.ts', 'src/page.tsx', 'tests/page.test.ts', ...consumers].sort()
+      expect(plan.tasks[0]?.files?.toSorted()).toEqual(expected)
+      ctx.plans.approve(project.id, plan.id, false)
+      expect(ctx.projects.board(project.id)[0]?.files?.toSorted()).toEqual(expected)
     } finally { await ctx.fiber.dispose() }
   })
 
