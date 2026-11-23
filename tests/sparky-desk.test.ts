@@ -637,6 +637,49 @@ describe("a project's own chat with Sparky", () => {
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
 
+  it.each(['project', 'home'] as const)('answers open pull request requests from task records in %s chat on Codex', async chat => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.bots.update(sparky.id, { runtime: 'codex' })
+      const { project, task } = stuck(ctx)
+      const pr = 'https://github.com/example/coffee/pull/42'
+      ctx.projects.record(task.id, {
+        pr, dispatchState: 'awaiting_merge',
+        proof: [
+          { status: 'failed', label: 'Tests', at: 1 },
+          { status: 'passed', label: 'Pull request', at: 2 },
+        ],
+      })
+      const closed = ctx.projects.createTask({ projectId: project.id, name: 'Closed change' })
+      ctx.projects.record(closed.id, { pr: 'https://github.com/example/coffee/pull/41', status: 'Done', reviewClosed: true })
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Tea shop', goal: 'Sell tea online.' })
+      const foreign = ctx.projects.createTask({ projectId: other.id, name: 'Tea checkout' })
+      ctx.projects.record(foreign.id, { pr: 'https://github.com/example/tea/pull/7' })
+
+      const question = 'Can you review and merge the open pull requests for Coffee shop?'
+      const chatId = chat === 'home' ? sparky.id : sparkyChatId(project.id)
+      const { turnId } = chat === 'home' ? ctx.sparkyDesk.sendHome(question) : ctx.sparkyDesk.send(project.id, question)
+      const [user, reply] = ctx.chats.history(chatId).slice(-2)
+      expect(user).toMatchObject({ role: 'user', content: question })
+      expect(reply).toMatchObject({ id: turnId, replyTo: user!.id, role: 'assistant' })
+      expect(reply?.content).toContain('can’t verify which pull requests are open on GitHub, see live GitHub checks, or merge')
+      expect(reply?.content).toContain(task.code + ' ' + task.name)
+      expect(reply?.content).toContain(pr)
+      expect(reply?.content).toContain('Recorded task checks — Tests failed.')
+      expect(reply?.content).not.toMatch(/Pull request passed|\/pull\/41|\/pull\/7/)
+      expect(reply?.card).toBeUndefined()
+
+      ctx.projects.record(task.id, { status: 'Done' })
+      const empty = chat === 'home' ? ctx.sparkyDesk.sendHome('Run gh pr list for Coffee shop') : ctx.sparkyDesk.send(project.id, 'Run gh pr list')
+      expect(ctx.chats.history(chatId).at(-1)).toMatchObject({
+        id: empty.turnId,
+        content: expect.stringContaining('No pull requests recorded on unfinished tasks.'),
+      })
+      expect(requests).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each([
     [MERGE_CARD_CONFLICT, true, 'Sparky brings the latest main next.'],
     [MERGE_CARD_CONFLICT, false, 'Resolve the conflicts and merge the pull request on GitHub.'],
