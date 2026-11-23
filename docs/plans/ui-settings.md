@@ -1,6 +1,6 @@
 # Settings review
 
-The current desktop proof contains three Themes captures. Earlier desktop proof provides six more Settings and Activity screens at 1280×800. The earlier Account and This computer captures still show Usage, Health and Logs in the Settings rail. Current routing comes from the components and the Activity capture.
+The desktop proof includes ten captures across seven sections. The Account and This computer captures still show Usage, Health and Logs in the Settings rail. Current routing comes from the components and the Activity capture. The open Settings menu and Models findings come from component review.
 
 ## Screens and capture coverage
 
@@ -16,7 +16,9 @@ The current desktop proof contains three Themes captures. Earlier desktop proof 
 | Account | Default 1280×800 `shot-bbbabf6c-ad58-4f9a-a327-50a730ed87b2.png` | `account` or `settings-profile`; desktop for signed-in and failed states | Edit the name and save, or start optional sign-in and finish in the browser. Session management also opens the browser. |
 | Health | Default 1280×800 `shot-e698e99b-b2d0-4468-a78e-2707b55d3af4.png` | `health`; desktop via Activity → Health or Settings menu → Health | Open the report, find the incident or computer, and save a report locally if needed. |
 
-The open Settings menu and Models still lack inspected captures. The two required sizes in default, PerkOS Light and Stellar remain outstanding for all screens. The local Electron launcher exited with SIGABRT during both view listing and a 1440×900 General capture attempt. The desktop proof run produced the Themes images listed above. The open Settings menu and active search have no registered view. The registered `themes-stellar` view scrolls to Networks. The available PerkOS Light image is a board capture. Use the live app for Settings theme combinations without a registered view.
+The requested desktop matrix remains open for all nine screens. Both `npm run shot` and the 1440×900 `settings-models` command exited with SIGABRT before a page could open in this session. The app’s desktop session produced the images listed above. Static registry discovery confirms the view names. The runner applies themes from a view’s `globalTheme` or `projectTheme` configuration. The Settings views have no theme flag, and `themes-stellar` opens after scrolling to Networks. The available PerkOS Light proof is a board capture.
+
+For each table row, capture at 1440×900 and 1024×700 with PerkOS, PerkOS Light and Stellar applied. Start at the top with the selected section visible. Use the live desktop menu for the open popover and for theme combinations without registered views. Keep additional captures of search results, connection steps and pairing states with their base capture. Use names in the form `<view>-<theme>-<size>.png` for manual desktop captures and record the actual proof filename when the app assigns it. Check the full desktop shell where fixtures omit the app sidebar.
 
 The Models fixture shows a built-in download, Ollama, Codex and a **Groq** key provider. **Grok** is a subscription source alongside Claude Code and Codex in `src/main/plugins/runtime-subscriptions/vendors.ts`. The vendor install, sign-in, waiting and ready states and invalid and checking key states still need desktop review. The Devices capture shows remote access enabled and paired devices. Remote access off, empty devices, no network and expired code also need desktop review.
 
