@@ -326,10 +326,23 @@ describe('coordinator project settings and cycles', () => {
   })
 })
 
-// These integration cases start real statistics workers, sometimes on both fixture computers.
-describe('the coordinator self-repair score', { timeout: 60_000 }, () => {
+describe('the coordinator self-repair score', () => {
   let client: Coordinator
   let projectId: string
+
+  function readFactsInProcess(ctx: Context, dataDir: string): void {
+    const reader = new StatsReader(dataDir)
+    vi.spyOn(ctx.stats, 'facts').mockImplementation(async range => {
+      ctx.log.flush()
+      return reader.facts({
+        range, revision: 0, self: ctx.nodes.self(),
+        agents: ctx.bots.list().map(({ id, name }) => ({ id, name })),
+      }, () => ({ projects: ctx.projects, oplog: ctx.oplog }))
+    })
+  }
+
+  // These two cases start the TypeScript statistics worker and load its dependencies.
+  const workerTimeout = 60_000
 
   beforeEach(async () => {
     for (const [index, ctx] of [here, studio].entries()) {
@@ -354,12 +367,14 @@ describe('the coordinator self-repair score', { timeout: 60_000 }, () => {
   })
 
   it('counts journal entries from the paired computer and a linked computer', async () => {
+    readFactsInProcess(here, dirs[0]!)
+    readFactsInProcess(studio, dirs[1]!)
     expect(await callTool(client, 'self_repair', { project: projectId, days: 2 })).toMatchObject({
       project: 'Runtime', total: { repaired: 2 }, days: [{ repaired: 0 }, { repaired: 2 }], missing: [],
     })
   })
 
-  it('returns the same statistics as reading the journal and project data in process', async () => {
+  it('returns the same statistics as reading the journal and project data in process', { timeout: workerTimeout }, async () => {
     const self = here.nodes.self()
     const task = here.projects.createTask({ projectId, name: 'Finished task', status: 'Done', ownerNode: self.id })
     const review: ReviewRecord = {
@@ -389,7 +404,7 @@ describe('the coordinator self-repair score', { timeout: 60_000 }, () => {
     })
   })
 
-  it('shares nearby calls and refreshes changed statistics without reading sources on the main thread', async () => {
+  it('shares nearby calls and refreshes changed statistics without reading sources on the main thread', { timeout: workerTimeout }, async () => {
     const now = Date.now()
     const range = { from: now - 60_000, to: now, projectId }
     const local = createApi(here, helper(false)).handlers['stats.get']!
@@ -438,6 +453,8 @@ describe('the coordinator self-repair score', { timeout: 60_000 }, () => {
   })
 
   it.each(['local', 'linked', 'offline'] as const)('reports a %s failure and journals it once', async failure => {
+    readFactsInProcess(here, dirs[0]!)
+    readFactsInProcess(studio, dirs[1]!)
     const local = failure === 'local'
     const reason = failure === 'offline' ? 'That linked computer is offline.' : 'Statistics failed.'
     if (failure === 'offline') vi.mocked(here.nodes.call).mockRejectedValueOnce(new Error(reason))
