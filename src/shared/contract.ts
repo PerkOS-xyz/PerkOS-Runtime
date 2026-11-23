@@ -480,6 +480,11 @@ export interface ListenerRun {
   outcome: ListenerOutcome
 }
 
+export interface ListenerTestResult {
+  run: ListenerRun
+  preview?: ListenerAction & { name: string }
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -1829,6 +1834,14 @@ export interface PerkosApi {
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
     create(input: { deskId: string; version?: number; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+  }
+  listeners: {
+    list(projectId: string): Promise<Listener[]>
+    save(projectId: string, draft: ListenerDraft): Promise<Listener>
+    pause(projectId: string, id: string, paused: boolean): Promise<Listener>
+    test(projectId: string, id: string, sample: unknown): Promise<ListenerTestResult>
+    log(projectId: string, id: string): Promise<ListenerRun[]>
+    remove(projectId: string, id: string): Promise<void>
   }
   routines: {
     list(projectId: string): Promise<Routine[]>

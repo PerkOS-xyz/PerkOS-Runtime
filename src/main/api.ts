@@ -40,6 +40,7 @@ import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
+import type {} from './core/listeners'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -123,7 +124,9 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -742,6 +745,28 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
       return host.saveDesk(desk.id + '.desk.json', json)
     },
+    'listeners.list': id => ctx.listeners.list(text(id, 'project')),
+    'listeners.save': (id, value) => {
+      const listenerId = optionalText(field(value, 'id'), 'listener')
+      const action = field(value, 'action')
+      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || field(action, 'kind') !== 'board-task') {
+        throw new Error('Choose a local webhook and board task action.')
+      }
+      return ctx.listeners.save(text(id, 'project'), {
+        ...(listenerId === undefined ? {} : { id: listenerId }),
+        name: text(field(value, 'name'), 'name'),
+        source: { kind: 'local-webhook' },
+        rule: text(field(value, 'rule'), 'rule'),
+        action: { kind: 'board-task', agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') },
+      })
+    },
+    'listeners.pause': (projectId, id, paused) => {
+      if (typeof paused !== 'boolean') throw new Error('Choose whether to pause the listener.')
+      return ctx.listeners.pause(text(projectId, 'project'), text(id, 'listener'), paused)
+    },
+    'listeners.test': (projectId, id, sample) => ctx.listeners.test(text(projectId, 'project'), text(id, 'listener'), sample),
+    'listeners.log': (projectId, id) => ctx.listeners.log(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
       const projectId = text(id, 'project')
@@ -1519,6 +1544,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
+      if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
@@ -1610,10 +1636,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return host.openExternal(target.toString())
     },
   }
-  // The same rule for every such call, in one place: a new handler only has to be named in the list.
+  // Apply the caller restrictions to the registered handlers.
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
-  for (const name of WINDOW_ONLY) if (!host.local) handlers[name] = refuse
+  if (!host.local) {
+    for (const name of WINDOW_ONLY) handlers[name] = refuse
+    // Listener configuration, tests and results belong to the window on the owning computer.
+    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.')) handlers[name] = refuse
+  }
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
   if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }

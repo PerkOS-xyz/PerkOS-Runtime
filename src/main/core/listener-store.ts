@@ -150,13 +150,22 @@ export class ListenerStore {
     })
   }
 
-  nextPending(projectId: string, id: string): { run: ListenerRun; event: ListenerEvent } | undefined {
+  nextPending(projectId: string, id: string): { run: ListenerRun; event: ListenerEvent; deliveryKey: string } | undefined {
     const listener = this.get(projectId, id)
     if (!listener?.enabled) return
     const row = this.db.database.prepare(
       "SELECT * FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued' AND received_at > ? ORDER BY received_at, rowid LIMIT 1",
-    ).get(projectId, id, this.now() - LISTENER_LIMITS.pendingMs) as (RunRow & { fields: string }) | undefined
-    if (row) return { run: readRun(row), event: { source: listener.source.kind, fields: JSON.parse(row.fields) } }
+    ).get(projectId, id, this.now() - LISTENER_LIMITS.pendingMs) as (RunRow & { fields: string; delivery_key: string }) | undefined
+    if (row) return { run: readRun(row), deliveryKey: row.delivery_key, event: { source: listener.source.kind, fields: JSON.parse(row.fields) } }
+  }
+
+  pendingListeners(): Listener[] {
+    const rows = this.db.database.prepare(
+      `SELECT listeners.* FROM listeners WHERE owner_node = ? AND enabled = 1 AND EXISTS (
+        SELECT 1 FROM listener_runs WHERE project_id = listeners.project_id AND listener_id = listeners.id AND status = 'queued'
+      )`,
+    ).all(this.ownerNode) as ListenerRow[]
+    return rows.map(readListener)
   }
 
   complete(projectId: string, id: string, runId: string, outcome: Completion): boolean {
@@ -180,7 +189,6 @@ export class ListenerStore {
     return this.db.transaction(() => {
       if (!this.get(projectId, id)) return
       const receivedAt = this.now()
-      this.prune(receivedAt)
       if (!this.hasLedgerCapacity()) throw new Error('Listener ledger is full.')
       const outcome: ListenerOutcome = { status: matched ? 'test-match' : 'test-no-match' }
       const run = { id: randomUUID(), projectId, listenerId: id, receivedAt, outcome }
