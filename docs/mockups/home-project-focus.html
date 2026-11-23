@@ -7,13 +7,13 @@
 <style>
   :root {
     color-scheme: dark;
-    --bg: #0d0a09;
-    --surface: #1b1512;
-    --raised: #15100e;
-    --ink: #f4ebe4;
-    --muted: #a8978b;
-    --line: #49362d;
-    --warn: #f2c063;
+    --bg: #0e0716;
+    --surface: #1d1029;
+    --raised: #1b1833;
+    --ink: #faf4ff;
+    --muted: #c8b6d3;
+    --line: #5e3868;
+    --warn: #fab46c;
     --green: #7fd6a3;
   }
   * { box-sizing: border-box; }
@@ -27,7 +27,7 @@
   section { margin-top: 26px; }
   .options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 8px; }
   article { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-  article:first-child > h3 { color: var(--green); }
+  article:first-child > h3 { color: var(--ink); }
   .card {
     display: grid; align-content: start; gap: 9px; flex: 1; overflow-wrap: anywhere;
     background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 11px;
@@ -43,9 +43,9 @@
   .bar span { flex: var(--count) 1 0; background: var(--step); }
   .counts { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; }
   .counts span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: var(--step); margin-right: 4px; }
-  .step-0 { --step: #665348; }
-  .step-1 { --step: #ff6a2b; }
-  .step-2 { --step: #ffb27a; }
+  .step-0 { --step: #76437b; }
+  .step-1 { --step: #fd8f50; }
+  .step-2 { --step: #fab46c; }
   .step-3 { --step: var(--green); }
   @media (max-width: 740px) { .options { grid-template-columns: 1fr; } }
 </style>
@@ -63,7 +63,7 @@
         <div class="card">
         <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
         <div class="row"><h4>Needs attention</h4>
-          <p>No requests for you.</p><p class="alert">The builder is revising 1 returned task.</p><span class="button">Open project</span></div>
+          <p>No requests for you.</p><p class="alert">1 task was sent back.</p><span class="button">Open project</span></div>
         <div class="row"><h4>Happening now</h4>
           <p>1 task building · none in review</p><p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span></div>
         <div class="row"><h4>Finished</h4>
@@ -75,7 +75,7 @@
         <div class="card">
         <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
         <p class="lead">1 task building</p>
-        <p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span><p class="muted">No action needed from you. 1 task was sent back to the builder.</p>
+        <p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span><p class="muted">No action needed from you. 1 task was sent back.</p>
         <div class="row"><p>3 tasks finished today</p><p class="muted">3 of 6 finished overall</p><span class="button">Open project</span></div>
         </div>
       </article>
@@ -83,7 +83,7 @@
         <h3>C · Keep the flow bar</h3>
         <div class="card">
         <header><strong>Project focus</strong><span class="picker">Runtime changes <span aria-hidden="true">⌄</span></span></header>
-        <p>No action needed from you.</p><p class="alert">1 task was sent back to the builder.</p><span class="button">Open project</span>
+        <p>No action needed from you.</p><p class="alert">1 task was sent back.</p><span class="button">Open project</span>
         <div class="bar" aria-hidden="true"><span class="step-0" style="--count:2"></span><span class="step-1" style="--count:1"></span><span class="step-3" style="--count:3"></span></div>
         <div class="counts"><span class="step-0">2 queued</span><span class="step-1">1 building</span><span class="step-2">0 in review</span><span class="step-3">3 finished</span></div>
         <p class="muted">RUN-42 Keep local turns within the context window</p><span class="button">Open task</span><p>3 tasks finished today</p>

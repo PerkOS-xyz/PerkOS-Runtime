@@ -4,16 +4,16 @@ The project picker scopes every answer to the selected project.
 
 ## What I want to know when I open Home
 
-The 2026-11-16 demo values below come from the task report. The fixture column comes from rendering the plain Home screenshot fixture with chat closed and checking the resulting DOM. The 1280 × 800 desktop capture is first in the app’s proof queue. Electron exited with `SIGABRT` in this session, and the available Home screenshot has the Knowledge graph open over the card.
+Screenshot 1 in the app’s proof is the 1280 × 800 Home capture from `npm run shot -- --view home`. Project focus occupies x 279–783 and y 480–800, directly below Needs you, with **Runtime changes** selected.
 
-| Question | Reported demo | Rendered Home fixture and gap |
+| Question | What Screenshot 1 shows | What the card answers |
 | --- | --- | --- |
-| What is my project doing right now? | “Building now” lists one task. The four-color bar and legend summarize Waiting, Building, Review and Done. | The bar has four segments with the legend Waiting 7, Building 5, Review 3 and Done 21. “Building now” follows the legend with five named builds, starting with “TASK-8 Improve runtime behavior 1”. Review only shows a count. |
-| Is anything stuck or waiting for me? | “1 sent back” leaves ownership and the next action unclear. | The Runtime changes chip reads “No problems” because the fixture has zero failed, sent-back and merge-blocked tasks. The separate Needs you list still shows a Runtime changes review request and merge decision alongside a Customer research question, with another Runtime changes review under “1 more”. “Waiting 7” gives no owner or next action. |
-| Is it moving? | “50%” leads, followed by “3/6 done” and “3 done today”. One build is in progress. | The fixture renders “58%”, “21/36 done” and “21 done today”. The percent and fraction express the same overall progress. Today's count and the build rows answer the question more directly. |
-| What finished? | “3 done today” gives the count. | The fixture shows “21 done today”. The completion line has no task names or action to open completed work. |
+| What is my project doing right now? | “Building now” shows five named tasks, TASK-8 through TASK-12. The first three show Ada · PerkOS and the last two show Scout · Mac mini. The legend shows “Building 5” and “Review 3”. | The build list names the work and its owners. Review is visible as a count only. Both sit below the completion figures and flow bar. |
+| Is anything stuck or waiting for me? | Project focus says “No problems” and “Waiting 7”. Directly above it, Needs you shows Runtime changes task TASK-22 awaiting review for 2 h and TASK-23 awaiting a decision for 1 h, with “Open task” and “Open PR” actions. | The selected project has at least two visible requests despite the reassuring chip. “Waiting 7” gives no reason, owner or next action for those seven tasks. |
+| Is it moving? | The top line leads with “58%” and “21/36 done”, followed by “21 done today”. Five entries appear under “Building now”. | Today's completions and running builds show activity. The percentage and fraction repeat the same overall progress and take the first two positions. |
+| What finished? | “21 done today” and “Done 21” give counts. The only task buttons in the card are under “Building now”. | The card tells me how many finished. Finding which tasks finished requires leaving the card, which offers no completion link. |
 
-[Card renderer](../../src/renderer/src/home/HomeDataPanel.tsx) · [Home capture fixture](../../src/renderer/src/ShotHome.tsx) · [Issue counting](../../src/main/core/home.ts) · [Home data contract](../../src/shared/contract.ts)
+[Card renderer](../../src/renderer/src/home/HomeDataPanel.tsx) · [Issue counting](../../src/main/core/home.ts) · [Home data contract](../../src/shared/contract.ts)
 
 ## Options
 
