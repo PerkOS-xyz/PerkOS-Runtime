@@ -20,6 +20,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
+import { applyBoardEvent, type BoardDelta } from '../src/shared/board-events'
 import { sharedData } from './shared-data'
 import { freePort } from './free-port'
 
@@ -72,6 +73,45 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+it('round trips workflow evidence through oplog sync, snapshots and compact board deltas', async () => {
+  const { ctx: source } = await machine(false)
+  const { ctx: peer } = await machine(false)
+  const project = source.projects.create({ orgId: source.orgs.active(), name: 'Evidence' })
+  peer.projects.adopt(project)
+  const scope = `project:${project.id}`
+  const task = source.projects.createTask({ projectId: project.id, name: 'Change' })
+  const sync = () => peer.oplog.apply(scope, source.oplog.since(scope, peer.oplog.vector(scope)))
+  sync()
+  await until(() => peer.projects.publishedBoard(project.id).tasks.length === 1)
+  const before = peer.projects.publishedBoard(project.id)
+  expect(before.tasks[0]).not.toHaveProperty('planning')
+  expect(before.tasks[0]).not.toHaveProperty('reviewApproval')
+
+  const published: BoardDelta[] = []
+  peer.on('tasks/published', delta => { if (delta.projectId === project.id) published.push(delta) })
+  const planning = { attemptId: 'plan-1', revision: 'input-1', request: '', state: 'split', slices: [
+    { name: 'First', prompt: 'Add the parser', acceptance: 'Parse valid input', files: ['src/parser.ts'] },
+    { name: 'Second', prompt: 'Use the parser', acceptance: 'Show the result', files: ['src/app.ts'] },
+  ] }
+  const reviewApproval = { reviewId: 'review-1', source: 'submission', at: Date.now() }
+  source.oplog.write(scope, 'task', task.id, { planning, reviewApproval })
+  sync()
+  await until(() => published.length === 1)
+  expect(published[0]?.changed).toMatchObject([{ id: task.id, fields: { planning, reviewApproval } }])
+  const received = applyBoardEvent(before, JSON.parse(JSON.stringify(published[0])))
+  expect(received?.tasks[0]).toMatchObject({ planning, reviewApproval })
+  expect(received).toEqual(peer.projects.publishedBoard(project.id))
+
+  source.oplog.write(scope, 'task', task.id, { planning: null, reviewApproval: null })
+  sync()
+  await until(() => published.length === 2)
+  expect(published[1]?.changed[0]?.unset).toEqual(expect.arrayContaining(['planning', 'reviewApproval']))
+  const cleared = applyBoardEvent(received, published[1]!)
+  expect(cleared?.tasks[0]).not.toHaveProperty('planning')
+  expect(cleared?.tasks[0]).not.toHaveProperty('reviewApproval')
+  expect(cleared).toEqual(peer.projects.publishedBoard(project.id))
 })
 
 describe('one board across linked computers', () => {

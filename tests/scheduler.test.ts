@@ -92,6 +92,67 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it('runs Plan without a builder slot and waits for the bound builder without picking or moving', async () => {
+  const ctx = await core()
+  try {
+    const planner = ctx.bots.create({ ...agent, name: 'Planner' })
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Seat board' })
+    const nodeId = ctx.nodes.self().id
+    const bind = (builderNode: string, builderId: string) => ctx.oplog.write(`project:${project.id}`, 'project', project.id, {
+      boardColumnsEnabled: true,
+      desk: { id: 'desk', version: 1, name: 'Desk', descriptor: { columns: [
+        { id: 'plan', kind: 'plan', label: 'Plan', seat: 'planner' },
+        { id: 'build', kind: 'build', label: 'Build', seat: 'builder' },
+        { id: 'review', kind: 'review', label: 'Review', seat: 'reviewer' },
+        { id: 'approve', kind: 'approve', label: 'Approve' },
+        { id: 'done', kind: 'done', label: 'Done' },
+      ] } },
+      team: [
+        { seat: 'planner', role: 'researcher', agentId: planner.id, agentName: planner.name, nodeId },
+        { seat: 'builder', role: 'builder', agentId: builderId, agentName: builder.name, nodeId: builderNode },
+      ],
+    })
+    bind('another-computer', builder.id)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Seat work', prompt: 'Change the app' })
+    const requests: string[] = []
+    answer = async request => {
+      requests.push(request.bot.id)
+      return request.bot.id === planner.id
+        ? JSON.stringify({ state: 'accepted', brief: { prompt: 'Update the app', acceptance: 'Run checks', files: ['src/app.ts'] } })
+        : 'Build completed.'
+    }
+    const pick = vi.spyOn(ctx.work, 'pickAgent')
+    ctx.work.setBuilderLimit(0)
+    expect(await ctx.scheduler.look()).toEqual([])
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    await expect.poll(() => ctx.projects.task(task.id)?.planning?.state).toBe('accepted')
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(task.id)?.waitNotice).toContain('computer assigned to the builder seat')
+    await expect(ctx.work.assignAndStart(task.id)).rejects.toThrow('computer assigned to the builder seat')
+    bind(nodeId, 'missing-builder')
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(task.id)?.waitNotice).toContain('assigned builder is unavailable')
+    bind(nodeId, builder.id)
+    ctx.oplog.write(`project:${project.id}`, 'task', task.id, {
+      ownerNode: nodeId, pin: { nodeId: 'stale-pin', agentId: planner.id }, placement: { at: Date.now() },
+    })
+    await ctx.scheduler.look()
+    expect(ctx.projects.task(task.id)?.waitNotice).toContain('every builder slot is taken')
+    expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: nodeId, pin: { nodeId: 'stale-pin' } })
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 0 })
+    ctx.work.setBuilderLimit(1)
+    await ctx.scheduler.look()
+    await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+    expect(ctx.projects.task(task.id)).toMatchObject({ agentId: builder.id, ownerNode: nodeId })
+    expect(ctx.projects.task(task.id)?.pin).toBeUndefined()
+    expect(ctx.projects.task(task.id)?.placement).toBeUndefined()
+    expect(pick).not.toHaveBeenCalled()
+    expect(requests).toEqual([planner.id, builder.id])
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('starts a received command-denial retry on a board with automatic starts off', async () => {
   const ctx = await core()
   try {

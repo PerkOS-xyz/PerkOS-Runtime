@@ -180,6 +180,28 @@ function swap(a: Context, b: Context, scope: string): void {
 }
 
 describe('a project\'s shared plan', () => {
+  it('refuses direct materialization when the board uses assigned seats', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Workflow board' })
+      draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Design the booking page' }] })
+      const draft = await ctx.plans.draft(project.id)
+      ctx.oplog.write(`project:${project.id}`, 'project', project.id, {
+        boardColumnsEnabled: true,
+        desk: { id: 'desk', version: 1, name: 'Desk', descriptor: { columns: [
+          { id: 'build', kind: 'build', label: 'Build', seat: 'builder' },
+          { id: 'review', kind: 'review', label: 'Review', seat: 'reviewer' },
+          { id: 'approve', kind: 'approve', label: 'Approve' },
+          { id: 'done', kind: 'done', label: 'Done' },
+        ] } },
+      })
+      expect(() => ctx.plans.approve(project.id, draft.id, true)).toThrow('board’s workflow')
+      expect(ctx.projects.board(project.id)).toEqual([])
+      expect(ctx.plans.get(project.id)).toMatchObject({ id: draft.id, state: 'plan_proposed' })
+      expect(ctx.projects.project(project.id)?.autoRun).not.toBe(true)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('is drafted from every computer\'s agents, edited, and approved into the board once', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ name: 'Claude', role: 'designer', runtime: 'fake', model: '', instructions: '' })

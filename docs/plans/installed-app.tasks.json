@@ -1,0 +1,104 @@
+[
+  {
+    "key": "package",
+    "name": "Build installed artifacts with matching build metadata",
+    "prompt": "Pin the packager. Add unsigned macOS staging and Omarchy AppImage targets with isolated test data, package existing build output and native assets, and stamp the release version from full commit history. Only these files may change: package.json, package-lock.json, electron-builder.config.cjs, scripts/package-release.mjs, src/main/build-version.ts, tests/build-version.test.ts, tests/package-release.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Metadata tests cover missing history and version mismatch. Staged artifacts start without the runtime checkout and exercise coordinator, SQLite, terminal and audio on target architectures.",
+    "waits": []
+  },
+  {
+    "key": "mac-sign",
+    "name": "Sign and notarize the macOS distribution",
+    "prompt": "On the approved release Mac produce the signed, notarized and stapled DMG and the update ZIP containing the stapled app. Use the Developer ID Application identity from the keychain and invoke notarytool only with a named keychain profile for authentication. Keep Apple IDs, passwords and keys out of code, task text, PRs and logs. Only these files may change: electron-builder.config.cjs, scripts/package-release.mjs, scripts/sign-mac-release.mjs, tests/sign-mac-release.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Mocked subprocess tests cover profile-name-only authentication and failure gates. A release Mac dry run produces signature, stapling and Gatekeeper proof without publishing.",
+    "waits": [
+      "package"
+    ]
+  },
+  {
+    "key": "data-path",
+    "name": "Preserve the existing installed and source data path",
+    "prompt": "Pin the PerkOS Bot data root with the existing PERKOS_DATA_DIR and XDG behavior. Keep the Electron subfolder and both locks. Preserve the source path for existing installations and add a read-only cutover preflight against the inventory path, existing credential and node fingerprint before startCore. Fail on mismatch without creating a parallel store or replacement credentials. Only these files may change: src/main/index.ts, src/main/runtime-data-path.ts, tests/runtime-data-path.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover macOS, Linux, overrides, a wrong path and a locked or changed keychain. Preflight verifies the existing fingerprint without writing runtime data.",
+    "waits": []
+  },
+  {
+    "key": "feed",
+    "name": "Publish and verify signed staged releases",
+    "prompt": "Define the signed manifest, local verification and cohort logic. Add a release-side signing command and feed publishing instructions, including trusted first-install AppImage verification and persistence of accepted policy sequence across restarts. Read the approved feed URL and public keys from packaged configuration. Download into private staging and verify bytes before handoff. Only these files may change: electron-builder.config.cjs, scripts/sign-release-feed.mjs, src/main/core/release-feed.ts, docs/releases/installed-feed.md, tests/release-feed.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover tampering, replay across restarts, same-policy retry, expiry, platform, redirect, size, digest, key rotation, deterministic cohorts and a higher-sequence pause. No private signing material is packaged.",
+    "waits": [
+      "package",
+      "mac-sign"
+    ]
+  },
+  {
+    "key": "handoff",
+    "name": "Apply verified packaged updates and retain recovery state",
+    "prompt": "Implement macOS ZIP handoff through native autoUpdater via verified loopback delivery and Linux same-filesystem replacement from outside the mount. Reverify staged bytes before replacement, reconcile interrupted handoffs and retain the previous artifact or documented recovery artifact. Reuse the window note and pre-update database backup at integration. Only these files may change: src/main/installed-update-handoff.ts, src/main/update-restart.ts, tests/installed-update-handoff.test.ts, tests/update-restart.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover fault injection, clean relaunch, lock timeout, stable AppImage path, retained recovery state and rejection of unwritable installs. Smoke-test relaunch on both packaged targets.",
+    "waits": [
+      "feed"
+    ]
+  },
+  {
+    "key": "updater",
+    "name": "Connect the packaged updater to Settings and work drain",
+    "prompt": "Add an installed update backend that consumes the verified feed and handoff. Use a narrow updater contract for Nodes and wire it into the existing Settings and Nodes controls, work drain, Sparky confirmation, emergency stop, pre-update backup and node version publishing. Fetch and verify the current signed policy immediately before install and defer if unavailable. Confirm a healthy startup before recording success. Keep the source branch using its Git updater. Only these files may change: src/main/index.ts, src/main/core/installed-update.ts, src/main/core/auto-update.ts, src/main/core/nodes.ts, src/renderer/src/nodes/LocalUpdate.tsx, src/renderer/src/nodes/useComputer.tsx, tests/installed-update.test.ts, tests/auto-update.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover idle and busy transitions, cancellation and drain release, failed downloads, pause after download, peer requests, backup and preservation of the source path.",
+    "waits": [
+      "data-path",
+      "feed",
+      "handoff"
+    ]
+  },
+  {
+    "key": "mac-launch",
+    "name": "Start the installed Mac app at login and recover crashes",
+    "prompt": "Register the installed bundle with Electron login-item settings during explicit setup. Cover crashes before startCore returns and adapt the packaged watchdog to relaunch the installed bundle under hardened runtime, carrying the data path, preserving window state and yielding to update handoff. Only these files may change: src/main/index.ts, src/main/watchdog.ts, src/main/installed-login.ts, tests/watchdog.test.ts, tests/installed-login.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover clean quit, logout, handoff and capped retries. On a signed build, verify login and recovery from early and late crashes and hangs, with a single writer.",
+    "waits": [
+      "data-path",
+      "updater",
+      "mac-sign"
+    ]
+  },
+  {
+    "key": "linux-launch",
+    "name": "Start and supervise the installed AppImage on Omarchy",
+    "prompt": "Extend the existing graphical user service and launcher for a stable installed AppImage path, a desktop entry and bounded recovery. Carry the configured data directory. Keep source tmux mode for fallback. Give the supervisor exclusive crash relaunch ownership and reconcile pending handoffs before crash recovery. Only these files may change: src/main/index.ts, src/main/watchdog.ts, src/main/installed-update-handoff.ts, scripts/linux/perkos-app.service, scripts/linux/perkos-app-supervisor, scripts/linux/perkos-app-start, scripts/linux/perkos-app.desktop, scripts/linux/README.md, tests/linux-supervisor.test.ts, tests/watchdog.test.ts, tests/installed-update-handoff.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover login, explicit start, immediate crash, retry exhaustion, clean stop and exclusive update handoff. Verify the stable desktop launcher and user service on Omarchy.",
+    "waits": [
+      "data-path",
+      "handoff",
+      "updater",
+      "mac-launch"
+    ]
+  },
+  {
+    "key": "node-versions",
+    "name": "Show the installed version for every linked computer",
+    "prompt": "Carry optional installation kind alongside the running build through ComputerVersion, Nodes and the permitted link projection. Use existing Nodes cards and map detail. Keep staged candidates separate from running and last-reported builds, with graceful fallback for older peers. Only these files may change: src/main/index.ts, src/main/core/nodes.ts, src/main/link-permission.ts, src/shared/contract.ts, src/renderer/src/nodes/NodesView.tsx, src/renderer/src/nodes/useComputer.tsx, src/renderer/src/nodes/networkModel.ts, src/renderer/src/nodes/NetworkMap.tsx, tests/node-version-ui.test.jsx, tests/node-link.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover installed, source, legacy and offline peers, reconnect updates, existing permission boundaries and distinction between running and staged versions.",
+    "waits": [
+      "data-path",
+      "updater",
+      "mac-launch",
+      "linux-launch"
+    ]
+  },
+  {
+    "key": "cutover",
+    "name": "Write and exercise the four-node cutover runbook",
+    "prompt": "Document inventory, backup, source shutdown, same-path migration and recovery. Prepare a private per-node checklist and exercise it with the approved release and sequence. Record operational evidence outside the repo. Only these files may change: docs/releases/installed-cutover.md. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Record a successful pilot Mac and Omarchy cutover and then the two remaining Macs, including credential preflight, unchanged node identity and data path, working credentials and linked review, and a verified installed update and version report for each. Halt at any failed gate.",
+    "waits": [
+      "mac-sign",
+      "feed",
+      "updater",
+      "mac-launch",
+      "linux-launch",
+      "node-versions"
+    ]
+  }
+]

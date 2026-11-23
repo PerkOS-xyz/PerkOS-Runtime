@@ -16,6 +16,9 @@ describe('Home delegate proposals', () => {
   })
 
   it.each([
+    [[{ ...admin, mode: 'other' }], 'The delegate mode must be "existing" or omitted.'],
+    [[{ ...admin, mode: 'existing', needs: ['@api'] }, api], 'Existing-task delegates cannot have prerequisites.'],
+    [[{ ...admin, needs: ['@api'] }, { ...api, mode: 'existing' }], 'A delegate cannot wait on an existing-task delegate.'],
     [[{ ...admin, key: undefined }], 'Use 1 to 30 lowercase letters, digits or dashes for the delegate key.'],
     [[{ ...admin, key: 'Ad_min' }], 'Use 1 to 30 lowercase letters, digits or dashes for the delegate key.'],
     [[{ ...admin, key: 'a'.repeat(31) }], 'Use 1 to 30 lowercase letters, digits or dashes for the delegate key.'],
