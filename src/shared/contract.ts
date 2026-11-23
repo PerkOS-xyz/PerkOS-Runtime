@@ -104,7 +104,15 @@ export interface ProjectDecisions {
   }>
 }
 
+/** The canonical GitHub repository approved for this project. */
+export interface ProjectRepository {
+  owner: string
+  name: string
+  revision: number
+}
+
 export interface Project {
+  repository?: ProjectRepository
   /** The palette shared with other computers that work on this project. */
   theme?: ProjectTheme
   /** Business name retained in the shared project log. */
@@ -1504,6 +1512,7 @@ export interface ComputerVersion {
   updatePending?: boolean
   updateForcedUntil?: number
   updatePendingSince?: number
+  updatePlannedAt?: number
   mergeUpdateWaitSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
@@ -1883,7 +1892,9 @@ export interface PerkosApi {
      * Take on a project another computer works on, under the same id, so both computers' work
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
-    adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
+    adopt(shared: { id: string; name: string; goal?: string; business?: string; repository?: ProjectRepository }): Promise<Project>
+    /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
+    shareRepository(id: string, replaceRevision?: number): Promise<Project>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

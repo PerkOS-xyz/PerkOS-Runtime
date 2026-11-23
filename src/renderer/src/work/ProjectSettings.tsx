@@ -110,6 +110,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
   const [deskMessage, setDeskMessage] = useState('')
+  const [repositoryMessage, setRepositoryMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
   const [picking, setPicking] = useState(false)
@@ -421,6 +422,25 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           {!onDevice && values.folder && <button type="button" className="folder-clear" disabled={disabled} aria-label="Stop working in this folder" onClick={() => edit('folder', null)}><X size={13} /></button>}
         </div>
       }</Setting>
+      {!onDevice && (project.folder !== undefined || project.repository !== undefined) && <Setting
+        label="Shared GitHub repository"
+        hint="Use this checkout’s origin for project setup on linked computers."
+      >{id => <div id={id}>
+        <p>{project.repository ? `${project.repository.owner}/${project.repository.name}` : 'No GitHub repository shared'}</p>
+        {project.folder !== undefined && <button type="button" className="folder-link" disabled={disabled || readOnly} onClick={async () => {
+          setPicking(true)
+          setRepositoryMessage('')
+          try {
+            await window.perkos.projects.shareRepository(project.id, project.repository?.revision)
+            setRepositoryMessage('GitHub repository shared.')
+          } catch (error) {
+            setRepositoryMessage(error instanceof Error ? error.message : String(error))
+          } finally {
+            setPicking(false)
+          }
+        }}>{project.repository ? 'Use this checkout’s origin' : 'Share this checkout’s origin'}</button>}
+        {repositoryMessage && <p role="status">{repositoryMessage}</p>}
+      </div>}</Setting>}
       {(values.folder !== null || changed('access')) && <Setting {...feedback('access')} hint={onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}>{id =>
         <select id={id} aria-describedby={id + '-hint'} value={values.access} disabled={disabled} onChange={event => edit('access', event.target.value as Values['access'])}><option value="ask">Ask first</option><option value="full">Full access</option></select>
       }</Setting>}

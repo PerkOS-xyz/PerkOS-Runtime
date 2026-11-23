@@ -125,6 +125,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'projects.shareRepository',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -805,15 +806,26 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
     'projects.overview': () => ctx.home.projects(),
-    'projects.adopt': value => ctx.projects.adopt({
-      id: text(field(value, 'id'), 'project'),
-      ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
-        || Array.isArray(field(value, 'boardColumns')) || Array.isArray(field(field(field(value, 'desk'), 'descriptor'), 'columns'))
-        ? { localWorkflow: true } : {}),
-      name: text(field(value, 'name'), 'name'),
-      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
-      ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
-    }),
+    'projects.adopt': value => {
+      const { folder: _folder, ...adopted } = ctx.projects.adopt({
+        id: text(field(value, 'id'), 'project'),
+        ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
+          || Array.isArray(field(value, 'boardColumns')) || Array.isArray(field(field(field(value, 'desk'), 'descriptor'), 'columns'))
+          ? { localWorkflow: true } : {}),
+        name: text(field(value, 'name'), 'name'),
+        ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+        ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
+        repository: field(value, 'repository'),
+      })
+      return adopted
+    },
+    'projects.shareRepository': async (id, revision) => {
+      const projectId = text(id, 'project')
+      if (!await ctx.projects.resolveRepository(projectId, { replaceRevision: typeof revision === 'number' ? revision : undefined })) {
+        throw new Error('Choose a shared project with a local checkout.')
+      }
+      return ctx.projects.project(projectId)
+    },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
@@ -1585,6 +1597,24 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
+      if (method === 'projects.adopt' && Array.isArray(args)) {
+        const value = args[0]
+        const id = text(field(value, 'id'), 'project')
+        const name = text(field(value, 'name'), 'name')
+        const goal = optionalText(field(value, 'goal'), 'goal')
+        const business = optionalText(field(value, 'business'), 'business')
+        const initiator = through()
+        return (async () => {
+          const repository = await ctx.projects.resolveRepository(id)
+          if (ctx.projects.isLocalOnly(id)) throw new Error('Custom boards stay on this computer.')
+          return ctx.nodes.call(computer, method, [{
+            id, name,
+            ...(goal === undefined ? {} : { goal }),
+            ...(business === undefined ? {} : { business }),
+            ...(repository === undefined ? {} : { repository }),
+          }], initiator)
+        })()
+      }
       const pending = ctx.nodes.call(computer, text(method, 'call'), Array.isArray(args) ? args : [], through())
       if (method !== 'stats.get') return pending
       return pending.catch((error: unknown) => {
