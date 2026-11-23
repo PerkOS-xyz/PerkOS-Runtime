@@ -817,8 +817,8 @@ it('widens an unchanged scope stop once and reports any further blocker', async 
   const ctx = await core()
   try {
     await ctx.plugin(ProjectChat)
-    const item = setup(ctx).task('Update the shared type')
-    ctx.projects.setFolder(item.projectId, repo)
+    const item = setup(ctx, false).task('Update the shared type')
+    ctx.projects.setFolder(item.projectId, testCheckout(dataDir, repo))
     ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
     const notes = vi.spyOn(ctx.projectChat, 'note')
     const prompts: string[] = []
