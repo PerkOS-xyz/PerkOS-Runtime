@@ -1584,6 +1584,8 @@ export interface ChatMessage {
   source?: string
   /** True when the answer stopped early (stopped by the person or an error). */
   partial?: boolean
+  /** In Home chat: the project whose Sparky PM sent this report. */
+  sparkyProjectName?: string
   /** In a chat where several agents speak: the agent who wrote it. */
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
