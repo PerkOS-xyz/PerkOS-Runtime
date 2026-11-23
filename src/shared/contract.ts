@@ -149,6 +149,8 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
+  /** Let Sparky apply a scope or wait fix and send a stopped task back. Off by default. */
+  fixStoppedTasks?: boolean
   learnAlone?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
@@ -1826,7 +1828,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
