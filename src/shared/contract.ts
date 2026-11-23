@@ -10,6 +10,7 @@ import type { StatFacts } from './stats'
 import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
+export const MAX_BUILDER_LIMIT = 25
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
