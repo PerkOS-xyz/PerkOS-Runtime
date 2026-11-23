@@ -1,0 +1,84 @@
+[
+  {
+    "key": "schema",
+    "name": "Publish the v2 schema and structural fixture contract",
+    "prompt": "In PerkOS Theme Templates, add the canonical Draft 2020-12 schema, generated types and structural validator, package exports and fixture manifest. Publish the schema only after the later reader and image gates pass. Only these repo-relative files may change: package.json, package-lock.json, tsconfig.json, scripts/build-schema.mjs, schema/theme-template.v2.schema.json, fixtures/manifest.json, tests/schema.test.mjs. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "The packed package exposes schema/types/fixtures. Exact v2 shape, every required field, optional fields and normalized structural fixtures pass.",
+    "waits": []
+  },
+  {
+    "key": "reader",
+    "name": "Build the canonical reader, writer and contrast compiler",
+    "prompt": "In PerkOS Theme Templates, port v2 derivation from Runtime's compileThemeTemplate and implement byte parsing, normalization, stable errors and canonical writing for designs without images. Declare the image validation hook for the next task and keep image-bearing inputs rejected until that hook is wired. Only these repo-relative files may change: package.json, src/index.ts, src/portable.ts, src/palette.ts, fixtures/manifest.json, fixtures/portable.json, tests/portable.test.mjs. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Dark and light palette goldens match Runtime. Canonical output, unknown members, invalid UTF-8, version dispatch, contrast failures and byte-boundary fixtures pass.",
+    "waits": [
+      "schema"
+    ]
+  },
+  {
+    "key": "images",
+    "name": "Validate portable image slots and release the shared package",
+    "prompt": "In PerkOS Theme Templates, port Runtime's validateThemeTemplateImage and allowlist to byte-array adapters, wire the same image validation into the reader and writer, and package the real assets and conformance fixtures. Verify the packed release before publication. Only these repo-relative files may change: package.json, src/index.ts, src/portable.ts, src/images.ts, fixtures/manifest.json, fixtures/images.json, tests/portable.test.mjs, tests/images.test.mjs. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "All image slots round-trip. Decode, size, animation and SVG rejection fixtures pass. Sanitized drawing bytes are the only SVG input to the decoder.",
+    "waits": [
+      "schema",
+      "reader"
+    ]
+  },
+  {
+    "key": "runtime-io",
+    "name": "Adopt the shared v2 file boundary in Runtime",
+    "prompt": "In PerkOS Runtime, pin the released package, delegate v2 parse and add the writer at src/shared/theme-template-file.ts for the existing Theme Studio build tasks. Reuse the browser decoder adapter and remove duplicate v2 compilation and image checks. Route compiled palettes to cssTokens while preserving synchronous v1 behavior. Do not add editor or storage features. Only these repo-relative files may change: package.json, package-lock.json, src/shared/themes.ts, src/shared/theme-template-file.ts, src/shared/theme-template-images.ts, src/renderer/public/theme-palette.js, src/renderer/public/theme-palette.d.ts, tests/theme-template-file.test.ts, tests/theme-template-palette.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Shared fixtures pass via the desktop read/write boundary and real bitmap adapter on Electron. Existing startup, palette and v1 regression tests pass.",
+    "waits": [
+      "images"
+    ]
+  },
+  {
+    "key": "api-write",
+    "name": "Apply the package at API draft and publication boundaries",
+    "prompt": "In PerkOS API, once the draft/revision store from the Theme Studio design is available, pin the package and add shared validation, bounded input, a real server decoder, revision checking, rights review and audited publication using the existing store. Only these repo-relative files may change: package.json, package-lock.json, src/routes.ts, src/theme-templates/admin-routes.ts, src/theme-templates/validate.ts, src/theme-templates/image-decoder.ts, tests/theme-templates/admin.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Shared fixtures pass at the API write boundary. Invalid, unauthorized and stale writes preserve the pointer. Publish and Hide authorize and audit changes.",
+    "waits": [
+      "images"
+    ]
+  },
+  {
+    "key": "api-read",
+    "name": "Serve the canonical schema and published revisions",
+    "prompt": "In PerkOS API, wire the public read routes to the existing revision store. Serve the exact immutable package schema and list/read current visible revisions with revalidation. Only these repo-relative files may change: src/routes.ts, src/theme-templates/public-routes.ts, tests/theme-templates/public.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Schema bytes match the package. Visible detail matches list. Stale and hidden revisions return 404, including for conditional requests.",
+    "waits": [
+      "api-write"
+    ]
+  },
+  {
+    "key": "runtime-catalogue",
+    "name": "Validate Runtime catalogue ingestion with the shared reader",
+    "prompt": "In PerkOS Runtime, implement a main-process list/detail client, validated snapshot generation and last-good cache using the desk catalogue as a reference. Use a real Node decoder for both the catalogue and snapshot tool. Return validated designs for the catalogue UI work in the Theme Studio design. Only these repo-relative files may change: package.json, package-lock.json, src/main/plugins/themes/catalogue-api.ts, src/main/plugins/themes/catalogue.ts, src/main/plugins/themes/image-decoder.ts, src/main/plugins/themes/public-snapshot.json, scripts/update-theme-snapshot.ts, tests/theme-catalogue.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "The tests cover streamed caps, retries, backoff, revision mismatch, bad entries, replacement on an empty list and validated offline fallback.",
+    "waits": [
+      "runtime-io",
+      "api-read"
+    ]
+  },
+  {
+    "key": "mobile-io",
+    "name": "Use the v2 contract in mobile design files",
+    "prompt": "In PerkOS mobile, use the package with the mobile JS runtime and native bitmap bridge at the theme file adapter. Wire file import, preview, save-copy and export in the theme screen. Only these repo-relative files may change: package.json, package-lock.json, src/theme-templates/files.ts, src/theme-templates/image-decoder.ts, src/theme-templates/ThemeTemplatesScreen.tsx, tests/theme-templates/files.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Supported mobile engines pass the same packaged fixtures through actual adapters and real decoders. Imports preview first, failed imports preserve the current theme, and Runtime and Admin can read mobile exports.",
+    "waits": [
+      "images"
+    ]
+  },
+  {
+    "key": "admin-io",
+    "name": "Use the v2 contract in Admin drafts and exports",
+    "prompt": "In PerkOS Admin, at the Theme Studio design's editor integration points, pin the shared package and use it for draft import, export, preview and validated submissions. Surface field errors and reload on revision conflict. Only these repo-relative files may change: package.json, package-lock.json, src/theme-templates/ThemeTemplatesPage.tsx, src/theme-templates/ThemeEditor.tsx, src/theme-templates/ThemePreview.tsx, src/theme-templates/client.ts, tests/theme-templates/editor.test.tsx, tests/theme-templates/publish.test.tsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "The browser adapters pass the packaged fixtures with real decoding and match Runtime and mobile export bytes. Rights review and stale revisions are exercised through the draft and publish flow.",
+    "waits": [
+      "images",
+      "api-write"
+    ]
+  }
+]
