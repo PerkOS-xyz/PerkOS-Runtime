@@ -32,7 +32,7 @@ Join journal entries by `mergeAttemptId` across computers. Use the task and appr
 
 For the laptop and Studio comparison, use the same Runtime revision, candidate tree, Node version and check-slot setting on both machines. Run matched idle and overlapping workloads. Label each attempt by setup mode and fresh, cached, grouped or peer proof. Keep queue waits separate from command wall time and record one-minute load per core at slot start and check completion. Collect child-process CPU and filesystem activity in the same time window with macOS monitoring. Record available samples, medians and ranges for each cohort before comparing the two hosts.
 
-The available journal contains 1,620 merge check completion events across projects from November 18–23, all on the 14-processor Studio. It predates the phase instrumentation. The laptop observation above has no corresponding journal here, so the historical Studio baseline remains the only measured production sample. A matched pair and process and filesystem attribution remain pending. Expected direct time saved is 0 seconds.
+The historical baseline covers 1,620 merge check completion events across projects from November 18–23, all on the 14-processor Studio. The local journal contains no events carrying a merge attempt ID and no laptop records. Collection is blocked until the laptop journal and matched runs of the instrumented revision on both machines are available. Those runs are also needed for process and filesystem attribution. Expected direct time saved is 0 seconds.
 
 ## Ordered plan
 
