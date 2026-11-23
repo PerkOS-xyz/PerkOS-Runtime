@@ -87,10 +87,13 @@ describe('runCommand', () => {
   it('lists every subscription, and only subscriptions', async () => {
     const other: RuntimeStatus = { ...sub('ollama'), subscription: false }
     delete other.cli
-    const runtimes = fakeRuntimes([sub('claude-code'), sub('codex', { connected: false }), other])
+    const deepseek: RuntimeStatus = { ...sub('dsh', { login: '' }), label: 'DeepSeek Harness' }
+    const runtimes = fakeRuntimes([sub('claude-code'), sub('codex', { connected: false }), sub('grok'), deepseek, other])
     expect(await run('status', runtimes)).toEqual([
       'claude-code (Claude Code): installed, signed in, connected',
       'codex (codex): installed, signed in, not connected',
+      'grok (grok): installed, signed in, connected',
+      'dsh (DeepSeek Harness): installed, signed in, connected',
     ])
   })
 
