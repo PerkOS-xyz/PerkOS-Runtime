@@ -190,6 +190,10 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     ctx.projects.updateTask(reviewing.id, { status: 'Review' })
     ctx.oplog.write(scope, 'project', projectId, { boardColumnsEnabled: true })
     expect(ctx.projects.boardColumns(projectId)).toEqual(columns)
+    expect(() => ctx.projects.setReview(projectId, 'person')).toThrow('assigned reviewer')
+    expect(() => ctx.projects.setMergeAfterApproval(projectId, true)).toThrow('a person')
+    expect(ctx.projects.setReview(projectId, 'reviewer').review).toBe('reviewer')
+    expect(ctx.projects.setMergeAfterApproval(projectId, false).mergeAfterApproval).toBe(false)
     for (const status of ['In progress', 'Review', 'Done'] as const) {
       expect(() => ctx.projects.createTask({ ...draft, status })).toThrow('entry column')
     }
@@ -227,8 +231,11 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     ctx.oplog.write(scope, 'review', 'current', { ...review, agentId: 'review-agent' })
     expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'wrong-seat')).toThrow('assigned reviewer')
     expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'stale')).toThrow('current approval')
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'current')).toThrow('current approval')
+    ctx.projects.record(submitted.id, { reviewAttempt: 'current' })
     const parked = ctx.projects.recordTaskReviewApproval(submitted.id, 'current')
     expect(parked.status).toBe('Review')
+    expect(parked.reviewAttempt).toBeUndefined()
     expect(resolveBoardColumn(parked, columns).kind).toBe('approve')
     const changed = ctx.projects.record(submitted.id, { result: 'Replaced work' })
     expect(changed).not.toHaveProperty('reviewApproval')
