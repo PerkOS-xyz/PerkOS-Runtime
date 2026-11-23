@@ -14,4 +14,8 @@ function discoverViews(folder = viewFolder) {
   return views
 }
 
-module.exports = { discoverViews }
+function captureUsage(views) {
+  return `Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen])`
+}
+
+module.exports = { discoverViews, captureUsage }
