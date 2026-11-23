@@ -583,6 +583,7 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
+  mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }

@@ -66,7 +66,7 @@ import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_T
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { PAUSED } from './brakes'
-import { CATCH_UP_NOTICE, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
@@ -1154,7 +1154,7 @@ export class Work extends Service {
   }
 
   private inApprovalLine(task: Task): boolean {
-    if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge') return false
+    if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge' || task.reviewNotice === NOTHING_TO_MERGE) return false
     const card = task.mergeRequest
     if (card?.state === 'merged' || card?.state === 'blocked' || card?.state === 'dismissed') return false
     if (UNTOUCHED_FAILURES.test(card?.reason || task.reviewNotice || '')) return false
@@ -1297,7 +1297,7 @@ export class Work extends Service {
         untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
     }
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
-      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false,
+      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>,
     ): Promise<Result> => {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
@@ -1347,13 +1347,23 @@ export class Work extends Service {
         const store = task.pushRepo ? this.mergeTurnStore?.(task.pushRepo, task.projectId, taskCode) : undefined
         let localHolder: MergeTurnHolder | undefined
         try {
+          const self = this.ctx.nodes.self()
           return await withMergeTurn(store, controller.signal, validate, notice =>
             showWaiting(!computer && tooHot() ? MERGE_COOLING_NOTICE : notice),
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
               startedAt, probing: park,
-              acquired: started => {
+              acquired: (started, expiresAt) => {
                 localHolder = { code: taskCode, startedAt: started }
                 this.mergeLineHolder.set(task.projectId, localHolder)
+                this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, {
+                  mergeTurn: { startedAt: started, expiresAt, computer: self.name },
+                })
+              },
+              released: () => {
+                if (localHolder && !this.gone()
+                  && this.ctx.projects.task(task.id)?.mergeTurn?.startedAt === localHolder.startedAt) {
+                  this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, { mergeTurn: null })
+                }
               },
               waitingHolder,
               prepare: async signal => {
@@ -1368,6 +1378,7 @@ export class Work extends Service {
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
                     : checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes),
                 }
+                await beforeTake?.(signal)
                 return budget
               },
               canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
@@ -1377,7 +1388,9 @@ export class Work extends Service {
               }),
             })
         } finally {
-          if (localHolder && this.mergeLineHolder.get(task.projectId) === localHolder) this.mergeLineHolder.delete(task.projectId)
+          if (localHolder && this.mergeLineHolder.get(task.projectId) === localHolder) {
+            this.mergeLineHolder.delete(task.projectId)
+          }
         }
       }
       if (approvedAt !== undefined) return start()
@@ -1478,7 +1491,10 @@ export class Work extends Service {
                 const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal)
                 controller.signal.throwIfAborted()
                 turn?.assertHeld()
-                if (passed) return true
+                if (passed) {
+                  turn?.progress?.()
+                  return true
+                }
                 if (turn && budget) budget.computer = self.name
               }
               if (!tooHot()) {
@@ -2411,7 +2427,7 @@ export class Work extends Service {
   }
 
   private finishEmptyApproval(task: Task, by: Initiator | undefined = REVIEWER): Task {
-    const reason = 'Nothing to merge: the branch has no change over main.'
+    const reason = NOTHING_TO_MERGE
     if (task.dispatchState !== 'awaiting_merge') this.ctx.projects.recordApproval(task, by)
     this.journalEmptyApproval(task, reason, by)
     const done = this.done(this.ctx.projects.record(task.id, {
@@ -2431,7 +2447,8 @@ export class Work extends Service {
 
   private async checkEmptyApproval(task: Task, approvedPR?: string): Promise<boolean> {
     const folder = task.worktree
-    const current = () => this.currentReviewerApproval(task) && !this.shipping.has(task.id)
+    let checkedTask = task
+    const current = () => this.currentReviewerApproval(checkedTask) && !this.shipping.has(task.id)
     if (!folder || !current() || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return false
     const status = await gitStatus(folder)
     const repo = task.pushRepo ?? status.github
@@ -2440,12 +2457,21 @@ export class Work extends Service {
       || status.github?.toLowerCase() !== repo?.toLowerCase()) return false
     const head = await gitFresh(folder, ['rev-parse', 'HEAD'])
     if (head.code !== 0 || !await gitChangesNothing(folder, status.base, head.stdout.trim())) return false
-    const pr = approvedPR ? await this.pullRequests.view(folder, approvedPR)
-      : repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
-    if (approvedPR && (!pr || pr.url !== approvedPR || pr.headRefOid !== task.approvedHead)) return false
-    if (!await closeEmptyPullRequest(folder, status.base, head.stdout.trim(), repo, pr, this.pullRequests, current)) return false
-    this.finishEmptyApproval(task)
-    return true
+    if (!current()) return false
+    // Share the reason this approval can leave the line while the pull request closes.
+    checkedTask = this.ctx.projects.record(task.id, { reviewNotice: NOTHING_TO_MERGE })
+    try {
+      const pr = approvedPR ? await this.pullRequests.view(folder, approvedPR)
+        : repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
+      if (approvedPR && (!pr || pr.url !== approvedPR || pr.headRefOid !== task.approvedHead)) return false
+      if (!await closeEmptyPullRequest(folder, status.base, head.stdout.trim(), repo, pr, this.pullRequests, current)) return false
+      this.finishEmptyApproval(task)
+      return true
+    } finally {
+      if (task.reviewNotice !== NOTHING_TO_MERGE && current()) {
+        this.ctx.projects.record(task.id, { reviewNotice: task.reviewNotice ?? null })
+      }
+    }
   }
 
   /** Approved work becomes what the project knows. */
@@ -2693,6 +2719,16 @@ export class Work extends Service {
         if (project.merger?.nodeId === this.ctx.nodes.self().id) this.ctx.projects.recordMerge(task, { id: task.mergeRequest?.id ?? randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: 'merged', reason: '', ...(task.mergeRequest && task.mergeRequest.head === pr.head.sha && task.mergeRequest.pr === task.pr ? { mergedBy: task.mergeRequest.mergedBy, mergedAt: task.mergeRequest.mergedAt, mergeAttemptRecorded: task.mergeRequest.mergeAttemptRecorded, checksPassed: task.mergeRequest.checksPassed } : {}) }, LOOKING, null)
         return
       }
+      if (pr.state === 'open' && task.approvedHead && pr.head.sha === task.approvedHead && pr.base.sha === pr.head.sha) {
+        const current = this.ctx.projects.task(task.id)
+        if (current?.dispatchState === 'awaiting_merge' && current.pr === task.pr && current.approvedHead === task.approvedHead) {
+          this.ctx.projects.recordMerge(current, {
+            id: current.mergeRequest?.id ?? randomUUID(), head: pr.head.sha, pr: task.pr,
+            summary: '', state: 'blocked', reason: NOTHING_TO_MERGE,
+          }, LOOKING)
+        }
+        return
+      }
       if (pr.mergeable !== true && pr.mergeable !== false) return
       const old = task.mergeRequest
       const sameHead = old !== undefined && old.pr === task.pr && old.head === pr.head.sha
@@ -2810,6 +2846,8 @@ export class Work extends Service {
     const current = this.ctx.projects.task(taskId)
     if (current === undefined || (current.status !== 'Done'
       && (current.dispatchState !== 'awaiting_merge' || current.mergeApproval?.at !== shipped.mergeApproval?.at))) return undefined
+    if (notice === NOTHING_TO_MERGE && current.status === 'Review' && current.approvedHead === shipped.approvedHead && current.pr === shipped.pr
+      && shipped.pr && await this.checkEmptyApproval(current, shipped.pr)) return undefined
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
     const log = this.ctx.get('log')
     if (merged) log?.write('info', 'merge.merged', { ...fields, msg: notice, data: history.merged(notice === 'Already merged' ? 'github' : undefined) })

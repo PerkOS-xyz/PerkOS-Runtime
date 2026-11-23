@@ -942,6 +942,28 @@ it.each([
   expect(host.textContent).not.toContain(reason)
 })
 
+it('shows the current turn holder in the header and on waiting cards until it expires', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const now = Date.now()
+  const holder = { ...task, id: 'holding', code: 'TASK-596', status: 'Review', dispatchState: 'awaiting_merge',
+    mergeTurn: { startedAt: now - 120_000, expiresAt: now + 120_000, computer: 'Workshop' } }
+  const waiting = { ...task, id: 'waiting', name: 'Waiting task', status: 'Review', dispatchState: 'awaiting_merge',
+    reviewNotice: 'Waiting for checks on OTHER' }
+  const render = turn => act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...holder, mergeTurn: turn }, waiting]}
+    crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const notice = 'Merge turn held by TASK-596 for 2 min'
+  await render(holder.mergeTurn)
+  const status = [...host.querySelectorAll('header [role="status"]')].find(node => node.textContent === notice)
+  expect(status.title).toContain('on Workshop')
+  expect([...host.querySelectorAll('.board-card')].find(node => node.textContent.includes(waiting.name)).textContent).toContain(notice)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect([...host.querySelectorAll('.board-compact-task')].find(node => node.textContent.includes(waiting.name)).textContent).toContain(notice)
+  await render({ ...holder.mergeTurn, expiresAt: now - 1 })
+  expect(host.textContent).not.toContain(notice)
+})
+
 it('shows one project merge-stall item in Needs you and removes it when it clears', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }

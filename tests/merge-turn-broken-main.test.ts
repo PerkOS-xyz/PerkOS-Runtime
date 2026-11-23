@@ -32,7 +32,12 @@ function setup(board: Task[], paths: Record<string, string[]> = {}) {
       oplog: {
         changedAt: () => changedAt,
         list: () => [...notices].map(([id, fields]) => ({ id, fields })),
-        write: (_scope: string, _kind: string, id: string, fields: Record<string, unknown>) => {
+        write: (_scope: string, kind: string, id: string, fields: Record<string, unknown>) => {
+          if (kind === 'task') {
+            const task = board.find(task => task.id === id)
+            if (task) task.mergeTurn = fields.mergeTurn as Task['mergeTurn'] ?? undefined
+            return
+          }
           notices.set(id, { ...notices.get(id), ...fields })
         },
       },

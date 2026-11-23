@@ -190,6 +190,9 @@ it.each([
       expect(journal).toHaveBeenCalledWith('info', 'merge.turn_taken', expect.objectContaining({ taskId: task.id }))
       const heldTurn = () => git(origin, 'for-each-ref', '--format=%(refname)', 'refs/tags/perkos-merge-turn/')
       expect(heldTurn()).not.toBe('')
+      expect(ctx.projects.task(task.id)?.mergeTurn).toMatchObject({
+        startedAt: expect.any(Number), expiresAt: expect.any(Number), computer: ctx.nodes.self().name,
+      })
       const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
       expect(process.kill(pid, 0)).toBe(true)
       const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {
@@ -227,6 +230,7 @@ it.each([
     // Wait for cleanup as Stop publishes its notice before the merge promise settles.
     await expect.poll(() => (ctx!.work as unknown as { mergeCheckStops: Map<string, Set<AbortController>> }).mergeCheckStops.size, mergeWait).toBe(0)
     expect(merged).toBe(shouldMerge)
+    expect(ctx.projects.task(task.id)?.mergeTurn).toBeUndefined()
     if (change === 'send back') {
       if (phase === 'running') {
         const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
