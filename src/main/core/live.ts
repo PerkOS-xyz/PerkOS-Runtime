@@ -14,7 +14,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export class LiveTurns extends Service {
-  private readonly turns = new Map<string, LiveTurnView>()
+  private readonly turns = new Map<string, { view: LiveTurnView; approvalTimes: Map<string, number> }>()
 
   constructor(ctx: Context) {
     super(ctx, 'live')
@@ -22,17 +22,30 @@ export class LiveTurns extends Service {
   }
 
   /** @returns the turns running now, one per conversation. */
-  list(): LiveTurnView[] {
-    return [...this.turns.values()]
+  list({ includeApprovalTimes = false } = {}): LiveTurnView[] {
+    return [...this.turns.values()].map(({ view, approvalTimes }) => {
+      if (!includeApprovalTimes || approvalTimes.size === 0) return view
+      return {
+        ...view,
+        approvals: view.approvals.map(approval => {
+          const askedAt = approvalTimes.get(approval.id)
+          return askedAt === undefined ? approval : { ...approval, askedAt }
+        }),
+      }
+    })
   }
 
   private apply(event: CoreEvent): void {
     if (!event.type.startsWith('turn/') || !('chatId' in event)) return
-    const current = this.turns.get(event.chatId)
+    const turn = this.turns.get(event.chatId)
+    const current = turn?.view
     const same = current !== undefined && current.turnId === event.turnId
     switch (event.type) {
       case 'turn/start':
-        this.turns.set(event.chatId, { chatId: event.chatId, botId: event.botId, turnId: event.turnId, source: event.source, text: '', tools: [], approvals: [] })
+        this.turns.set(event.chatId, {
+          view: { chatId: event.chatId, botId: event.botId, turnId: event.turnId, source: event.source, text: '', tools: [], approvals: [] },
+          approvalTimes: new Map(),
+        })
         return
       case 'turn/text':
         if (same) current.text += event.delta
@@ -44,7 +57,13 @@ export class LiveTurns extends Service {
         if (same) current.tools = upsert(current.tools, event.tool)
         return
       case 'turn/approval':
-        if (same) current.approvals = upsert(current.approvals, event.approval)
+        if (same && turn) {
+          const { approval } = event
+          if (approval.state === 'asking' && !turn.approvalTimes.has(approval.id)) {
+            turn.approvalTimes.set(approval.id, Date.now())
+          }
+          current.approvals = upsert(current.approvals, approval)
+        }
         return
       case 'turn/done':
       case 'turn/error':

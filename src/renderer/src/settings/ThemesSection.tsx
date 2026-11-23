@@ -1,20 +1,23 @@
 import { styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
+import { ThemeNotices, useActiveTemplate } from '../ThemeBranding'
 import { ThemePreview } from '../ThemePreview'
-import { themeNotices } from '../../../shared/trademarks'
+import { themeDraft, ThemeStudio } from './ThemeStudio'
+import { networkNotices, themeNotices } from '../../../shared/trademarks'
 
-import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
+import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
+import { prepareSavedTemplate, useThemeImage } from '../theme'
+import type { BuiltInTheme, PortableThemeFile, ProjectTheme, ThemeFile, ThemeScheme, ThemeTemplate } from '../../../shared/themes'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
   eager: true, query: '?url', import: 'default',
 })
 
 type Appearance = NonNullable<Window['perkosTheme']>
-type Form = { kind: 'import'; theme: ThemeFile }
-  | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
+type Form = { kind: 'import'; theme: PortableThemeFile }
   | { kind: 'rename'; id: string; name: string }
 
 declare global {
@@ -24,15 +27,19 @@ declare global {
       colorTokens: readonly string[]
       maxBytes: number
       parseTheme: (text: string, bytes: number) => ThemeFile
-      cssTokens: (theme: ThemeFile) => CSSProperties
+      cssTokens: (theme: PortableThemeFile) => CSSProperties
       pickerColor: (value: string) => string
       serializeColor: (token: string, value: string) => string
       editColor: (value: string, hex: string) => string
       getRevision: () => number
       getSettingsRevision: () => number
-      getCustomTheme: (id: string) => ThemeFile | undefined
+      getCustomTheme: (id: string) => PortableThemeFile | undefined
+      getActiveTemplate: () => ThemeTemplate | undefined
       preview: (theme?: ThemeFile) => void
-      saveTheme: (theme: ThemeFile) => void
+      saveTheme: {
+        (theme: ThemeFile): void
+        (theme: ThemeTemplate, prepare: typeof prepareSavedTemplate): Promise<void>
+      }
       renameTheme: (id: string, name: string) => void
       deleteTheme: (id: string) => void
       getPreference: () => string
@@ -67,11 +74,11 @@ export function GlobalThemeSetting() {
   </SettingRow>
 }
 
-function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, preview: Element): ThemeFile {
+function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, preview: Element, fallback?: ThemeFile): ThemeFile {
   const style = getComputedStyle(preview)
   const read = (token: string): string => style.getPropertyValue(token).trim()
     .replace(/var\((--[\w-]+)\)/g, (_, name: string) => read(name))
-  const tokens: Record<string, string> = {}
+  const tokens: Record<string, string> = { ...fallback?.tokens }
   for (const token of [...appearance.colorTokens, ...styleTokens]) {
     const value = read(token)
     if (value && value !== 'initial') tokens[token] = appearance.serializeColor(token, value)
@@ -79,7 +86,7 @@ function readPalette(appearance: Appearance, name: string, scheme: ThemeScheme, 
   return { name, scheme, version: 1, tokens }
 }
 
-function downloadTheme(theme: ThemeFile) {
+function downloadTheme(theme: PortableThemeFile) {
   const file = new Blob([JSON.stringify(theme, null, 2) + '\n'], { type: 'application/json' })
   const url = URL.createObjectURL(file)
   const link = document.createElement('a')
@@ -90,8 +97,9 @@ function downloadTheme(theme: ThemeFile) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
-function ThemeNotices({ notices }: { notices: readonly string[] }) {
-  return <div className="theme-notices">{notices.map((notice, index) => <p key={index}>{notice}</p>)}</div>
+function NetworkTileLogo({ theme }: { theme: PortableThemeFile | undefined }) {
+  const mark = useThemeImage(theme?.version === 2 ? theme.networkHeader?.logo : undefined)
+  return mark ? <img className="theme-tile-network-logo" src={mark} alt="" /> : null
 }
 
 export function ThemesSection() {
@@ -108,6 +116,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const groupId = useId()
   const [openMenu, setOpenMenu] = useState<string>()
   const moreButton = useRef<HTMLButtonElement>(null)
+  const activeTemplate = useActiveTemplate()
   const hasNativeAbout = navigator.userAgent.includes('Macintosh') && navigator.userAgent.includes('Electron/')
   const selected = appearance.getPreference()
   const choose = appearance.choose
@@ -115,11 +124,33 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const [error, setError] = useState('')
   const [reading, setReading] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
-  const editing = form?.kind === 'duplicate'
+  const darkDefaults = useRef<HTMLSpanElement>(null)
+  const lightDefaults = useRef<HTMLSpanElement>(null)
+  const [defaults, setDefaults] = useState<Record<ThemeScheme, ThemeTemplate>>()
+  const [studio, setStudio] = useState<{ theme: ThemeTemplate; revision: number; fresh: boolean }>()
+  const [studioOpen, setStudioOpen] = useState(true)
 
-  useEffect(() => {
-    if (editing) return () => appearance.preview()
-  }, [appearance, editing])
+  useLayoutEffect(() => {
+    if (!appearance.colorTokens?.length) return
+    const readDefault = (scheme: ThemeScheme, preview: Element) => {
+      const name = 'Untitled theme'
+      return themeDraft(readPalette(appearance, name, scheme, preview), name, appearance.pickerColor)
+    }
+    try {
+      setDefaults({
+        dark: readDefault('dark', darkDefaults.current!),
+        light: readDefault('light', lightDefaults.current!),
+      })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The PerkOS defaults could not be read.')
+    }
+  }, [appearance])
+
+  const openStudio = (theme: ThemeTemplate, fresh = false): void => {
+    setError('')
+    setStudio(current => ({ theme, revision: (current?.revision ?? 0) + 1, fresh }))
+    setStudioOpen(true)
+  }
 
   const reportError = (reason: unknown): void => {
     setError(reason instanceof Error ? reason.message : 'The theme could not be opened.')
@@ -129,8 +160,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     setError('')
     setReading(true)
     try {
-      const text = file.size <= appearance.maxBytes ? await file.text() : ''
-      setForm({ kind: 'import', theme: appearance.parseTheme(text, file.size) })
+      if (file.size > MAX_THEME_TEMPLATE_BYTES) throw new Error('Theme files must be 544 KiB or smaller.')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const text = new TextDecoder().decode(bytes)
+      let version: unknown
+      try { version = JSON.parse(text)?.version } catch { /* The legacy parser reports the file error. */ }
+      const theme = version === 2 ? await parseThemeTemplateFile(bytes) : appearance.parseTheme(text, file.size)
+      setForm({ kind: 'import', theme })
     } catch (reason) {
       reportError(reason)
     } finally {
@@ -147,16 +183,15 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     if (!form) return
     try {
       if (form.kind === 'rename') appearance.renameTheme(form.id, form.name)
-      else appearance.saveTheme(form.theme)
+      else if (form.theme.version === 2) {
+        setReading(true)
+        void appearance.saveTheme(form.theme, prepareSavedTemplate).then(cancel, reportError).finally(() => setReading(false))
+        return
+      } else appearance.saveTheme(form.theme)
       cancel()
     } catch (reason) {
       reportError(reason)
     }
-  }
-
-  const edit = (theme: ThemeFile, original: ThemeFile): void => {
-    appearance.preview(theme)
-    setForm({ kind: 'duplicate', theme, original })
   }
 
   const groups: Record<'PerkOS' | 'Dark' | 'Light' | 'Networks' | 'Your themes', [string, BuiltInTheme][]> = {
@@ -183,7 +218,8 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const renderTheme = ([id, { label, scheme, caption, mark }]: [string, BuiltInTheme]) => {
     const theme = appearance.getCustomTheme(id)
     const markUrl = mark && themeMarks[`../assets/theme-marks/${mark}`]
-    const notices = Object.hasOwn(themeNotices, id) ? themeNotices[id] : undefined
+    const notices = theme?.version === 2 ? networkNotices(theme.networkHeader)
+      : Object.hasOwn(themeNotices, id) ? themeNotices[id] : undefined
     return (
       <div className="theme-entry" key={id} role="group" aria-label={label}>
         <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
@@ -192,7 +228,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           onBlur={() => setFocusedTheme(undefined)}>
           <ThemePreview id={id} theme={theme}
             mark={markUrl ? <img className="theme-preview-mark" src={markUrl} alt="" /> : undefined} />
-          <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
+          <span className="theme-card-label"><NetworkTileLogo theme={theme} />{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
         </button>
         {notices?.length && (selected === id || focusedTheme === id) ? <ThemeNotices notices={notices} /> : null}
         {caption && <small className="theme-caption">{caption}</small>}
@@ -217,11 +253,11 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                   setError('')
                   try {
                     const preview = event.currentTarget.closest('.theme-entry')!.querySelector('.theme-preview')!
-                    const source = action === 'Export' && theme ? theme : readPalette(appearance, label, scheme, preview)
-                    if (action === 'Export') downloadTheme(source)
+                    if (action === 'Export') downloadTheme(theme ?? readPalette(appearance, label, scheme, preview))
                     else {
-                      const copy = { ...source, name: `${source.name.slice(0, 75)} copy` }
-                      edit(copy, copy)
+                      const source = theme?.version === 2 ? theme
+                        : readPalette(appearance, label, scheme, preview, theme ?? appearance.themes[id]?.palette)
+                      openStudio(themeDraft(source, source.name.slice(0, 75) + ' copy', appearance.pickerColor))
                     }
                   } catch (reason) {
                     reportError(reason)
@@ -255,7 +291,10 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     <section className="settings-section" aria-labelledby="themes-title">
       <div className="conn-section-head">
         <h3 id="themes-title">Themes</h3>
-        {!form && <button type="button" className="ghost" disabled={reading} onClick={() => fileInput.current?.click()}>Import theme</button>}
+        {!form && <div className="theme-actions">
+          <button type="button" className="ghost" disabled={reading || !defaults} onClick={() => defaults && openStudio(defaults.dark, true)}>New theme</button>
+          <button type="button" className="ghost" disabled={reading} onClick={() => fileInput.current?.click()}>Import theme</button>
+        </div>}
         <input hidden ref={fileInput} type="file" accept=".perkos-theme.json,application/json" onChange={event => {
           const file = event.currentTarget.files?.[0]
           event.currentTarget.value = ''
@@ -273,40 +312,14 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           ) : (
             <label className="field">
               Theme name
-              <input required maxLength={80} value={form.kind === 'rename' ? form.name : form.theme.name} onChange={event => {
-                const name = event.target.value
-                setForm(form.kind === 'rename' ? { ...form, name } : { ...form, theme: { ...form.theme, name } })
+              <input required maxLength={80} value={form.name} onChange={event => {
+                setForm({ ...form, name: event.target.value })
               }} />
             </label>
           )}
-          {form.kind === 'duplicate' && (
-            <div className="theme-colors">
-              {appearance.colorTokens.map(token => {
-                const color = form.theme.tokens[token]
-                if (color === undefined) return null
-                return (
-                  <label key={token} className="theme-color">
-                    <input type="color" value={appearance.pickerColor(color)} onChange={event => {
-                      const value = appearance.editColor(color, event.target.value)
-                      const theme = { ...form.theme, tokens: { ...form.theme.tokens, [token]: value } }
-                      // Keep the editable name separate from palette validation until Save.
-                      appearance.preview({ ...theme, name: form.original.name })
-                      setForm({ ...form, theme })
-                    }} />
-                    {token.slice(2)}
-                  </label>
-                )
-              })}
-            </div>
-          )}
           <div className="theme-actions">
-            <button type="submit" className="primary">{form.kind === 'import' ? 'Use' : 'Save'}</button>
-            {form.kind === 'duplicate' && <button type="button" className="ghost" onClick={() => {
-              const theme = { ...form.theme, tokens: form.original.tokens }
-              appearance.preview({ ...theme, name: form.original.name })
-              setForm({ ...form, theme })
-            }}>Reset</button>}
-            <button type="button" className="ghost" onClick={cancel}>Cancel</button>
+            <button type="submit" className="primary" disabled={reading}>{form.kind === 'import' ? 'Use' : 'Save'}</button>
+            <button type="button" className="ghost" disabled={reading} onClick={cancel}>Cancel</button>
           </div>
         </form>
       ) : (
@@ -331,28 +344,47 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
               </SettingRow>
             })}
           </div>
-          <div className="field">
-            <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
-              onChange={event => {
-                setFilter(event.target.value)
-                setOpenMenu(undefined)
-              }} />
-            <small role="status">Showing {shown} themes</small>
+          <div className="theme-studio-workspace">
+            <div className="theme-studio-panel theme-studio-templates">
+              <div className="field">
+                <input type="search" aria-label="Filter themes" placeholder="Filter themes" value={filter}
+                  onChange={event => {
+                    setFilter(event.target.value)
+                    setOpenMenu(undefined)
+                  }} />
+                <small role="status">Showing {shown} themes</small>
+              </div>
+              {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
+                <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
+                  <h4 id={`${groupId}-${index}`}>{label}</h4>
+                  <div className="theme-grid">{themes.map(renderTheme)}</div>
+                </section>
+              ))}
+            </div>
+            {studioOpen && defaults && <ThemeStudio key={studio?.revision ?? 0} initial={studio?.theme ?? defaults.dark}
+              defaults={defaults} fresh={studio?.fresh ?? true} focusName={Boolean(studio)}
+              onSave={async theme => {
+                setReading(true)
+                try {
+                  await appearance.saveTheme(theme, prepareSavedTemplate)
+                  setStudioOpen(false)
+                } finally {
+                  setReading(false)
+                }
+              }} onExport={downloadTheme} onCancel={() => setStudioOpen(false)} />}
           </div>
-          {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
-            <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
-              <h4 id={`${groupId}-${index}`}>{label}</h4>
-              <div className="theme-grid">{themes.map(renderTheme)}</div>
-            </section>
-          ))}
         </>
       )}
       {!hasNativeAbout && (
         <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
           <h4 id="theme-trademarks-title">Trademarks</h4>
-          <ThemeNotices notices={Object.values(themeNotices).flat()} />
+          <ThemeNotices notices={[...new Set([...Object.values(themeNotices).flat(), ...networkNotices(activeTemplate?.networkHeader)])]} />
         </section>
       )}
+      <div hidden>
+        <span ref={darkDefaults} className="theme-preview" data-theme="perkos" />
+        <span ref={lightDefaults} className="theme-preview" data-theme="perkos-light" />
+      </div>
     </section>
   )
 }

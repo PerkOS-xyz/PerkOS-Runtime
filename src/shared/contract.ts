@@ -14,6 +14,9 @@ export const MAX_BUILDER_LIMIT = 25
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'load'; load: number; cores: number }
+  | { kind: 'memory'; freePercent: number }
+  | { kind: 'merge' }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -379,6 +382,7 @@ export interface TaskNote {
   author: string
   at: number
   state: 'queued' | 'delivered' | 'recorded'
+  kind?: 'send-back'
 }
 
 export interface MergeTurnOverruns {
@@ -541,6 +545,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
+  scopeRetried?: true
   sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
@@ -928,6 +933,7 @@ export interface PlannedTask {
   name: string
   prompt: string
   priority: TaskPriority
+  files?: string[]
   agentId?: string
 }
 
@@ -1566,6 +1572,8 @@ export interface ApprovalView {
   tool: string
   /** The agent's own reason for asking. */
   reason: string
+  /** When LiveTurns first saw this request asking. Older snapshots may omit it. */
+  askedAt?: number
   state: 'asking' | 'allowed' | 'refused' | 'withdrawn'
 }
 

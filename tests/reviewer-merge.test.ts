@@ -740,6 +740,65 @@ it('reports when the default branch started failing after the task pulled it', a
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
+it('installs locked npm dependencies in both merge check copies without a setup command', async () => {
+  advance('perkos.json', '{}')
+  const dependencies = { 'fixture-dependency': 'file:fixture-dependency' }
+  advance('package.json', JSON.stringify({ scripts: { test: 'node vitest.config.cjs' }, devDependencies: dependencies }))
+  advance('package-lock.json', JSON.stringify({
+    lockfileVersion: 3,
+    packages: {
+      '': { devDependencies: dependencies },
+      'node_modules/fixture-dependency': { resolved: 'fixture-dependency', link: true },
+      'fixture-dependency': { version: '1.0.0', dev: true },
+    },
+  }))
+  advance('fixture-dependency/package.json', '{"name":"fixture-dependency","version":"1.0.0"}')
+  advance('fixture-dependency/index.js', 'module.exports = true')
+  advance('vitest.config.cjs', "require('fixture-dependency'); process.exit(require('node:fs').existsSync('feature') ? 1 : 0)")
+  const runShell = shell.runShell
+  const installed: string[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async args => {
+    if (args.command === 'npm ci --include=dev --ignore-scripts --no-audit --no-fund') {
+      const result = await runShell({ ...args, env: { npm_config_cache: join(dir, 'npm-cache') } })
+      expect(result.output, 'npm ci output').not.toMatch(/npm error/i)
+      expect(result.code).toBe(0)
+      installed.push(args.cwd)
+      return result
+    }
+    expect(installed).toContain(args.cwd)
+    return runShell(args)
+  })
+
+  expect(await run()).toContain('Waiting for you: checks: Tests')
+  expect(installed.some(path => path.includes('perkos-merge-base-'))).toBe(true)
+  expect(installed.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
+  expect(existsSync(join(repo, 'node_modules'))).toBe(false)
+  expect(merged).toBe(false)
+})
+
+it.each([
+  'failed to load config from /tmp/vitest.config.ts',
+  "Error: Cannot find package 'vitest' imported from /tmp/vitest.config.ts",
+  'sh: vitest: command not found',
+])('reports a shared startup failure as setup: %s', async output => {
+  const check = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
+  const failedWithout = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, failedWithout,
+  })).toBe('Merge check setup failed. Could not run node -e "process.exit(0)" in the temporary copies: ' + output)
+  expect(check).toHaveBeenCalledTimes(2)
+  expect(failedWithout).not.toHaveBeenCalled()
+  expect(merged).toBe(false)
+})
+
+it('still reports a TypeScript diagnostic reproduced on the base', async () => {
+  const output = "src/index.ts(1,1): error TS2307: Cannot find module './missing' or its corresponding type declarations."
+  vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
+  expect(await run()).toMatch(/^Checks fail without this change:/)
+  expect(merged).toBe(false)
+})
+
 it.each([false, true])('retries on an idle check line after a timeout (baseline: %s)', async baseline => {
   project.checkMinutes = 20
   const command = 'node -e "process.exit(0)"'

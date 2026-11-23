@@ -12,7 +12,8 @@
  *   text that cannot be seen is refused.
  */
 import { validateTheme } from '../renderer/public/theme-palette.js'
-import type { ThemeFile } from './themes'
+import type { PortableThemeFile } from './themes'
+import { readThemeTemplate } from './theme-template-file'
 import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format used by the public catalogue envelope and descriptors without workflow columns. */
@@ -121,7 +122,7 @@ export interface Desk {
   /** The project's Sparky chat; the default greeting and every group when absent. */
   sparky?: DeskSparky
   home?: HomeComponent[]
-  theme?: ThemeFile
+  theme?: PortableThemeFile
 }
 
 /** How a desk shows in a list, before it is opened. */
@@ -309,9 +310,10 @@ export function deskSparky(desk: Pick<Desk, 'sparky'> | undefined): { greeting: 
   return { greeting: desk?.sparky?.greeting ?? SPARKY_GREETING, groups: [...(desk?.sparky?.groups ?? SPARKY_GROUPS)] }
 }
 
-function readDeskTheme(value: unknown): ThemeFile {
+function readDeskTheme(value: unknown): PortableThemeFile {
   try {
     if (!isRecord(value)) throw new Error('The theme must be a palette object.')
+    if (value.version === 2) return readThemeTemplate(value)
     if (Object.keys(value).some(key => !['name', 'scheme', 'version', 'tokens'].includes(key))) {
       throw new Error('Use only a name, color scheme, format version and token values.')
     }

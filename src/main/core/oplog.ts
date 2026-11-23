@@ -600,6 +600,13 @@ export class Oplog extends Service {
     return ops
   }
 
+  /** Write related records in one transaction and notify readers after commit. */
+  writeBatch(scope: string, records: readonly { entity: string; id: string; fields: Record<string, unknown> }[]): void {
+    const ops = this.ctx.db.transaction(() =>
+      records.flatMap(({ entity, id, fields }) => this.log.write(scope, entity, id, fields)))
+    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
+  }
+
   has(scope: string, entity: string, entityId: string): boolean {
     return this.log.has(scope, entity, entityId)
   }

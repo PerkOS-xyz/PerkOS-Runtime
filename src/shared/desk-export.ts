@@ -1,5 +1,5 @@
 import type { Bot, Project } from './contract'
-import { DESK_FORMAT, readDesk, type Desk, type DeskQuestion, type DeskStep } from './desks'
+import { DESK_COLUMNS_FORMAT, DESK_FORMAT, readDesk, type Desk, type DeskQuestion, type DeskStep } from './desks'
 import { withoutUnseen } from './unseen'
 
 interface DeskExport {
@@ -22,10 +22,14 @@ function uniqueId(base: string, used: Set<string>): string {
   return id
 }
 
-function exportSteps(origin: Desk | undefined, seats: Desk['seats']): DeskStep[] {
+function exportSteps(origin: Desk | undefined, seats: Desk['seats'], seatIds: ReadonlyMap<string, string>): DeskStep[] {
   const steps: DeskStep[] = origin?.steps.map(step => ({
     ...step,
-    questions: step.questions.filter(question => question.kind !== 'seat' || seats.some(seat => seat.id === question.seat)),
+    questions: step.questions.flatMap((question): DeskQuestion[] => {
+      if (question.kind !== 'seat') return [question]
+      const seat = seatIds.get(question.seat)
+      return seat === undefined ? [] : [{ ...question, seat }]
+    }),
   })) ?? [{
     id: 'project', title: 'The project', questions: [
       { id: 'name', kind: 'text', fills: 'project.name', label: 'Project name' },
@@ -50,10 +54,11 @@ function exportSteps(origin: Desk | undefined, seats: Desk['seats']): DeskStep[]
   return steps.filter(step => step.questions.length > 0)
 }
 
-export function deskFromProject({ project, origin, agents }: DeskExport): Desk {
+export function deskFromProject({ project, origin = project.desk?.descriptor, agents }: DeskExport): Desk {
   const team = project.team ?? []
   const privateIds = new Set([...agents.map(agent => agent.id), ...team.flatMap(seat => [seat.agentId, seat.nodeId])])
   const used = new Set([...privateIds, ...team.map(seat => seat.seat), ...(origin?.seats.map(seat => seat.id) ?? [])])
+  const seatIds = new Map<string, string>()
   const seats = team.length === 0 ? origin?.seats ?? [{ id: 'builder', role: 'builder', name: 'Builder' }] : team.map(seat => {
     const template = origin?.seats.find(each => each.id === seat.seat)
     const agent = agents.find(each => each.id === seat.agentId)
@@ -61,21 +66,30 @@ export function deskFromProject({ project, origin, agents }: DeskExport): Desk {
     const id = privateIds.has(seat.seat) || !/^[a-z][a-z0-9-]{0,39}$/.test(seat.seat)
       ? uniqueId(slug(role) || 'seat', used)
       : seat.seat
+    seatIds.set(seat.seat, id)
     const name = line(template?.name ?? agent?.name ?? seat.agentName, 60)
     const instructions = agent === undefined ? template?.instructions : clip(withoutUnseen(agent.instructions)
       .replace(/[^\S\r\n]{40,}/g, ' ').replace(/(\r?\n[ \t]*){4,}/g, '\n\n'), 8000)
     return { id, role, name: name && name.toLowerCase() !== 'sparky' ? name : 'Team member', optional: template?.optional, instructions: instructions || undefined }
   })
+  const columns = origin?.columns?.map(column => {
+    if (column.seat === undefined) return column
+    const seat = seatIds.get(column.seat)
+    if (seat === undefined) throw new Error(`Cannot export ${column.label}: its assigned seat is missing.`)
+    return { ...column, seat }
+  })
+  const questionIds = columns === undefined ? new Map(seats.map(seat => [seat.id, seat.id])) : seatIds
   const name = line(project.name, 60) || 'Desk'
   return readDesk({
     id: slug(project.name).slice(0, 40) || 'desk',
-    format: DESK_FORMAT,
+    format: columns === undefined ? DESK_FORMAT : DESK_COLUMNS_FORMAT,
+    columns,
     version: 1,
     tier: 'public',
     name,
     description: line(project.goal, 300) || 'A desk made from ' + name + '.',
     seats,
-    steps: exportSteps(origin, seats),
+    steps: exportSteps(origin, seats, questionIds),
     sparky: origin?.sparky,
     home: origin?.home,
     theme: typeof project.theme === 'object' ? project.theme : undefined,

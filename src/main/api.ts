@@ -46,7 +46,7 @@ import type {} from './core/plan'
 import type {} from './core/sparky-desk'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
-import { isSharedScope } from './core/oplog-sync'
+import { isSharedScope, sharedOps } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
@@ -420,6 +420,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   const linkedOnly = (): void => {
     if (device) throw new Error('Only linked computers sync knowledge.')
   }
+  const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
+  const visibleProjects = <T>(items: Record<string, T>): Record<string, T> =>
+    host.peer === undefined ? items : Object.fromEntries(Object.entries(items).filter(([id]) => visibleToCaller(id)))
   const sharedScope = (value: unknown): string => {
     if (device) throw new Error('Only linked computers sync shared data.')
     const scope = text(value, 'scope')
@@ -724,7 +727,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
       const version = field(value, 'version')
-      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local })
+      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined })
     },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
@@ -758,7 +761,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.projects.saveRoutine({ ...draft, ...(routineId === undefined ? {} : { id: routineId }) })
     },
     'routines.remove': (id, routineId) => ctx.projects.removeRoutine(text(id, 'project'), text(routineId, 'routine')),
-    'projects.list': () => ctx.projects.list(),
+    'projects.list': () => ctx.projects.list().filter(project => visibleToCaller(project.id)),
     'projects.create': value => ctx.projects.create({
       orgId: text(field(value, 'orgId'), 'business'),
       name: text(field(value, 'name'), 'name'),
@@ -782,6 +785,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
     'projects.adopt': value => ctx.projects.adopt({
       id: text(field(value, 'id'), 'project'),
+      ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
+        || Array.isArray(field(value, 'boardColumns')) || Array.isArray(field(field(field(value, 'desk'), 'descriptor'), 'columns'))
+        ? { localWorkflow: true } : {}),
       name: text(field(value, 'name'), 'name'),
       ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
       ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
@@ -924,7 +930,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       )
     },
     'projects.sparky.read': id => ctx.sparkyDesk.read(text(id, 'project')),
-    'projects.sparky.unread': () => ctx.sparkyDesk.unread(),
+    'projects.sparky.unread': () => visibleProjects(ctx.sparkyDesk.unread()),
     'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
     'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
     // The project's folder on this computer, read only and kept inside it. Only the computer's own window reads it
@@ -1048,7 +1054,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
       ctx.projects.removeTask(text(id, 'task'))
     },
-    'tasks.work': () => ctx.work.states(),
+    'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.
     'tasks.start': async id => {
       const task = ctx.projects.task(text(id, 'task'))
@@ -1431,7 +1437,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      return { report: ctx.oplog.apply(shared, Array.isArray(ops) ? ops : []), vector: ctx.oplog.vector(shared) }
+      return { report: ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : [])), vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
@@ -1480,7 +1486,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'nodes.list': () => ctx.nodes.list(),
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
-    'router.overview': () => ctx.get('router')?.overview() ?? { projects: [], statuses: {}, decisionsLastHour: 0 },
+    'router.overview': () => {
+      const overview = ctx.get('router')?.overview()
+      if (overview === undefined) return { projects: [], statuses: {}, decisionsLastHour: 0 }
+      if (host.peer === undefined) return overview
+      return { ...overview, projects: overview.projects.filter(project => visibleToCaller(project.id)),
+        statuses: Object.fromEntries(Object.entries(overview.statuses).map(([id, status]) =>
+          [id, { ...status, projects: visibleProjects(status.projects) }])),
+      }
+    },
     'router.takes': () => {
       const router = ctx.get('router')
       if (router === undefined) throw new Error('The router is off on this computer.')
@@ -1495,7 +1509,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'router.status': () => {
       const status = ctx.get('router')?.status()
       if (status === undefined) throw new Error('The router is off on this computer.')
-      return status
+      return { ...status, projects: visibleProjects(status.projects) }
     },
     'router.handover': (taskId, target, why) => {
       if (typeof taskId !== 'string') return { moved: false, reason: 'invalid handover' }
@@ -1549,6 +1563,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.nodes.unlink(text(nodeId, 'computer'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (method === 'projects.adopt' && Array.isArray(args)) {
+        const id = field(args[0], 'id')
+        if (typeof id === 'string' && ctx.projects.isLocalOnly?.(id)) throw new Error('Custom boards stay on this computer.')
+      }
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')

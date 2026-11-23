@@ -41,6 +41,18 @@ it('retries untouched failures alone once, keeps their names and reports a pass'
   expect(git).toHaveBeenCalledWith('/task', ['diff', '--no-renames', '--name-only', '-z', 'ancestor'])
 })
 
+it('passes the worker budget to the test suite and its untouched-file retry', async () => {
+  setup('FAIL tests/quiet.test.ts\nTest Files 1 failed')
+  vi.mocked(runShell).mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
+  await runChecks({ folder: '/task', full: false, workers: 2, checks: [{ label: 'Tests', command: 'npx vitest run' }] })
+  for (const call of [1, 2]) {
+    expect(runShell).toHaveBeenNthCalledWith(call, expect.objectContaining({
+      command: expect.stringContaining('--maxWorkers=2'),
+      env: { CI: '1', PERKOS_TEST_MAX_WORKERS: '2' },
+    }))
+  }
+})
+
 it.each(['changed', 'added'])('keeps failures in %s task files failed and names them first', async kind => {
   setup('FAIL tests/own.test.ts > fails', kind === 'changed' ? 'tests/own.test.ts\0' : '', kind === 'added' ? 'tests/own.test.ts\0' : '')
   expect((await run())[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('Task’s own failed files: tests/own.test.ts.\nUntouched failed files: none') })

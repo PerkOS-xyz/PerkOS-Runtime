@@ -1,10 +1,10 @@
 /**
  * What Sparky can propose from Home: open a project that exists, or start one from a desk with a name and a goal
  * already talked through. Sparky only proposes. The window shows a button, and nothing happens until the person
- * presses it; starting a project still goes through the desk's own questions.
+ * presses it.
  *
  * The proposal is one last line of Sparky's answer. It is read against the projects and the desks this computer
- * really has, by their names: a line that names anything else proposes nothing.
+ * really has, by their names. A new project proposal can ask the person to fill in missing answers.
  */
 import type { DeskCard } from './desks'
 import { withoutUnseen } from './unseen'
@@ -12,6 +12,14 @@ import { withoutUnseen } from './unseen'
 export type SparkyAction =
   | { kind: 'open'; projectId: string; orgId: string; name: string }
   | { kind: 'start'; deskId: string; deskName: string; name?: string; goal?: string; folder?: string }
+  | { kind: 'create'; deskId?: string; deskName: string; seed: ProjectSeed; seatProblem?: string }
+
+export interface ProjectSeed {
+  name?: string
+  goal?: string
+  folder?: string
+  seats?: Record<string, string>
+}
 
 /** A project as Home knows it. */
 export interface KnownProject { projectId: string; orgId: string; name: string }
@@ -85,8 +93,8 @@ export function actionBrief(desks: readonly DeskCard[]): string {
     desks.length === 0 ? 'No desks are on this computer.' : `Desks a new project can start from:\n${desks.map(desk => `- ${desk.name}: ${desk.description}`).join('\n')}`,
     'You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.',
     'When the person wants to open one of the projects above, end your answer with one line of exactly this form: ACTION: open <the project\'s name>',
-    desks.length === 0 ? '' : 'When they want to start a new project and you have agreed on a name and a goal, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
-    desks.length === 0 ? '' : 'If the person gave an absolute folder path, append it as a fourth field after another |. Copy the path exactly. Otherwise leave that field out.',
+    desks.length === 0 ? '' : 'When they ask to start a new project, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence> | <absolute folder path> | seats: {"seat name":"agent name"}',
+    desks.length === 0 ? '' : 'Copy the folder path exactly and use the desk’s seat names and the agents the person chose. Keep all the field separators, leave any unknown field blank, and use {} when no seats were specified. Never guess a value or assignment. The card will show what still needs an answer.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')
 }
@@ -130,7 +138,38 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
     return found.length === 1 ? { kind: 'open', projectId: found[0]!.projectId, orgId: found[0]!.orgId, name: found[0]!.name } : undefined
   }
   const [deskName, name, ...goal] = rest.split('|')
-  const desk = named(deskName, 60, wanted => desks.filter(each => same(each.name, wanted) || same(each.id, wanted)))[0]
+  const matchingDesks = named(deskName, 60, wanted => desks.filter(each => same(each.name, wanted) || same(each.id, wanted)))
+  const seatsAt = /\|\s*seats:\s*/i.exec(rest)
+  if (seatsAt !== null) {
+    const desk = matchingDesks.length === 1 ? matchingDesks[0] : undefined
+    const [, writtenName, ...fields] = rest.slice(0, seatsAt.index).split('|')
+    const provided = (value: string | undefined): string | undefined =>
+      unfilled(tidy(value, 1000)) ? undefined : unwrapped(tidyFolder(withoutUnseen(value ?? '')), 0, tidyFolder)
+    const projectName = provided(writtenName)
+    const projectGoal = provided(fields.slice(0, -1).join('|'))
+    const folder = unwrapped(tidyFolder(fields.at(-1)), 0, tidyFolder)
+    const seed: ProjectSeed = {
+      ...(projectName === undefined ? {} : { name: projectName }),
+      ...(projectGoal === undefined ? {} : { goal: projectGoal }),
+      ...(folder === undefined || !/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(folder) ? {} : { folder }),
+    }
+    let seatProblem: string | undefined
+    try {
+      const seats: unknown = JSON.parse(rest.slice(seatsAt.index + seatsAt[0].length))
+      if (seats === null || typeof seats !== 'object' || Array.isArray(seats)) throw new Error()
+      const entries = Object.entries(seats)
+      seed.seats = Object.fromEntries(entries.filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1].trim() !== ''))
+      if (entries.some(([, value]) => typeof value !== 'string')) throw new Error()
+    } catch {
+      seatProblem = 'The proposed seat assignments could not be read.'
+    }
+    return {
+      kind: 'create', deskName: desk?.name ?? (unfilled(tidy(deskName, 60)) ? '' : tidy(deskName, 60) ?? ''), seed,
+      ...(desk === undefined ? {} : { deskId: desk.id }),
+      ...(seatProblem === undefined ? {} : { seatProblem }),
+    }
+  }
+  const desk = matchingDesks[0]
   if (desk === undefined) return undefined
   const givenName = tidy(name, 120)
   // Goals may contain pipes, so only an absolute path at the end counts as a folder.
@@ -161,6 +200,7 @@ export function withoutAction(text: string): string {
 
 /** @returns the words on the button for a proposal. */
 export function actionLabel(action: SparkyAction): string {
+  if (action.kind === 'create') return 'Create project'
   return action.kind === 'open' ? `Open ${action.name}` : action.name === undefined ? `Start a ${action.deskName} desk` : `Start ${action.name} on a ${action.deskName} desk`
 }
 

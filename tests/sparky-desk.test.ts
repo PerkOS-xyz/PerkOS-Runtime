@@ -215,34 +215,58 @@ describe('Sparky recovery', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps the request after a timeout and discards a late answer', async () => {
+  it('saves timeout findings and continues the original request with the draft', async () => {
     const ctx = await core()
     try {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const sparky = sparkyOf(ctx.bots.list())!
+      const { project } = stuck(ctx)
       const id = 'slow'
+      let resumed: RuntimeChatRequest | undefined
       let begin!: () => void
       let release!: () => void
       const started = new Promise<void>(resolve => { begin = resolve })
       const delayed = new Promise<void>(resolve => { release = resolve })
       ctx.runtimes.add({
         ...echo, id, status: async () => ({ ...await echo.status(), id }),
-        async *chat() {
+        async *chat(request) {
+          if (request.bot.instructions.includes('Continue the original request')) {
+            resumed = request
+            yield { type: 'text', delta: 'Checkout still needs a regression check.' }
+            return
+          }
+          yield { type: 'text', delta: 'Checkout failed its review checks.\n\nPROPOSE: [{"kind":"create","name":"Check checkout"}]' }
           begin()
           await delayed
           yield { type: 'text', delta: 'This answer arrived too late' }
         },
       })
       ctx.bots.update(sparky.id, { runtime: id })
-      ctx.sparkyDesk.sendHome('What happened today?')
+      await ctx.runtimes.refresh()
+      const question = 'What happened with Checkout page?'
+      ctx.sparkyDesk.send(project.id, question)
       await started
       await vi.advanceTimersByTimeAsync(120_000)
-      const history = () => ctx.chats.history(sparky.id)
-      expect(history().at(-1)?.sparkyFailure?.kind).toBe('timeout')
+      const history = () => ctx.sparkyDesk.history(project.id)
+      const timeout = history().at(-1)
+      expect(timeout?.sparkyFailure?.kind).toBe('timeout')
+      expect(timeout?.content).toContain('Checkout page (Review)')
+      expect(timeout?.content).toContain('Checkout failed its review checks.')
+      expect(timeout?.content).toContain('Create Check checkout')
+      expect(timeout?.content).toContain('What’s left')
+      expect(timeout?.card).toBeUndefined()
       release()
       await vi.advanceTimersByTimeAsync(0)
       expect(history().map(message => message.role)).toEqual(['user', 'assistant'])
       expect(waitingForSparky(history()).size).toBe(1)
+
+      ctx.sparkyDesk.retry('sparky-' + project.id, timeout!.replyTo!)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(resumed?.bot.instructions).toContain('Checkout failed its review checks.')
+      expect(resumed?.bot.instructions).toContain('Check checkout')
+      expect(resumed?.messages.at(-1)?.content).toBe(question)
+      expect(history().map(message => message.role)).toEqual(['user', 'assistant', 'assistant'])
+      expect(waitingForSparky(history()).size).toBe(0)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -1994,6 +2018,58 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('keeps an older Home proposal confirmable across unrelated replies and other proposals', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const first = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      answer = 'The project is doing well.'
+      const { turnId } = ctx.sparkyDesk.sendHome('How is the project doing?')
+      await until(() => first.history().at(-1)?.id === turnId)
+      const second = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Prices' }])
+      const card = (id: string | undefined) => ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === id)?.card
+      expect(card(first.reply?.id)).toMatchObject({ available: true })
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+      await first.decide(true)
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(true)
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the replacement for a Home proposal covering the same actions', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const create = { project: project.id, kind: 'create', name: 'Menu' }
+      const first = await offerAtHome(ctx, [create])
+      const second = await offerAtHome(ctx, [{ ...create, acceptance: 'Shows prices' }])
+      const reason = 'Replaced by the newer proposal below'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === first.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      expect(second.reply?.card).toMatchObject({ available: true, replaces: [first.reply?.id] })
+      await expect(first.decide(true)).rejects.toThrow(reason)
+      await second.decide(true)
+      expect(ctx.projects.board(project.id).filter(task => task.name === 'Menu')).toMatchObject([{ acceptance: 'Shows prices' }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the changed task on a stale Home proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const offered = await offerAtHome(ctx, [{ project: project.id, kind: 'update', task: task.code, prompt: 'Proposed text' }])
+      ctx.projects.updateTask(task.id, { prompt: 'New text' })
+      const reason = task.code + ' changed since; ask Sparky again'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === offered.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      await expect(offered.decide(true)).rejects.toThrow(reason)
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('hands stopped tasks on two boards to their PMs and confirms one Home card', async () => {
     const ctx = await core(true)
