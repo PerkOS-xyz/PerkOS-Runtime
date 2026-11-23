@@ -5393,7 +5393,7 @@ export class Work extends Service {
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder
-        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
+        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
         worktree = folder
       }
       if (this.gone()) return

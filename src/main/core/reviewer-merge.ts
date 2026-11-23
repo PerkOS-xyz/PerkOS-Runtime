@@ -11,7 +11,6 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { existsSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
@@ -24,7 +23,6 @@ import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
 import { checkJournal, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
-import { runShell } from './shell'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
@@ -114,19 +112,8 @@ async function removeCheckWorktree(folder: string, path: string, turn?: Pick<Che
 }
 
 /** Package scripts can be discovered without perkos.json, so prepare locked npm projects too. */
-async function prepareMergeChecks(options: Parameters<typeof runWorktreeSetup>[0]): ReturnType<typeof runWorktreeSetup> {
-  const setup = await runWorktreeSetup(options)
-  const { worktreePath, signal, onFinished } = options
-  if (setup !== 'none' || !['package.json', 'package-lock.json'].every(file => existsSync(join(worktreePath, file)))) return setup
-
-  // Implicit installs do not run lifecycle scripts. Projects that need them can configure setup.
-  const command = 'npm ci --include=dev --ignore-scripts --no-audit --no-fund'
-  const started = performance.now()
-  const result = await runShell({ command, cwd: worktreePath, ...(signal && { signal }) })
-  const passed = result.code === 0
-  onFinished?.({ label: 'Setup', command, status: passed ? 'passed' : 'failed', at: Date.now() }, Math.round(performance.now() - started), result.output)
-  if (!passed) throw new Error('checks: dependency setup failed in the temporary copy')
-  return 'done'
+function prepareMergeChecks(options: Parameters<typeof runWorktreeSetup>[0]): ReturnType<typeof runWorktreeSetup> {
+  return runWorktreeSetup({ ...options, implicitNpm: true })
 }
 
 /** Recreate the coordinator's checked tree from this project's own origin and configuration. */

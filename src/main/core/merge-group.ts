@@ -105,7 +105,7 @@ export async function checkGroup(input: {
     return await checkLine.run({ ...turn, kind: 'merge' }, async ({ workers }) => {
       const journal = (phase: 'setup' | 'merge') => checkJournal(log, fields ?? {}, { kind: 'merge', phase, tree: chain.tree })
       const setup = await runWorktreeSetup({
-        projectRoot, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
+        projectRoot, worktreePath: temporary, signal, implicitNpm: true, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
       signal?.throwIfAborted()
       if (setup === 'skipped') return false
