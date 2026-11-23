@@ -68,6 +68,7 @@ async function lockHash(folder: string, command: string): Promise<string | undef
   return undefined
 }
 
+// Silent: Unavailable module metadata lets setup fall back to a local install.
 const moduleInfo = (path: string) => lstat(path).catch(() => undefined)
 
 async function cloneModules(source: string, destination: string): Promise<boolean> {
@@ -79,7 +80,7 @@ async function cloneModules(source: string, destination: string): Promise<boolea
     // Keep npm writes inside the task and preserve relative symlinks within the clone.
     await execFileAsync('/bin/cp', ['-cRP', source, destination])
     return true
-  } catch {
+  } catch { // Silent: After removing any partial clone, setup can install locally.
     await rm(destination, { recursive: true, force: true })
     return false
   }
@@ -112,8 +113,7 @@ async function prepareSharedModules(worktreePath: string, key: string, signal: A
         staging = await mkdtemp(join(cache, '.install-'))
         const snapshot = join(staging, 'node_modules')
         if (await cloneModules(modules, snapshot)) await rename(snapshot, sharedModules)
-      } catch {
-        // A cache failure leaves the successful worktree install available.
+      } catch { // Silent: A cache failure leaves the successful worktree install available.
       } finally {
         if (staging) await rm(staging, { recursive: true, force: true })
       }
