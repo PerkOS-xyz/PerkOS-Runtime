@@ -44,14 +44,16 @@ const COOL_DOWN_S = 30
 const refused = (status: number): boolean => status === 401 || status === 403
 
 /** The provider's own error text from a JSON error body, kept short. */
-async function errorText(response: Response): Promise<string> {
+async function errorText(response: Response, key: string | undefined): Promise<string> {
   // Silent: an unreadable body leaves only the status, which the caller still says.
   const body = await response.text().catch(() => '')
   try {
     const parsed: unknown = JSON.parse(body)
     const error = field(parsed, 'error')
     const message = typeof error === 'string' ? error : field(error, 'message') ?? field(parsed, 'message') ?? field(parsed, 'detail')
-    if (typeof message === 'string' && message !== '') return message.slice(0, 160)
+    if (typeof message === 'string' && message !== '') {
+      return (key ? message.replaceAll(key, '[redacted]') : message).slice(0, 160)
+    }
   } catch {
     // Not JSON: the status line says enough.
   }
@@ -78,11 +80,11 @@ export async function listModels(provider: FreeProvider, key: string | undefined
   if (provider.keyCheckUrl !== undefined && key !== undefined) {
     const check = await get(provider.keyCheckUrl, provider, key, signal)
     if (refused(check.status)) throw new ProviderError(keyRefused, check.status)
-    if (!check.ok) throw new ProviderError(`${provider.label} answered ${await errorText(check)}. Try again in a minute.`, check.status)
+    if (!check.ok) throw new ProviderError(`${provider.label} answered ${await errorText(check, key)}. Try again in a minute.`, check.status)
   }
   const response = await get(provider.modelsUrl ?? `${provider.baseUrl}/models`, provider, key, signal)
   if (refused(response.status)) throw new ProviderError(keyRefused, response.status)
-  if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response)}. Try again in a minute.`, response.status)
+  if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response, key)}. Try again in a minute.`, response.status)
   // Silent: a body that is not JSON lists no models, which is handled as an empty list.
   const data = field(await response.json().catch(() => undefined), 'data')
   const sizes = new Map<string, number>()
@@ -265,7 +267,7 @@ class FreeRuntime implements BotRuntime {
 
   private async *stream({ connection, free, model }: Attempt, request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     yield* textChat({ ...request, model }, { ...free, key: connection.key, id: `free-${free.id}` },
-      async response => new ProviderError(await errorText(response), response.status, retryAfter(response)),
+      async response => new ProviderError(await errorText(response, connection.key), response.status, retryAfter(response)),
       message => new ProviderError(message))
   }
 }
