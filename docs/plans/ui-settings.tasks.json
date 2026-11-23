@@ -51,7 +51,7 @@
   {
     "key": "account-status",
     "name": "Keep Account focused on identity and make sign-in status recoverable.",
-    "prompt": "Move Checks at once on this computer and its search terms to This computer. Give account status a visible loading, error and retry path and announce browser handoff and cancellation without changing the sign-in flow. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/AccountSection.tsx, tests/account-section.test.jsx, tests/settings-computer-checks.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Move Checks at once on this computer and its search terms to This computer. Give account status a visible loading, error and retry path and announce cancellation while preserving the existing browser handoff announcement and sign-in flow. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/AccountSection.tsx, tests/account-section.test.jsx, tests/settings-computer-checks.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test delayed status, failed status and retry, signed-in and paired-device behavior, cancellation, and search reaching check concurrency under This computer. Capture Account at 1024×700.",
     "waits": [
       "general-read-state"
@@ -61,7 +61,7 @@
     "key": "themes-selection",
     "name": "Keep the selected theme and its available actions easy to find.",
     "prompt": "Identify the selected theme in words and keep the current card and neighboring controls stable while trademark notices appear on selection or focus. Preserve the existing accessible More button names and Escape focus return. Keep filter feedback and import errors available without changing palette values or the template format. Allowed files: src/renderer/src/settings/ThemesSection.tsx, src/renderer/src/styles.css, tests/themes.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test the visible selected label, existing accessible More names, search with no matches, import failure and Escape focus return. Verify keyboard traversal across Stellar and adjacent tiles without a row jump, with captures at 1440×900 and 1024×700.",
+    "acceptance": "Test the visible selected label, existing accessible More names, search with no matches, import failure and Escape focus return. Verify keyboard traversal across Stellar and adjacent tiles without a row jump, with captures at 1440×900 and 1024×700. Verify More stays reachable when the Stellar notice is visible.",
     "waits": [
       "voice-test"
     ]
