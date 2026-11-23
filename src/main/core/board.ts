@@ -319,6 +319,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       ...(typeof checksWithout.since === 'number' && Number.isFinite(checksWithout.since) ? { since: checksWithout.since } : {}),
     }
   }
+  const turn = fields['mergeTurn'] as Partial<NonNullable<Task['mergeTurn']>> | null | undefined
+  if (turn && typeof turn.startedAt === 'number' && Number.isFinite(turn.startedAt)
+    && typeof turn.expiresAt === 'number' && Number.isFinite(turn.expiresAt) && turn.expiresAt > turn.startedAt
+    && typeof turn.computer === 'string') {
+    optional.mergeTurn = { startedAt: turn.startedAt, expiresAt: turn.expiresAt, computer: turn.computer }
+  }
   const overruns = readMergeTurnOverruns(fields['mergeTurnOverruns'])
   if (overruns) optional.mergeTurnOverruns = overruns
   const mergeGroup = readMergeGroup(fields['mergeGroup'])

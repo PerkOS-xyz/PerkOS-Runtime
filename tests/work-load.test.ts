@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import type { MergeOptions } from '../src/main/core/reviewer-merge'
+import { NOTHING_TO_MERGE, type MergeOptions } from '../src/main/core/reviewer-merge'
 import type { MergeCheckComputer } from '../src/main/core/merge-check-computer'
 import { MERGE_TURN_WAIT_MS, MergeTurnWaitExpired } from '../src/main/core/merge-turn'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
@@ -241,7 +241,7 @@ it('holds queued reviews for the gap while builder reservations and active merge
 
 it('times out in the local merge queue and skips the expired job when its holder finishes', async () => {
   const work = Object.assign(Object.create(Work.prototype), {
-    ctx: { nodes: { self: () => ({ id: 'here' }) }, projects: { task: () => undefined, project: () => undefined }, get: () => undefined, emit: vi.fn() },
+    ctx: { nodes: { self: () => ({ id: 'here', name: 'Here' }) }, projects: { task: () => undefined, project: () => undefined }, oplog: { write: vi.fn() }, get: () => undefined, emit: vi.fn() },
     mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
     waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), mergeCheckTimes: new Map(), peerMergeJobs: new Map(),
     mergeOptions: () => ({}), mergeCheckComputer: async () => ({ id: 'here', name: 'Here', cpuBusy: 0 }),
@@ -291,6 +291,7 @@ it.each([
   { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: false },
   { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: 'Running merge checks', bypass: false },
   { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: NOTHING_TO_MERGE, bypass: true },
 ] as const)('queues by approval after a turn timeout ($state, $minutesAgo minutes ago, $approvalBy approval, $notice)', async (row) => {
   const { state, minutesAgo, approvalBy, bypass } = row
   const notice = 'notice' in row ? row.notice : undefined
@@ -314,7 +315,7 @@ it.each([
     ctx: {
       nodes: { self: () => ({ id: 'here', name: 'Studio' }), list: () => [{ id: 'legacy', name: 'Workshop', state, lastSeenAt }] },
       projects: { board: () => board, task: () => undefined, project: () => ({ merger: { nodeId: approvalBy === 'reviewer' ? 'here' : 'legacy' } }) },
-      oplog: { changedAt },
+      oplog: { changedAt, write: vi.fn() },
       get: () => undefined, emit: vi.fn(),
     },
     mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
