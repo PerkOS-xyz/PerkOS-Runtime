@@ -13,7 +13,8 @@ it('records the first asking time and clears Inbox rows when approvals withdraw 
   const approval = (state: ApprovalView['state']) => ctx.emit('turn/event', {
     type: 'turn/approval', ...base, approval: { id: 'approval', tool: 'bash', reason: 'Run a command', state },
   })
-  const rows = () => projectConversationInbox([{ sourceNode: 'local', chatId: base.chatId, turn: ctx.live.list()[0] }])
+  const inboxTurn = () => ctx.live.list({ includeApprovalTimes: true })[0]
+  const rows = () => projectConversationInbox([{ sourceNode: 'local', chatId: base.chatId, turn: inboxTurn() }])
 
   try {
     start()
@@ -22,9 +23,10 @@ it('records the first asking time and clears Inbox rows when approvals withdraw 
     clock.mockReturnValue(20)
     approval('asking')
     expect(rows()).toEqual([expect.objectContaining({ since: 10 })])
+    expect(ctx.live.list()[0]?.approvals[0]).not.toHaveProperty('askedAt')
 
     approval('withdrawn')
-    expect(ctx.live.list()[0]?.approvals[0]).toMatchObject({ state: 'withdrawn', askedAt: 10 })
+    expect(inboxTurn()?.approvals[0]).toMatchObject({ state: 'withdrawn', askedAt: 10 })
     expect(rows()).toEqual([])
 
     start()

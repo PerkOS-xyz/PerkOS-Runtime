@@ -713,7 +713,7 @@ describe('live turns', () => {
     live.emit('turn/event', { type: 'turn/tool', ...base, tool: { id: 'x', name: 'bash', title: '$ ls', state: 'running' } })
     live.emit('turn/event', { type: 'turn/tool', ...base, tool: { id: 'x', name: 'bash', title: '$ ls', state: 'done', output: 'a' } })
     live.emit('turn/event', { type: 'turn/approval', ...base, approval: { id: 'q', tool: 'bash', reason: 'outside', state: 'asking' } })
-    expect(live.live.list()).toEqual([{ ...base, source: 'Free models', text: 'Hello there', tools: [{ id: 'x', name: 'bash', title: '$ ls', state: 'done', output: 'a' }], approvals: [{ id: 'q', tool: 'bash', reason: 'outside', state: 'asking', askedAt: expect.any(Number) }] }])
+    expect(live.live.list()).toEqual([{ ...base, source: 'Free models', text: 'Hello there', tools: [{ id: 'x', name: 'bash', title: '$ ls', state: 'done', output: 'a' }], approvals: [{ id: 'q', tool: 'bash', reason: 'outside', state: 'asking' }] }])
     live.emit('turn/event', { type: 'turn/done', ...base, message: { role: 'assistant', content: 'Hello there', at: 1 } })
     expect(live.live.list()).toEqual([])
     await live.fiber.dispose()
