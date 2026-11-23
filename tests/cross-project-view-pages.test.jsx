@@ -2,7 +2,8 @@
 import React, { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { MyAgentsWorkView, MyTasksView } from '../src/renderer/src/work/CrossProjectViews'
+// On case-insensitive filesystems, an extensionless import can resolve to crossProjectViews.ts.
+import { MyAgentsWorkView, MyTasksView } from '../src/renderer/src/work/CrossProjectViews.tsx'
 
 const cafe = { id: 'cafe', label: 'Launch', context: 'Cafe' }
 const studio = { id: 'studio', label: 'Launch', context: 'Studio' }
