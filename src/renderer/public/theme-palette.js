@@ -63,6 +63,12 @@ export const builtInThemes = {
     muted2: '#FFFFFF', border: '#717886', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
     secondary: '#3C8AFF', success: '#66C800', warning: '#FFD12F', danger: '#FF8A70',
   }),
+  'base-light': networkTheme('Base Light', {
+    scheme: 'light',
+    bg: '#FFFFFF', surface: '#EEF0F3', surface2: '#DEE1E7', text: '#0A0B0D', muted: '#5B616E',
+    muted2: '#0A0B0D', border: '#B1B7C3', primary: '#0000FF', ink: '#FFFFFF', fillOnly: true,
+    secondary: '#0000FF', success: '#3B7A00', warning: '#7A5E00', danger: '#C0300F', bar: '#FFFFFF',
+  }),
   solana: networkTheme('Solana', {
     // From black and the neutral white endpoint: derived surface #141414, surface 2 #202020,
     // text and surface 2 muted #FFFFFF, muted #A6A6A6, and border #404040.
