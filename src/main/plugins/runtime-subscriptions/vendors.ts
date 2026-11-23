@@ -739,6 +739,59 @@ export const GROK: Vendor = {
   read: withIdentity(readMessages('Grok')),
 }
 
+const DSH_KEY = 'DEEPSEEK_API_KEY'
+
+function dshTurn({ system, prompt, model }: ChatInput, permissions: readonly string[] = []) {
+  if (model !== '') throw new Error('Model selection is unavailable for DeepSeek Harness. Use the default model from the headless profile.')
+  // The subscription launcher passes neither a session ID nor a Git directory.
+  return { args: ['--profile', 'headless', '--json', ...permissions, '-'], stdin: `${system}\n\n${prompt}` }
+}
+
+export const DSH: Vendor = {
+  id: 'dsh',
+  label: 'DeepSeek Harness',
+  where: 'Your DeepSeek API key',
+  binary: 'dsh',
+  accessLevels: ['ask'],
+  install: { detail: 'Install DeepSeek Harness with Node.js 24.9 or newer and set DEEPSEEK_API_KEY in the app’s environment.' },
+  setup: {
+    text: 'Install DeepSeek Harness with Node.js 24.9 or newer.',
+    unix: 'npm install -g @deepseek-ai/dsh',
+    windows: 'npm install -g @deepseek-ai/dsh',
+    account: 'DEEPSEEK_API_KEY set in the app’s environment',
+  },
+  loginArgs: [],
+  loginHosts: [],
+  loginOpensBrowser: false,
+  logoutArgs: [],
+  signInEnv: () => [DSH_KEY],
+  async account(binary, env) {
+    const result = await runCli(binary, ['--version'], undefined, { [DSH_KEY]: undefined })
+    if (result.code !== 0) throw new Error('DeepSeek Harness version check failed.')
+    const signedIn = Object.hasOwn(env ?? {}, DSH_KEY) || Object.hasOwn(process.env, DSH_KEY)
+    return {
+      signedIn,
+      detail: signedIn ? 'Signed in with a DeepSeek API key, billed by use. The headless profile chooses the model.' : '',
+      ...(!signedIn ? { fix: 'Set DEEPSEEK_API_KEY in the app’s environment, then press Check again.' } : {}),
+      models: [],
+      defaultModel: '',
+    }
+  },
+  chat: input => dshTurn(input),
+  agent: input => dshTurn(input, ['--permission-mode', 'workspace-write', '--approval-policy', 'never']),
+  read: withIdentity(line => {
+    const kind = field(line, 'type')
+    if (kind === 'error') throw new Error(text(field(line, 'message')) ?? 'DeepSeek Harness could not answer.')
+    if (kind !== 'final') return []
+    const reason = field(line, 'reason')
+    if (field(reason, 'kind') !== 'completed') {
+      throw new Error(text(field(reason, 'message')) ?? 'DeepSeek Harness did not complete the turn.')
+    }
+    const answer = text(field(line, 'text'))
+    return answer === undefined ? [] : [{ type: 'text', delta: answer }]
+  }),
+}
+
 CODEX.read = withIdentity(CODEX.read)
 
 /** Runtime output is authoritative; configured aliases are never evidence. */
@@ -772,7 +825,7 @@ function withIdentity(read: Vendor['read']): Vendor['read'] {
   }
 }
 
-export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK]
+export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK, DSH]
 
 /** What a login printed that the person needs: the sign-in page, and the code to confirm there. */
 export interface LoginPrompt {
