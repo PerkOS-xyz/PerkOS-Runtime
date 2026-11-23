@@ -15,8 +15,10 @@ import { validateTheme } from '../renderer/public/theme-palette.js'
 import type { ThemeFile } from './themes'
 import { hasUnseen, withoutUnseen } from './unseen'
 
-/** The format this app reads. A desk made for a newer one is refused with a sentence, never half read. */
+/** The format used by the public catalogue envelope and descriptors without workflow columns. */
 export const DESK_FORMAT = 1
+/** The descriptor format introduced for workflow columns. */
+export const DESK_COLUMNS_FORMAT = 2
 
 /** Who can reach a desk. The app never switches a feature off by tier: a tier only says where a desk comes from. */
 export const DESK_TIERS = ['public', 'account', 'member'] as const
@@ -96,6 +98,13 @@ function readHome(value: unknown): HomeComponent[] {
   return cards
 }
 
+const WORKFLOW_STAGES = ['plan', 'build', 'review', 'approve', 'done'] as const
+
+export type DeskColumn = { id: string; label: string } & (
+  | { kind: 'plan' | 'build' | 'review'; seat: string }
+  | { kind: 'approve' | 'done'; seat?: never }
+)
+
 export interface Desk {
   id: string
   /** The format of the file: can this app read it. */
@@ -107,6 +116,8 @@ export interface Desk {
   description: string
   seats: DeskSeat[]
   steps: DeskStep[]
+  /** Ordered workflow stages. When absent, projects use the default board. */
+  columns?: DeskColumn[]
   /** The project's Sparky chat; the default greeting and every group when absent. */
   sparky?: DeskSparky
   home?: HomeComponent[]
@@ -187,6 +198,42 @@ function readSeat(value: unknown, where: string): DeskSeat {
     ...(value['optional'] === undefined ? {} : { optional: value['optional'] === true }),
     ...(value['instructions'] === undefined ? {} : { instructions: text(value['instructions'], `${where}.instructions`, LIMITS.instructions, { lines: true }) }),
   }
+}
+
+function readColumns(value: unknown, seats: readonly DeskSeat[]): DeskColumn[] {
+  if (!Array.isArray(value) || (value.length !== 4 && value.length !== 5)) {
+    return fail('columns', 'must list Build, Review, Approve and Done, with optional Plan first.')
+  }
+  const stages = value.length === 5 ? WORKFLOW_STAGES : WORKFLOW_STAGES.slice(1)
+  const ids = new Set<string>()
+  const labels = new Set<string>()
+  const columns = Array.from(value, (entry: unknown, index): DeskColumn => {
+    const where = `columns[${index}]`
+    if (!isRecord(entry)) return fail(where, 'must be a column.')
+    const kind = oneOf(entry['kind'], WORKFLOW_STAGES, `${where}.kind`, 'The stage')
+    if (kind !== stages[index]) return fail(`${where}.kind`, `expected "${stages[index]}" in this position.`)
+    const columnId = id(entry['id'], `${where}.id`)
+    const label = text(entry['label'], `${where}.label`, LIMITS.label)
+    if (ids.has(columnId)) return fail(`${where}.id`, `"${columnId}" is listed twice.`)
+    if (labels.has(label.toLowerCase())) return fail(`${where}.label`, `"${label}" is listed twice.`)
+    ids.add(columnId)
+    labels.add(label.toLowerCase())
+    if (kind === 'approve' || kind === 'done') {
+      only(entry, ['id', 'label', 'kind'], where, 'this stage has a fixed owner.')
+      return { id: columnId, label, kind }
+    }
+    only(entry, ['id', 'label', 'kind', 'seat'], where, 'a column only describes its stage and owner.')
+    const seat = id(entry['seat'], `${where}.seat`)
+    const owner = seats.find(each => each.id === seat)
+    if (owner === undefined) return fail(`${where}.seat`, `there is no seat "${seat}" in this desk.`)
+    if (owner.optional === true) return fail(`${where}.seat`, `"${seat}" must be a required seat.`)
+    if (kind === 'review' && owner.role !== 'reviewer') return fail(`${where}.seat`, 'must have the reviewer role.')
+    return { id: columnId, label, kind, seat }
+  })
+  if (columns.find(column => column.kind === 'build')?.seat === columns.find(column => column.kind === 'review')?.seat) {
+    return fail('columns', 'Build and Review must use different seats.')
+  }
+  return columns
 }
 
 function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[]): DeskQuestion {
@@ -285,7 +332,8 @@ function readDeskTheme(value: unknown): ThemeFile {
 export function readDesk(value: unknown): Desk {
   if (!isRecord(value)) return fail('The desk', 'must be a JSON object.')
   const format = whole(value['format'], 'format')
-  if (format > DESK_FORMAT) return fail('format', `this desk was made for a newer PerkOS Runtime (format ${format}; this one reads ${DESK_FORMAT}).`)
+  if (format > DESK_COLUMNS_FORMAT) return fail('format', `this desk was made for a newer PerkOS Runtime (format ${format}; this one reads ${DESK_COLUMNS_FORMAT}).`)
+  if (value['columns'] !== undefined && format < DESK_COLUMNS_FORMAT) return fail('columns', `requires desk format ${DESK_COLUMNS_FORMAT}.`)
   if (!Array.isArray(value['seats']) || value['seats'].length === 0 || value['seats'].length > MOST.seats) return fail('seats', `a desk has 1 to ${MOST.seats} seats.`)
   const seats = value['seats'].map((seat, index) => readSeat(seat, `seats[${index}]`))
   const twice = seats.find((seat, index) => seats.findIndex(each => each.id === seat.id) !== index)
@@ -318,6 +366,7 @@ export function readDesk(value: unknown): Desk {
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
+    ...(value['columns'] === undefined ? {} : { columns: readColumns(value['columns'], seats) }),
     ...(value['theme'] === undefined ? {} : { theme: readDeskTheme(value['theme']) }),
     ...(value['home'] === undefined ? {} : { home: readHome(value['home']) }),
     ...(value['sparky'] === undefined ? {} : { sparky: readSparky(value['sparky']) }),
@@ -472,6 +521,11 @@ export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
         ...(instructions !== '' ? { instructions } : {}),
         ...(typeof tokens === 'number' && tokens > 0 ? { dailyTokens: tokens } : {}),
       },
+    }
+  }
+  for (const column of desk.columns ?? []) {
+    if (column.seat !== undefined && seats[column.seat] === undefined) {
+      return fail(column.label, `needs an agent in the "${column.seat}" seat.`)
     }
   }
   const empty = desk.seats.find(seat => seat.optional !== true && seats[seat.id] === undefined)

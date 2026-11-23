@@ -153,18 +153,18 @@ it('gives Voice its own section beside Models', async () => {
   expect(container.textContent).toContain('Ready. Made by one')
 })
 
-it('shows Auto and the eight computer-wide builder limits and saves the selected value', async () => {
+it('shows Auto and computer-wide builder limits up to 25 and saves the selected value', async () => {
   await settings('computer')
   const select = control('Builder runs at once on this computer')
   expect(select.textContent).toBe('Auto')
   await click(select)
-  expect(options().map(option => option.textContent)).toEqual(['Auto', '1', '2', '3', '4', '5', '6', '7', '8'])
+  expect(options().map(option => option.textContent)).toEqual(['Auto', ...Array.from({ length: 25 }, (_, index) => String(index + 1))])
   expect(options()[0].getAttribute('aria-selected')).toBe('true')
   expect(document.activeElement).toBe(options()[0])
   await act(async () => {
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }))
   })
-  expect(document.activeElement).toBe(options()[8])
+  expect(document.activeElement).toBe(options()[25])
   await click(options()[3])
   expect(setBuilderLimit).toHaveBeenCalledExactlyOnceWith(3)
   expect(select.textContent).toBe('3')

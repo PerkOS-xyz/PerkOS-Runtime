@@ -1,0 +1,44 @@
+[
+  {
+    "key": "decision-read",
+    "name": "Expose current decisions to desktop windows and authenticated linked desktop windows.",
+    "prompt": "Add a typed projects.sparky.decisions read using SparkyDesk.snapshot with complete classification, returning only decision information needed by the lists, including project-level decisions. Reuse existing project access and linked-window initiator checks, with explicit rejection of agent, coordinator and web-device callers. Keep existing Sparky and coordinator behavior. Allowed files: src/main/core/sparky-desk.ts, src/main/api.ts, src/shared/contract.ts, src/shared/client.ts, tests/sparky-desk.test.ts, tests/who-asks.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests show complete personAction results beyond the normal card limit, project-level decisions, no self-repair rows, and access for the local and authenticated linked desktop windows only.",
+    "waits": []
+  },
+  {
+    "key": "run-start",
+    "name": "Publish when each live task run actually started.",
+    "prompt": "Expose optional WorkState.startedAt from Run.started.at in states() for builds and reviews so elapsed time reflects the current run. Keep it stable through updates, absent while queued, and backward compatible. Allowed files: src/shared/contract.ts, src/main/core/work.ts, tests/work.test.ts, tests/reviewer.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests show the clock appears at the working transition, survives streamed updates, resets for a fresh run, and applies to review work.",
+    "waits": ["decision-read"]
+  },
+  {
+    "key": "view-models",
+    "name": "Build the rows and filters for both views from cross-project snapshots.",
+    "prompt": "Create pure selectors for task authorship and decisions, roster and run joins, computer attribution, and filtering and ordering as specified in docs/plans/cross-project-views.md. Use project, task, review, computer and agent IDs at the appropriate boundaries and retain project-level decisions and unresolved live runs. Allowed files: src/renderer/src/work/crossProjectViews.ts, tests/cross-project-views.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover forwarded human authors with slashes in device names, missing and automated authors, membership deduplication, completed tasks, pending project-level decisions, cross-project and cross-computer ID collisions, review lookup, queued and offline agents, and combined filters.",
+    "waits": []
+  },
+  {
+    "key": "view-data",
+    "name": "Load boards, decisions and live agent work with independent failure handling.",
+    "prompt": "Add a renderer hook that takes joined projects, computer and team data, local work and an enabled flag from the eventual App caller. Read one board and one decision result per project using the same source and read live work on reachable peers. Implement the bounded refresh, fallback, invalidation, and freshness rules in docs/plans/cross-project-views.md. Feed the selectors through a typed snapshot and expose refresh and source errors. Allowed files: src/renderer/src/work/useCrossProjectViews.ts, tests/cross-project-view-data.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Mocked reads show local and remote-only discovery, legacy fallback, isolated failure and recovery, timer cleanup, stale result rejection across source changes, offline roster retention, and clearing data after sharing resets.",
+    "waits": []
+  },
+  {
+    "key": "view-pages",
+    "name": "Render My tasks and My agents’ work with accessible filters and task links.",
+    "prompt": "Implement both pages with window-owned filters passed as props, grouped tasks, collapsed completed rows, activity phases, elapsed labels, and distinct loading, partial and empty states. Add inline read-only task details for remote-only projects and delegate locally available targets to a navigation callback. Match existing desktop page and filter styling, including narrow windows. Allowed files: src/renderer/src/work/CrossProjectViews.tsx, src/renderer/src/styles.css, tests/cross-project-view-pages.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Renderer tests exercise both filters and clearing them, grouping, local and remote task affordances, queued and offline labels, elapsed time and missing timestamps, and partial versus empty states.",
+    "waits": []
+  },
+  {
+    "key": "rail-navigation",
+    "name": "Connect the two pages to the desktop rail and the existing task dialog.",
+    "prompt": "Add both global rail destinations and wire their pages to the live hook and independent window-owned filters. Use the current navigation guard and versioned openRequest to go to the correct local project and task dialog. Keep existing shortcuts, narrow rail behavior and accessible labels in icon-only mode. Allowed files: src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, tests/cross-project-rail.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Integration tests show both destinations are reachable across businesses, preserve independent filters on return, and open the intended task in another local project. The existing project, agent and computer navigation continues to work.",
+    "waits": []
+  }
+]
