@@ -10,7 +10,7 @@
     "key": "admin-chat-link",
     "name": "Show where Sparky Admin proposals are reviewed.",
     "prompt": "Add an Admin-only Open Sparky Admin on Home control in the Chat stage. Explain where to confirm proposals. Use the existing navigation path and open the Home conversation or focus its composer from that entry. Keep the ordinary agent stage and project chat behavior. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, tests/admin-chat-home.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "A keyboard activation reaches Home chat in one step, including with existing history. The control is absent for other agents.",
+    "acceptance": "A keyboard activation reaches Home chat in one step, including with existing history. The control is absent for other agents. Capture the generic Sparky Admin Stage in an empty state and with history, using the desktop session.",
     "waits": [
       "proposal-result"
     ]
@@ -18,8 +18,8 @@
   {
     "key": "overview-states",
     "name": "Show which Home information is still being checked.",
-    "prompt": "Pass summary read state to Home and distinguish waiting, unavailable and confirmed empty work. Keep the last good summary on refresh errors. In Project focus, distinguish absent problem counts from zero counts. Keep Needs you first and preserve one-step routes to a task, question or pull request. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, src/renderer/src/home/HomeDataPanel.tsx, tests/home-overview-states.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test initial loading, empty success, initial failure, refresh failure with retained data, and missing, zero and nonzero problem counts.",
+    "prompt": "Pass summary read state to Home and distinguish waiting, unavailable and confirmed empty work. Keep the last good summary on refresh errors. Keep Needs you first and preserve one-step routes to a task, question or pull request. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, src/renderer/src/home/HomeDataPanel.tsx, tests/home-overview-states.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test initial loading, empty success, initial failure, and refresh failure with retained data. The existing direct links still open the same items.",
     "waits": [
       "proposal-result",
       "admin-chat-link"
@@ -38,8 +38,8 @@
   {
     "key": "knowledge-navigation",
     "name": "Keep Home navigation reachable while browsing knowledge.",
-    "prompt": "Keep an Overview and Map and notes switch in the dashboard shell. Browse knowledge opens Notes and focuses its heading. Restore overview scroll and focus on return. Preserve the persisted preference, graph, map, notes and Maximize internals. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, tests/home-knowledge-navigation.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Keyboard checks cover both directions, Browse knowledge, opening and closing Maximize, and retaining the overview scroll position. Capture both dashboard panels and the graph dialog.",
+    "prompt": "Keep an Overview and Map and notes switch in the dashboard shell. Browse knowledge opens Notes and focuses its heading. Restore overview scroll and focus on return. Give the Notes toolbar room to wrap within the Home panel so New note stays visible. Preserve the persisted preference, graph, map, notes and Maximize internals. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, tests/home-knowledge-navigation.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Keyboard checks cover both directions, Browse knowledge, opening and closing Maximize, and retaining overview scroll. Capture the dashboard panels and graph dialog, with New note fully visible at 1024×700.",
     "waits": [
       "proposal-result",
       "admin-chat-link",
@@ -85,8 +85,8 @@
   {
     "key": "home-layout",
     "name": "Keep focus and the composer in view as Home changes.",
-    "prompt": "Stabilize the Home composer and start controls from idle into conversation. Align visual and keyboard order in the single-column layout and keep Home status and the composer reachable while streaming. Use existing tokens and reduced-motion rules. Limit shared composer changes to Home behavior. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/chat/Conversation.tsx, src/renderer/src/styles.css, tests/home-layout.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Check focus after opening history or sending, scroll while reading older messages, and tab order at the single-column breakpoint. Capture idle and active Home at both requested sizes and verify reduced motion.",
+    "prompt": "Compact the Home greeting and prompt chips while a conversation is open. Keep the composer and Send in the viewport at 1024×700 and show the latest actionable proposal when opening the conversation. Align visual and keyboard order in the single-column layout and keep Home status and the composer reachable while streaming. Use existing tokens and reduced-motion rules. Limit shared composer changes to Home behavior. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/chat/Conversation.tsx, src/renderer/src/styles.css, tests/home-layout.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "At 1440×900 and 1024×700, capture idle chat, an actionable proposal with its buttons visible, and model recovery with a reachable composer. Check focus after opening history or sending, preserve scroll while reading older messages, and verify tab order and reduced motion.",
     "waits": [
       "proposal-result",
       "admin-chat-link",
