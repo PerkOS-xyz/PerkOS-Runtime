@@ -69,11 +69,10 @@ export const builtInThemes = {
     border: '#404040', primary: '#9945FF', secondary: '#14F195', success: '#14F195', warning: '#FFC145', danger: '#FF6B6B',
   }),
   'robinhood-chain': networkTheme('Robinhood Chain', {
-    // Derived from #000000 and #FFFFFF: surface #141414, surface 2 #202020, muted #A6A6A6,
-    // border #404040 and secondary #E6E6E6.
-    bg: '#000000', surface: '#141414', surface2: '#202020', text: '#FFFFFF', muted: '#A6A6A6',
-    muted2: '#FFFFFF', // Use main text for the lighter muted role on surface 2.
-    border: '#404040', primary: '#CCFF00', secondary: '#E6E6E6', success: '#4ADE80', warning: '#FFC145', danger: '#FF6B5B',
+    bg: '#000000', surface: '#111111', surface2: '#1C1C1C', text: '#FFFFFF', muted: '#A6A6A6', muted2: '#FFFFFF',
+    border: '#333333', primary: '#CCFF00', ink: '#000000', secondary: '#CCFF00',
+    success: '#4ADE80', warning: '#FFC145', danger: '#FF6B5B', bar: '#000000',
+    gradient: ['#CCFF00', '#CCFF00'],
   }),
   stellar: networkTheme('Stellar', {
     mark: 'stellar-logo-white.png',
