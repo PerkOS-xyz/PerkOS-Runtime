@@ -3,12 +3,13 @@ import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
+import { ThemeNotices, useActiveTemplate } from '../ThemeBranding'
 import { ThemePreview } from '../ThemePreview'
 import { themeDraft, ThemeStudio } from './ThemeStudio'
-import { themeNotices } from '../../../shared/trademarks'
+import { networkNotices, themeNotices } from '../../../shared/trademarks'
 
 import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
-import { prepareSavedTemplate } from '../theme'
+import { prepareSavedTemplate, useThemeImage } from '../theme'
 import type { BuiltInTheme, PortableThemeFile, ProjectTheme, ThemeFile, ThemeScheme, ThemeTemplate } from '../../../shared/themes'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -96,8 +97,9 @@ function downloadTheme(theme: PortableThemeFile) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
-function ThemeNotices({ notices }: { notices: readonly string[] }) {
-  return <div className="theme-notices">{notices.map((notice, index) => <p key={index}>{notice}</p>)}</div>
+function NetworkTileLogo({ theme }: { theme: PortableThemeFile | undefined }) {
+  const mark = useThemeImage(theme?.version === 2 ? theme.networkHeader?.logo : undefined)
+  return mark ? <img className="theme-tile-network-logo" src={mark} alt="" /> : null
 }
 
 export function ThemesSection() {
@@ -114,6 +116,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const groupId = useId()
   const [openMenu, setOpenMenu] = useState<string>()
   const moreButton = useRef<HTMLButtonElement>(null)
+  const activeTemplate = useActiveTemplate()
   const hasNativeAbout = navigator.userAgent.includes('Macintosh') && navigator.userAgent.includes('Electron/')
   const selected = appearance.getPreference()
   const choose = appearance.choose
@@ -215,7 +218,8 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   const renderTheme = ([id, { label, scheme, caption, mark }]: [string, BuiltInTheme]) => {
     const theme = appearance.getCustomTheme(id)
     const markUrl = mark && themeMarks[`../assets/theme-marks/${mark}`]
-    const notices = Object.hasOwn(themeNotices, id) ? themeNotices[id] : undefined
+    const notices = theme?.version === 2 ? networkNotices(theme.networkHeader)
+      : Object.hasOwn(themeNotices, id) ? themeNotices[id] : undefined
     return (
       <div className="theme-entry" key={id} role="group" aria-label={label}>
         <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
@@ -224,7 +228,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
           onBlur={() => setFocusedTheme(undefined)}>
           <ThemePreview id={id} theme={theme}
             mark={markUrl ? <img className="theme-preview-mark" src={markUrl} alt="" /> : undefined} />
-          <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
+          <span className="theme-card-label"><NetworkTileLogo theme={theme} />{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
         </button>
         {notices?.length && (selected === id || focusedTheme === id) ? <ThemeNotices notices={notices} /> : null}
         {caption && <small className="theme-caption">{caption}</small>}
@@ -374,7 +378,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
       {!hasNativeAbout && (
         <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
           <h4 id="theme-trademarks-title">Trademarks</h4>
-          <ThemeNotices notices={Object.values(themeNotices).flat()} />
+          <ThemeNotices notices={[...new Set([...Object.values(themeNotices).flat(), ...networkNotices(activeTemplate?.networkHeader)])]} />
         </section>
       )}
       <div hidden>

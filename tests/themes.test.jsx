@@ -308,7 +308,7 @@ it('shows a data-defined network mark and its notices and includes all networks 
 
     // Check the Electron entry point's wiring without starting the desktop app.
     const main = readFileSync('src/main/index.ts', 'utf8')
-    expect(main).toContain("import { themeNotices } from '../shared/trademarks'")
+    expect(main).toContain("import { networkNotices, themeNotices } from '../shared/trademarks'")
     expect(main).toContain("credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\\n\\n')")
   } finally {
     delete themeNotices[id]

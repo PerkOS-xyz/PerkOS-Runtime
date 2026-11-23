@@ -693,7 +693,7 @@
 .theme-studio-toggle { display: flex; align-items: center; gap: 6px; margin-block: 6px; }
 .theme-studio-sample { display: block; overflow: hidden; color: var(--text); color-scheme: dark; font-size: 12px; }
 .theme-studio-sample[data-theme-scheme='light'] { color-scheme: light; }
-.theme-studio-bar, .theme-studio-rail, .theme-studio-network { background: var(--bar-fill, var(--surface)); }
+.theme-studio-bar, .theme-studio-rail { background: var(--bar-fill, var(--surface)); }
 .theme-studio-bar {
   display: flex;
   align-items: center;
@@ -701,10 +701,32 @@
   padding: 9px;
   border-bottom: 1px solid var(--line);
 }
-.theme-studio-bar img, .theme-studio-network img { max-width: 65px; max-height: 21px; object-fit: contain; }
-.theme-studio-network { padding: 8px 10px; border-bottom: 1px solid var(--line); }
-.theme-studio-network img { vertical-align: middle; margin-inline-end: 6px; }
-.theme-studio-network p { margin: 4px 0 0; font-size: 11px; }
+.theme-brand-logo, .theme-network-name img, .theme-tile-network-logo {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 72px;
+  max-height: 24px;
+  object-fit: contain;
+  flex: none;
+}
+.theme-tile-network-logo { max-width: 40px; max-height: 16px; }
+.theme-network-header {
+  flex: none;
+  padding: 8px 24px;
+  background: var(--bar-fill, var(--surface));
+  border-bottom: 1px solid var(--line);
+  max-height: 24vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.theme-network-name { display: flex; align-items: center; gap: 8px; }
+.theme-network-header .theme-notices { margin-top: 4px; }
+.theme-studio-sample .theme-network-header { padding-inline: 10px; }
+.theme-image-picker { display: flex; align-items: end; flex-wrap: wrap; gap: 6px; margin-block: 6px; }
+.theme-image-picker .field { flex: 1; }
+.theme-image-picker input { width: 100%; }
+.theme-image-picker p { flex-basis: 100%; }
 .theme-studio-mark { width: 20px; height: 17px; border-radius: 5px; background: var(--brand-gradient); }
 .theme-studio-scene { display: grid; grid-template-columns: 32px minmax(0, 1fr); }
 .theme-studio-rail { display: grid; justify-items: center; align-content: start; gap: 14px; padding-top: 12px; }
