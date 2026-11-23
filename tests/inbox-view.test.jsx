@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { InboxView } from '../src/renderer/src/inbox/InboxView'
+import { InboxFollowUpError } from '../src/renderer/src/inbox/inboxActions'
 
 const review = {
   id: 'review', title: 'Ready for review', business: 'Cafe', project: 'Ordering',
@@ -154,4 +155,34 @@ it('leaves focus on Retry when a background refresh resolves a row', async () =>
   retry.focus()
   await render([question], { unavailableComputers: ['Laptop'] })
   expect(document.activeElement).toBe(retry)
+})
+
+it('keeps settlement retry available after refresh removes the decided row', async () => {
+  const retry = vi.fn().mockRejectedValueOnce(new Error('Still offline.')).mockResolvedValueOnce(undefined)
+  callbacks.onAction.mockRejectedValue(new InboxFollowUpError('Task saved. Reminder still open.', retry))
+  await render([review])
+  await click(button('Approve and open a pull request'))
+  expect(button('Approve and open a pull request').getAttribute('aria-disabled')).toBe('true')
+  await render([])
+  expect(host.querySelector('[role=alert]').textContent).toBe('Task saved. Reminder still open.')
+  await click(button('Retry follow-up'))
+  expect(host.querySelector('[role=alert]').textContent).toBe('Still offline.')
+  await click(button('Retry follow-up'))
+  expect(button('Retry follow-up')).toBeUndefined()
+  expect(callbacks.onAction).toHaveBeenCalledOnce()
+})
+
+it('clears feedback when the same row receives a new review revision', async () => {
+  const decision = { kind: 'task', choice: 'send-back', nodeId: 'studio', projectId: 'p', taskId: 't', revision: 'first' }
+  const action = { id: 'send-back', label: 'Send back', decision }
+  await render([{ ...review, actions: [action] }])
+  const feedback = host.querySelector('textarea')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(feedback, 'Fix the first revision.')
+    feedback.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(button('Send back').getAttribute('aria-disabled')).toBe('false')
+  await render([{ ...review, actions: [{ ...action, decision: { ...decision, revision: 'second' } }] }])
+  expect(feedback.value).toBe('')
+  expect(button('Send back').getAttribute('aria-disabled')).toBe('true')
 })
