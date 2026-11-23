@@ -7,6 +7,7 @@ export type Toast = {
   title: string
   body?: string
   sticky: boolean
+  durationMs?: number
   at: number
 }
 
@@ -34,7 +35,8 @@ export function toastOf(event: CoreEvent, onScreen?: string): Toast | undefined 
     taskId,
     title: `${code || 'A task'} ${suffix}`,
     body: reason?.slice(0, 140) ?? name,
-    sticky: milestone === 'failed' || milestone === 'question',
+    sticky: milestone === 'failed',
+    ...(milestone === 'question' ? { durationMs: 15_000 } : {}),
     at,
   }
 }
@@ -45,9 +47,5 @@ export function addToast(list: readonly Toast[], toast: Toast, max = 3): Toast[]
   if (existing === -1) next.push(toast)
   else next[existing] = toast
 
-  while (next.length > Math.max(0, max)) {
-    const oldestNonSticky = next.findIndex((entry) => !entry.sticky)
-    next.splice(oldestNonSticky === -1 ? 0 : oldestNonSticky, 1)
-  }
-  return next
+  return next.slice(Math.max(0, next.length - max))
 }
