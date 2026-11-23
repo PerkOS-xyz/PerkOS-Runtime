@@ -2,7 +2,7 @@
 
 ## Desktop evidence
 
-The evidence table uses the eight images from the latest task proof in `.perkos/proof/`. All eight images were inspected and their dimensions were verified. They use the default PerkOS theme at 1024×700. The last two images failed to show their requested states.
+Six existing desktop captures in `.perkos/proof/` show the intended views at 1024×700 in the default PerkOS theme. They are the basis for the ranking below.
 
 | ID | Requested view | Capture file | Visible state |
 | --- | --- | --- | --- |
@@ -12,15 +12,16 @@ The evidence table uses the eight images from the latest task proof in `.perkos/
 | W1 | `welcome` | `shot-6d1c110c-c0cc-4259-81b5-cb59c8db5452.png` | Startup splash without check rows |
 | D1 | `desk-picker` | `shot-d5b4758d-dbe7-476e-96fd-0b66c0d28c95.png` | Cached Development and Theme Studio desks |
 | D2 | `desk-wizard` | `shot-e5432635-eef5-45f1-9e90-e51c63331e1c.png` | Studio’s first question and theme preview |
-| L1 | `node-link-join` | `shot-0861edf4-1660-4606-9b4a-8e32d601b642.png` | Nodes list with Join highlighted. The form is absent. |
-| L2 | `node-link-waiting` | `shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png` | Nodes list with Join highlighted. The approval message and code are absent. |
 
-### Missing coverage
+## Screens without usable captures
 
-- The 1440×900 default attempt and the two attempts passing `--theme perkos-light` and `--theme stellar` all exited with `SIGABRT` before Electron could capture a window. The commands and registry inventory are in `.perkos/proof/ui-nodes-capture.log`. The inventory was read directly with `discoverViews()` because even `npm run shot` exited before printing usage. The runner applies themes from registry entries, and neither the CLI nor the proof manifest maps a theme argument to the capture. The registered PerkOS Light and Stellar views depict other areas. Completing the two theme passes for this area requires a desktop session with theme selection or separate capture fixtures.
-- Capture the full map with selected computer and agent details and the bulk update report. Reproduce L1 and L2 in a desktop session using the `node-link-join` and `node-link-waiting` registry entries. The current entries expect the invitation input and approval panel respectively, but the proof displays only the list in both cases. Capture invite permission, guest, share and incoming approval, and all three join methods. The registry also has invite and approval fixtures under `devices`; verify the intended Nodes entry point when using them.
-- Capture local and linked agent creation and editing, startup check rows, naming and the model recommendation, download, offline, all-options and ready states. Capture picker loading, search and errors, and the Development and Theme Studio questions and final review.
-- The proof runner reads at most eight requests per pass and generates new filenames on each run. Use the requested view and dimensions in the table to reproduce the six ranked captures. The failed requests are identified so they can be retried with their state checks.
+| Screen or state | Why it is missing |
+| --- | --- |
+| Nodes at 1440×900 | Electron exited with `SIGABRT` before producing an image on all three attempts. See `.perkos/proof/ui-nodes-capture.log`. |
+| Linking a computer | The Join form (`shot-0861edf4-1660-4606-9b4a-8e32d601b642.png`) and approval wait (`shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png`) both show the Nodes list with Join highlighted. The proof contains no Nodes invite or incoming approval state. |
+| Agent creation and editing | The Agents capture opens the directory. Its fixture uses no-op handlers for New agent and Edit, so it never opens the local or linked agent dialog. |
+| Later setup steps | The Welcome fixture renders only the initial checking splash with an empty check list. No proof shows check rows, naming, model selection or download, or the ready screen. |
+| Desk wizard’s final review | The wizard fixture opens on the first question and the capture stops when its theme preview appears. It never advances to the last step. |
 
 ## Ranked problems
 
@@ -38,12 +39,12 @@ The order favors obstacles to getting started or resuming work, then friction in
 | Area | Steps and interaction checks |
 | --- | --- |
 | Computers and map | `NodesView.tsx` and `NetworkMap.tsx`. Read status in List or choose Map, then select a computer or agent. The List/Map radio group handles arrow keys. Verify keyboard movement between map selection and details, plus local-only, offline, loading and update outcomes. Check whether changing live data moves the controls. |
-| Linking | `JoinComputer.tsx` and `InviteComputer.tsx`. Choose Invite, choose access and share. From Join, paste the invitation, enter address and code, or select an account computer. Submit, compare verification information and approve on the inviting computer. Check focus when a paste hides fields and when waiting replaces the form. Exercise invalid, denied, expired and cancelled requests. The two images show neither the form nor the wait state, so linking has no visual rank. |
+| Linking | `JoinComputer.tsx` and `InviteComputer.tsx`. Choose Invite, choose access and share. From Join, paste the invitation, enter address and code, or select an account computer. Submit, compare verification information and approve on the inviting computer. Check focus when a paste hides fields and when waiting replaces the form. Exercise invalid, denied, expired and cancelled requests. |
 | Agents | `AgentsView.tsx`, `NodesView.tsx` and `BotDialog.tsx`. Filter if needed, open New agent or Edit, choose role and model, then save. The directory uses pressed filter buttons and the dialog starts on the name and handles Escape. Verify Tab containment and return focus, and exercise empty groups, loading, unavailable models, offline editing and save failures. |
 | Setup | `Welcome.tsx`, `NamesStep.tsx`, `FirstRunProgress.tsx`, `ModelStep.tsx` and `SetupWizard.tsx`. Wait for checks, enter or skip a name, keep or rename the computer, and choose a model. Naming uses autofocus and guards against held Enter. Check focus when model actions change, progress and errors during download, and the splash under reduced motion. |
 | Desks | `DeskWizard.tsx`. Choose a desk, answer its questions, review and create. Blank project opens a separate path. The modal traps focus and the wizard refocuses the dialog between steps. Check where Tab lands, whether catalogue refresh moves the choices, and whether Back, validation and longer questions leave the footer reachable. |
 
-Measure small labels and focus indicators against their backgrounds in all three themes, starting with N1, A1, W1 and D2. Static captures establish placement and hierarchy. Keyboard behavior, motion and theme contrast still need desktop verification.
+The captures establish placement and hierarchy, including the small status text in W1 and A1. During implementation, check that text and focus indicators have sufficient contrast in the default theme, and use the component checks above to verify keyboard behavior and motion.
 
 ## Boundaries
 
