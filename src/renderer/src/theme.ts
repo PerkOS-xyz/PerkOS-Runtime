@@ -18,7 +18,7 @@ export async function prepareSavedTemplate(theme: ThemeTemplate) {
 
 export function useActiveThemeTemplate(): ThemeTemplate | undefined {
   useThemeRevision()
-  return window.perkosTheme?.getActiveTemplate?.()
+  return typeof window === 'undefined' ? undefined : window.perkosTheme?.getActiveTemplate?.()
 }
 
 export function useThemeImage(image: ThemeTemplateImage | undefined): string | undefined {
