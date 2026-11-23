@@ -47,7 +47,7 @@ function setup(board: Task[], paths: Record<string, string[]> = {}) {
       },
       release,
     }),
-    mergePaths: new Map(), brokenMain: new Map(), mergeCheckStops: new Map(),
+    mergeCheckStops: new Map(),
     mergeLineHolder: new Map(), waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
     workFinished: () => {},
     mergeCheckComputer: async () => undefined,
