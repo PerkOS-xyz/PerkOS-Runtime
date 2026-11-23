@@ -1991,6 +1991,58 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it('keeps an older Home proposal confirmable across unrelated replies and other proposals', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const first = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      answer = 'The project is doing well.'
+      const { turnId } = ctx.sparkyDesk.sendHome('How is the project doing?')
+      await until(() => first.history().at(-1)?.id === turnId)
+      const second = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Prices' }])
+      const card = (id: string | undefined) => ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === id)?.card
+      expect(card(first.reply?.id)).toMatchObject({ available: true })
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+      await first.decide(true)
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(true)
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the replacement for a Home proposal covering the same actions', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const create = { project: project.id, kind: 'create', name: 'Menu' }
+      const first = await offerAtHome(ctx, [create])
+      const second = await offerAtHome(ctx, [{ ...create, acceptance: 'Shows prices' }])
+      const reason = 'Replaced by the newer proposal below'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === first.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      expect(second.reply?.card).toMatchObject({ available: true, replaces: [first.reply?.id] })
+      await expect(first.decide(true)).rejects.toThrow(reason)
+      await second.decide(true)
+      expect(ctx.projects.board(project.id).filter(task => task.name === 'Menu')).toMatchObject([{ acceptance: 'Shows prices' }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the changed task on a stale Home proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const offered = await offerAtHome(ctx, [{ project: project.id, kind: 'update', task: task.code, prompt: 'Proposed text' }])
+      ctx.projects.updateTask(task.id, { prompt: 'New text' })
+      const reason = task.code + ' changed since; ask Sparky again'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === offered.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      await expect(offered.decide(true)).rejects.toThrow(reason)
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['both answer', 'one fails', 'prerequisite fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
     const ctx = await core(true)
     try {

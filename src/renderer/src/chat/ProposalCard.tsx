@@ -45,7 +45,7 @@ function ThemeSwatches({ label, theme, personalTheme }: { label: string; theme: 
   </div>
 }
 
-export function ProposalCard({ proposal: { intro, rows }, at, active, blockedReason, onDecision, pinned = false, notification = false }: {
+export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at, active, blockedReason, onDecision, pinned = false, notification = false }: {
   proposal: Extract<SparkyCard, { kind: 'proposal' }>
   at: number
   active: boolean
@@ -71,12 +71,13 @@ export function ProposalCard({ proposal: { intro, rows }, at, active, blockedRea
     </li>)}
   </ul>
   const label = pinned ? 'Pinned proposal' : 'Proposed actions'
+  const reason = active ? blockedReason : unavailableReason
   return <>
     {!pinned && introduction}
     <section className={pinned ? 'sparky-card sparky-pinned-proposal' : 'sparky-card'} aria-label={label}>
       <div className="sparky-card-head">{label}<time dateTime={new Date(at).toISOString()}>{agoText(at, now)}</time></div>
       {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
-      {active && blockedReason !== undefined && <p className="sparky-proposal-blocked" role="status">{blockedReason}</p>}
+      {reason !== undefined && <p className="sparky-proposal-blocked" role="status">{reason}</p>}
       {active && <div className="sparky-proposal-buttons">
         <button type="button" className="primary" disabled={blockedReason !== undefined} onClick={() => onDecision(true)}>Do it</button>
         <button type="button" className="ghost" disabled={blockedReason !== undefined} onClick={() => onDecision(false)}>{notification ? 'Dismiss' : 'Cancel'}</button>
