@@ -9,7 +9,7 @@
   {
     "key": "devices-pairing",
     "name": "Make device pairing and its permissions clear before sharing a code.",
-    "prompt": "Group pairing a phone or browser, inviting a computer and connecting a local agent by what each allows. Put the existing permission explanation next to the relevant action and explain unavailable or expired codes. Move focus between the pairing action and its code or replacement. Keep reach, permissions and code lifecycle intact. Allowed files: src/renderer/src/settings/DevicesSection.tsx, src/renderer/src/settings/InviteComputer.tsx, tests/devices-section.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Group pairing a phone or browser, inviting a computer and connecting a local agent by what each allows. Put the existing permission explanation next to the relevant action and explain unavailable or expired codes. Move focus between the pairing action and its code or replacement, preserving the QR description and typed code. Keep reach, permissions and code lifecycle intact. Allowed files: src/renderer/src/settings/DevicesSection.tsx, src/renderer/src/settings/InviteComputer.tsx, tests/devices-section.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test access off, no usable address, code expiry, permission copy and focus on code creation and expiry. Capture device pairing and invitation permissions at 1024×700.",
     "waits": []
   },
@@ -60,8 +60,10 @@
   {
     "key": "themes-selection",
     "name": "Keep the selected theme and its available actions easy to find.",
-    "prompt": "Identify the selected theme in words, distinguish each More button by theme name, and preserve focus and visibility during selection and dismissal. Keep filter feedback and import errors available without changing palette values or the template format. Allowed files: src/renderer/src/settings/ThemesSection.tsx, tests/themes.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test selection, accessible button names, search with no matches, import failure and Escape focus return. Capture at both requested sizes with default, PerkOS Light and Stellar.",
-    "waits": []
+    "prompt": "Identify the selected theme in words and keep the current card and neighboring controls stable while trademark notices appear on selection or focus. Preserve the existing accessible More button names and Escape focus return. Keep filter feedback and import errors available without changing palette values or the template format. Allowed files: src/renderer/src/settings/ThemesSection.tsx, src/renderer/src/styles.css, tests/themes.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test the visible selected label, existing accessible More names, search with no matches, import failure and Escape focus return. Verify keyboard traversal across Stellar and adjacent tiles without a row jump, with captures at 1440×900 and 1024×700.",
+    "waits": [
+      "voice-test"
+    ]
   }
 ]
