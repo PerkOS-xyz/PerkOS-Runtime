@@ -108,6 +108,16 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     prefer: ['deepseek-chat', 'deepseek-reasoner'],
   },
   {
+    id: 'ollama-cloud',
+    label: 'Ollama Cloud',
+    summary: 'Hosted models from Ollama. Usage is subject to your Ollama plan limits.',
+    keyUrl: 'https://ollama.com/settings/keys',
+    baseUrl: 'https://ollama.com/v1',
+    // The hosted model list is public. Check the key on the running-models endpoint first.
+    keyCheckUrl: 'https://ollama.com/api/ps',
+    prefer: ['kimi-k3.1-pro', 'glm-5.3', 'deepseek-v4.1-flash'],
+  },
+  {
     id: 'cerebras',
     streamUsage: true,
     label: 'Cerebras',
