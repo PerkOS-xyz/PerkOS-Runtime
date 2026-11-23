@@ -3118,6 +3118,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   }
   .rail .wordmark, .rail-group-label, .rail-fill, .rail-count { display: none; }
   /* The open project's section stays on the desktop: on the phone it would double the bar. */
+  .rail .rail-inbox-count { display: block; position: absolute; top: 0; right: 2px; background: var(--surface); }
   .rail-group { display: contents; }
   /* After `.rail-group` and one step more specific, or the list leaks into the bar. */
   .rail .rail-projects-group { display: none; }
@@ -3950,6 +3951,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .app[data-rail-expanded='false'] .rail .wordmark span { display: none; }
   .app[data-rail-expanded='false'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
   .app[data-rail-expanded='false'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
+  .app[data-rail-expanded='false'] .rail .rail-tab > .rail-inbox-count { display: block; position: absolute; top: 0; right: 0; min-width: 14px; padding: 0 3px; background: var(--surface); }
   .app[data-rail-expanded='false'] .rail-project:not(:has([aria-current='page'])) { display: none; }
   .app[data-rail-expanded='false'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
   .app[data-rail-expanded='false'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
@@ -4342,6 +4344,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   .app[data-rail-minimized='true'] .rail .wordmark span { display: none; }
   .app[data-rail-minimized='true'] .rail :is(.rail-group-label, .rail-count, .rail-tab > span, .rail-projects-group > .rail-tab, .rail-project-body, .rail-project-twist, .rail-project-expand, .project-mark, .rail-project-name, .rail-project-chips, .user-text, .user-chevron) { display: none; }
   .app[data-rail-minimized='true'] .rail-tab { grid-template-columns: 18px; justify-content: center; }
+  .app[data-rail-minimized='true'] .rail .rail-tab > .rail-inbox-count { display: block; position: absolute; top: 0; right: 0; min-width: 14px; padding: 0 3px; background: var(--surface); }
   .app[data-rail-minimized='true'] .rail-project:not(:has([aria-current='page'])) { display: none; }
   .app[data-rail-minimized='true'] .rail-project-icon { display: block; width: 16px; height: 16px; color: var(--ember-soft); }
   .app[data-rail-minimized='true'] .rail-project-head { display: flex; justify-content: center; height: 36px; }
