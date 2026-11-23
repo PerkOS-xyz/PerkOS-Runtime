@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { build } from 'vite'
 import { expect, it } from 'vitest'
 import { agentLaunch } from '../src/main/agent-launch'
-import { agentSetup } from '../src/shared/agent-setup'
+import { agentInvitationPrompt, agentSetup } from '../src/shared/agent-setup'
 
 const launch = {
   command: '/Applications/PerkOS Bot.app/Contents/MacOS/PerkOS Bot',
@@ -47,6 +47,27 @@ it('formats Claude Code user JSON, Codex TOML, OpenClaw JSON and generic stdio',
   expect(openclaw.file).toBe('~/.openclaw/openclaw.json')
   expect(JSON.parse(openclaw.config)).toEqual({ mcp: { servers: { perkos: { transport: 'stdio', ...stdio('openclaw'), requestTimeoutMs: 620000 } } } })
   expect(JSON.parse(agentSetup(launch, 'other').config)).toEqual(stdio('other'))
+})
+
+it.each([
+  ['claude', 'claude mcp add --scope local --transport stdio perkos'],
+  ['codex', 'codex mcp add --env ELECTRON_RUN_AS_NODE=1 perkos'],
+  ['openclaw', 'openclaw mcp set perkos'],
+  ['other', 'Add a local stdio MCP server named perkos'],
+] as const)('writes one %s invitation prompt with the appropriate setup and pairing call', (client, setup) => {
+  const invitation = { id: '01234567-89ab-cdef-1234-abcdef012345', code: 'agent-example-key', expiresAt: 0 }
+  const prompt = agentInvitationPrompt(launch, client, invitation, 'work')
+  expect(prompt).toContain(setup)
+  expect(prompt).toContain(launch.command)
+  expect(prompt).toContain(launch.script)
+  expect(prompt).toContain(client + '-0123456789abcdef1234abcd')
+  expect(prompt).toContain('"code":"agent-example-key"')
+  expect(prompt.indexOf('Reload the MCP tools')).toBeLessThan(prompt.indexOf('call the pair tool'))
+  for (const step of ['15 minutes', 'work_next', 'work_hand_in', 'work_release', 'only inside its assigned folder']) {
+    expect(prompt).toContain(step)
+  }
+  expect(agentInvitationPrompt(launch, client, invitation, 'view')).not.toContain('work_next')
+  expect(agentInvitationPrompt(launch, client, invitation, 'coordinate')).not.toContain('work_next')
 })
 
 it('launches the built stdio server with Electron from a standalone installation layout', async () => {

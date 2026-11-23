@@ -105,8 +105,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     ...api.handlers,
     'nodes.watchLoad': load?.watch ?? (() => false),
     'mcp.launch': () => remote && agentLaunch(process.execPath, app.getAppPath(), remote.port),
-    'mcp.pair': () => remote?.pairAgent(),
-    'mcp.test': (id: unknown) => remote?.testAgent(id) ?? false,
+    'mcp.pair': (permission, projectId) => remote?.pairAgent(permission, projectId),
+    'mcp.list': () => remote?.connectedAgents() ?? [],
   }
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation'])
   for (const [name, handler] of Object.entries(handlers)) {
