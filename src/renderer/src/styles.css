@@ -4626,3 +4626,109 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 :root.decorative-motion-paused .board-card::after {
   animation-play-state: paused !important;
 }
+
+.inbox-view {
+  height: 100%;
+  overflow: auto;
+  padding: clamp(16px, 4vw, 40px);
+}
+
+.inbox-view > h1,
+.inbox-view > p,
+.inbox-list,
+.inbox-incomplete {
+  max-width: 880px;
+  margin-inline: auto;
+}
+
+.inbox-list {
+  display: grid;
+  gap: 12px;
+  padding: 0;
+  list-style: none;
+}
+
+.inbox-row {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+
+.inbox-row h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.inbox-row > :is(details, .inbox-feedback, .inbox-auto-run, .inbox-controls) {
+  margin-top: 12px;
+}
+
+.inbox-row summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.inbox-row dd {
+  margin-inline-start: 0;
+}
+
+.inbox-context,
+.inbox-controls,
+.inbox-incomplete {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 16px;
+}
+
+.inbox-context,
+.inbox-action span {
+  color: var(--text-muted);
+  font-size: .875rem;
+}
+
+.inbox-copy {
+  white-space: pre-wrap;
+}
+
+.inbox-feedback,
+.inbox-action {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+}
+
+.inbox-feedback textarea {
+  width: 100%;
+  min-height: 5rem;
+  resize: vertical;
+  padding: 8px;
+  color: var(--text);
+  background: var(--bg-raised);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.inbox-auto-run {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+
+.inbox-row button[aria-disabled="true"] {
+  opacity: .6;
+  cursor: default;
+}
+
+.inbox-view :focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 3px;
+}
+
+.inbox-error {
+  color: var(--danger);
+}

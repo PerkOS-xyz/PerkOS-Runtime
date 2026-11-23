@@ -1,0 +1,157 @@
+// @vitest-environment jsdom
+import React, { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { InboxView } from '../src/renderer/src/inbox/InboxView'
+
+const review = {
+  id: 'review', title: 'Ready for review', business: 'Cafe', project: 'Ordering',
+  task: { code: 'OR-12', name: 'Receipt layout' }, computer: 'Studio', since: 300,
+  evidence: [{ label: 'Tests', text: 'Receipt tests passed.' }],
+  actions: [{ id: 'approve', label: 'Approve and open a pull request' }, { id: 'send-back', label: 'Send back', requiresFeedback: true }],
+  destinations: [{ id: 'task', label: 'Open task' }],
+}
+const question = {
+  id: 'question', title: 'Question', business: 'Agency', project: 'Launch',
+  computer: 'Laptop', since: 200, detail: 'Which date should we use?',
+  destinations: [{ id: 'chat', label: 'Open conversation' }],
+}
+const proposal = {
+  id: 'proposal', title: 'Sparky proposal', computer: 'Studio', since: 100,
+  proposal: {
+    kind: 'proposal', intro: 'Update the workspace.', available: true,
+    rows: [{ label: 'Change the theme', details: ['Use the light theme.'] }],
+  },
+  actions: [{ id: 'accept', label: 'Do it', disabledReason: 'Confirm on Studio.' }],
+}
+const plan = {
+  id: 'plan', title: 'Plan ready', computer: 'Studio', since: 150,
+  actions: [{ id: 'approve', label: 'Approve plan', offersAutoRun: true }],
+}
+
+let host, root, callbacks
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  host = document.createElement('div')
+  document.body.append(host)
+  root = createRoot(host)
+  callbacks = { onAction: vi.fn(), onNavigate: vi.fn(), onRetry: vi.fn() }
+})
+afterEach(async () => {
+  await act(async () => root.unmount())
+  host.remove()
+  vi.unstubAllGlobals()
+})
+
+const render = (rows, state) => act(async () => root.render(<InboxView snapshot={{ rows, ...state }} {...callbacks} />))
+const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
+const click = element => act(async () => element.click())
+
+it('renders a single ordered list with business, task and computer context, expandable evidence and proposals', async () => {
+  await render([review, question, proposal])
+  const rows = [...host.querySelector('ol').children]
+  expect(rows.map(row => row.querySelector('h2').textContent)).toEqual(['Ready for review', 'Question', 'Sparky proposal'])
+  const context = row => [...row.querySelectorAll('.inbox-context span')].map(span => span.textContent)
+  expect(context(rows[0])).toEqual(['Cafe', 'Ordering', 'OR-12 · Receipt layout', 'Studio'])
+  expect(context(rows[1])).toEqual(['Agency', 'Launch', 'Laptop'])
+  expect(rows[0].querySelector('time').dateTime).toBe(new Date(review.since).toISOString())
+  for (const [row, label, content] of [
+    [rows[0], 'Review evidence', 'Receipt tests passed.'],
+    [rows[1], 'Request details', 'Which date should we use?'],
+    [rows[2], 'Proposal preview', 'Change the theme'],
+  ]) {
+    const disclosure = row.querySelector('details')
+    expect(disclosure.open).toBe(false)
+    expect(disclosure.querySelector('summary').textContent).toBe(label)
+    await click(disclosure.querySelector('summary'))
+    expect(disclosure.open).toBe(true)
+    expect(disclosure.textContent).toContain(content)
+  }
+  expect(callbacks.onAction).not.toHaveBeenCalled()
+  await click(button('Open task'))
+  await click(button('Open conversation'))
+  expect(callbacks.onNavigate.mock.calls).toEqual([[review, 'task'], [question, 'chat']])
+  const blocked = button('Do it')
+  expect(blocked.getAttribute('aria-disabled')).toBe('true')
+  expect(document.getElementById(blocked.getAttribute('aria-describedby')).textContent).toBe('Confirm on Studio.')
+  await click(blocked)
+  expect(callbacks.onAction).not.toHaveBeenCalled()
+})
+
+it('labels required feedback, rejects whitespace and passes a trimmed note only to send back', async () => {
+  await render([review])
+  const feedback = host.querySelector('textarea')
+  const sendBack = button('Send back')
+  expect(feedback.labels[0].textContent).toBe('Feedback (required to send back)')
+  expect(feedback.required).toBe(true)
+  const change = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(feedback, value)
+    feedback.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await change('   ')
+  expect(sendBack.getAttribute('aria-disabled')).toBe('true')
+  await click(sendBack)
+  expect(callbacks.onAction).not.toHaveBeenCalled()
+  await change('  Fix the alignment.  ')
+  expect(sendBack.getAttribute('aria-disabled')).toBe('false')
+  await click(sendBack)
+  await click(button('Approve and open a pull request'))
+  expect(callbacks.onAction.mock.calls).toEqual([
+    [review, review.actions[1], { feedback: 'Fix the alignment.' }],
+    [review, review.actions[0], {}],
+  ])
+})
+
+it('passes the auto-run choice, blocks duplicate submissions and announces errors', async () => {
+  let reject
+  callbacks.onAction.mockImplementation(() => new Promise((_, fail) => { reject = fail }))
+  await render([plan])
+  const checkbox = host.querySelector('input[type=checkbox]')
+  expect(checkbox.labels[0].textContent).toContain('Start work automatically after approval')
+  expect(checkbox.checked).toBe(false)
+  await click(checkbox)
+  const approve = button('Approve plan')
+  await click(approve)
+  await click(approve)
+  expect(callbacks.onAction.mock.calls).toEqual([[plan, plan.actions[0], { autoRun: true }]])
+  expect(approve.getAttribute('aria-disabled')).toBe('true')
+  expect(host.querySelector('[role=status]').textContent).toBe('Submitting decision…')
+  await act(async () => reject(new Error('The request changed.')))
+  expect(host.querySelector('[role=alert]').textContent).toBe('The request changed.')
+  expect(approve.getAttribute('aria-disabled')).toBe('false')
+})
+
+it('keeps available rows in incomplete results and distinguishes loading and empty states', async () => {
+  await render([], { loading: true })
+  expect(host.querySelector('[role=status]').textContent).toContain('Checking')
+  expect(host.textContent).not.toContain('No pending decisions')
+  await render([review], { unavailableComputers: ['Laptop', 'Desk'] })
+  expect(host.querySelector('[role=status]').textContent).toBe('Could not check Laptop, Desk.')
+  expect(host.querySelector('li h2').textContent).toBe(review.title)
+  await click(button('Retry'))
+  expect(callbacks.onRetry).toHaveBeenCalledOnce()
+  await render([], { unavailableComputers: ['Laptop'] })
+  expect(host.textContent).toContain('No pending decisions from the computers checked.')
+  await render([])
+  expect(host.textContent).toContain('No pending decisions.')
+})
+
+it('moves focus to the next row and then to the heading as focused rows resolve', async () => {
+  await render([review, question])
+  callbacks.onAction.mockImplementation(() => root.render(<InboxView snapshot={{ rows: [question] }} {...callbacks} />))
+  const approve = button('Approve and open a pull request')
+  approve.focus()
+  await click(approve)
+  expect(document.activeElement).toBe(host.querySelector('li'))
+  await render([])
+  expect(document.activeElement).toBe(host.querySelector('h1'))
+})
+
+it('leaves focus on Retry when a background refresh resolves a row', async () => {
+  await render([review, question], { unavailableComputers: ['Laptop'] })
+  button('Open task').focus()
+  const retry = button('Retry')
+  retry.focus()
+  await render([question], { unavailableComputers: ['Laptop'] })
+  expect(document.activeElement).toBe(retry)
+})
