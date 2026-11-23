@@ -1,0 +1,110 @@
+{
+  "id": "theme-studio",
+  "format": 1,
+  "version": 1,
+  "tier": "public",
+  "name": "Theme Studio",
+  "description": "Design PerkOS theme templates from a brief and review their contrast, logo terms and board and chat previews.",
+  "sparky": {
+    "greeting": "I watch your theme designs and reviews. Ask me what needs a decision, or press Status.",
+    "groups": [
+      "look",
+      "decide",
+      "rounds",
+      "checks",
+      "cancelled",
+      "waiting",
+      "running"
+    ]
+  },
+  "home": [
+    "flow",
+    "problems",
+    "load",
+    "open-tasks"
+  ],
+  "seats": [
+    {
+      "id": "designer",
+      "role": "builder",
+      "name": "Theme designer",
+      "instructions": "Make one portable PerkOS theme template per brief. Include contrast results, board and chat previews, and the source and terms for each mark. Leave the network header off if permission is unverified."
+    },
+    {
+      "id": "reviewer",
+      "role": "reviewer",
+      "name": "Theme reviewer",
+      "instructions": "Check the 4.5:1 text contrast minimum, logo provenance, usage terms and notices. Inspect the board and chat previews, including the network header when enabled. Record any required fixes."
+    },
+    {
+      "id": "second-designer",
+      "role": "builder",
+      "name": "Second theme designer",
+      "optional": true,
+      "instructions": "Take a separate theme brief and deliver its portable template, contrast results, previews and mark provenance."
+    }
+  ],
+  "steps": [
+    {
+      "id": "project",
+      "title": "The project",
+      "questions": [
+        {
+          "id": "folder",
+          "kind": "folder",
+          "fills": "project.folder",
+          "label": "Which folder will hold the theme work?",
+          "required": true
+        },
+        {
+          "id": "name",
+          "kind": "text",
+          "fills": "project.name",
+          "label": "What do we call this project?",
+          "default": "Theme Studio",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "brief",
+      "title": "The theme brief",
+      "questions": [
+        {
+          "id": "goal",
+          "kind": "long-text",
+          "fills": "project.goal",
+          "label": "What is the theme for? Should it be light or dark? Where does its logo come from, and what are its terms?",
+          "help": "Name the brand, network or person. Include the preferred look, the logo source and usage terms, or say the theme will have no logo. For a collection, give the shared goal and put each theme's answers in its own task.",
+          "required": true
+        }
+      ]
+    },
+    {
+      "id": "team",
+      "title": "The theme team",
+      "questions": [
+        {
+          "id": "choose-designer",
+          "kind": "seat",
+          "seat": "designer"
+        },
+        {
+          "id": "choose-reviewer",
+          "kind": "seat",
+          "seat": "reviewer"
+        },
+        {
+          "id": "choose-second-designer",
+          "kind": "seat",
+          "seat": "second-designer"
+        },
+        {
+          "id": "review",
+          "kind": "power",
+          "asks": "project.review"
+        }
+      ]
+    }
+  ]
+}
