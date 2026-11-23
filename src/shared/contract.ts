@@ -379,6 +379,7 @@ export interface TaskNote {
   author: string
   at: number
   state: 'queued' | 'delivered' | 'recorded'
+  kind?: 'send-back'
 }
 
 export interface MergeTurnOverruns {

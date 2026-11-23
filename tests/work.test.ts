@@ -2527,7 +2527,11 @@ it('queues a mid-run subscription note and includes it in the next send back', a
     expect(nextPrompt).toContain('Use the blue version')
     expect(nextPrompt).toContain('Also keep the title')
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
-    expect(ctx.projects.task(item.id)?.notes?.every(note => note.state === 'delivered')).toBe(true)
+    expect(ctx.projects.task(item.id)?.notes).toMatchObject([
+      { text: 'Use the blue version', state: 'delivered' },
+      { text: 'Also keep the title', state: 'delivered' },
+      { text: 'Apply my notes', state: 'recorded', kind: 'send-back' },
+    ])
   } finally {
     release?.()
     await ctx.fiber.dispose()

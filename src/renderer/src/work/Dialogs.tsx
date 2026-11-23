@@ -10,7 +10,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { editedSinceReview, reviewAgainAt, taskSummary } from '../../../shared/review'
+import { editedSinceReview, isPersonTaskNote, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, repairsToday } from '../../../shared/review-exits'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -375,6 +375,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
   const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
+  const latestPersonNote = task === undefined ? undefined : taskReviewNotes(task).find(isPersonTaskNote)
   const terminalFolder = task?.worktree ?? (proofTerminal && task?.branch === undefined ? projectFolder : undefined)
   const routerChoice = routed && choice === ''
   const fields = {
@@ -571,7 +572,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   </div>
                 </section>
               )}
-              {task?.notes?.map(item => <div className="work-box" key={item.id}>
+              {task?.notes?.filter(item => item.kind !== 'send-back').map(item => <div className="work-box" key={item.id}>
                 <small>{item.author} · {new Date(item.at).toLocaleString()} · {item.state === 'recorded' ? 'Recorded on the task' : item.state === 'queued' ? 'Queued for the next run' : 'Delivered to the agent'}</small>
                 <p>{item.text}</p>
               </div>)}
@@ -598,9 +599,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </div>
               )}
 
-              {(task?.reviews?.length ?? 0) > 0 && (
+              {((task?.reviews?.length ?? 0) > 0 || latestPersonNote !== undefined) && (
                 <section aria-label="Review rounds">
                   <h3>Review rounds</h3>
+                  {latestPersonNote !== undefined && (
+                    <div className="work-box">
+                      <div className="work-head">Latest person note</div>
+                      <pre className="work-text">{latestPersonNote.text}</pre>
+                    </div>
+                  )}
                   {reviewedParts && (
                     <>
                       <p>Reviewed in {reviewedParts.length} parts</p>
