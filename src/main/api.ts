@@ -39,6 +39,7 @@ import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
+import type {} from './core/listeners'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -122,7 +123,9 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * project's folder is the person's own too, with what git ignores there, such as local secrets: only the window
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
-export const WINDOW_ONLY: ReadonlySet<string> = new Set(['projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
+export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'listeners.list', 'listeners.save', 'listeners.pause', 'listeners.test', 'listeners.log', 'listeners.remove',
+  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -689,6 +692,28 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
       return host.saveDesk(desk.id + '.desk.json', json)
     },
+    'listeners.list': id => ctx.listeners.list(text(id, 'project')),
+    'listeners.save': (id, value) => {
+      const listenerId = optionalText(field(value, 'id'), 'listener')
+      const action = field(value, 'action')
+      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || field(action, 'kind') !== 'board-task') {
+        throw new Error('Choose a local webhook and board task action.')
+      }
+      return ctx.listeners.save(text(id, 'project'), {
+        ...(listenerId === undefined ? {} : { id: listenerId }),
+        name: text(field(value, 'name'), 'name'),
+        source: { kind: 'local-webhook' },
+        rule: text(field(value, 'rule'), 'rule'),
+        action: { kind: 'board-task', agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') },
+      })
+    },
+    'listeners.pause': (projectId, id, paused) => {
+      if (typeof paused !== 'boolean') throw new Error('Choose whether to pause the listener.')
+      return ctx.listeners.pause(text(projectId, 'project'), text(id, 'listener'), paused)
+    },
+    'listeners.test': (projectId, id, sample) => ctx.listeners.test(text(projectId, 'project'), text(id, 'listener'), sample),
+    'listeners.log': (projectId, id) => ctx.listeners.log(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
       const projectId = text(id, 'project')

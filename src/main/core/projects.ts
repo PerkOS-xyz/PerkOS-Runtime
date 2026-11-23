@@ -801,6 +801,7 @@ export class Projects extends Service {
    * @param id - the project.
    */
   remove(id: string): void {
+    this.ctx.get('listeners')?.removeProject(id)
     this.items = this.items.filter(project => project.id !== id)
     this.saveProjects()
     timed('board.write', () => this.ctx.oplog.forget(projectScope(id)), { projectId: id, thresholdMs: 100 })

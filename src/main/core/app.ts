@@ -54,6 +54,7 @@ import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
+import { Listeners } from './listeners'
 import { watchRoutines } from './routines'
 import { watchOutsideWaits } from './outside-waits'
 import { Scheduler } from './scheduler'
@@ -194,6 +195,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Home)
   watchLessons(ctx, options.dataDir)
   watchRoutines(ctx, options.now)
+  await ctx.plugin(Listeners, options.now === undefined ? {} : { now: options.now })
   watchOutsideWaits(ctx)
   watchRequests(ctx, options.dataDir)
   // The checks run while the welcome screen is up; the app does not wait for them.
