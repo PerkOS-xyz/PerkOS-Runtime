@@ -6,6 +6,8 @@ import { builderHoldLine } from '../nodes/builderHoldLine'
 
 type Waiting = HomeSummary['review'][number]
 type Computer = HomeWorkload['computers'][number]
+type CurrentTask = NonNullable<Computer['agents'][number]['task']>
+type ComputerTask = { key: string; task: CurrentTask; item?: Waiting }
 const day = 86_400_000
 const percent = ({ done, total }: ProjectProgress) => total === 0 ? 0 : Math.round(done / total * 100)
 const width = (value: number) => ({ '--progress': `${value}%` } as CSSProperties)
@@ -49,7 +51,13 @@ function ProjectDonut({ project, onOpen }: { project: ProjectProgress; onOpen: (
   </button>
 }
 
-function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id: string) => void) | undefined }) {
+function ComputerGauge({ computer, isLocal, tasks, onOpen, onOpenItem }: {
+  computer: Computer
+  isLocal: boolean
+  tasks: ComputerTask[]
+  onOpen: ((id: string) => void) | undefined
+  onOpenItem: (item: Waiting) => void
+}) {
   const load = computer.loadPerCorePercent?.[0]
   const level = load == null ? 'unknown' : load < 70 ? 'healthy' : load < 100 ? 'high' : 'full'
   const { used, allowed, setting } = computer.builderSlots
@@ -58,6 +66,23 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
   return <li className="home-computer" data-load={level}>
     {onOpen === undefined ? <strong>{computer.name}</strong> :
       <button type="button" onClick={() => onOpen(computer.id)}>{computer.name}</button>}
+    {isLocal && <small>This computer</small>}
+    <strong>{tasks.length ? `Working on ${plural(tasks.length, 'task')}` : 'Idle'}</strong>
+    {tasks.length === 0 && computer.idleReason !== undefined && <small>{computer.idleReason}</small>}
+    {tasks.length > 0 && <ul className="home-computer-tasks">
+      {tasks.slice(0, 3).map(({ key, task, item }) => {
+        const label = <>{task.code && <><code>{task.code}</code>{' '}</>}{task.name ?? (task.code ? '' : 'Task details unavailable')}</>
+        return <li key={key}>
+          {item === undefined ? label : <button type="button" onClick={() => onOpenItem(item)}>{label}</button>}
+        </li>
+      })}
+      {tasks.length > 3 && <li><small>+ {tasks.length - 3} more</small></li>}
+    </ul>}
+    {used != null && allowed != null && <div className="home-slots">
+      <span aria-hidden="true">{Array.from({ length: Math.max(used, allowed) }, (_, index) => <i key={index} data-used={index < used} />)}</span>
+      <small>{used} of {allowed} builders busy{allowance && ` · ${allowance}`}</small>
+    </div>}
+    {hold !== undefined && <small>{hold}</small>}
     <div className="home-gauge">
       <svg viewBox="0 0 108 57" aria-hidden="true">
         <path className="home-gauge-track" d="M 5 52 A 49 49 0 0 1 103 52" />
@@ -67,17 +92,13 @@ function ComputerGauge({ computer, onOpen }: { computer: Computer; onOpen: ((id:
       {load != null && <b>{load}%</b>}
     </div>
     <small>{load == null ? computer.reason ?? computer.errors?.['nodes.load'] ?? 'No load sample yet.' : 'Load per core'}</small>
-    {used != null && allowed != null && <div className="home-slots">
-      <span aria-hidden="true">{Array.from({ length: Math.max(used, allowed) }, (_, index) => <i key={index} data-used={index < used} />)}</span>
-      <small><b>{used}/{allowed}</b> builder slots{allowance && ` · ${allowance}`}</small>
-    </div>}
-    {hold !== undefined && <small>{hold}</small>}
-    {computer.idleReason !== undefined && <small>{computer.idleReason}</small>}
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, now }: {
+export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
   computers: Computer[] | 'failed' | undefined
+  openTaskGroups: HomeWorkload['openTaskGroups'] | undefined
+  graph: HomeSummary['graph'] | undefined
   now: number
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
@@ -92,9 +113,41 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
   const empty = projects.length - active.length
   const focus = projects.find(project => project.projectId === selected) ?? active[0] ?? projects[0]
   const ordered = [...waiting].sort((a, b) => a.since - b.since)
+  // The workload lists the local computer before linked computers.
   const readings = Array.isArray(computers) ? computers : []
   const names = new Map(readings.map(computer => [computer.id, computer.name]))
   const projectNames = new Map(projects.map(project => [project.projectId, project.name]))
+  const projectsByNode = new Map(projects.map(project => [`project:${project.projectId}`, project]))
+  const taskProjects = new Map<string, ProjectProgress>()
+  for (const link of graph?.links ?? []) {
+    const project = projectsByNode.get(link.target)
+    if (project && link.kind === 'on' && link.source.startsWith('task:')) taskProjects.set(link.source.slice(5), project)
+  }
+  for (const project of projects) {
+    for (const task of project.building ?? []) taskProjects.set(task.id, project)
+    for (const column of Object.values(project.home?.flow ?? {})) {
+      for (const task of column) taskProjects.set(task.id, project)
+    }
+  }
+  const tasksByComputer = new Map(openTaskGroups?.map(group => [group.computerId, group.tasks]))
+  const tasksFor = (computer: Computer) => {
+    const active = new Map<string, ComputerTask>()
+    const cards = tasksByComputer.get(computer.id) ?? []
+    for (const { id, task } of computer.agents ?? []) {
+      if (task == null) continue
+      const matches = cards.filter(card => (task.code == null || card.code === task.code)
+        && (task.name == null || card.name === task.name)
+        && (task.column == null || card.status === task.column))
+      const card = (task.name != null || task.code != null) && matches.length === 1 ? matches[0] : undefined
+      const project = card && taskProjects.get(card.id)
+      const key = card ? `task:${card.id}` : `agent:${id}`
+      active.set(key, card && project ? { key, task, item: {
+        projectId: project.projectId, orgId: project.orgId, taskId: card.id, name: card.name,
+        reason: 'Working', since: project.at, action: 'open',
+      } } : { key, task })
+    }
+    return [...active.values()]
+  }
   const age = (item: Waiting) => Math.max(0, now - item.since)
   const total = (count: (project: ProjectProgress) => number) => projects.reduce((sum, project) => sum + count(project), 0)
   const builders = new Set(projects.flatMap(project => (project.building ?? []).map(task => task.ownerNode ?? readings[0]?.id ?? '')))
@@ -175,8 +228,9 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
     </section>
     <section aria-label="Computers">
       <h2>Computers</h2>
-      {readings.length > 0 ? <ul className="home-computers">{readings.map(computer =>
-        <ComputerGauge key={computer.id} computer={computer} onOpen={onOpenNodes} />)}</ul> :
+      {readings.length > 0 ? <ul className="home-computers">{readings.map((computer, index) =>
+        <ComputerGauge key={computer.id} computer={computer} isLocal={index === 0} tasks={tasksFor(computer)}
+          onOpen={onOpenNodes} onOpenItem={onOpenItem} />)}</ul> :
         <p>{computers === 'failed' ? 'Could not read computer load.' : computers === undefined ? 'Reading computer load…' : 'No computers found.'}</p>}
     </section>
     <section aria-label="Active projects">
