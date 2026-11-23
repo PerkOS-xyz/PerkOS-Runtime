@@ -151,18 +151,20 @@ function storedWebhookKeys(): string[] {
 }
 
 it('revokes a key whose encryption finishes after the project is deleted', async () => {
-  const encryption = Promise.withResolvers<Buffer>()
-  const started = Promise.withResolvers<void>()
+  let finishEncryption!: (sealed: Buffer) => void
+  const encryption = new Promise<Buffer>(resolve => { finishEncryption = resolve })
+  let markStarted!: () => void
+  const started = new Promise<void>(resolve => { markStarted = resolve })
   const spy = vi.spyOn(box, 'encrypt').mockImplementationOnce(() => {
-    started.resolve()
-    return encryption.promise
+    markStarted()
+    return encryption
   })
   try {
     const issuing = ctx.listenerWebhook.rotateKey(projectId, id)
     const rejected = expect(issuing).rejects.toThrow('Listener not found')
-    await started.promise
+    await started
     ctx.projects.remove(projectId)
-    encryption.resolve(Buffer.from('sealed test key'))
+    finishEncryption(Buffer.from('sealed test key'))
     await rejected
     expect(storedWebhookKeys()).toEqual([])
   } finally {
