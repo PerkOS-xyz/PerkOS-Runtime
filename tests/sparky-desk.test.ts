@@ -661,6 +661,49 @@ describe("a project's own chat with Sparky", () => {
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
 
+  it.each(['project', 'home'] as const)('answers open pull request requests from task records in %s chat on Codex', async chat => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.bots.update(sparky.id, { runtime: 'codex' })
+      const { project, task } = stuck(ctx)
+      const pr = 'https://github.com/example/coffee/pull/42'
+      ctx.projects.record(task.id, {
+        pr, dispatchState: 'awaiting_merge',
+        proof: [
+          { status: 'failed', label: 'Tests', at: 1 },
+          { status: 'passed', label: 'Pull request', at: 2 },
+        ],
+      })
+      const closed = ctx.projects.createTask({ projectId: project.id, name: 'Closed change' })
+      ctx.projects.record(closed.id, { pr: 'https://github.com/example/coffee/pull/41', status: 'Done', reviewClosed: true })
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Tea shop', goal: 'Sell tea online.' })
+      const foreign = ctx.projects.createTask({ projectId: other.id, name: 'Tea checkout' })
+      ctx.projects.record(foreign.id, { pr: 'https://github.com/example/tea/pull/7' })
+
+      const question = 'Can you review and merge the open pull requests for Coffee shop?'
+      const chatId = chat === 'home' ? sparky.id : sparkyChatId(project.id)
+      const { turnId } = chat === 'home' ? ctx.sparkyDesk.sendHome(question) : ctx.sparkyDesk.send(project.id, question)
+      const [user, reply] = ctx.chats.history(chatId).slice(-2)
+      expect(user).toMatchObject({ role: 'user', content: question })
+      expect(reply).toMatchObject({ id: turnId, replyTo: user!.id, role: 'assistant' })
+      expect(reply?.content).toContain('can’t verify which pull requests are open on GitHub, see live GitHub checks, or merge')
+      expect(reply?.content).toContain(task.code + ' ' + task.name)
+      expect(reply?.content).toContain(pr)
+      expect(reply?.content).toContain('Recorded task checks — Tests failed.')
+      expect(reply?.content).not.toMatch(/Pull request passed|\/pull\/41|\/pull\/7/)
+      expect(reply?.card).toBeUndefined()
+
+      ctx.projects.record(task.id, { status: 'Done' })
+      const empty = chat === 'home' ? ctx.sparkyDesk.sendHome('Run gh pr list for Coffee shop') : ctx.sparkyDesk.send(project.id, 'Run gh pr list')
+      expect(ctx.chats.history(chatId).at(-1)).toMatchObject({
+        id: empty.turnId,
+        content: expect.stringContaining('No pull requests recorded on unfinished tasks.'),
+      })
+      expect(requests).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each([
     [MERGE_CARD_CONFLICT, true, 'Sparky brings the latest main next.'],
     [MERGE_CARD_CONFLICT, false, 'Resolve the conflicts and merge the pull request on GitHub.'],
@@ -1971,6 +2014,70 @@ describe('Sparky proposals', () => {
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
     }
   }
+
+  it('hands stopped tasks on two boards to their PMs and confirms one Home card', async () => {
+    const ctx = await core(true)
+    try {
+      const parts = ['Console', 'Catalogue'].map((name, index) => {
+        const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Stopped ' + name, files: ['src/original.ts'] })
+        ctx.projects.record(task.id, {
+          status: 'In progress', dispatchState: 'failed', failures: 2, result: name + ' builder result',
+        })
+        return { project, task, added: 'src/extra-' + index + '.ts' }
+      })
+      const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => {
+        const index = prompt.includes('Your part: Widen and send back Stopped Console') ? 0 : 1
+        const { project, task, added } = parts[index]!
+        expect(prompt).toContain('Your part: Widen and send back ' + task.name)
+        expect(prompt).toContain(project.name + ' builder result')
+        expect(prompt).toContain('"files":["src/original.ts"]')
+        expect(prompt).toContain('Do not run shell commands')
+        expect(prompt).not.toContain(parts[1 - index]!.project.name + ' builder result')
+        return 'The builder needs one more file.\nPROPOSE: ' + JSON.stringify([
+          { kind: 'update', task: task.code ?? task.id, files: ['src/original.ts', added] },
+          ...(index === 0 ? [{ kind: 'send-back', task: task.code ?? task.id, note: 'Continue with the wider scope.' }] : []),
+        ])
+      })
+      const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+      const request = 'Widen and send back Stopped Console and Stopped Catalogue.'
+      const proposal = await offerAtHome(ctx, parts.map(({ project, task }, index) => ({
+        project: project.id, kind: 'delegate', key: 'part-' + index, mode: 'existing',
+        brief: 'Widen and send back ' + task.name,
+      })), request)
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(proposal.reply?.card).toMatchObject({
+        kind: 'proposal',
+        intro: expect.stringContaining('Catalogue: The builder needs one more file.'),
+        rows: parts.flatMap(({ project }) => [
+          { label: expect.stringMatching(new RegExp('Change .* in ' + project.name)) },
+          { label: expect.stringMatching(new RegExp('Send back .* in ' + project.name)) },
+        ]),
+      })
+      expect(sendBack).not.toHaveBeenCalled()
+      await proposal.decide(true)
+      expect(sendBack).toHaveBeenCalledTimes(2)
+      for (const { project, task, added } of parts) {
+        expect(ctx.projects.task(task.id, project.id)?.files).toEqual(['src/original.ts', added])
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('combines informational replies from existing-task handoffs', async () => {
+    const ctx = await core(true)
+    try {
+      const console = ctx.projects.create({ name: 'Console', orgId: ctx.orgs.active() })
+      const catalogue = ctx.projects.create({ name: 'Catalogue', orgId: ctx.orgs.active() })
+      vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => prompt.includes('Your part: Summarize the console decision.')
+        ? 'The reviewer asked for another test.' : 'The merge checks failed.')
+      const proposal = await offerAtHome(ctx, [
+        { project: console.id, kind: 'delegate', key: 'console', mode: 'existing', brief: 'Summarize the console decision.' },
+        { project: catalogue.id, kind: 'delegate', key: 'catalogue', mode: 'existing', brief: 'Explain the blocked merge.' },
+      ], 'Summarize the decision in Console and explain the blocked merge in Catalogue.')
+      expect(proposal.reply?.content).toBe('Console: The reviewer asked for another test.\n\nCatalogue: The merge checks failed.')
+      expect(proposal.reply?.card).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it.each(['both answer', 'one fails', 'prerequisite fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
     const ctx = await core(true)

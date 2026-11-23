@@ -139,6 +139,10 @@ export function ShotHome() {
       sparkyFailure: { kind: 'timeout', action: 'retry', sentence: 'I ran out of time while answering.', runtime: sparky.runtime, model: '' } },
   ]
   const history: ChatMessage[] = timeout ? timeoutHistory : recovery ? recoveryHistory : params.get('chat') === 'open' ? [
+    ...(!composer ? [{
+      role: 'assistant' as const, content: 'Customer research finished its part of "Review customer feedback".',
+      at: Date.now() - 120_000, source: 'PerkOS Runtime', sparkyProjectName: research.name,
+    }] : []),
     { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
     composer
       ? { role: 'assistant', content: 'I can help check the local model limits.', at: Date.now() }
