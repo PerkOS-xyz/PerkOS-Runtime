@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
+import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
 import { fit, readTask } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -14,6 +15,44 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
+
+it('resolves active columns while legacy rows keep all four lifecycle placements', () => {
+  const columns: BoardColumn[] = [
+    { id: 'brief', label: 'Plan', kind: 'plan', seat: 'planner' },
+    { id: 'make', label: 'Build', kind: 'build', seat: 'builder' },
+    { id: 'verify', label: 'Review', kind: 'review', seat: 'reviewer' },
+    { id: 'sign-off', label: 'Approve', kind: 'approve' },
+    { id: 'complete', label: 'Done', kind: 'done' },
+  ]
+  const row = (fields: Record<string, unknown>) => readTask('p', 't', { name: 'Change', ...fields })!
+  for (const status of ['Backlog', 'In progress', 'Review', 'Done']) {
+    const legacy = row({ status })
+    expect(resolveBoardColumn(legacy)).toEqual({ columnId: status, kind: 'legacy' })
+    expect(legacy).not.toHaveProperty('planning')
+    expect(legacy).not.toHaveProperty('reviewApproval')
+  }
+  const input = { attemptId: 'plan-1', revision: 'input-1', request: 'Request' }
+  const accepted = { ...input, state: 'accepted', brief: { prompt: 'Build it', acceptance: 'Check it', files: ['src/main.ts'] } }
+  const unsafe = { ...accepted, brief: { ...accepted.brief, files: ['../elsewhere'] } }
+  expect(resolveBoardColumn(row({ planning: unsafe }), columns)).toMatchObject({ columnId: 'brief', notice: expect.any(String) })
+  expect(resolveBoardColumn(row({ planning: { ...input, state: 'clarification', notice: 'Which file?' } }), columns))
+    .toMatchObject({ columnId: 'brief', notice: 'Which file?' })
+  expect(resolveBoardColumn(row({ ...accepted.brief, planning: accepted }), columns).columnId).toBe('make')
+  expect(resolveBoardColumn(row({ ...accepted.brief, prompt: 'Changed request', planning: accepted }), columns))
+    .toMatchObject({ columnId: 'brief', notice: expect.any(String) })
+  expect(resolveBoardColumn(row({}), columns.slice(1)).columnId).toBe('make')
+  expect(resolveBoardColumn(row({ status: 'In progress' }), columns).columnId).toBe('make')
+  expect(resolveBoardColumn(row({ status: 'Done' }), columns).columnId).toBe('complete')
+
+  const approval = { reviewId: 'review-1', source: 'submission', tree: 'tree', at: 3 }
+  const review = { id: approval.reviewId, source: approval.source, tree: approval.tree, state: 'approved', finishedAt: 3 } as NonNullable<Task['reviews']>[number]
+  const awaiting = row({ status: 'Review', statusAt: 2, reviewTree: 'tree', reviewApproval: approval })
+  expect(resolveBoardColumn(awaiting, columns).columnId).toBe('verify')
+  expect(resolveBoardColumn({ ...awaiting, reviews: [review] }, columns).columnId).toBe('sign-off')
+  expect(resolveBoardColumn({ ...awaiting, reviews: [review], editedAt: 4 }, columns).columnId).toBe('verify')
+  expect(resolveBoardColumn({ ...awaiting, reviews: [review], reviewTree: 'replaced' }, columns).columnId).toBe('verify')
+  expect(row({ reviewApproval: { ...approval, at: '3' } })).not.toHaveProperty('reviewApproval')
+})
 
 let dataDir: string
 

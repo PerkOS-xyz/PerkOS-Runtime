@@ -16,13 +16,14 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
 import { type DeskOrigin, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
+import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Routine, Task, TaskDraft, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -31,7 +32,7 @@ import { isReviewReason } from '../../shared/review-reasons'
 import { validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
+import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -62,6 +63,13 @@ export interface ProjectsConfig {
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+/** Match the source format used by work.ts when it records a review. */
+function reviewSource(task: Task): string {
+  const work = createHash('sha256').update(JSON.stringify([task.result, task.proof, task.worktree, task.reviewTree])).digest('hex')
+  const text = createHash('sha256').update(JSON.stringify([task.name, task.prompt, task.acceptance, task.splitFrom])).digest('hex')
+  return `${work}:${text}`
+}
 
 function readProject(value: unknown): Project | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
@@ -416,6 +424,29 @@ export class Projects extends Service {
       })
       : undefined
     return { ...(origin === undefined ? {} : { desk: origin }), ...(team === undefined || team.length === 0 ? {} : { team }) }
+  }
+
+  /** Rollout sets the flag after validating the desk and its seat bindings. */
+  boardColumns(projectId: string): BoardColumn[] | undefined {
+    const saved = this.ctx.oplog.get(projectScope(projectId), PROJECT, projectId)
+    if (saved?.boardColumnsEnabled !== true) return undefined
+    const raw = field(field(saved.desk, 'descriptor'), 'columns')
+    const order = Array.isArray(raw) && raw.length === 5
+      ? ['plan', 'build', 'review', 'approve', 'done'] : ['build', 'review', 'approve', 'done']
+    if (!Array.isArray(raw) || raw.length !== order.length) throw new Error('The active board workflow is invalid.')
+    const columns: BoardColumn[] = []
+    for (const [index, column] of raw.entries()) {
+      const id = text(field(column, 'id'))
+      const label = text(field(column, 'label'))
+      const kind = field(column, 'kind')
+      const seat = text(field(column, 'seat'))
+      if (!id || !label || kind !== order[index] || columns.some(each => each.id === id)) break
+      if (kind === 'approve' || kind === 'done') columns.push({ id, label, kind })
+      else if (seat && (kind === 'plan' || kind === 'build' || kind === 'review')) columns.push({ id, label, kind, seat })
+      else break
+    }
+    if (columns.length !== order.length) throw new Error('The active board workflow is invalid.')
+    return columns
   }
 
   /**
@@ -996,6 +1027,10 @@ export class Projects extends Service {
   createTask(draft: TaskDraft, by?: Initiator, sharedId?: string): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const columns = this.boardColumns(project.id)
+    if (columns && ((draft.status !== undefined && draft.status !== 'Backlog') || draft.agentId || draft.ownerNode !== undefined || draft.pin === true)) {
+      throw new Error('Tasks on this board start in its entry column and use its assigned seats.')
+    }
     const existing = sharedId === undefined ? undefined : this.task(sharedId, project.id)
     if (existing !== undefined) return existing
     if (sharedId !== undefined && this.ctx.oplog.has(projectScope(project.id), TASK, sharedId)) {
@@ -1008,7 +1043,7 @@ export class Projects extends Service {
     const outsideWaits = draft.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, draft.outsideWaits)
     const now = Date.now()
     const unassigned = (draft.agentId ?? '') === '' && draft.ownerNode === undefined
-    const place = unassigned && this.router(project.id)?.moves === true
+    const place = !columns && unassigned && this.router(project.id)?.moves === true
     const assignee = unassigned && !place ? {} : this.assign(project, draft.agentId ?? '', place ? this.ctx.nodes.self().id : draft.ownerNode)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       cycleId: this.currentCycleId(project.id),
@@ -1200,6 +1235,19 @@ export class Projects extends Service {
     if (project === undefined) throw new Error('That project no longer exists.')
     const scope = projectScope(project.id)
     const id = current.id
+    const columns = this.boardColumns(project.id)
+    const changesBrief = patch.name !== undefined || patch.prompt !== undefined || patch.acceptance !== undefined || patch.files !== undefined
+    const changesInputs = changesBrief || patch.parents !== undefined || patch.outsideWaits !== undefined
+    if (columns) {
+      if ((patch.status !== undefined && patch.status !== current.status)
+        || patch.agentId !== undefined || patch.ownerNode !== undefined || patch.pin !== undefined) {
+        throw new Error('Use the board workflow actions to move or assign this task.')
+      }
+      if (changesInputs && (current.status !== 'Backlog'
+        || (current.planning?.state === 'accepted' && resolveBoardColumn(current, columns).kind === 'build'))) {
+        throw new Error('This task already entered Build. Its inputs are locked.')
+      }
+    }
     const codeReferences = reference === id ? [] : [reference]
     const outsideWaits = patch.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, patch.outsideWaits)
     const parents = patch.parents?.map(parent => {
@@ -1211,7 +1259,7 @@ export class Projects extends Service {
     })
     // The same agent again, without a computer, is the assignment the task already has.
     const agentId = patch.agentId ?? current.agentId ?? ''
-    const routed = this.router(project.id)?.moves === true
+    const routed = !columns && this.router(project.id)?.moves === true
     const canPlace = routed && (patch.status ?? current.status) === 'Backlog' && neverStarted(current)
     const keepOwner = patch.agentId === undefined || patch.agentId === current.agentId
     const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode : undefined)
@@ -1240,6 +1288,7 @@ export class Projects extends Service {
       ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
+      ...(columns && changesInputs && current.planning ? { planning: null } : {}),
       ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...(reassigned || place ? assignment : {}),
       ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
@@ -1299,6 +1348,45 @@ export class Projects extends Service {
     return task.ownerNode === undefined || task.ownerNode === this.ctx.nodes.self().id
   }
 
+  /** Write the planner evidence and apply an accepted brief in the same write. */
+  recordTaskPlanning(id: string, expected: Task['planning'], result: TaskPlanning): Task {
+    const task = this.task(id)
+    const planning = readTaskPlanning(result)
+    if (!task || !this.owns(task) || task.status !== 'Backlog'
+      || resolveBoardColumn(task, this.boardColumns(task.projectId)).kind !== 'plan') {
+      throw new Error('This task is unavailable for planning.')
+    }
+    if (!planning || planning.request !== task.prompt || !isDeepStrictEqual(task.planning, expected)
+      || (planning.state !== 'running' && (expected?.state !== 'running'
+        || planning.attemptId !== expected.attemptId || planning.revision !== expected.revision))) {
+      throw new Error('The planning evidence is invalid or out of date.')
+    }
+    this.ctx.oplog.write(projectScope(task.projectId), TASK, id, {
+      planning,
+      ...(planning.state === 'accepted' ? {
+        prompt: planning.brief.prompt, acceptance: planning.brief.acceptance,
+        files: planning.brief.files.length ? planning.brief.files : null,
+      } : {}),
+    })
+    return this.task(id)!
+  }
+
+  /** Park a current approval from the bound reviewer for the person's decision. */
+  recordTaskReviewApproval(id: string, reviewId: string): Task {
+    const task = this.task(id)
+    const column = task && this.boardColumns(task.projectId)?.find(each => each.kind === 'review')
+    if (!task || !this.owns(task) || column?.kind !== 'review') throw new Error('This task has no active review workflow.')
+    const seat = this.desk(task.projectId).team?.find(each => each.seat === column.seat)
+    const review = task.reviews?.find(each => each.id === reviewId)
+    const reviewApproval = readTaskReviewApproval({ reviewId, source: review?.source, tree: review?.tree, at: review?.finishedAt })
+    if (!seat || !review || review.agentId !== seat.agentId || review.nodeId !== seat.nodeId
+      || review.source !== reviewSource(task) || !currentReviewApproval({ ...task, reviewApproval })) {
+      throw new Error('A current approval from the assigned reviewer is needed.')
+    }
+    this.ctx.oplog.write(projectScope(task.projectId), TASK, id, { reviewApproval })
+    return this.task(id)!
+  }
+
   /**
    * Record what a run of the task's agent produced. Only the work service of
    * the computer that does the task calls this; any other is refused.
@@ -1310,6 +1398,10 @@ export class Projects extends Service {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
+    if (this.boardColumns(current.projectId) && ((record.status !== undefined && record.status !== current.status)
+      || (record.agentId !== undefined && record.agentId !== current.agentId))) {
+      throw new Error('Use the board workflow actions to move or assign this task.')
+    }
     const fields: Record<string, unknown> = {}
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
@@ -1340,6 +1432,10 @@ export class Projects extends Service {
       fields.reviewRoundLimitNote = null
       const repair = record.repair ?? current.repair
       if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
+    }
+    if (current.reviewApproval && ['result', 'proof', 'worktree', 'reviewTree', 'splitFrom', 'editedAt', 'diffStart', 'diffBase', 'branch', 'pushRepo', 'status']
+      .some(key => key in fields && !isDeepStrictEqual(fields[key] ?? undefined, current[key as keyof Task]))) {
+      fields.reviewApproval = null
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     this.transition(current, this.task(id)!, by, merge, record.journalDecision)
@@ -1372,6 +1468,9 @@ export class Projects extends Service {
   decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    if (this.boardColumns(current.projectId) && (decision.approval || (decision.status !== undefined && decision.status !== current.status))) {
+      throw new Error('Use the board workflow actions to move or approve this task.')
+    }
     const reviewAgain = !decision.approval && current.status === 'Review'
       && (decision.status === undefined || decision.status === current.status)
       && current.dispatchState !== 'awaiting_merge'
@@ -1393,7 +1492,7 @@ export class Projects extends Service {
   /** Restore the assignment named by a pin in one shared-log write. */
   returnToPin(id: string, to: { ownerNode: string; ownerName: string | null; agentId?: string; agentName?: string | null }): void {
     const current = this.task(id)
-    if (current === undefined || !this.owns(current) || current.pin?.nodeId !== to.ownerNode) return
+    if (current === undefined || !this.owns(current) || current.pin?.nodeId !== to.ownerNode || this.boardColumns(current.projectId)) return
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, to)
   }
 
@@ -1408,6 +1507,7 @@ export class Projects extends Service {
   reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    if (this.boardColumns(current.projectId)) throw new Error('Use the board workflow actions to assign this task.')
     const { commandRetry, ...assignment } = to
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null, ...(commandRetry ? { commandBlockId: null } : {}) })
     return this.task(id) as Task
@@ -1425,6 +1525,7 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That task no longer exists.')
     const conflict = current.conflicts?.find(each => each.id === conflictId)
     if (conflict === undefined) throw new Error('That change was already settled.')
+    if (this.boardColumns(current.projectId)) throw new Error('Active board workflows require a local project.')
     const scope = projectScope(current.projectId)
     this.ctx.db.transaction(() => {
       timed('task.write', () => this.ctx.oplog.resolve(scope, conflictId, choice), { projectId: current.projectId, taskCode: current.code, thresholdMs: 100 })
