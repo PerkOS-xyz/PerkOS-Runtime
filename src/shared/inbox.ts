@@ -43,7 +43,7 @@ interface InboxRowBase {
 
 type ProjectRowBase = InboxRowBase & { project: InboxProject }
 type TaskRow = ProjectRowBase & { kind: 'task'; task: Task; reason: string; actions: InboxTaskAction[]; reminders: CoordinationMessage[] }
-type QuestionRow = ProjectRowBase & { kind: 'question' | 'rule'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
+type QuestionRow = ProjectRowBase & { kind: 'question'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
 type ProjectRow = TaskRow | QuestionRow | (ProjectRowBase & { kind: 'plan'; plan: ProjectPlan })
 type ConversationRowBase = InboxRowBase & { chatId: string; project?: InboxProject }
 type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; botId: string; approval: ApprovalView }
@@ -141,10 +141,9 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
 
   const questions = new Map<string, QuestionRow>()
   for (const message of [...messages].sort((a, b) => a.ts - b.ts || compareIds(b.id, a.id))) {
-    if (message.to !== 'person' || message.ok === true) continue
+    if (message.to !== 'person' || message.ok === true || message.action?.kind === 'accept-rule') continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
-    const optional = message.action?.kind === 'accept-rule'
-    if (!optional && task !== undefined && (task.status === 'Done' || personApprovalLine(task) !== undefined
+    if (task !== undefined && (task.status === 'Done' || personApprovalLine(task) !== undefined
       || settledBy(message, taskId => byId.get(taskId)) !== undefined)) continue
 
     const taskRow = task === undefined ? undefined : taskRows.get(task.id)
@@ -152,15 +151,14 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
       taskRow.reminders.push(message)
       continue
     }
-    const kind = optional ? 'rule' : 'question'
     const rowId = message.key === undefined
-      ? id(kind, 'message', message.id)
-      : id(kind, 'key', message.taskId, message.key)
+      ? id('question', 'message', message.id)
+      : id('question', 'key', message.taskId, message.key)
     const previous = questions.get(rowId)
     const reminders = previous?.reminders ?? []
     if (previous !== undefined && previous.message.id !== message.id) reminders.push(previous.message)
     questions.set(rowId, {
-      ...base, id: rowId, kind, task, message, reminders, since: previous?.since ?? message.ts,
+      ...base, id: rowId, kind: 'question', task, message, reminders, since: previous?.since ?? message.ts,
       sourceNode: message.from, sourceName: message.fromName,
     })
   }

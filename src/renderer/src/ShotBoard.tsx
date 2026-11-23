@@ -176,11 +176,15 @@ if (notificationsShot) {
   for (let i = 0; i < 34; i++) {
     const id = `notice-task-${i}`
     tasks.push({ ...tasks[0]!, id, code: `TASK-${101 + i}`, name: `Release follow-up ${i + 1}` })
-    messages.push({ ...messages[1]!, id: `suggestion-${i}`, taskId: id,
-      text: 'Sparky suggests a project rule for this task.',
-      action: { kind: 'accept-rule', label: 'Accept', rule: 'Record the test result with the task.' },
+    messages.push({ ...messages[1]!, id: `question-${i}`, taskId: id,
+      text: 'Is this follow-up required for the release?',
     })
   }
+  messages.push({
+    ...messages[1]!, id: 'rule-proposal', taskId: tasks[0]!.id,
+    text: 'Sparky suggests a project rule for this task.',
+    action: { kind: 'accept-rule', label: 'Accept', rule: 'Record the test result with the task.' },
+  })
   messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
 }
 const attention = needsYou(project, tasks, messages)

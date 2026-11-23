@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Log } from '../src/main/core/log'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { checkGroup, groupCovers, mergeChain } from '../src/main/core/merge-group'
 import * as shell from '../src/main/core/shell'
@@ -28,7 +29,7 @@ function branch(name: string, file = name, contents = name) {
 }
 
 beforeEach(() => {
-  repo = mkdtempSync(join(tmpdir(), 'perkos-merge-group-'))
+  repo = mkdtempSync(join(tmpdir(), 'perkos-test-merge-group-'))
   sh('init', '-qb', 'main')
   sh('config', 'user.name', 'Test')
   sh('config', 'user.email', 'test@example.com')
@@ -138,12 +139,16 @@ it.each([
     return { code, signal: null, timedOut: false, output: '' }
   })
 
+  const write = vi.fn<Log['write']>()
   expect(await checkGroup({
     folder: repo, projectRoot: repo, base, chain, checks: [{ label: 'Check', command: 'npm run check' }],
-    full: true, turn: { code: 'GROUP-1' },
+    full: true, turn: { code: 'GROUP-1', log: { write } as unknown as Log },
   })).toBe(passed)
   expect(run).toHaveBeenCalledTimes(1)
   expect(checked).toEqual([{ folder: expect.stringContaining('/perkos-merge-group-'), tree: chain.tree }])
   expect(sh('worktree', 'list', '--porcelain')).toBe(worktrees)
   expect(existsSync(checked[0]!.folder)).toBe(false)
+  expect(write).toHaveBeenCalledWith('info', 'merge.temp_removed', {
+    data: { path: checked[0]!.folder, bytes: expect.any(Number) },
+  })
 })

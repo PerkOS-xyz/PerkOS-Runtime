@@ -146,6 +146,9 @@ describe('worktrees', () => {
   it('removes the worktree but keeps the branch unless asked', async () => {
     const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1' })
     writeFileSync(join(first.worktreePath, 'dirty.txt'), 'x')
+    await expect(worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath, branch: first.branch })).rejects.toThrow()
+    expect(existsSync(join(first.worktreePath, 'dirty.txt'))).toBe(true)
+    rmSync(join(first.worktreePath, 'dirty.txt'))
     await worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath, branch: first.branch })
     expect(existsSync(first.worktreePath)).toBe(false)
     expect(sh(repo, 'branch', '--list', first.branch)).not.toBe('')

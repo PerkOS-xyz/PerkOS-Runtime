@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeView } from '../src/renderer/src/home/HomeView'
+import { MergeUpdateWait } from '../src/renderer/src/nodes/LocalUpdate'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
@@ -34,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -44,6 +45,14 @@ async function talk(history, live, more) {
 }
 const alone = () => container.querySelector('main').dataset.alone
 const buttons = () => [...container.querySelectorAll('.home-start')].map(each => each.textContent)
+
+it('shows a linked merger’s update wait with Sparky’s conversation closed', async () => {
+  const computer = { mergeUpdateWaitSince: Date.now() - 5 * 60_000 }
+  await home([], undefined, { mergeUpdateNotice: <MergeUpdateWait computer={computer} name="Mac Studio" /> })
+  expect(container.querySelector('.home-dashboard [role="status"]').textContent).toBe('Mac Studio · Merges waiting for an update · 5 min')
+  await home([], undefined, { mergeUpdateNotice: <MergeUpdateWait computer={{}} name="Mac Studio" /> })
+  expect(container.textContent).not.toContain('Merges waiting for an update')
+})
 
 it('shows the dashboard beside Sparky and opens the talk with the first word', async () => {
   await home(said('It is two tasks from done.\nACTION: open Cafe site'))

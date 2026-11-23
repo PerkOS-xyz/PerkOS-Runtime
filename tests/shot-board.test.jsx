@@ -13,6 +13,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['minimized', undefined, 'desk-project-chat', true, 'open', 360],
   ['minimized', undefined, 'desk-project-chat', false, 'open', 480],
   ['closed', undefined, 'editor'], ['closed', undefined, 'knowledge'],
+  ['closed', undefined, 'home-rules'],
   ['closed', undefined, 'home-sparky-recovery'], ['closed', undefined, 'project-sparky-recovery'],
   ['closed', undefined, 'sparky-task-stop'], ['closed', undefined, 'sparky-workload'], ['closed', undefined, 'sparky-workload-light'],
   ['closed', undefined, 'sparky-pinned-proposal'], ['minimized', undefined, 'sparky-pinned-proposal', true],
@@ -69,6 +70,14 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
           : undefined)
         return
       }
+      if (view === 'home-rules') {
+        expect(host.querySelectorAll('.home-rules')).toHaveLength(1)
+        const rules = host.querySelector('.home-rules details')
+        expect(rules.querySelector('summary').textContent).toBe('Rules to review (2)')
+        expect(rules.textContent).toContain('TASK-636, TASK-651, TASK-658')
+        expect(errors).not.toHaveBeenCalled()
+        return
+      }
       expect(host.querySelector('.sparky-waiting').textContent).toBe('Waiting for Sparky')
       expect(host.querySelector('.home-model button').textContent).toBe('Sign in under Settings, Models')
       return
@@ -116,6 +125,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       await act(async () => button.click())
       const panel = host.querySelector('[role="dialog"][aria-label="Project notifications"]')
       expect(panel.querySelectorAll('.sparky-note')).toHaveLength(37)
+      expect(panel.textContent).not.toContain('Sparky suggests a project rule')
       expect(panel.querySelector('.sparky-notes-group').textContent).toBe('Needs your decision')
       return
     }

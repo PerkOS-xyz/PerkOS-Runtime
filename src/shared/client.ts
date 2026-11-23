@@ -16,6 +16,7 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    inbox: { proposals: () => call('inbox.proposals') },
     reports: {
       digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
       dailyHour: () => call('reports.dailyHour'),
@@ -54,6 +55,14 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
+    },
+    listeners: {
+      list: projectId => call('listeners.list', projectId),
+      save: (projectId, draft) => call('listeners.save', projectId, draft),
+      pause: (projectId, id, paused) => call('listeners.pause', projectId, id, paused),
+      test: (projectId, id, sample) => call('listeners.test', projectId, id, sample),
+      log: (projectId, id) => call('listeners.log', projectId, id),
+      remove: (projectId, id) => call('listeners.remove', projectId, id),
     },
     routines: {
       list: projectId => call('routines.list', projectId),

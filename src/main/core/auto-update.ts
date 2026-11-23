@@ -201,13 +201,20 @@ export class AutoUpdate {
   }
 
   holdMergeCheck(taskId: string): void {
-    if (this.takingGap) this.heldMergeChecks.add(taskId)
+    if (!this.draining) return
+    this.heldMergeChecks.add(taskId)
+    if (this.status.mergeUpdateWaitSince === undefined) {
+      this.status.mergeUpdateWaitSince = Date.now()
+      this.publishStatus()
+    }
   }
 
   private releaseDrain(): void {
     this.gapAt = undefined
     this.forcedAt = undefined
     delete this.status.updateDraining
+    delete this.status.mergeUpdateWaitSince
+    this.heldMergeChecks.clear()
     this.pausedCodes.clear()
     this.drainingAt = undefined
     this.held.starts.clear()
@@ -390,6 +397,7 @@ export class AutoUpdate {
       await git('merge-base', '--is-ancestor', before, target)
       if (!this.wantsUpdate) return
       if (this.target !== target) {
+        const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
         if (!this.target) {
           this.pendingSince = now
           const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
@@ -399,7 +407,7 @@ export class AutoUpdate {
         }
         this.target = target
         // Keep following main after the reset window closes without moving the settle deadline.
-        if (now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
+        if (!keepDeadline && now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
         if (!this.pendingLogged.has(target)) {
           this.pendingLogged.add(target)
           this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
@@ -409,7 +417,7 @@ export class AutoUpdate {
       delete this.status.updateError
       if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
       this.holdForGap()
-      const due = this.manual || this.retryAt > 0 || this.settled(now)
+      const due = this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
       waiting = true
       if (due && this.waitForSparky()) {
         this.status.updatePending = true
