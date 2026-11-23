@@ -1,0 +1,34 @@
+[
+  {
+    "size": "1024x700",
+    "view": "nodes"
+  },
+  {
+    "size": "1024x700",
+    "view": "nodes-map"
+  },
+  {
+    "size": "1024x700",
+    "view": "agents"
+  },
+  {
+    "size": "1024x700",
+    "view": "welcome"
+  },
+  {
+    "size": "1024x700",
+    "view": "desk-picker"
+  },
+  {
+    "size": "1024x700",
+    "view": "desk-wizard"
+  },
+  {
+    "size": "1024x700",
+    "view": "node-link-join"
+  },
+  {
+    "size": "1024x700",
+    "view": "node-link-waiting"
+  }
+]
