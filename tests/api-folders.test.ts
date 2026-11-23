@@ -67,6 +67,77 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
+it('shares only the verified GitHub identity in an adoption and requires approval to replace it', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  ctx.projects.setFolder(project.id, site)
+  await fixtureGit('git', ['init', '-q'], { cwd: site })
+  const setOrigin = (url: string) => fixtureGit('git', ['config', 'remote.origin.url', url], { cwd: site })
+  const forward = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
+  const desktop = createApi(ctx, windowHost(site))
+  const peer = createApi(ctx, linkedComputer)
+  const adopt = () => call(desktop.handlers, 'nodes.call', 'studio', 'projects.adopt', [{
+    id: project.id, name: project.name, folder: site, repository: { owner: 'impostor', name: 'repo', revision: 10 },
+  }])
+  const sent = () => forward.mock.lastCall?.[2]?.[0]
+  const metadata = () => ctx.oplog.get(`project:${project.id}`, 'project', project.id)
+  try {
+    await adopt()
+    expect(sent()).toMatchObject({ id: project.id })
+    expect(sent()).not.toHaveProperty('repository')
+    await setOrigin('https://token:secret@example.com/Other/Repo.git')
+    await adopt()
+    expect(sent()).not.toHaveProperty('repository')
+    expect(metadata()).not.toHaveProperty('repository')
+    await expect(call(desktop.handlers, 'projects.shareRepository', project.id)).rejects.toThrow('not a supported GitHub address')
+
+    await setOrigin('https://user:secret@github.com/Cafe/Website.git')
+    await adopt()
+    const repository = { owner: 'cafe', name: 'website', revision: 1 }
+    expect(sent()).toEqual({ id: project.id, name: 'Cafe', repository })
+    expect(metadata()?.repository).toEqual(repository)
+    expect(ctx.projects.project(project.id)?.repository).toEqual(repository)
+
+    await setOrigin('git@github.com:CAFE/Website.git')
+    await fixtureGit('git', ['config', '--add', 'remote.origin.url', 'https://github.com/Cafe/Other.git'], { cwd: site })
+    await adopt()
+    expect(sent()).toHaveProperty('repository', repository)
+    await fixtureGit('git', ['config', '--replace-all', 'remote.origin.url', 'ssh://git@github.com/Cafe/NewSite.git'], { cwd: site })
+    await adopt()
+    expect(sent()).not.toHaveProperty('repository')
+    expect(metadata()?.repository).toEqual(repository)
+    await expect(call(peer.handlers, 'projects.shareRepository', project.id, 1)).rejects.toThrow()
+    await expect(call(desktop.handlers, 'projects.shareRepository', project.id, 2)).rejects.toThrow('Review the current setting')
+    await call(desktop.handlers, 'projects.shareRepository', project.id, 1)
+    await adopt()
+    expect(sent()).toHaveProperty('repository', { owner: 'cafe', name: 'newsite', revision: 2 })
+  } finally {
+    desktop.dispose()
+    peer.dispose()
+  }
+})
+
+it('keeps the target folder local and applies only newer, sanitized repository revisions on adoption', async () => {
+  const peer = createApi(ctx, linkedComputer)
+  const adopt = (repository?: unknown) => call(peer.handlers, 'projects.adopt', {
+    id: 'shared-cafe', name: 'Cafe', folder: '/source/checkout', repository,
+  })
+  try {
+    const first = { owner: 'cafe', name: 'website', revision: 1 }
+    expect(await adopt({ ...first, name: 'website\n' })).not.toHaveProperty('repository')
+    expect(await adopt({ ...first, url: 'https://user:secret@github.com/cafe/website' })).toHaveProperty('repository', first)
+    ctx.projects.setFolder('shared-cafe', site)
+    expect(await adopt(first)).not.toHaveProperty('folder')
+    const next = { ...first, name: 'newsite', revision: 2 }
+    expect(await adopt(next)).toHaveProperty('repository', next)
+    expect(await adopt(first)).toHaveProperty('repository', next)
+    expect(await adopt()).toHaveProperty('repository', next)
+    expect(ctx.projects.project('shared-cafe')?.folder).toBe(site)
+    expect(ctx.oplog.get('project:shared-cafe', 'project', 'shared-cafe')?.repository).toEqual(next)
+  } finally {
+    peer.dispose()
+  }
+})
+
 it('forwards valid combined peer checks and drops malformed heads', async () => {
   const peerMergeCheck = vi.fn(() => 'running')
   ctx.provide('work')
