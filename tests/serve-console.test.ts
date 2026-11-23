@@ -87,10 +87,13 @@ describe('runCommand', () => {
   it('lists every subscription, and only subscriptions', async () => {
     const other: RuntimeStatus = { ...sub('ollama'), subscription: false }
     delete other.cli
-    const runtimes = fakeRuntimes([sub('claude-code'), sub('codex', { connected: false }), other])
+    const deepseek: RuntimeStatus = { ...sub('dsh', { login: '' }), label: 'DeepSeek Harness' }
+    const runtimes = fakeRuntimes([sub('claude-code'), sub('codex', { connected: false }), sub('grok'), deepseek, other])
     expect(await run('status', runtimes)).toEqual([
       'claude-code (Claude Code): installed, signed in, connected',
       'codex (codex): installed, signed in, not connected',
+      'grok (grok): installed, signed in, connected',
+      'dsh (DeepSeek Harness): installed, signed in, connected',
     ])
   })
 
@@ -754,7 +757,7 @@ describe('what the console prints when it starts', () => {
         '',
         MENU,
         '  sign-in  show a QR code to sign in to PerkOS Cloud with your phone (optional)',
-        '  status   PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+        '  status   PerkOS Cloud, Claude Code, Codex, Grok, DeepSeek Harness',
         '  connect  let agents here use a subscription, for example: connect codex',
         '  help     every command',
       ],
@@ -780,7 +783,7 @@ describe('what the console prints when it starts', () => {
           'Signed in to PerkOS Cloud as 7xKXtg…gAsU (Solana wallet).',
           '',
           MENU,
-          '  status    PerkOS Cloud and your subscriptions: Claude Code, Codex, Grok',
+          '  status    PerkOS Cloud, Claude Code, Codex, Grok, DeepSeek Harness',
           '  connect   let agents here use a subscription, for example: connect codex',
           '  sign-out  sign this computer out of PerkOS Cloud',
           '  help      every command',
@@ -955,7 +958,7 @@ describe('what the console prints when it starts', () => {
     // pointer to help ends as the menu's help row does, so that piece stands for both.
     const pieces = [
       'PerkOS Runtime is running', 'no network found', 'Pairing code', 'Data: ', 'could not open port', 'Signed in to PerkOS Cloud',
-      'Commands (type one', 'show a QR code', 'sign this computer in', 'your subscriptions:', 'let agents here', 'sign this computer out', 'every command',
+      'Commands (type one', 'show a QR code', 'sign this computer in', 'PerkOS Cloud, Claude Code', 'let agents here', 'sign this computer out', 'every command',
       'Use the arrow keys', 'Waiting for your phone', 'Is that your wallet', 'Connect which',
     ]
     for (const piece of pieces) expect(entry(), piece).not.toContain(piece)

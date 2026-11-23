@@ -240,9 +240,9 @@ export function handbookWhole(handbook: Handbook = theHandbook()): string {
 }
 
 /** What takes the whole handbook: a window with room for it, and no count of words per minute. */
-const ROOMY: ReadonlySet<string> = new Set(['builtin', 'claude-code', 'codex', 'grok'])
+const ROOMY: ReadonlySet<string> = new Set(['builtin', 'claude-code', 'codex', 'grok', 'dsh'])
 /** These are handed their instructions on the command line, which Windows keeps short. */
-const ON_THE_COMMAND_LINE: ReadonlySet<string> = new Set(['claude-code', 'grok'])
+const ON_THE_COMMAND_LINE: ReadonlySet<string> = new Set(['claude-code', 'grok', 'dsh'])
 /**
  * The most a model run by Ollama is given: what always applies and the closest section. Ollama refuses a turn
  * that may not fit its model's window, and some of its models have a small one.
