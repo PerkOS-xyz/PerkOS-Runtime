@@ -674,23 +674,49 @@ export class Work extends Service {
         try {
           // Silent: If the PR lookup fails, cleanup still requires the commit on the remote branch.
           const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
-          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined)) removed += 1
+          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now)) removed += 1
         } catch (error) {
           this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, taskId, taskCode: task?.code, data: error })
+        }
+      }
+      for (const task of this.ctx.projects.board(project.id)) {
+        const current = (): boolean => {
+          const latest = this.ctx.projects.task(task.id)
+          return !this.gone() && !this.braked() && !this.runs.has(task.id) && !this.reviewing.has(task.id) && !this.merging.has(task.id)
+            && this.ctx.projects.project(project.id)?.folder === repoPath
+            && latest !== undefined && this.ctx.projects.owns(latest) && latest.updatedAt === task.updatedAt
+            && latest.branch === task.branch && latest.worktree === task.worktree && leftover(latest, now) === 'folder and branch'
+            && !statSync(join(root, task.id), { throwIfNoEntry: false })
+            && (latest.worktree === undefined || !statSync(latest.worktree, { throwIfNoEntry: false }))
+        }
+        if (task.branch && current() && await this.tidyMergedBranch(repoPath, task.branch, current) && current()) {
+          this.ctx.projects.record(task.id, { branch: null, worktree: null })
         }
       }
     }
     return removed
   }
 
-  private async tidyWorktree(repoPath: string, worktreePath: string, projectId: string, taskId: string, current: () => boolean, mergedHead?: string): Promise<boolean> {
+  private async tidyMergedBranch(repoPath: string, branch: string, current: () => boolean): Promise<boolean> {
+    const ref = `refs/heads/${branch}`
+    if ((await git(repoPath, ['check-ref-format', ref])).code !== 0 || !current()) return false
+    const deleted = await git(repoPath, ['branch', '-D', '--', branch])
+    if (deleted.code === 0) return true
+    return (await gitFresh(repoPath, ['show-ref', '--verify', '--quiet', ref])).code === 1
+  }
+
+  private async tidyWorktree(repoPath: string, worktreePath: string, projectId: string, taskId: string, current: () => boolean, mergedHead?: string, now?: number): Promise<boolean> {
     if (!current()) return false
     const task = this.ctx.projects.task(taskId)
     const owned = task !== undefined && this.ctx.projects.owns(task) && task.worktree === worktreePath
     const comparison = owned ? await gitTaskComparisonPoints(task, repoPath) : undefined
-    const removed = await removePublishedWorktree({ repoPath, worktreePath, current, mergedHead })
+    const removed = await removePublishedWorktree({ repoPath, worktreePath, current, mergedHead, pushRepo: task?.pushRepo })
     if (removed === undefined) return false
-    if (current() && owned) this.ctx.projects.record(taskId, { ...comparison, worktree: null })
+    if (current() && owned) {
+      const deleteBranch = now !== undefined && task.branch === removed.branch && leftover(task, now) === 'folder and branch'
+        && await this.tidyMergedBranch(repoPath, removed.branch, current)
+      if (current()) this.ctx.projects.record(taskId, { ...comparison, worktree: null, ...(deleteBranch ? { branch: null } : {}) })
+    }
     this.ctx.get('log')?.write('info', 'task.tidied', {
       projectId, taskId, taskCode: task?.code, msg: task === undefined ? 'Removed the folder of a deleted task' : 'Removed the folder of a finished task',
       data: { path: worktreePath, bytes: removed.bytes },
