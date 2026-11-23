@@ -387,7 +387,7 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
     showDraft(text)
   }
   // One dictation for the box. With no live conversation on, what was said lands in the box and is never sent.
-  const talk = useLiveTalk({ name: speaker.name, history, live, completed, notice, onSend, onSpokenSend, onDraft: text => {
+  const talk = useLiveTalk({ enabled: liveTalk === true, name: speaker.name, history, live, completed, notice, onSend, onSpokenSend, onDraft: text => {
     const previous = currentDraft.current
     setDraft(previous + (previous && !/\s$/.test(previous) ? ' ' : '') + text)
   } })
@@ -411,7 +411,7 @@ function Composer({ speaker, history, live, completed, notice, placeholder, draf
   }
 
   const voiceControl = talking && (
-    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.on : undefined} aria-pressed={showVoiceLabels ? undefined : talk.on} aria-label={showVoiceLabels ? 'Live' : 'Live conversation'} disabled={!talk.on && live !== undefined} title={talk.on ? 'End the live conversation' : `Live conversation: ${speaker.name} listens again after every reply`} onClick={talk.toggle}>
+    <button type="button" className="ghost live-toggle" role={showVoiceLabels ? 'switch' : undefined} aria-checked={showVoiceLabels ? talk.enabled : undefined} aria-pressed={showVoiceLabels ? undefined : talk.enabled} aria-label={showVoiceLabels ? 'Live' : 'Live conversation'} title={talk.enabled ? 'Turn off Live' : 'Keep listening after each reply when you start with the microphone'} onClick={talk.toggle}>
       <AudioLines size={18} aria-hidden="true" />
       {showVoiceLabels && <span>Live</span>}
     </button>

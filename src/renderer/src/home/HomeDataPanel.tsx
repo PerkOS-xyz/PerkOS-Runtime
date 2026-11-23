@@ -97,17 +97,34 @@ function ComputerGauge({ computer, isLocal, tasks, onOpen, onOpenItem }: {
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
+export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
   computers: Computer[] | 'failed' | undefined
   openTaskGroups: HomeWorkload['openTaskGroups'] | undefined
   graph: HomeSummary['graph'] | undefined
   now: number
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
+  rulesToReview?: HomeSummary['rulesToReview']
   onOpenProject: (id: string, orgId: string) => void
   onOpenItem: (item: Waiting) => void
   onOpenNodes: ((id: string) => void) | undefined
 }) {
+  const [ruleBusy, setRuleBusy] = useState(false)
+  const [ruleError, setRuleError] = useState('')
+  const hasRules = rulesToReview.length > 0
+  const visibleWaiting = 3 - Number(hasRules)
+  const decideRule = async ({ projectId, id }: NonNullable<HomeSummary['rulesToReview']>[number], accept: boolean) => {
+    setRuleBusy(true)
+    setRuleError('')
+    try {
+      if (accept) await window.perkos.coordination.act(projectId, id)
+      else await window.perkos.coordination.done(projectId, id)
+    } catch (error) {
+      setRuleError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setRuleBusy(false)
+    }
+  }
   const [selected, setSelected] = useState('')
   const [expanded, setExpanded] = useState(false)
   const [showAllProjects, setShowAllProjects] = useState(false)
@@ -153,8 +170,9 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
   const age = (item: Waiting) => Math.max(0, now - item.since)
   const total = (count: (project: ProjectProgress) => number) => projects.reduce((sum, project) => sum + count(project), 0)
   const builders = new Set(projects.flatMap(project => (project.building ?? []).map(task => task.ownerNode ?? readings[0]?.id ?? '')))
+  const oldest = Math.min(ordered[0]?.since ?? Infinity, ...rulesToReview.map(rule => rule.since))
   const headlines = [
-    ['Needs you', waiting.length, ordered[0] === undefined ? 'Nothing waiting' : `Oldest · ${duration(age(ordered[0]))}`],
+    ['Needs you', waiting.length + Number(hasRules), oldest === Infinity ? 'Nothing waiting' : `Oldest · ${duration(Math.max(0, now - oldest))}`],
     ['Building', total(project => project.working), `On ${plural(builders.size, 'computer')}`],
     ['In review', total(project => project.review), `${plural(total(project => project.home?.pullRequests ?? 0), 'pull request')} open`],
     ['Merged today', total(project => project.home?.mergedToday ?? 0), ''],
@@ -174,8 +192,22 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
     </dl>
     <section aria-label="Needs you">
       <h2>Needs you</h2>
-      {ordered.length === 0 ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
-        {ordered.slice(0, expanded ? undefined : 3).map(item => {
+      {ordered.length === 0 && !hasRules ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
+        {hasRules && <li className="home-rules">
+          <details>
+            <summary>Rules to review ({rulesToReview.length})</summary>
+            {rulesToReview.map(rule => <div key={rule.id}>
+              <p>{rule.rule}</p>
+              <small>{projectNames.get(rule.projectId) ?? rule.projectId} · {rule.tasks.join(', ')}</small>
+              <div>
+                <button type="button" disabled={ruleBusy} onClick={() => void decideRule(rule, true)}>Accept</button>
+                <button type="button" disabled={ruleBusy} onClick={() => void decideRule(rule, false)}>Reject</button>
+              </div>
+            </div>)}
+            {ruleError && <p role="alert">{ruleError}</p>}
+          </details>
+        </li>}
+        {ordered.slice(0, expanded ? undefined : visibleWaiting).map(item => {
           const project = projectNames.get(item.projectId) ?? item.projectId
           const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
           const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' :
@@ -197,8 +229,8 @@ export function HomeDataPanel({ projects, waiting, onOpenProject, onOpenItem, on
           </li>
         })}
       </ul>}
-      {ordered.length > 3 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-        {expanded ? 'Show fewer' : `${ordered.length - 3} more`}
+      {ordered.length > visibleWaiting && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Show fewer' : `${ordered.length - visibleWaiting} more`}
       </button>}
     </section>
     <section className="home-project-focus" aria-label="Project focus">
