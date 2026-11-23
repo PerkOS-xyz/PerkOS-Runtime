@@ -1836,6 +1836,7 @@ export async function removePublishedWorktree(options: {
     const remote = await git(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS)
     if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
   }
+  // Silent: Size is only for the removal log.
   const bytes = await folderBytes(worktreePath).catch(() => null)
   return serialized(repoPath, async () => {
     const latest = await gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD'])

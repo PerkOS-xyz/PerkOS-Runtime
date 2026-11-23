@@ -34,7 +34,9 @@ export async function folderBytes(path: string): Promise<number> {
 }
 
 export async function removeMergeTemp(path: string, log?: Log, fields: LogFields = {}, unregister?: () => Promise<unknown>): Promise<void> {
+  // Silent: Removal still runs if the initial stat fails.
   const exists = await lstat(path).catch(() => undefined)
+  // Silent: Size is only for the removal log.
   const bytes = exists === undefined ? undefined : await folderBytes(path).catch(() => undefined)
   try { await unregister?.() }
   catch { /* Remove the files even if Git cannot unregister the copy. */ }
@@ -57,6 +59,7 @@ function ownerIsAlive(pid: string): boolean {
 
 /** Reclaim legacy copies and copies whose app process has exited. */
 export async function sweepMergeTemps(log: Log, root = tmpdir()): Promise<void> {
+  // Silent: The startup sweep can skip an unavailable temp directory.
   const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
   for (const entry of entries) {
     if (!entry.isDirectory()) continue

@@ -670,6 +670,7 @@ export class Work extends Service {
         }
         if (!current()) continue
         try {
+          // Silent: If the PR lookup fails, cleanup still requires the commit on the remote branch.
           const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
           if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined)) removed += 1
         } catch (error) {
