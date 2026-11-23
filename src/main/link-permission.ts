@@ -1,7 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type CoreEvent, type KnowledgeScope, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
-import { projectChatId, sparkyChatId } from '../shared/chats'
+import { LINK_ACTIONS, type CoreEvent, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
+import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
+import { scopeProject } from './core/board'
+import { MAIN_TEST_CALL } from './core/main-test-call'
+import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
+import { FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
@@ -81,8 +85,21 @@ export function taskInPermission(permission: LinkPermission, task: Task): boolea
     && (task.agentId === undefined || includesId(permission.agents, task.agentId))
 }
 
+function localOnly(ctx: Context, id: unknown): boolean {
+  return typeof id === 'string' && ctx.get('projects')?.isLocalOnly?.(id) === true
+}
+
+function localChat(ctx: Context, chatId: string): boolean {
+  const projects = ctx.get('projects')
+  if (chatId.startsWith('task-')) return localOnly(ctx, projects?.task(chatId.slice('task-'.length))?.projectId)
+  if (chatId.startsWith('sparky-')) return localOnly(ctx, sparkyChatProject(chatId))
+  if (!chatId.startsWith('project-')) return false
+  return projects?.list().some(({ id }) => localOnly(ctx, id)
+    && (chatId === projectChatId(id) || chatId.startsWith(projectChatId(id) + '-'))) === true
+}
+
 function turnInPermission(ctx: Context, permission: LinkPermission, { botId, chatId }: Pick<LiveTurnView, 'botId' | 'chatId'>): boolean {
-  if (!includesId(permission.agents, botId)) return false
+  if (!includesId(permission.agents, botId) || localChat(ctx, chatId)) return false
   if (chatId === botId) return true
   const projects = ctx.get('projects')
   if (chatId.startsWith('task-')) {
@@ -146,6 +163,13 @@ export function versionForLink(computer: { version?: string; versionCommit?: str
 }
 
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
+  if ('projectId' in event && localOnly(ctx, event.projectId)) return undefined
+  if (event.type === 'oplog' && localOnly(ctx, scopeProject(event.scope))) return undefined
+  if (event.type === 'knowledge' && localOnly(ctx, scopeProject(event.scopeId))) return undefined
+  if (event.type === 'activity' && localOnly(ctx, ctx.get('projects')?.task(event.taskId)?.projectId)) return undefined
+  if ('botId' in event && 'chatId' in event && localChat(ctx, event.chatId)) return undefined
+  if (event.type === 'projects') event = { ...event, projects: event.projects.filter(project => !localOnly(ctx, project.id)) }
+  if (event.type === 'work') event = { ...event, work: event.work.filter(work => !localOnly(ctx, work.projectId)) }
   if (fullShare(permission)) return event
   if (event.type === 'computer-name') return event
   if (event.type === 'computer') return { ...event, computer: versionForLink(event.computer) }
@@ -178,13 +202,30 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
-  const [first, second, third] = args
+  if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
-  const allResources = permission.agents === 'all' && permission.projects === 'all'
   const may = (each: LinkAction) => permission.may.includes(each)
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
   if (ended !== undefined || !may(action)) return allow(false)
+  if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
+  if (method === 'chats.answer') {
+    const turn = ctx.get('live')?.list().find(each => each.approvals.some(item => item.id === args[0] && item.state === 'asking'))
+    if (turn && localChat(ctx, turn.chatId)) return allow(false)
+  }
+  if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
+  if (LINK_LISTS.has(method)) {
+    const scope = (result: unknown) => filterLocalResult(ctx, method, result)
+    const rule = linkGrantCall(ctx, permission, method, args, allow)
+    return rule.allowed ? allow(true, result => scope(rule.filter ? rule.filter(result) : result)) : rule
+  }
+  return linkGrantCall(ctx, permission, method, args, allow)
+}
+
+function linkGrantCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], allow: (allowed: boolean, filter?: CallRule['filter']) => CallRule): CallRule {
+  const [first, second, third] = args
+  const allResources = permission.agents === 'all' && permission.projects === 'all'
+  const may = (each: LinkAction) => permission.may.includes(each)
   if (method === 'nodes.requestUpdate') return allow(allResources)
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
@@ -292,6 +333,62 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   }
   // Calls that span resources or take indirect identifiers need a trusted lookup before they can be scoped.
   return allow(false)
+}
+
+function callProject(ctx: Context, method: string, [first, , third]: unknown[]): unknown {
+  if (method === 'tasks.create') return field(first, 'projectId')
+  if (method === 'projects.adopt') return field(first, 'id')
+  if (method.startsWith('oplog.') || method.startsWith('knowledge.')) return typeof first === 'string' ? scopeProject(first) : undefined
+  if (method === 'tasks.update' && localOnly(ctx, third)) return third
+  if (method === 'proof.image' && localOnly(ctx, third)) return third
+  if (PROJECT_CALLS.has(method)
+    || /^(projects|plans|coordination|routines)\./.test(method)) return first
+  if ((method.startsWith('tasks.') || TASK_CALLS.has(method) || method === FINISH_REVIEW || method === PR_RETRY) && typeof first === 'string') {
+    return ctx.get('projects')?.task(first)?.projectId
+  }
+  return undefined
+}
+
+const PROJECT_CALLS = new Set([TASK_RUN_EVIDENCE, MAIN_TEST_CALL, PR_DIAGNOSIS, 'home.workload', 'reports.digest', 'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.mergeCheckComputer'])
+
+const LINK_LISTS = new Set(['projects.list', 'projects.overview', 'tasks.work', 'chats.live', 'knowledge.scopes', 'home.summary'])
+
+function filterHome(ctx: Context, summary: HomeSummary): HomeSummary {
+  const hidden = summary.projects.filter(project => localOnly(ctx, project.projectId))
+  if (hidden.length === 0) return summary
+  const hiddenIds = new Set(hidden.map(project => project.projectId))
+  const hiddenNodes = new Set(hidden.map(project => `project:${project.projectId}`))
+  for (const link of summary.graph.links) {
+    if ((link.kind === 'on' || link.kind === 'about') && hiddenNodes.has(link.target)) hiddenNodes.add(link.source)
+  }
+  const projects = summary.projects.filter(project => !hiddenIds.has(project.projectId))
+  const tasks = projects.flatMap(project => ctx.get('projects')?.board(project.projectId) ?? [])
+  const agents = summary.agents.map(({ botId }) => {
+    const owned = tasks.filter(task => task.agentId === botId)
+    const current = owned.filter(task => task.status === 'In progress').sort((a, b) => b.updatedAt - a.updatedAt)[0]
+    return {
+      botId,
+      backlog: owned.filter(task => task.status === 'Backlog').length,
+      working: owned.filter(task => task.status === 'In progress').length,
+      review: owned.filter(task => task.status === 'Review').length,
+      done: owned.filter(task => task.status === 'Done').length,
+      ...(current === undefined ? {} : { current: current.name }),
+    }
+  })
+  return { ...summary, projects, agents, review: summary.review.filter(item => !hiddenIds.has(item.projectId)),
+    graph: {
+      nodes: summary.graph.nodes.filter(node => !hiddenNodes.has(node.id)),
+      links: summary.graph.links.filter(link => !hiddenNodes.has(link.source) && !hiddenNodes.has(link.target)),
+    },
+  }
+}
+
+function filterLocalResult(ctx: Context, method: string, result: unknown): unknown {
+  if (method === 'home.summary') return filterHome(ctx, result as HomeSummary)
+  if (method === 'projects.list') return (result as Project[]).filter(project => !localOnly(ctx, project.id))
+  if (method === 'chats.live') return (result as LiveTurnView[]).filter(turn => !localChat(ctx, turn.chatId))
+  if (method === 'knowledge.scopes') return (result as KnowledgeScope[]).filter(scope => !localOnly(ctx, scopeProject(scope.id)))
+  return (result as (ProjectOverview | WorkState)[]).filter(item => !localOnly(ctx, item.projectId))
 }
 
 const TASK_CALLS = new Set([

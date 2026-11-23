@@ -1,3 +1,4 @@
+import { taskScope } from './task-scope'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
@@ -341,6 +342,7 @@ export function checkActions(
     if (task === undefined) throw new Error('Task ' + ref + ' is not in this project.')
     return task
   }
+  const expand = taskScope(project.folder)
   const freeOnMerger = computers.find(node => isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
   const freeElsewhere = computers.some(node => !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
   const unseen = computers.filter(node => node.reason === 'old status' && !isMergingComputer(project, node.id))
@@ -395,9 +397,12 @@ export function checkActions(
         }
         case 'create':
         case 'update': {
-          const { name, prompt, acceptance, priority, agent, computer, waits, files } = action
+          const { name, prompt, acceptance, priority, agent, computer, waits } = action
           const approved = shown?.[index]?.call
           const confirmedCreate = action.kind === 'create' && approved?.[0] === 'tasks.create' ? approved[1] : undefined
+          const files = action.kind === 'create'
+            ? confirmedCreate?.files ?? (action.files === undefined ? undefined : expand(action.files))
+            : action.files
           const patch: Patch = {}
           const details: string[] = []
           for (const [key, title, value] of [
@@ -592,7 +597,9 @@ export function checkActions(
         case 'note':
           return { label: 'Send a note to ' + label, details: [action.note], taskId: task!.id, call: ['tasks.note', task!.id, action.note] }
         case 'send-back':
-          if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
+          if (task!.status !== 'Review' && (task!.status === 'Done' || task!.dispatchState !== 'failed')) {
+            throw new Error(label + ' is not in Review or stopped after a build failure.')
+          }
           return { label: 'Send back ' + label, details: [action.note], taskId: task!.id, call: ['tasks.sendBack', task!.id, action.note] }
       }
     } catch (error) {
@@ -645,7 +652,7 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
   }
 }
 
-export type ProposalVia = 'button' | 'voice' | 'words'
+export type ProposalVia = 'button' | 'voice' | 'words' | 'automatic'
 
 export function journalProposalAction(
   ctx: Context, projectId: string, proposalId: string, action: CheckedAction, outcome: string,

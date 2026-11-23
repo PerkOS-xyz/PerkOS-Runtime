@@ -1,3 +1,4 @@
+import { taskScope } from './task-scope'
 import { buildNumber, formatBuildVersion } from '../../shared/build-version'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
@@ -125,7 +126,7 @@ export function planPrompt(input: { project: Project; business: string; board: A
     'An agent with the role reviewer gets no task of the plan, since it reviews what the others build.',
     APP_OWNS_GIT,
     'The plan holds no task that publishes or releases anything to a server: the person does that after the merge.',
-    'List the repository-relative files each task expects to change in files (use [] if unknown). Use the same path for the same file across tasks so the person can spot overlapping work.',
+    'List the repository-relative files where each task starts its changes in files (use [] if unknown). The app adds importing files and related tests from the project folder.',
     partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
     'Reply with JSON only, no other text, in this form:',
     '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"after":[],"agent":"agent name","computer":"computer name"}]}',
@@ -263,7 +264,8 @@ export class Plans extends Service {
     const board = cycleTasks(project, allTasks).map(task => ({ name: task.name, status: task.status, code: task.code }))
     const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief, pastFinished: pastCycleLine(project, allTasks) }), options.signal)
     const notes: string[] = []
-    const tasks = readDraft(reply, roster, self.id, notes)
+    const expand = taskScope(project.folder)
+    const tasks = readDraft(reply, roster, self.id, notes).map(task => ({ ...task, files: expand(task.files ?? []) }))
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, ...(notes.length > 0 ? { notes } : {}), byName: self.name, createdAt: Date.now() })
     this.ctx.oplog.write(projectScope(projectId), PROJECT, projectId, { planId: id, phase: 'planning' })
@@ -291,6 +293,7 @@ export class Plans extends Service {
    */
   approve(projectId: string, planId: string, autoRun: boolean): ProjectPlan {
     this.project(projectId)
+    if (this.ctx.projects.boardColumns(projectId)) throw new Error('Add tasks through this board’s workflow.')
     const plan = this.read(projectId, planId)
     if (plan === undefined) throw new Error('That plan was replaced or dropped. Look at the current one.')
     if (plan.state !== 'materialized') {
@@ -308,6 +311,7 @@ export class Plans extends Service {
             status: 'Backlog',
             priority: task.priority,
             ...(task.acceptance === '' ? {} : { acceptance: task.acceptance }),
+            ...(task.files?.length ? { files: task.files } : {}),
             ...(task.deps.length === 0 ? {} : { parents: task.deps }),
             ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode, ownerName: task.ownerName ?? 'Another computer' }),
             ...(task.agentId === undefined ? {} : { agentId: task.agentId, agentName: task.agentName ?? 'An agent' }),

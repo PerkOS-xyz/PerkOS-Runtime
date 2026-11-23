@@ -236,10 +236,7 @@ function svg(bytes: Uint8Array): { markup: string; size: Dimensions } {
 
 const mimeTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'] as const
 
-export async function validateThemeTemplateImage(
-  value: unknown,
-  decode: ThemeImageDecoder = decodeImage,
-): Promise<ThemeTemplateImage> {
+export function prepareThemeTemplateImage(value: unknown) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an image object.')
   const { mime, base64 } = value as Record<string, unknown>
   const type = mimeTypes.find(type => type === mime)
@@ -267,17 +264,25 @@ export async function validateThemeTemplateImage(
       break
     }
   }
+  return { image: { mime: type, base64 }, blob: new Blob([payload], { type }), expected }
+}
+
+export async function validateThemeTemplateImage(
+  value: unknown,
+  decode: ThemeImageDecoder = decodeImage,
+): Promise<ThemeTemplateImage> {
+  const { image, blob, expected } = prepareThemeTemplateImage(value)
   let decoded: Dimensions
   try {
-    decoded = await decode(new Blob([payload], { type }))
+    decoded = await decode(blob)
   } catch (error) {
     throw new Error('Image could not be decoded.', { cause: error })
   }
   const actual = dimensions(decoded.width, decoded.height)
   const sameSize = expected.width === actual.width && expected.height === actual.height
-  const rotatedJpeg = type === 'image/jpeg' && expected.width === actual.height && expected.height === actual.width
+  const rotatedJpeg = image.mime === 'image/jpeg' && expected.width === actual.height && expected.height === actual.width
   if (!sameSize && !rotatedJpeg) {
     throw new Error('Image dimensions do not match its decoded pixels.')
   }
-  return { mime: type, base64 }
+  return image
 }

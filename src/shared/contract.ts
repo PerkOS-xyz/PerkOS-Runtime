@@ -14,6 +14,9 @@ export const MAX_BUILDER_LIMIT = 25
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'load'; load: number; cores: number }
+  | { kind: 'memory'; freePercent: number }
+  | { kind: 'merge' }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -93,6 +96,14 @@ export interface RouterSettings {
   mergerBuilds?: 'last' | 'never' | 'any'
 }
 
+export interface ProjectDecisions {
+  at: number
+  /** Project-level decisions have no task ID. */
+  items: Array<Pick<import('./sparky-status').StatusItem, 'taskId' | 'name' | 'reason' | 'since' | 'causeCode'> & {
+    personAction: string
+  }>
+}
+
 export interface Project {
   /** The palette shared with other computers that work on this project. */
   theme?: ProjectTheme
@@ -141,6 +152,8 @@ export interface Project {
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
+  /** Let Sparky apply a scope or wait fix and send a stopped task back. Off by default. */
+  fixStoppedTasks?: boolean
   learnAlone?: boolean
   /** Cap on tasks needing review. The merge queue cap is twice this value. Zero disables both. */
   reviewLimit?: number
@@ -369,6 +382,7 @@ export interface TaskNote {
   author: string
   at: number
   state: 'queued' | 'delivered' | 'recorded'
+  kind?: 'send-back'
 }
 
 export interface MergeTurnOverruns {
@@ -404,6 +418,31 @@ export interface Routine {
 }
 
 export type RoutineDraft = Omit<Routine, 'id' | 'projectId' | 'createdAt' | 'lastRunAt' | 'lastTaskId'> & { id?: string }
+
+export interface TaskPlanBrief {
+  prompt: string
+  acceptance: string
+  files: string[]
+}
+
+export type TaskPlanning = {
+  attemptId: string
+  revision: string
+  request: string
+} & (
+  | { state: 'running' }
+  | { state: 'accepted'; brief: TaskPlanBrief }
+  | { state: 'clarification' | 'failed'; notice: string }
+  | { state: 'split'; slices: Array<TaskPlanBrief & { name: string }> }
+)
+
+/** The reviewer's approval of a submission, pending the person's decision. */
+export interface TaskReviewApproval {
+  reviewId: string
+  source: string
+  tree?: string
+  at: number
+}
 
 export type ListenerSource = { kind: 'local-webhook' }
 export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
@@ -464,6 +503,8 @@ export interface Task {
   /** Project-relative paths this task expects to change. */
   files?: string[]
   status: TaskStatus
+  planning?: TaskPlanning
+  reviewApproval?: TaskReviewApproval
   /** The current Done status came from closing a replaced review. */
   reviewClosed?: true
   /** When the task entered its current column, in milliseconds. */
@@ -504,6 +545,7 @@ export interface Task {
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
   changeSize?: { chars: number; lines: number; files: number }
+  scopeRetried?: true
   sizeRepair?: 'retried' | 'split' | 'handed' | 'sized'
   /** The original task when this task continues as its first part. */
   splitFrom?: { name: string; prompt: string; acceptance?: string }
@@ -625,6 +667,8 @@ export interface WorkState {
   phase?: 'review' | 'checks'
   /** The answer so far. */
   text: string
+  /** When the current run began working, in milliseconds since the Unix epoch. */
+  startedAt?: number
   /** When the agent last moved, including streamed prose. Never refreshed on replay. */
   activityAt?: number
   /** Sanitized latest tool action, or Thinking between tools. */
@@ -888,6 +932,7 @@ export interface PlannedTask {
   name: string
   prompt: string
   priority: TaskPriority
+  files?: string[]
   agentId?: string
 }
 
@@ -1526,6 +1571,8 @@ export interface ApprovalView {
   tool: string
   /** The agent's own reason for asking. */
   reason: string
+  /** When LiveTurns first saw this request asking. Older snapshots may omit it. */
+  askedAt?: number
   state: 'asking' | 'allowed' | 'refused' | 'withdrawn'
 }
 
@@ -1545,6 +1592,8 @@ export interface ChatMessage {
   source?: string
   /** True when the answer stopped early (stopped by the person or an error). */
   partial?: boolean
+  /** In Home chat: the project whose Sparky PM sent this report. */
+  sparkyProjectName?: string
   /** In a chat where several agents speak: the agent who wrote it. */
   botId?: string
   /** In a project's Sparky chat: what the app drew as cards. The model never reads these. */
@@ -1791,7 +1840,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1867,6 +1916,8 @@ export interface PerkosApi {
       send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      /** Read current decisions for a desktop window without posting to Sparky's chat. */
+      decisions(id: string): Promise<ProjectDecisions>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
       decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */
@@ -1924,6 +1975,7 @@ export interface PerkosApi {
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
     create(draft: TaskDraft): Promise<Task>
+    confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string): Promise<void>
     /** The tasks agents are on now. */

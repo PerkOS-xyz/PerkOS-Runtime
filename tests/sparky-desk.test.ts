@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
@@ -214,34 +215,58 @@ describe('Sparky recovery', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps the request after a timeout and discards a late answer', async () => {
+  it('saves timeout findings and continues the original request with the draft', async () => {
     const ctx = await core()
     try {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const sparky = sparkyOf(ctx.bots.list())!
+      const { project } = stuck(ctx)
       const id = 'slow'
+      let resumed: RuntimeChatRequest | undefined
       let begin!: () => void
       let release!: () => void
       const started = new Promise<void>(resolve => { begin = resolve })
       const delayed = new Promise<void>(resolve => { release = resolve })
       ctx.runtimes.add({
         ...echo, id, status: async () => ({ ...await echo.status(), id }),
-        async *chat() {
+        async *chat(request) {
+          if (request.bot.instructions.includes('Continue the original request')) {
+            resumed = request
+            yield { type: 'text', delta: 'Checkout still needs a regression check.' }
+            return
+          }
+          yield { type: 'text', delta: 'Checkout failed its review checks.\n\nPROPOSE: [{"kind":"create","name":"Check checkout"}]' }
           begin()
           await delayed
           yield { type: 'text', delta: 'This answer arrived too late' }
         },
       })
       ctx.bots.update(sparky.id, { runtime: id })
-      ctx.sparkyDesk.sendHome('What happened today?')
+      await ctx.runtimes.refresh()
+      const question = 'What happened with Checkout page?'
+      ctx.sparkyDesk.send(project.id, question)
       await started
       await vi.advanceTimersByTimeAsync(120_000)
-      const history = () => ctx.chats.history(sparky.id)
-      expect(history().at(-1)?.sparkyFailure?.kind).toBe('timeout')
+      const history = () => ctx.sparkyDesk.history(project.id)
+      const timeout = history().at(-1)
+      expect(timeout?.sparkyFailure?.kind).toBe('timeout')
+      expect(timeout?.content).toContain('Checkout page (Review)')
+      expect(timeout?.content).toContain('Checkout failed its review checks.')
+      expect(timeout?.content).toContain('Create Check checkout')
+      expect(timeout?.content).toContain('What’s left')
+      expect(timeout?.card).toBeUndefined()
       release()
       await vi.advanceTimersByTimeAsync(0)
       expect(history().map(message => message.role)).toEqual(['user', 'assistant'])
       expect(waitingForSparky(history()).size).toBe(1)
+
+      ctx.sparkyDesk.retry('sparky-' + project.id, timeout!.replyTo!)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(resumed?.bot.instructions).toContain('Checkout failed its review checks.')
+      expect(resumed?.bot.instructions).toContain('Check checkout')
+      expect(resumed?.messages.at(-1)?.content).toBe(question)
+      expect(history().map(message => message.role)).toEqual(['user', 'assistant', 'assistant'])
+      expect(waitingForSparky(history()).size).toBe(0)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -635,6 +660,49 @@ describe("a project's own chat with Sparky", () => {
       expect(instructions).not.toContain('Archived')
     } finally { await ctx.fiber.dispose() }
   }, 20_000)
+
+  it.each(['project', 'home'] as const)('answers open pull request requests from task records in %s chat on Codex', async chat => {
+    const ctx = await core()
+    try {
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.bots.update(sparky.id, { runtime: 'codex' })
+      const { project, task } = stuck(ctx)
+      const pr = 'https://github.com/example/coffee/pull/42'
+      ctx.projects.record(task.id, {
+        pr, dispatchState: 'awaiting_merge',
+        proof: [
+          { status: 'failed', label: 'Tests', at: 1 },
+          { status: 'passed', label: 'Pull request', at: 2 },
+        ],
+      })
+      const closed = ctx.projects.createTask({ projectId: project.id, name: 'Closed change' })
+      ctx.projects.record(closed.id, { pr: 'https://github.com/example/coffee/pull/41', status: 'Done', reviewClosed: true })
+      const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Tea shop', goal: 'Sell tea online.' })
+      const foreign = ctx.projects.createTask({ projectId: other.id, name: 'Tea checkout' })
+      ctx.projects.record(foreign.id, { pr: 'https://github.com/example/tea/pull/7' })
+
+      const question = 'Can you review and merge the open pull requests for Coffee shop?'
+      const chatId = chat === 'home' ? sparky.id : sparkyChatId(project.id)
+      const { turnId } = chat === 'home' ? ctx.sparkyDesk.sendHome(question) : ctx.sparkyDesk.send(project.id, question)
+      const [user, reply] = ctx.chats.history(chatId).slice(-2)
+      expect(user).toMatchObject({ role: 'user', content: question })
+      expect(reply).toMatchObject({ id: turnId, replyTo: user!.id, role: 'assistant' })
+      expect(reply?.content).toContain('can’t verify which pull requests are open on GitHub, see live GitHub checks, or merge')
+      expect(reply?.content).toContain(task.code + ' ' + task.name)
+      expect(reply?.content).toContain(pr)
+      expect(reply?.content).toContain('Recorded task checks — Tests failed.')
+      expect(reply?.content).not.toMatch(/Pull request passed|\/pull\/41|\/pull\/7/)
+      expect(reply?.card).toBeUndefined()
+
+      ctx.projects.record(task.id, { status: 'Done' })
+      const empty = chat === 'home' ? ctx.sparkyDesk.sendHome('Run gh pr list for Coffee shop') : ctx.sparkyDesk.send(project.id, 'Run gh pr list')
+      expect(ctx.chats.history(chatId).at(-1)).toMatchObject({
+        id: empty.turnId,
+        content: expect.stringContaining('No pull requests recorded on unfinished tasks.'),
+      })
+      expect(requests).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it.each([
     [MERGE_CARD_CONFLICT, true, 'Sparky brings the latest main next.'],
@@ -1947,6 +2015,122 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it('keeps an older Home proposal confirmable across unrelated replies and other proposals', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const first = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu' }])
+      answer = 'The project is doing well.'
+      const { turnId } = ctx.sparkyDesk.sendHome('How is the project doing?')
+      await until(() => first.history().at(-1)?.id === turnId)
+      const second = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Prices' }])
+      const card = (id: string | undefined) => ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === id)?.card
+      expect(card(first.reply?.id)).toMatchObject({ available: true })
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+      await first.decide(true)
+      expect(ctx.projects.board(project.id).some(task => task.name === 'Menu')).toBe(true)
+      expect(card(second.reply?.id)).toMatchObject({ available: true })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the replacement for a Home proposal covering the same actions', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const create = { project: project.id, kind: 'create', name: 'Menu' }
+      const first = await offerAtHome(ctx, [create])
+      const second = await offerAtHome(ctx, [{ ...create, acceptance: 'Shows prices' }])
+      const reason = 'Replaced by the newer proposal below'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === first.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      expect(second.reply?.card).toMatchObject({ available: true, replaces: [first.reply?.id] })
+      await expect(first.decide(true)).rejects.toThrow(reason)
+      await second.decide(true)
+      expect(ctx.projects.board(project.id).filter(task => task.name === 'Menu')).toMatchObject([{ acceptance: 'Shows prices' }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('names the changed task on a stale Home proposal', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const sparky = sparkyOf(ctx.bots.list())!
+      const offered = await offerAtHome(ctx, [{ project: project.id, kind: 'update', task: task.code, prompt: 'Proposed text' }])
+      ctx.projects.updateTask(task.id, { prompt: 'New text' })
+      const reason = task.code + ' changed since; ask Sparky again'
+      expect(ctx.sparkyDesk.chatHistory(sparky.id, true).find(message => message.id === offered.reply?.id)?.card)
+        .toMatchObject({ available: false, unavailableReason: reason })
+      await expect(offered.decide(true)).rejects.toThrow(reason)
+      expect(ctx.projects.task(task.id)?.prompt).toBe('New text')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('hands stopped tasks on two boards to their PMs and confirms one Home card', async () => {
+    const ctx = await core(true)
+    try {
+      const parts = ['Console', 'Catalogue'].map((name, index) => {
+        const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Stopped ' + name, files: ['src/original.ts'] })
+        ctx.projects.record(task.id, {
+          status: 'In progress', dispatchState: 'failed', failures: 2, result: name + ' builder result',
+        })
+        return { project, task, added: 'src/extra-' + index + '.ts' }
+      })
+      const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => {
+        const index = prompt.includes('Your part: Widen and send back Stopped Console') ? 0 : 1
+        const { project, task, added } = parts[index]!
+        expect(prompt).toContain('Your part: Widen and send back ' + task.name)
+        expect(prompt).toContain(project.name + ' builder result')
+        expect(prompt).toContain('"files":["src/original.ts"]')
+        expect(prompt).toContain('Do not run shell commands')
+        expect(prompt).not.toContain(parts[1 - index]!.project.name + ' builder result')
+        return 'The builder needs one more file.\nPROPOSE: ' + JSON.stringify([
+          { kind: 'update', task: task.code ?? task.id, files: ['src/original.ts', added] },
+          ...(index === 0 ? [{ kind: 'send-back', task: task.code ?? task.id, note: 'Continue with the wider scope.' }] : []),
+        ])
+      })
+      const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => undefined)
+      const request = 'Widen and send back Stopped Console and Stopped Catalogue.'
+      const proposal = await offerAtHome(ctx, parts.map(({ project, task }, index) => ({
+        project: project.id, kind: 'delegate', key: 'part-' + index, mode: 'existing',
+        brief: 'Widen and send back ' + task.name,
+      })), request)
+      expect(consult).toHaveBeenCalledTimes(2)
+      expect(proposal.reply?.card).toMatchObject({
+        kind: 'proposal',
+        intro: expect.stringContaining('Catalogue: The builder needs one more file.'),
+        rows: parts.flatMap(({ project }) => [
+          { label: expect.stringMatching(new RegExp('Change .* in ' + project.name)) },
+          { label: expect.stringMatching(new RegExp('Send back .* in ' + project.name)) },
+        ]),
+      })
+      expect(sendBack).not.toHaveBeenCalled()
+      await proposal.decide(true)
+      expect(sendBack).toHaveBeenCalledTimes(2)
+      for (const { project, task, added } of parts) {
+        expect(ctx.projects.task(task.id, project.id)?.files).toEqual(['src/original.ts', added])
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('combines informational replies from existing-task handoffs', async () => {
+    const ctx = await core(true)
+    try {
+      const console = ctx.projects.create({ name: 'Console', orgId: ctx.orgs.active() })
+      const catalogue = ctx.projects.create({ name: 'Catalogue', orgId: ctx.orgs.active() })
+      vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => prompt.includes('Your part: Summarize the console decision.')
+        ? 'The reviewer asked for another test.' : 'The merge checks failed.')
+      const proposal = await offerAtHome(ctx, [
+        { project: console.id, kind: 'delegate', key: 'console', mode: 'existing', brief: 'Summarize the console decision.' },
+        { project: catalogue.id, kind: 'delegate', key: 'catalogue', mode: 'existing', brief: 'Explain the blocked merge.' },
+      ], 'Summarize the decision in Console and explain the blocked merge in Catalogue.')
+      expect(proposal.reply?.content).toBe('Console: The reviewer asked for another test.\n\nCatalogue: The merge checks failed.')
+      expect(proposal.reply?.card).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['both answer', 'one fails', 'prerequisite fails', 'both fail', 'stopped'])('coordinates Home handoffs when %s', async outcome => {
     const ctx = await core(true)
     try {
@@ -2653,6 +2837,39 @@ describe('Sparky proposals', () => {
       })
       expect(ctx.projects.board(project.id).map(each => each.id)).toEqual(expect.arrayContaining([task.id, waiting.id]))
       expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('reads all current person decisions, including project-level ones, from the desktop', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Decision list' })
+      ctx.projects.setReview(project.id, 'person')
+      const current = ctx.projects.project(project.id)!
+      const tasks = Array.from({ length: 27 }, (_, i) => {
+        const task = ctx.projects.createTask({ projectId: project.id, name: 'Approval ' + i })
+        ctx.projects.record(task.id, { status: 'Review', result: 'Finished.' })
+        return task
+      })
+      const repair = ctx.projects.createTask({ projectId: project.id, name: 'Automatic repair' })
+      ctx.projects.record(repair.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: MERGE_CARD_CONFLICT })
+      const stall = { since: Date.now() - 31 * 60_000, at: Date.now(), text: 'The merge turn cannot be read.' }
+      activeMergeStalls(ctx).set(project.id, stall)
+      expect(ctx.sparkyDesk.snapshot(current).groups.find(group => group.decision === 'look')).toMatchObject({ more: 2 })
+      expect(ctx.sparkyDesk.snapshot(current, undefined, { complete: true }).groups.find(group => group.decision === 'running')?.items)
+        .toContainEqual(expect.objectContaining({ taskId: repair.id, repairing: true }))
+
+      const { handlers } = createApi(ctx, { local: true, openExternal: async () => {}, pickFolder: async () => undefined })
+      const client = buildApi(async <T>(method: string, ...args: unknown[]) => await handlers[method]!(...args) as T, () => () => {})
+      const decisions = await client.projects.sparky.decisions(project.id)
+      expect(decisions).toEqual({
+        at: expect.any(Number),
+        items: expect.arrayContaining([
+          ...tasks.map(task => ({ taskId: task.id, name: task.name, reason: 'Ready for your review.', personAction: 'Record your review decision on the task card.' })),
+          { name: 'Merge turn stalled', reason: stall.text, since: stall.since, personAction: 'Check the project merge turn.' },
+        ]),
+      })
+      expect(decisions.items).toHaveLength(tasks.length + 1)
     } finally { await ctx.fiber.dispose() }
   })
 

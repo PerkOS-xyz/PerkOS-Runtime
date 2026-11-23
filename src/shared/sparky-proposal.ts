@@ -62,7 +62,7 @@ const exactAcceptance = 'When the person supplies acceptance criteria for a task
 
 export const proposalBrief = [
   'When the person asks you to change this project, end your reply with a separate line starting PROPOSE: followed by a JSON array of up to 50 actions in execution order.',
-  'The app shows one card and only the person can confirm it. Never claim it already ran. Never propose approval, merging, access or permission changes.',
+  'The app adds send-back for stopped-task fixes and handles confirmation. Never claim execution or propose approval, merges, access or permission changes.',
   'Use only these objects and include only fields needed:',
   '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
@@ -90,10 +90,12 @@ export const proposalBrief = [
 export const homeProposalBrief = [
   sparkyAdminSentence,
   'On Home you can propose task changes in any listed project. Ask which project if the target is unclear.',
+  'Use the supplied project and board records for task work. Do not run shell commands or inspect the app database or GitHub to gather task information.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
-  'Only the person can confirm the card. Describe the proposed change without claiming a card was shown or an action ran. Never propose approval, merging, access changes or project settings.',
+  'The app adds send-back for stopped-task fixes and handles confirmation. Describe proposed changes only. Never propose approval, merges, access changes or project settings.',
   'When a request needs new tasks in a project, do not write those tasks: hand that project its part with a delegate action and its Sparky PM writes them. Say in the brief what that project must deliver and what it can count on from the other parts. Use "needs" when a part cannot start before another is done. Keep create only for a single small task the person dictated word for word.',
   '- {"project":"project-id","kind":"delegate","key":"api","brief":"what this project must deliver","needs":["@admin"]}. Use up to five delegates, one per project, with unique keys of 1 to 30 lowercase letters, digits or dashes, and briefs of 1 to 2,000 characters. Omit "needs" when there are no prerequisites.',
+  'When asked to handle or investigate existing tasks across projects, use one delegate with "mode":"existing" per project. Put the exact task references and what the person wants for those tasks in each brief. Use this for stopped work, decisions to summarize, and blocked merges. Omit "needs" on these handoffs.',
   '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
   taskNameRule,
@@ -314,7 +316,7 @@ export function parseProposal(json: string): ProposedAction[] {
   return proposalList(json).map((raw, index) => parseAction(raw, index))
 }
 
-type Delegate = { key: string; brief: string; needs: string[] }
+type Delegate = { key: string; brief: string; needs: string[]; mode?: 'existing' }
 
 // Home entries carry either a task action or a delegate handoff.
 type HomeProposalEntry = { projectId: string } & (
@@ -328,9 +330,10 @@ export function parseHomeProposal(json: string): HomeProposalEntry[] {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
     const { project, ...fields } = raw as Record<string, unknown>
     if (fields.kind === 'delegate') {
-      only(fields, ['key', 'brief', 'needs'])
+      only(fields, ['key', 'brief', 'needs', 'mode'])
       const projectId = string(project, 'project', 200)
-      const { key, needs: rawNeeds } = fields
+      const { key, needs: rawNeeds, mode } = fields
+      if (mode !== undefined && mode !== 'existing') throw new Error('The delegate mode must be "existing" or omitted.')
       if (typeof key !== 'string' || key.length === 0 || key.length > 30 || /[^a-z0-9-]/.test(key)) {
         throw new Error('Use 1 to 30 lowercase letters, digits or dashes for the delegate key.')
       }
@@ -346,7 +349,8 @@ export function parseHomeProposal(json: string): HomeProposalEntry[] {
       })
       if (new Set(needs).size !== needs.length) throw new Error(`Delegate "${key}" repeats a need.`)
       if (needs.includes('@' + key)) throw new Error(`Delegate "${key}" cannot need itself.`)
-      const delegate = { key, brief: string(fields.brief, 'delegate brief', 2000), needs }
+      if (mode === 'existing' && needs.length > 0) throw new Error('Existing-task delegates cannot have prerequisites.')
+      const delegate: Delegate = { key, brief: string(fields.brief, 'delegate brief', 2000), needs, ...(mode && { mode }) }
       delegates.set('@' + key, delegate)
       projects.add(projectId)
       return { projectId, delegate }
@@ -362,6 +366,7 @@ export function parseHomeProposal(json: string): HomeProposalEntry[] {
   for (const { key, needs } of delegates.values()) {
     for (const need of needs) {
       if (!delegates.has(need)) throw new Error(`Delegate "${key}" needs ${need}, which is missing from the proposal.`)
+      if (delegates.get(need)?.mode === 'existing') throw new Error('A delegate cannot wait on an existing-task delegate.')
     }
   }
   const pending = new Map(delegates)

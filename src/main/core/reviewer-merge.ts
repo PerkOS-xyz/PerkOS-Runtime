@@ -11,6 +11,7 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { existsSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
@@ -23,6 +24,7 @@ import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
 import { checkJournal, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { runShell } from './shell'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
@@ -96,7 +98,7 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
       const checks = (await readChecks(temporary)).filter(check => labels.includes(check.label))
       if (!labels.length || !labels.every(label => checks.some(check => check.label === label))) return false
       const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
-      const setup = await runWorktreeSetup({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+      const setup = await prepareMergeChecks({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
       if (setup === 'skipped') return false
       const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, signal, onFinished })
       signal?.throwIfAborted()
@@ -111,6 +113,22 @@ async function removeCheckWorktree(folder: string, path: string, fields: LogFiel
   try { await git(folder, ['worktree', 'remove', '--force', path]) }
   catch { /* Fall back to removing the folder even if Git cannot unregister the worktree. */ }
   await removeRunTemp(path, fields)
+}
+
+/** Package scripts can be discovered without perkos.json, so prepare locked npm projects too. */
+async function prepareMergeChecks(options: Parameters<typeof runWorktreeSetup>[0]): ReturnType<typeof runWorktreeSetup> {
+  const setup = await runWorktreeSetup(options)
+  const { worktreePath, signal, onFinished } = options
+  if (setup !== 'none' || !['package.json', 'package-lock.json'].every(file => existsSync(join(worktreePath, file)))) return setup
+
+  // Implicit installs do not run lifecycle scripts. Projects that need them can configure setup.
+  const command = 'npm ci --include=dev --ignore-scripts --no-audit --no-fund'
+  const started = performance.now()
+  const result = await runShell({ command, cwd: worktreePath, ...(signal && { signal }) })
+  const passed = result.code === 0
+  onFinished?.({ label: 'Setup', command, status: passed ? 'passed' : 'failed', at: Date.now() }, Math.round(performance.now() - started), result.output)
+  if (!passed) throw new Error('checks: dependency setup failed in the temporary copy')
+  return 'done'
 }
 
 /** Recreate the coordinator's checked tree from this project's own origin and configuration. */
@@ -139,7 +157,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       }
       if (!await matches()) return false
       const journal = (phase: 'setup' | 'merge') => checkJournal(turn.log, turn.fields ?? {}, { kind: 'merge', phase, tree })
-      const setup = await runWorktreeSetup({
+      const setup = await prepareMergeChecks({
         projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
       if (setup === 'skipped') return false
@@ -211,6 +229,12 @@ function errorLine(output: string): { line: string; priority: number } | undefin
   if (/^(?:FAIL\b|×|✗|\w*Error:|assertion\b|→\s*expected\b)/i.test(line)) return { line, priority: 2 }
   if (/\bpassed(?:\s+(?:\(\d+\)|\d+(?:\.\d+)?m?s))?$/i.test(line) && !/\b\d+ failed\b/.test(line)) return
   return { line, priority: /\b(?:\w*error|failed|fail|fatal|cannot)\b/i.test(line) ? 1 : 0 }
+}
+
+function checkStartupError(output: string | undefined): string | undefined {
+  const lines = (output ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  if (/^\s*(?:Tests\s+.*\b[1-9]\d* (?:passed|failed)|[✓✔×✗]\s)/mi.test(lines)) return undefined
+  return lines.match(/^.*(?:failed to load config from|\bError(?: \[ERR_MODULE_NOT_FOUND\])?:\s*Cannot find (?:package|module) ['"]|\b(?:vitest|jest|tsc): (?:command )?not found).*$/mi)?.[0]?.trim()
 }
 
 class MergeBaseMoved extends Error {}
@@ -660,7 +684,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
     const blocked = groupPassed || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
-      const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
+      const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
       await validateChecks()
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
       const checks = await runChecks({
@@ -676,8 +700,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       retryTimedOutCheck(checks, 'Merge checks')
       const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
       if (failed.length === 0) return undefined
+      const startupFailures = failed.map(failure => !failure.files && checkStartupError(failure.output))
       const outsideTest = failed[0]?.outsideTest
-      if (outsideTest && failed.every(failure => failure.outsideTest !== undefined)) {
+      if (outsideTest && failed.every((failure, index) => failure.outsideTest !== undefined && !startupFailures[index])) {
         throw new MergeChecksOutsideTest({
           error: String(redact(outsideTest.error)).replace(/[.!?]+$/, ''),
           file: String(redact(outsideTest.file)),
@@ -694,11 +719,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (!compared.has(comparison) && failed.every(({ check, files }) => check.status === 'failed' && !files?.own.length)) {
         baseWorktree = await mkdtemp(join(tmpdir(), 'perkos-merge-base-'))
         await command(['worktree', 'add', '--detach', baseWorktree, base])
-        const setup = await runWorktreeSetup({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
+        const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
         if (setup !== 'skipped') {
           let currentError: ReturnType<typeof errorLine>
           let firstError: string | undefined
           let firstOutput: string | undefined
+          const startupErrors = new Map<TaskProof, string>()
           const considerLine = (line: string) => {
             const candidate = errorLine(line)
             if (candidate && (!currentError || candidate.priority > currentError.priority)) currentError = candidate
@@ -707,8 +733,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
             retryUntouchedInPlace: false, workers, signal,
             onLine: considerLine,
-            onFinished: (check, _duration, raw) => {
+            onFinished: (check, _duration, raw, files) => {
               if (check.status === 'failed') {
+                const startupError = !files && checkStartupError(raw)
+                if (startupError) startupErrors.set(check, startupError)
                 for (const line of (raw ?? '').split('\n')) considerLine(line)
                 if (currentError?.priority) firstError ??= currentError.line
                 firstOutput ??= currentError?.line
@@ -719,7 +747,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           await validateChecks()
           retryTimedOutCheck(baseline, 'Merge checks without this change')
           compared.add(comparison)
-          if (baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
+          if (baseline.length === failed.length && baseline.every(check => startupErrors.has(check)) && startupFailures.every(Boolean)) {
+            const diagnostic = String(redact(startupErrors.get(baseline[0]!) ?? '')).slice(0, 160)
+            return `Merge check setup failed. Could not run ${labels.join(', ')} in the temporary copies: ${diagnostic}`
+          }
+          if (startupErrors.size === 0 && baseline.length === failed.length && baseline.every(check => check.status === 'failed')) {
             const line = firstError ?? firstOutput ?? 'No check output'
             const diagnostic = redact(line) === '[redacted]' ? '[redacted]' : line
             const summary = diagnostic.slice(0, 160)

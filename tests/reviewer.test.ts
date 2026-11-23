@@ -28,7 +28,7 @@ import * as mergePolicy from '../src/main/core/reviewer-merge'
 import * as git from '../src/main/core/git'
 import * as shipping from '../src/main/core/ship'
 import { Usage } from '../src/main/core/usage'
-import { reviewArgs, CLAUDE_CODE, GROK, CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { reviewArgs, CLAUDE_CODE, GROK } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
@@ -270,9 +270,11 @@ it('counts newly dispatched reviews while queued and running', async () => {
     ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
     await expect.poll(() => ctx.work.states().length).toBe(1)
     expect(ctx.work.states()[0]?.state).toBe('queued')
+    expect(ctx.work.states()[0]).not.toHaveProperty('startedAt')
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 0, queued: 0 })
     releaseStart(false)
     await expect.poll(() => asked.length).toBe(1)
+    expect(ctx.work.states()[0]).toMatchObject({ state: 'working', phase: 'review', startedAt: expect.any(Number) })
     expect(ctx.work.load()).toMatchObject({ agents: 0, reviews: 1, queued: 0 })
     ctx.nodes.updater = { updating: true, draining: true, applying: false, beforeWork: async () => true } as never
     expect(ctx.work.drainForUpdate(true)).toEqual([])
@@ -373,7 +375,7 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A → B �
   const remote = reviewer(c, 'Studio reviewer')
   c.runtimes.get('builtin')!.contextWindow = () => 262_144
   await c.roster.announce()
-  reviewer(b, 'Codex reviewer', 'codex')
+  reviewer(b, 'Hermes reviewer', 'hermes')
   b.projects.adopt(project); c.projects.adopt(project)
   const serve = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
@@ -662,6 +664,41 @@ it('tells the builder who sent its work back', async () => {
   ctx.work.sendBack(t.id, 'These checks failed before the merge.')
   expect(ctx.projects.task(t.id)?.feedbackBy).toBe('sparky')
 })
+
+it('reviews a widened file scope after a person sends the task back', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
+  const prompt = 'Change a.ts only.'
+  const older = 'Keep a.ts in scope.'
+  const widened = 'You may also change b.ts.'
+  const diff = 'diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-old\n+new'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(diff)
+  ctx.projects.updateTask(t.id, { prompt })
+  // Submit the rebuilt work directly so the test exercises the review turn.
+  vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
+  ctx.projects.record(t.id, { feedback: older, feedbackBy: 'person' })
+  ctx.work.sendBack(t.id, 'Check again.', 'sparky')
+  await ctx.work.addNote(t.id, 'Run the related tests.')
+  ctx.work.sendBack(t.id, widened, 'person', { kind: 'computer', nodeId: 'remote', for: { kind: 'person', device: 'Phone' } })
+  ctx.work.sendBack(t.id, 'Please verify the result.', 'reviewer')
+
+  answer = async request => {
+    const content = request.messages[0]!.content
+    const evidence = JSON.parse(content.split('\n\n').findLast(line => line.startsWith('{'))!)
+    const allowed = content.includes('overrides the original task’s file list and limits')
+      && evidence.reviewNotes?.some((note: { text: string }) => note.text === widened)
+    return allowed ? 'Checked the allowed change to b.ts.\nVERDICT: approve' : 'b.ts is outside the task.\nREASON: other\nVERDICT: send back'
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: 'Changed b.ts', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
+  const request = asked.find(request => request.reviewOnly)!
+  const evidence = JSON.parse(request.messages[0]!.content.split('\n\n').findLast(line => line.startsWith('{'))!)
+  expect(evidence).toMatchObject({ prompt, diff, reviewNotes: [
+    { text: widened, author: 'computer:remote/person:Phone', kind: 'send-back' },
+    { text: 'Run the related tests.', author: 'person:window' },
+    { text: older, author: 'person:window', kind: 'send-back' },
+  ] })
+})
+
 it('third reviewer round stays for the person', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   let calls = 0
@@ -931,7 +968,7 @@ it('a pre-aborted review never reaches the runtime', async () => {
   expect(pick).not.toHaveBeenCalled()
 })
 it('unsupported command-capable reviewers explain why', async () => {
-  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Codex reviewer', 'codex')
+  const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx, 'Hermes reviewer', 'hermes')
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('cannot guarantee')
@@ -1142,7 +1179,6 @@ it('pins read-only vendor review arguments', () => {
   const input = { system: 'system', prompt: 'prompt', model: 'model', cwd: '/tmp' }
   expect(reviewArgs(CLAUDE_CODE, input)).toEqual({ args: ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--system-prompt=system', '--model', 'model'], stdin: 'prompt' })
   expect(reviewArgs(GROK, input)).toEqual({ args: ['--single=prompt', '--output-format', 'streaming-messages-json', '--include-partial-messages', '--tools', '', '--max-turns', '1', '--system-prompt-override=system', '--cwd', '/tmp', '-m', 'model'] })
-  expect(() => reviewArgs(CODEX, input)).toThrow('cannot guarantee')
 })
 it('verdict must occupy the last nonempty line', () => {
   expect(readVerdict('VERDICT: approve\nextra')).toBeUndefined()
@@ -1300,8 +1336,8 @@ it('waits for a reviewer with a growing pause instead of trying at every change 
 })
 it.each(['local', 'linked'])('ends the reviewer pause when a %s reviewer changes runtime', async location => {
   const ctx = await machine(); const { task: t } = task(ctx)
-  const reader = reviewer(ctx, 'Reviewer', 'codex')
-  let remoteRuntime = 'codex'
+  const reader = reviewer(ctx, 'Reviewer', 'hermes')
+  let remoteRuntime = 'hermes'
   if (location === 'linked') {
     ctx.bots.remove(reader.id)
     vi.spyOn(ctx.roster, 'reviewReachable').mockReturnValue(new Set(['remote']))

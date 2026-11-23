@@ -99,8 +99,9 @@ if (shotOptions.has('idleBuilders')) {
   }, [{ id: 'runtime', name: 'Runtime changes', merger: { nodeId: 'here', agentId: sparky.id, name: sparky.name } }], computers)
 }
 const recovery = shot === 'home-sparky-recovery'
+const timeout = shot === 'home-sparky-timeout'
 
-if (shot === 'home' || recovery) {
+if (shot === 'home' || recovery || timeout) {
   // The screenshot window has no preload bridge. Show the desktop voice control in its idle state.
   window.runtimeSpeech = { note: async () => {} } as unknown as SpeechApi
   window.perkos = {
@@ -131,7 +132,17 @@ export function ShotHome() {
   const params = new URLSearchParams(location.search)
   const composer = params.has('composerWidth')
   const speaker = recovery ? { ...sparky, runtime: signedOutModel.id } : sparky
-  const history: ChatMessage[] = recovery ? recoveryHistory : params.get('chat') === 'open' ? [
+  const timeoutHistory: ChatMessage[] = [
+    { id: 'request-timeout-demo', role: 'user', at: Date.now() - 120_000, content: 'Check the checkout task and suggest a follow-up.' },
+    { role: 'assistant', replyTo: 'request-timeout-demo', at: Date.now(),
+      content: 'I ran out of time while answering.\n\nTasks I checked included:\n- TASK-1 Checkout page (Review)\n\nWhat I found so far:\nCheckout failed its review checks.\n\nActions I was preparing:\n- Create a checkout regression task\n\nWhat’s left: finish the answer and check any proposed actions.',
+      sparkyFailure: { kind: 'timeout', action: 'retry', sentence: 'I ran out of time while answering.', runtime: sparky.runtime, model: '' } },
+  ]
+  const history: ChatMessage[] = timeout ? timeoutHistory : recovery ? recoveryHistory : params.get('chat') === 'open' ? [
+    ...(!composer ? [{
+      role: 'assistant' as const, content: 'Customer research finished its part of "Review customer feedback".',
+      at: Date.now() - 120_000, source: 'PerkOS Runtime', sparkyProjectName: research.name,
+    }] : []),
     { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
     composer
       ? { role: 'assistant', content: 'I can help check the local model limits.', at: Date.now() }
@@ -146,7 +157,7 @@ export function ShotHome() {
         profile={{ name: 'Ana', introduced: true }} sparky={composer ? { ...sparky, runtime: online.id, model: online.defaultModel } : speaker} firstDay={false}
         summary={{ projects: [project, research, { ...research, projectId: 'empty', name: 'New project', total: 0, done: 0, working: 0 }], review: waiting, chats: [], agents: [], graph: { nodes: [], links: [] } }}
         bots={[speaker]} orgs={[]} runtimes={recovery ? [signedOutModel] : composer ? [online] : []} history={history}
-        modelProblem={recovery ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop }} live={undefined} notice={undefined}
+        modelProblem={recovery ? recoveryProblem : undefined} sparkyRecovery={{ openModels: noop, ...(timeout ? { retry: noop } : {}) }} live={undefined} notice={undefined}
         onOpenChat={noop} onOpenProject={noop} onOpenNeedsYou={noop} onOpenProjectKnowledge={noop} onOpenNodes={noop}
         {...(composer ? { onModel: noop } : {})}
         onPickNode={noop} onSend={noop} onNewProject={noop} onNewAgent={noop} onStartDesk={noop}

@@ -4,6 +4,7 @@ import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
 import { isCheckMinutes } from '../../shared/review'
 import { readRuntimeIdentity } from '../../shared/model'
 import { readMergeGroup } from '../../shared/merge-group-line'
+import { field } from './json'
 /**
  * The project board as shared data. Each task is an entity `task` in its
  * project's scope of the change log, so every computer that works on the
@@ -19,6 +20,7 @@ import { readMergeGroup } from '../../shared/merge-group-line'
 import type { ConflictView } from './oplog'
 import { MAX_VALUE } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
+import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
 
 export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
   if (!value || typeof value !== 'object') return undefined
@@ -132,7 +134,6 @@ export function readTaskFiles(value: unknown): string[] | undefined {
   for (const path of value) {
     if (typeof path !== 'string' || path.length > 300 || path.trim() === '') continue
     files.add(path)
-    if (files.size === 30) break
   }
   return [...files]
 }
@@ -154,6 +155,60 @@ function readOutsideWaits(value: unknown): NonNullable<Task['outsideWaits']> {
   return waits
 }
 
+function boundedText(value: unknown, limit: number): string | undefined {
+  return typeof value === 'string' && value.length <= limit && value.trim() !== '' ? value : undefined
+}
+
+function readPlanBrief(value: unknown): TaskPlanBrief | undefined {
+  const prompt = boundedText(field(value, 'prompt'), 8000)
+  const acceptance = boundedText(field(value, 'acceptance'), 4000)
+  const rawFiles = field(value, 'files')
+  const files = readTaskFiles(rawFiles)
+  if (!prompt || !acceptance || !Array.isArray(rawFiles) || files?.length !== rawFiles.length
+    || files.some(path => /^(?:\/|[a-z]:)|[\\\u0000]/i.test(path) || path.split('/').some(part => part === '..' || part === '' || part === '.'))) return undefined
+  return { prompt, acceptance, files }
+}
+
+export function readTaskPlanning(value: unknown): TaskPlanning | undefined {
+  const attemptId = boundedText(field(value, 'attemptId'), 200)
+  const revision = boundedText(field(value, 'revision'), 200)
+  const request = field(value, 'request')
+  if (!attemptId || !revision || typeof request !== 'string' || request.length > 8000) return undefined
+  const input = { attemptId, revision, request }
+  const state = field(value, 'state')
+  if (state === 'running') return { ...input, state }
+  if (state === 'accepted') {
+    const brief = readPlanBrief(field(value, 'brief'))
+    return brief && { ...input, state, brief }
+  }
+  if (state === 'clarification' || state === 'failed') {
+    const notice = boundedText(field(value, 'notice'), 4000)
+    return notice === undefined ? undefined : { ...input, state, notice }
+  }
+  if (state === 'split') {
+    const proposed = field(value, 'slices')
+    if (!Array.isArray(proposed) || proposed.length < 2 || proposed.length > 3) return undefined
+    const slices = []
+    for (const slice of proposed) {
+      const name = boundedText(field(slice, 'name'), 120)
+      const brief = readPlanBrief(slice)
+      if (!name || !brief) return undefined
+      slices.push({ ...brief, name })
+    }
+    return { ...input, state, slices }
+  }
+}
+
+export function readTaskReviewApproval(value: unknown): TaskReviewApproval | undefined {
+  const reviewId = boundedText(field(value, 'reviewId'), 200)
+  const source = boundedText(field(value, 'source'), 200)
+  const tree = field(value, 'tree')
+  const at = field(value, 'at')
+  if (!reviewId || !source || (tree !== undefined && !boundedText(tree, 200))
+    || typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return undefined
+  return { reviewId, source, ...(typeof tree === 'string' ? { tree } : {}), at }
+}
+
 export function readTask(projectId: string, id: string, fields: Record<string, unknown>, changedAt?: string, conflicts: readonly ConflictView[] = []): Task | undefined {
   const name = text(fields['name'])
   if (name === undefined || fields['deleted'] === true) return undefined
@@ -166,6 +221,10 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  const planning = readTaskPlanning(fields.planning)
+  if (planning !== undefined) optional.planning = planning
+  const reviewApproval = readTaskReviewApproval(fields.reviewApproval)
+  if (reviewApproval !== undefined) optional.reviewApproval = reviewApproval
   const files = readTaskFiles(fields['files'])
   if (files?.length) optional.files = files
   const mergeChecks = fields.mergeChecks as Task['mergeChecks'] | null
@@ -276,6 +335,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (size && typeof size.chars === 'number' && typeof size.lines === 'number' && typeof size.files === 'number') {
     optional.changeSize = { chars: size.chars, lines: size.lines, files: size.files }
   }
+  if (fields['scopeRetried'] === true) optional.scopeRetried = true
   const sizeRepair = fields['sizeRepair']
   if (sizeRepair === 'retried' || sizeRepair === 'split' || sizeRepair === 'handed' || sizeRepair === 'sized') optional.sizeRepair = sizeRepair
   const splitFrom = fields['splitFrom']

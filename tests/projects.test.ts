@@ -1,9 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Task } from '../src/shared/contract'
+import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
+import { reviewSource } from '../src/main/core/work'
+import type { Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
 import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
@@ -30,6 +32,233 @@ async function core(): Promise<Context> {
   await ctx.plugin(Projects, { dataDir })
   return ctx
 }
+
+function splitFixture(ctx: Context, folder?: string) {
+  const orgId = ctx.orgs.active()
+  const { id: projectId } = ctx.projects.create({ orgId, name: 'Split project' })
+  if (folder) ctx.projects.setFolder(projectId, folder)
+  const outside = ctx.projects.create({ orgId, name: 'Other project' })
+  const scope = `project:${projectId}`
+  const columns: BoardColumn[] = [
+    { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
+    { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+    { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+    { id: 'approve', label: 'Approve', kind: 'approve' },
+    { id: 'done', label: 'Done', kind: 'done' },
+  ]
+  ctx.oplog.write(scope, 'project', projectId, {
+    desk: { id: 'test', version: 1, name: 'Test', descriptor: { columns } },
+    boardColumnsEnabled: true,
+  })
+  const parent = ctx.projects.createTask({ projectId, name: 'Prerequisite' })
+  const external = ctx.projects.createTask({ projectId: outside.id, name: 'External prerequisite' })
+  const original = ctx.projects.createTask({
+    projectId, name: 'Original', prompt: 'Original request', priority: 'High', parents: [parent.id],
+    files: ['src/first.ts', 'src/second.ts', 'src/final.ts'],
+    outsideWaits: [{ projectId: outside.id, task: external.id }],
+  })
+  const dependent = ctx.projects.createTask({ projectId, name: 'Dependent', parents: [original.id] })
+  const running = {
+    state: 'running', request: original.prompt, attemptId: 'split-attempt',
+    revision: ctx.projects.planningRevision(original),
+  } as const
+  const slices = [
+    { name: 'First', prompt: 'Build first', acceptance: 'Check first', files: ['src/first.ts'] },
+    { name: 'Second', prompt: 'Build second', acceptance: 'Check second', files: ['src/second.ts'] },
+    { name: 'Final', prompt: 'Build final', acceptance: 'Check final', files: ['src/final.ts'] },
+  ]
+  ctx.projects.recordTaskPlanning(original.id, undefined, running)
+  ctx.projects.recordTaskPlanning(original.id, running, { ...running, state: 'split', slices })
+  const confirm = (attempt: string = running.attemptId, revision = running.revision) =>
+    ctx.projects.confirmTaskSplit(original.id, attempt, revision, { kind: 'person' })
+  return { projectId, scope, columns, original, parent, dependent, slices, confirm }
+}
+
+it('confirms an ordered split while preserving the final card and its dependent tasks', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, columns, original, parent, dependent, slices, confirm } = splitFixture(ctx)
+    expect(() => confirm('older-attempt')).toThrow('out of date')
+    expect(() => confirm(undefined, 'older-revision')).toThrow('out of date')
+    const final = confirm()
+    const second = ctx.projects.task(final.parents![0]!)!
+    const first = ctx.projects.task(second.parents![0]!)!
+    expect(final).toMatchObject({ id: original.id, code: original.code, cycleId: original.cycleId })
+    expect(first.parents).toEqual([parent.id])
+    expect(first.outsideWaits).toEqual(original.outsideWaits)
+    expect(second.outsideWaits).toBeUndefined()
+    expect(final.outsideWaits).toBeUndefined()
+    expect(ctx.projects.task(dependent.id)?.parents).toEqual([original.id])
+    for (const [index, card] of [first, second, final].entries()) {
+      const { name, ...brief } = slices[index]!
+      expect(card).toMatchObject({ name, prompt: brief.prompt, acceptance: brief.acceptance, priority: 'High',
+        planning: { state: 'accepted', request: original.prompt, brief } })
+      expect(card.files ?? []).toEqual(brief.files)
+      expect(resolveBoardColumn(card, columns).kind).toBe('build')
+    }
+    expect(() => confirm()).toThrow('already confirmed')
+    expect(ctx.projects.board(projectId)).toHaveLength(5)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('rejects a split whose original inputs changed or whose waits would form a cycle', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, parent, confirm } = splitFixture(ctx)
+    ctx.oplog.write(scope, 'task', parent.id, { parents: [original.id] })
+    expect(() => confirm()).toThrow('dependency cycle')
+    ctx.projects.updateTask(original.id, { prompt: 'Changed request' })
+    expect(() => confirm()).toThrow('out of date')
+    expect(ctx.projects.board(projectId)).toHaveLength(3)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('shows code-derived files in the split proposal and carries them into Build', async () => {
+  const ctx = await core()
+  try {
+    mkdirSync(join(dataDir, 'src'))
+    writeFileSync(join(dataDir, 'src', 'first.ts'), 'export type First = { value: string }')
+    writeFileSync(join(dataDir, 'src', 'caller.ts'), 'import type { First } from "./first"')
+    const { original, confirm } = splitFixture(ctx, dataDir)
+    const proposal = ctx.projects.task(original.id)!.planning
+    const files = ['src/first.ts', 'src/caller.ts']
+    expect(proposal).toMatchObject({ state: 'split', slices: [expect.objectContaining({ files }), expect.anything(), expect.anything()] })
+    const final = confirm()
+    const second = ctx.projects.task(final.parents![0]!)!
+    expect(ctx.projects.task(second.parents![0]!)?.files).toEqual(files)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('rejects split evidence with a missing or widened file scope', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, slices, confirm } = splitFixture(ctx)
+    const proposal = ctx.projects.task(original.id)!.planning
+    for (const files of [[], ['src/unplanned.ts']]) {
+      ctx.oplog.write(scope, 'task', original.id, {
+        planning: { ...proposal, slices: [{ ...slices[0], files }, ...slices.slice(1)] },
+      })
+      expect(() => confirm()).toThrow('file scope')
+    }
+    expect(ctx.projects.board(projectId)).toHaveLength(3)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('rolls back split writes on failure and uses the same child IDs on retry', async () => {
+  const ctx = await core()
+  try {
+    const { projectId, scope, original, confirm } = splitFixture(ctx)
+    const before = ctx.projects.board(projectId)
+    const vector = ctx.oplog.vector(scope)
+    const written: string[] = []
+    const write = ctx.oplog.write.bind(ctx.oplog)
+    const mock = vi.spyOn(ctx.oplog, 'write').mockImplementation((...args) => {
+      const [, entity, id, fields] = args
+      if (entity === 'task' && fields.planning) {
+        if (id === original.id) throw new Error('final write failed')
+        written.push(id)
+      }
+      return write(...args)
+    })
+    try {
+      expect(() => confirm()).toThrow('final write failed')
+      expect(ctx.oplog.vector(scope)).toEqual(vector)
+      expect(ctx.projects.board(projectId)).toEqual(before)
+      expect(written).toHaveLength(2)
+    } finally {
+      mock.mockRestore()
+    }
+    const final = confirm()
+    expect(final.parents).toEqual([written[1]])
+    expect(ctx.projects.task(written[1]!)?.parents).toEqual([written[0]])
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('stages evidence writes and requires workflow actions once explicitly activated', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const projectId = project.id
+    const scope = `project:${projectId}`
+    const self = ctx.nodes.self()
+    const columns: BoardColumn[] = [
+      { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
+      { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+      { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+      { id: 'approve', label: 'Approve', kind: 'approve' },
+      { id: 'done', label: 'Done', kind: 'done' },
+    ]
+    ctx.oplog.write(scope, 'project', projectId, {
+      desk: { id: 'test', version: 1, name: 'Test', descriptor: { columns } },
+      team: [{ seat: 'reviewer', role: 'reviewer', agentId: 'review-agent', agentName: 'Reviewer', nodeId: self.id }],
+    })
+    const draft = { projectId, name: 'Change', prompt: 'Original request' }
+    const reviewing = ctx.projects.createTask({ ...draft, status: 'Review', ownerNode: self.id })
+    expect(ctx.projects.boardColumns(projectId)).toBeUndefined()
+    expect(ctx.projects.updateTask(reviewing.id, { status: 'Done' }).status).toBe('Done')
+    ctx.projects.updateTask(reviewing.id, { status: 'Review' })
+    ctx.oplog.write(scope, 'project', projectId, { boardColumnsEnabled: true })
+    expect(ctx.projects.boardColumns(projectId)).toEqual(columns)
+    expect(() => ctx.projects.setReview(projectId, 'person')).toThrow('assigned reviewer')
+    expect(() => ctx.projects.setMergeAfterApproval(projectId, true)).toThrow('a person')
+    expect(ctx.projects.setReview(projectId, 'reviewer').review).toBe('reviewer')
+    expect(ctx.projects.setMergeAfterApproval(projectId, false).mergeAfterApproval).toBe(false)
+    for (const status of ['In progress', 'Review', 'Done'] as const) {
+      expect(() => ctx.projects.createTask({ ...draft, status })).toThrow('entry column')
+    }
+    expect(() => ctx.projects.createTask({ ...draft, ownerNode: self.id })).toThrow('assigned seats')
+
+    const task = ctx.projects.createTask(draft)
+    expect(resolveBoardColumn(task, columns).kind).toBe('plan')
+    expect(() => ctx.projects.updateTask(task.id, { status: 'Review' })).toThrow('workflow actions')
+    expect(() => ctx.projects.updateTask(task.id, { ownerNode: self.id })).toThrow('workflow actions')
+    expect(() => ctx.projects.record(task.id, { status: 'In progress' })).toThrow('workflow actions')
+    expect(() => ctx.projects.recordBuild(task.id, { status: 'In progress' })).toThrow('unavailable to the builder seat')
+    expect(() => ctx.projects.decide(task.id, { approval: true })).toThrow('workflow actions')
+    const running = { state: 'running', request: draft.prompt, attemptId: 'plan-1', revision: ctx.projects.planningRevision(task) } satisfies TaskPlanning
+    ctx.projects.recordTaskPlanning(task.id, undefined, running)
+    const accepted = { ...running, state: 'accepted', brief: { prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'] } } satisfies TaskPlanning
+    const edited = ctx.projects.updateTask(task.id, { acceptance: 'New requirement' })
+    expect(() => ctx.projects.recordTaskPlanning(task.id, running, accepted)).toThrow('out of date')
+    expect(() => ctx.projects.recordTaskPlanning(task.id, undefined, running)).toThrow('out of date')
+    const retry = { ...running, attemptId: 'plan-2', revision: ctx.projects.planningRevision(edited) }
+    ctx.projects.recordTaskPlanning(task.id, undefined, retry)
+    expect(() => ctx.projects.recordTaskPlanning(task.id, retry, accepted)).toThrow('out of date')
+    const result = ctx.projects.recordTaskPlanning(task.id, retry, { ...accepted, ...retry, state: 'accepted' })
+    expect(result).toMatchObject({ prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'], planning: { state: 'accepted', request: draft.prompt } })
+    expect(resolveBoardColumn(result, columns).kind).toBe('build')
+    expect(() => ctx.projects.recordBuild(task.id, { status: 'In progress' })).toThrow('unavailable to the builder seat')
+    expect(() => ctx.projects.updateTask(task.id, { files: ['other.ts'] })).toThrow('inputs are locked')
+    expect(ctx.projects.updateTask(task.id, { priority: 'High' }).priority).toBe('High')
+
+    const submitted = ctx.projects.task(reviewing.id)!
+    const at = Date.now()
+    const source = reviewSource(submitted)
+    const review = { taskId: submitted.id, nodeId: self.id, state: 'approved', source, finishedAt: at }
+    ctx.oplog.write(scope, 'review', 'wrong-seat', { ...review, agentId: 'other' })
+    ctx.oplog.write(scope, 'review', 'stale', { ...review, agentId: 'review-agent', source: 'older submission' })
+    ctx.oplog.write(scope, 'review', 'current', { ...review, agentId: 'review-agent' })
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'wrong-seat')).toThrow('assigned reviewer')
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'stale')).toThrow('current approval')
+    expect(() => ctx.projects.recordTaskReviewApproval(submitted.id, 'current')).toThrow('current approval')
+    ctx.projects.record(submitted.id, { reviewAttempt: 'current' })
+    const parked = ctx.projects.recordTaskReviewApproval(submitted.id, 'current')
+    expect(parked.status).toBe('Review')
+    expect(parked.reviewAttempt).toBeUndefined()
+    expect(resolveBoardColumn(parked, columns).kind).toBe('approve')
+    const changed = ctx.projects.record(submitted.id, { result: 'Replaced work' })
+    expect(changed).not.toHaveProperty('reviewApproval')
+    expect(resolveBoardColumn(changed, columns).kind).toBe('review')
+  } finally { await ctx.fiber.dispose() }
+})
 
 const agent = { role: 'researcher', runtime: 'free', model: '', instructions: '' }
 

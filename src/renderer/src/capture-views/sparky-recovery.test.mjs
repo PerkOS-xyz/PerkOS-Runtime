@@ -9,3 +9,10 @@ it.each(['home', 'project'])('waits for the %s recovery notice', async place => 
   expect(result.scripts[0]).toContain('.sparky-waiting')
   expect(result.exitCode).toBe(0)
 })
+
+it('waits for the Continue action in the timeout view', async () => {
+  const result = await runShot({ view: 'home-sparky-timeout', chat: 'open' })
+  expect(result.query).toEqual({ shot: 'home-sparky-timeout', chat: 'open', team: 'closed' })
+  expect(result.scripts[0]).toContain('.msg.assistant .link-button')
+  expect(result.exitCode).toBe(0)
+})
