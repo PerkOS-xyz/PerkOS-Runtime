@@ -1,0 +1,99 @@
+[
+  {
+    "key": "result",
+    "name": "Lead task review with the result and check outcome.",
+    "prompt": "Put result and check outcome ahead of decisions for Review and Done tasks, with secondary detail reachable and one main scroll region at compact size. Keep state transitions and evidence intact. The exact files allowed to change are src/renderer/src/work/Dialogs.tsx, src/renderer/src/styles.css, tests/task-dialog-layout.test.jsx, tests/task-review-rounds-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests verify result and check order, focus and unchanged action gating. Capture long and missing results and failing checks at both sizes.",
+    "waits": []
+  },
+  {
+    "key": "notices",
+    "name": "Connect project merge notices to the affected task and its available action.",
+    "prompt": "Link merge stalls to a task when existing project task state identifies one unambiguously. Otherwise point to the project review queue. Keep the stall payload unchanged. Group merge reason, eligible action and detailed output in task detail, preserving existing eligibility and notice dismissal. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectNotifications.tsx, src/renderer/src/work/Dialogs.tsx, tests/project-desk.test.jsx, tests/task-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test opening a linked task, safe fallback for an unidentified task, focus on return, and the available actions for waiting and failed merges. Capture open notifications and the failed merge detail.",
+    "waits": [
+      "result"
+    ]
+  },
+  {
+    "key": "new-task",
+    "name": "Put the new-task actions together and make start timing clear.",
+    "prompt": "In the new-task branch put Add task and Add and start beside one another, explain assignment and dependency timing, group optional scheduling fields, and preserve the draft on submission failure. The exact files allowed to change are src/renderer/src/work/Dialogs.tsx, src/renderer/src/styles.css, tests/task-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test adding, starting, waiting for dependencies, invalid input and rejected submissions. Capture the form and a recoverable error at 1024×700.",
+    "waits": [
+      "result",
+      "notices"
+    ]
+  },
+  {
+    "key": "plan",
+    "name": "Make focus predictable while drafting and confirming a plan with Sparky.",
+    "prompt": "Move focus to the relevant step or error as the brief becomes a draft, and restore focus when closing. Keep the existing planning and confirmation behavior. The exact files allowed to change are src/renderer/src/work/PlanDialog.tsx, src/renderer/src/work/ProjectBoard.tsx, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test keyboard entry, drafting success and failure, Escape and focus return. Capture a populated draft at 1024×700.",
+    "waits": [
+      "notices"
+    ]
+  },
+  {
+    "key": "shell",
+    "name": "Prioritize common project actions and make the center tabs keyboard accessible.",
+    "prompt": "Group secondary header actions, keep task and attention controls prominent, and make the waiting status and reset accessible without hover. Add keyboard tab navigation and panel labels. Preserve the board layout and all existing shortcuts. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/project-header.ts, src/renderer/src/styles.css, tests/project-header.test.ts, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test arrow navigation, selected panel semantics and wait filter reset. Capture both sizes in Default, PerkOS Light and Ethereum, including More at the smaller size.",
+    "waits": [
+      "result",
+      "notices",
+      "new-task",
+      "plan"
+    ]
+  },
+  {
+    "key": "chat",
+    "name": "Keep the project conversation destination and keyboard focus clear.",
+    "prompt": "Clarify the header and rail destinations, show who receives a message at the composer, and keep destination and draft visible through waiting, offline and send errors. Restore focus on collapse and respect reduced motion when scrolling recipient tabs. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectChat.tsx, src/renderer/src/work/SparkyPanel.tsx, src/renderer/src/work/RemoteProjectChat.tsx, src/renderer/src/styles.css, tests/project-chat-tabs.test.jsx, tests/sparky-desk-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test destination after reopen, collapse focus, and draft retention on failure. Capture Sparky, team and offline chat at compact size and verify a streamed reply preserves scroll when reading older messages.",
+    "waits": [
+      "result",
+      "notices",
+      "new-task",
+      "plan",
+      "shell"
+    ]
+  },
+  {
+    "key": "settings",
+    "name": "Keep project settings save feedback in view and point to failed fields.",
+    "prompt": "Keep section and save feedback in a stable area and expose failed fields from another section while preserving dirty-state behavior and permissions. The exact files allowed to change are src/renderer/src/work/ProjectSettings.tsx, src/renderer/src/styles.css, tests/project-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test dirty and read-only states, successful save and failed save with field focus. Capture a long section and failed save at compact size.",
+    "waits": [
+      "result",
+      "new-task",
+      "shell",
+      "chat"
+    ]
+  },
+  {
+    "key": "routines",
+    "name": "Make routine loading, retry and form focus explicit.",
+    "prompt": "Distinguish loading, list failure, empty list and no eligible agents. Offer immediate retry and focus the routine name on form entry, with a stable return target after cancel or confirmed delete. The exact files allowed to change are src/renderer/src/work/ProjectRoutines.tsx, src/renderer/src/styles.css, tests/project-routines-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test loading, failure and retry, empty and no-agent states, and keyboard focus after opening and closing the form. Capture the empty and creation states.",
+    "waits": [
+      "result",
+      "new-task",
+      "shell",
+      "chat",
+      "settings"
+    ]
+  },
+  {
+    "key": "content",
+    "name": "Improve file and note recovery around Editor and Knowledge.",
+    "prompt": "Give the Editor's no-folder, no-match and read-error states an explanation or available recovery, and restore focus around the Files toggle. Announce Knowledge list loading and restore focus when returning from a note. Preserve CodeMirror sizing and graph rendering. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectFiles.tsx, src/renderer/src/knowledge/KnowledgeView.tsx, tests/project-desk.test.jsx, tests/knowledge-links.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test file-read recovery and focus on file-panel toggle, Knowledge loading and return to a note row. Capture Editor and Knowledge with chat open at both sizes.",
+    "waits": [
+      "notices",
+      "plan",
+      "shell",
+      "chat"
+    ]
+  }
+]
