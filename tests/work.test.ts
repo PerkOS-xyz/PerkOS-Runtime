@@ -116,12 +116,53 @@ function planningTask(ctx: Context) {
     ],
   })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change one file', prompt: 'Original request', files: ['src/app.ts'] })
-  return { task, planner }
+  return { task, planner, builder }
 }
 
 const brief = { prompt: 'Implement the change', acceptance: 'Run the affected tests', files: ['src/app.ts'] }
 const acceptedPlan = JSON.stringify({ state: 'accepted', brief })
 const splitPlan = { state: 'split', slices: [{ ...brief, name: 'First' }, { ...brief, name: 'Second' }] }
+
+it.each(['unchanged', 'changed'] as const)('revalidates the builder seat when recovering queued work (%s binding)', async binding => {
+  let ctx = await core()
+  try {
+    const { task, planner, builder } = planningTask(ctx)
+    const scope = `project:${task.projectId}`
+    const calls: string[] = []
+    reply = async function* (request) {
+      calls.push(request.bot.id)
+      yield request.bot.id === planner.id ? acceptedPlan : 'Build completed.'
+    }
+    await ctx.work.setBuilderLimit(0)
+    await ctx.work.assignAndStart(task.id, { kind: 'person' })
+    await until(() => ctx.projects.task(task.id)?.planning?.state === 'accepted')
+    expect(ctx.projects.task(task.id)?.ownerNode).toBeUndefined()
+    await ctx.work.assignAndStart(task.id, { kind: 'person' })
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      status: 'In progress', dispatchState: 'queued', agentId: builder.id, ownerNode: ctx.nodes.self().id,
+    })
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 1 })
+    expect(calls).toEqual([planner.id])
+    if (binding === 'changed') {
+      const team = ctx.projects.project(task.projectId)!.team!
+      ctx.oplog.write(scope, 'project', task.projectId, {
+        team: team.map(seat => seat.seat === 'builder' ? { ...seat, agentId: planner.id } : seat),
+      })
+    }
+    await ctx.fiber.dispose()
+    ctx = await core()
+    ctx.work.recover()
+    if (binding === 'changed') {
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: builder.id, error: expect.stringContaining('no longer matches') })
+      expect(ctx.work.states()).toEqual([])
+      expect(calls).toEqual([planner.id])
+    } else {
+      await until(() => ctx.projects.task(task.id)?.status === 'Review')
+      expect(calls).toEqual([planner.id, builder.id])
+      expect(() => ctx.work.start(task.id)).toThrow('cannot be started')
+    }
+  } finally { await ctx.fiber.dispose() }
+})
 
 it('runs the bound planner with task-only input and applies its brief without reserving a builder', async () => {
   const ctx = await core()

@@ -200,6 +200,7 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     expect(() => ctx.projects.updateTask(task.id, { status: 'Review' })).toThrow('workflow actions')
     expect(() => ctx.projects.updateTask(task.id, { ownerNode: self.id })).toThrow('workflow actions')
     expect(() => ctx.projects.record(task.id, { status: 'In progress' })).toThrow('workflow actions')
+    expect(() => ctx.projects.recordBuild(task.id, { status: 'In progress' })).toThrow('unavailable to the builder seat')
     expect(() => ctx.projects.decide(task.id, { approval: true })).toThrow('workflow actions')
     const running = { state: 'running', request: draft.prompt, attemptId: 'plan-1', revision: ctx.projects.planningRevision(task) } satisfies TaskPlanning
     ctx.projects.recordTaskPlanning(task.id, undefined, running)
@@ -213,6 +214,7 @@ it('stages evidence writes and requires workflow actions once explicitly activat
     const result = ctx.projects.recordTaskPlanning(task.id, retry, { ...accepted, ...retry, state: 'accepted' })
     expect(result).toMatchObject({ prompt: 'Build brief', acceptance: 'Test it', files: ['src/app.ts'], planning: { state: 'accepted', request: draft.prompt } })
     expect(resolveBoardColumn(result, columns).kind).toBe('build')
+    expect(() => ctx.projects.recordBuild(task.id, { status: 'In progress' })).toThrow('unavailable to the builder seat')
     expect(() => ctx.projects.updateTask(task.id, { files: ['other.ts'] })).toThrow('inputs are locked')
     expect(ctx.projects.updateTask(task.id, { priority: 'High' }).priority).toBe('High')
 
