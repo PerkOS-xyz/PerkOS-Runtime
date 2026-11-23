@@ -291,6 +291,7 @@ export class Plans extends Service {
    */
   approve(projectId: string, planId: string, autoRun: boolean): ProjectPlan {
     this.project(projectId)
+    if (this.ctx.projects.boardColumns(projectId)) throw new Error('Add tasks through this board’s workflow.')
     const plan = this.read(projectId, planId)
     if (plan === undefined) throw new Error('That plan was replaced or dropped. Look at the current one.')
     if (plan.state !== 'materialized') {

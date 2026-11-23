@@ -592,7 +592,9 @@ export function checkActions(
         case 'note':
           return { label: 'Send a note to ' + label, details: [action.note], taskId: task!.id, call: ['tasks.note', task!.id, action.note] }
         case 'send-back':
-          if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
+          if (task!.status !== 'Review' && (task!.status === 'Done' || task!.dispatchState !== 'failed')) {
+            throw new Error(label + ' is not in Review or stopped after a build failure.')
+          }
           return { label: 'Send back ' + label, details: [action.note], taskId: task!.id, call: ['tasks.sendBack', task!.id, action.note] }
       }
     } catch (error) {
@@ -645,7 +647,7 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
   }
 }
 
-export type ProposalVia = 'button' | 'voice' | 'words'
+export type ProposalVia = 'button' | 'voice' | 'words' | 'automatic'
 
 export function journalProposalAction(
   ctx: Context, projectId: string, proposalId: string, action: CheckedAction, outcome: string,

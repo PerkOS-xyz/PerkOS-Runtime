@@ -71,9 +71,10 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function show(props) {
-  await act(async () => root.render(<KnowledgeView {...props} />))
-  const canvas = container.querySelector('canvas')
+async function showMaximized() {
+  await act(async () => root.render(<KnowledgeView scope={globalScope} onBrowse={() => {}} />))
+  await act(async () => container.querySelector('[aria-label="Maximize Knowledge graph"]').click())
+  const canvas = container.querySelector('dialog[open] canvas')
   canvas.setPointerCapture = vi.fn()
   return canvas
 }
@@ -210,7 +211,7 @@ it('caps the drawn category radius and reuses a large layout until data changes'
 })
 
 it('draws the System map shapes, glow and labels with a legend and counts', async () => {
-  const canvas = await show({ scope: globalScope, onBrowse: () => {} })
+  const canvas = await showMaximized()
   const graph = canvas.closest('.brain')
   const legend = graph.querySelector('[aria-label="Knowledge graph legend"]')
   expect([...legend.children].map(item => item.textContent)).toEqual(['Sparky', 'Projects', 'Categories', 'Notes'])
@@ -239,7 +240,7 @@ it('draws the System map shapes, glow and labels with a legend and counts', asyn
 })
 
 it('anchors wheel zoom at the pointer, pans with Shift and resets the view on an empty double click', async () => {
-  const canvas = await show({ scope: globalScope, onBrowse: () => {} })
+  const canvas = await showMaximized()
   const start = notePosition()
   act(() => wheel(canvas, 3, start))
   expect(screenPosition(notePosition()).x).toBeCloseTo(start.x)
@@ -321,8 +322,9 @@ it('prioritizes crowded labels and reveals note names at a constant screen size'
 
 it('draws Sparky’s head at the center once the image loads', async () => {
   const face = new Image()
-  vi.stubGlobal('Image', function () { return face })
-  await show({ scope: globalScope, onBrowse: () => {} })
+  const images = [new Image(), face]
+  vi.stubGlobal('Image', function () { return images.shift() })
+  await showMaximized()
   expect(face.getAttribute('src')).toBe(sparkyHead)
   act(() => face.dispatchEvent(new Event('load')))
   expect(context.drawImage).toHaveBeenCalledWith(face, -18, -18, 36, 36)
@@ -336,7 +338,7 @@ it('omits absent kinds from the legend', () => {
 })
 
 it('rotates on drag, zooms on wheel and opens a project note at its new position on click', async () => {
-  const canvas = await show({ scope: globalScope, onBrowse: () => {} })
+  const canvas = await showMaximized()
   const start = notePosition()
   const startOpacity = noteOpacity()
   const end = { x: start.x + 65, y: start.y + 45 }
@@ -359,18 +361,6 @@ it('rotates on drag, zooms on wheel and opens a project note at its new position
     pointer(canvas, 'pointerup', zoomed)
   })
   expect(read).toHaveBeenCalledExactlyOnceWith(scope.id, note.id)
-  expect(container.querySelector('.home-card .kn-note h3').textContent).toBe(note.title)
+  expect(container.querySelector('dialog .kn-note h3').textContent).toBe(note.title)
   expect(container.querySelector('.kn-note-body').textContent).toContain(note.body)
-})
-
-it('offers Browse knowledge and opens the detailed graph with Maximize', async () => {
-  const onBrowse = vi.fn()
-  const canvas = await show({ scope: globalScope, onBrowse })
-  const card = canvas.closest('.home-card')
-  expect(card.querySelector('dialog')).toBeNull()
-  act(() => [...card.querySelectorAll('button')].find(button => button.textContent === 'Browse knowledge').click())
-  expect(onBrowse).toHaveBeenCalledOnce()
-  await act(async () => card.querySelector('[aria-label="Maximize Knowledge graph"]').click())
-  expect(card.querySelector('dialog[open] canvas')).not.toBeNull()
-  expect(card.querySelector('dialog .kn-card')).not.toBeNull()
 })

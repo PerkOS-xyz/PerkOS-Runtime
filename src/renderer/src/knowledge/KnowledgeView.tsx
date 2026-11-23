@@ -7,6 +7,7 @@ import { AnswerText } from '../chat/Conversation'
 import { BrainGraph, type BrainScope } from './BrainGraph'
 import { HomeCardFrame } from '../home/HomeCard'
 import { categoryHue } from './categories'
+import { KnowledgeSummary } from './KnowledgeSummary'
 
 export { categoryHue }
 
@@ -66,7 +67,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   compact?: boolean
   /** On Home: open a project's knowledge from its hub in the brain. */
   onOpenProject?: (projectId: string, orgId: string) => void
-  /** Show the graph in the Home card and open the knowledge panel on request. */
+  /** Show the summary in the Home card and open the knowledge panel on request. */
   onBrowse?: () => void
 }) {
   const [mode, setMode] = useState<'brain' | 'list'>('brain')
@@ -266,7 +267,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
         : open !== undefined
         ? (
           <article className="kn-note" style={{ '--hue': categoryHue(open.category) } as CSSProperties}>
-            <button type="button" className="kn-back" onClick={() => setOpen(undefined)}><ArrowLeft aria-hidden="true" />All notes</button>
+            <button type="button" className="kn-back" onClick={() => setOpen(undefined)}><ArrowLeft aria-hidden="true" />{onBrowse === undefined ? 'All notes' : 'Back to summary'}</button>
             <span className="kn-note-category"><i aria-hidden="true" />{open.category}</span>
             <h3>{open.title}</h3>
             <p className="kn-note-meta">{sourceLabel(open.source)} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
@@ -313,6 +314,10 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
             </footer>
           </article>
         )
+        : onBrowse !== undefined
+        ? notes === undefined
+          ? error === undefined && <p className="kn-empty">Loading…</p>
+          : <KnowledgeSummary notes={notes} projects={satellites} onNote={read} formatUpdated={ago} />
         : mode === 'brain' && notes !== undefined && (notes.length > 0 || satellites.length > 0)
         ? (
           <div className="kn-brain">

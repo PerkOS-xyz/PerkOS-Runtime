@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
+import type { BoardColumn } from '../src/shared/board-columns'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -26,6 +27,8 @@ import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
+import { reviewedTree } from '../src/main/core/reviewer-merge'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -93,6 +96,214 @@ function setup(ctx: Context): { scout: string; task: (name: string, prompt?: str
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+function planningTask(ctx: Context) {
+  const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'fake', model: '', instructions: 'Builder instructions' })
+  const planner = ctx.bots.create({ name: 'Planner', role: 'researcher', runtime: 'fake', model: 'planner-model', instructions: 'Planner persona' })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Planning', goal: 'Unrelated project goal' })
+  const columns: BoardColumn[] = [
+    { id: 'plan', label: 'Plan', kind: 'plan', seat: 'planner' },
+    { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+    { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+    { id: 'approve', label: 'Approve', kind: 'approve' },
+    { id: 'done', label: 'Done', kind: 'done' },
+  ]
+  const nodeId = ctx.nodes.self().id
+  ctx.oplog.write(`project:${project.id}`, 'project', project.id, {
+    desk: { id: 'test', version: 1, name: 'Test', descriptor: { columns } },
+    boardColumnsEnabled: true,
+    team: [
+      { seat: 'builder', role: 'builder', agentId: builder.id, agentName: builder.name, nodeId },
+      { seat: 'planner', role: 'researcher', agentId: planner.id, agentName: planner.name, nodeId },
+    ],
+  })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Change one file', prompt: 'Original request', files: ['src/app.ts'] })
+  return { task, planner, builder }
+}
+
+function workflowSubmission(ctx: Context) {
+  const { task, builder } = planningTask(ctx)
+  const seat = ctx.bots.create({ name: 'Assigned reviewer', role: 'reviewer', runtime: 'fake', model: '', instructions: '' })
+  const other = ctx.bots.create({ name: 'Other reviewer', role: 'reviewer', runtime: 'fake', model: '', instructions: '' })
+  const nodeId = ctx.nodes.self().id
+  ctx.projects.addTeamAgents(task.projectId, [{ seat: 'reviewer', role: 'reviewer', agentId: seat.id, agentName: seat.name, nodeId }])
+  const running = { state: 'running' as const, attemptId: 'plan', revision: ctx.projects.planningRevision(task), request: task.prompt }
+  ctx.projects.recordTaskPlanning(task.id, undefined, running)
+  ctx.projects.recordTaskPlanning(task.id, running, { ...running, state: 'accepted', brief })
+  ctx.projects.recordBuild(task.id, { status: 'In progress' })
+  ctx.projects.recordBuild(task.id, { status: 'Review', result: 'Submitted work' })
+  const finishReview = async (agent = seat, state: 'approved' | 'sent back' = 'approved') => {
+    const id = `review-${agent.id}-${state}`
+    const current = ctx.projects.record(task.id, { reviewAttempt: id })
+    const record = { id, projectId: task.projectId, taskId: task.id, round: 1, agentId: agent.id, agentName: agent.name,
+      nodeId, nodeName: 'Here', source: reviewSource(current), tree: current.reviewTree, prompt: 'Review',
+      state: 'queued' as const, note: '', createdAt: Date.now() }
+    ctx.projects.createReview(record)
+    ctx.projects.recordReview(record, { state, note: state === 'approved' ? 'Reviewed the change.' : 'Correct the error handling.', finishedAt: Date.now() })
+    await ctx.work.reviewTasks()
+    return ctx.projects.task(task.id)!
+  }
+  return { task, seat, other, builder, finishReview }
+}
+
+const brief = { prompt: 'Implement the change', acceptance: 'Run the affected tests', files: ['src/app.ts'] }
+const acceptedPlan = JSON.stringify({ state: 'accepted', brief })
+const splitPlan = { state: 'split', slices: [{ ...brief, name: 'First' }, { ...brief, name: 'Second' }] }
+
+it.each(['unchanged', 'changed'] as const)('revalidates the builder seat when recovering queued work (%s binding)', async binding => {
+  let ctx = await core()
+  try {
+    const { task, planner, builder } = planningTask(ctx)
+    const scope = `project:${task.projectId}`
+    const calls: string[] = []
+    reply = async function* (request) {
+      calls.push(request.bot.id)
+      yield request.bot.id === planner.id ? acceptedPlan : 'Build completed.'
+    }
+    await ctx.work.setBuilderLimit(0)
+    await ctx.work.assignAndStart(task.id, { kind: 'person' })
+    await until(() => ctx.projects.task(task.id)?.planning?.state === 'accepted')
+    expect(ctx.projects.task(task.id)?.ownerNode).toBeUndefined()
+    await ctx.work.assignAndStart(task.id, { kind: 'person' })
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      status: 'In progress', dispatchState: 'queued', agentId: builder.id, ownerNode: ctx.nodes.self().id,
+    })
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 1 })
+    expect(calls).toEqual([planner.id])
+    if (binding === 'changed') {
+      const team = ctx.projects.project(task.projectId)!.team!
+      ctx.oplog.write(scope, 'project', task.projectId, {
+        team: team.map(seat => seat.seat === 'builder' ? { ...seat, agentId: planner.id } : seat),
+      })
+    }
+    await ctx.fiber.dispose()
+    ctx = await core()
+    ctx.work.recover()
+    if (binding === 'changed') {
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: builder.id, error: expect.stringContaining('no longer matches') })
+      expect(ctx.work.states()).toEqual([])
+      expect(calls).toEqual([planner.id])
+    } else {
+      await until(() => ctx.projects.task(task.id)?.status === 'Review')
+      expect(calls).toEqual([planner.id, builder.id])
+      expect(() => ctx.work.start(task.id)).toThrow('cannot be started')
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('runs the bound planner with task-only input and applies its brief without reserving a builder', async () => {
+  const ctx = await core()
+  const addWorktree = vi.spyOn(gitOperations, 'worktreeAdd')
+  try {
+    const { task, planner } = planningTask(ctx)
+    const requests: RuntimeChatRequest[] = []
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    reply = async function* (request) {
+      requests.push(request)
+      await held
+      yield acceptedPlan
+    }
+    await ctx.work.assignAndStart(task.id)
+    await until(() => requests.length === 1)
+    expect(requests[0]).toMatchObject({ bot: { id: planner.id }, model: 'planner-model' })
+    expect(requests[0]?.workspace).toBeUndefined()
+    expect(requests[0]?.messages).toHaveLength(1)
+    expect(requests[0]?.messages[0]?.content).toContain('Original request')
+    expect(requests[0]?.messages[0]?.content).not.toContain('Unrelated project goal')
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', planning: { state: 'running' } })
+    expect(ctx.work.states()).toEqual([])
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 0 })
+    await ctx.work.assignAndStart(task.id)
+    release()
+    await until(() => ctx.projects.task(task.id)?.planning?.state === 'accepted')
+    expect(requests).toHaveLength(1)
+    expect(ctx.projects.task(task.id)).toMatchObject({ ...brief, status: 'Backlog', planning: { state: 'accepted', request: task.prompt } })
+    expect(ctx.projects.task(task.id)?.worktree).toBeUndefined()
+    expect(addWorktree).not.toHaveBeenCalled()
+  } finally {
+    addWorktree.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each([
+  ['clarification', JSON.stringify({ state: 'clarification', notice: 'Which behavior should change?' }), 'clarification'],
+  ['split', JSON.stringify(splitPlan), 'split'],
+  ['extra keys', JSON.stringify({ state: 'accepted', brief, attemptId: 'supplied' }), 'failed'],
+  ['markdown', '```json\n' + acceptedPlan + '\n```', 'failed'],
+  ['traversal', JSON.stringify({ state: 'accepted', brief: { ...brief, files: ['../app.ts'] } }), 'failed'],
+  ['out-of-scope file', JSON.stringify({ state: 'accepted', brief: { ...brief, files: ['src/other.ts'] } }), 'failed'],
+  ['empty file scope', JSON.stringify({ state: 'accepted', brief: { ...brief, files: [] } }), 'failed'],
+  ['oversized reply', ' '.repeat(16_001) + acceptedPlan, 'failed'],
+  ['tool use', acceptedPlan, 'failed'],
+])('keeps the request in Plan after %s', async (scenario, answer, state) => {
+  const ctx = await core()
+  try {
+    const { task } = planningTask(ctx)
+    if (scenario === 'tool use') commandReports = () => [{ type: 'command', outcome: 'denied' }]
+    reply = async function* () { yield answer }
+    ctx.work.start(task.id)
+    await until(() => ctx.projects.task(task.id)?.planning?.state === state)
+    const current = ctx.projects.task(task.id)
+    expect(current).toMatchObject({ status: 'Backlog', prompt: task.prompt, files: task.files })
+    if (state === 'clarification') expect(current?.planning).toMatchObject({ notice: 'Which behavior should change?' })
+    if (state === 'split') {
+      expect(current?.planning).toMatchObject(splitPlan)
+      expect(() => ctx.work.start(task.id)).toThrow('Confirm the proposed split')
+      expect(ctx.projects.board(task.projectId)).toHaveLength(1)
+    }
+    if (state === 'failed') expect(current?.planning).toHaveProperty('notice', expect.any(String))
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['stop', 'timeout', 'edit', 'restart'] as const)('ignores late planning replies after %s and accepts a fresh retry', async action => {
+  let ctx = await core()
+  let release!: () => void
+  try {
+    const { task } = planningTask(ctx)
+    const held = new Promise<void>(resolve => { release = resolve })
+    const requests: RuntimeChatRequest[] = []
+    reply = async function* (request) {
+      requests.push(request)
+      await held
+      yield acceptedPlan
+    }
+    const timeout = new AbortController()
+    const realTimeout = AbortSignal.timeout
+    const timer = action === 'timeout' ? vi.spyOn(AbortSignal, 'timeout')
+      .mockImplementation(ms => ms === 120_000 ? timeout.signal : realTimeout(ms)) : undefined
+    try { ctx.work.start(task.id) } finally { timer?.mockRestore() }
+    await until(() => requests.length === 1)
+    const previous = ctx.projects.task(task.id)?.planning
+    if (action === 'stop') {
+      ctx.work.stop(task.id)
+      expect(ctx.projects.task(task.id)?.planning).toMatchObject({ state: 'failed', notice: expect.stringContaining('stopped') })
+    } else if (action === 'timeout') {
+      timeout.abort()
+      await until(() => ctx.projects.task(task.id)?.planning?.state === 'failed')
+      expect(ctx.projects.task(task.id)?.planning).toMatchObject({ notice: expect.stringContaining('timed out') })
+    } else if (action === 'edit') {
+      ctx.projects.updateTask(task.id, { acceptance: 'Keep the new requirement' })
+      expect(ctx.projects.task(task.id)?.planning).toBeUndefined()
+    } else {
+      await ctx.fiber.dispose()
+      ctx = await core()
+      expect(ctx.work.recover()).toBe(1)
+      expect(ctx.projects.task(task.id)?.planning).toMatchObject({ state: 'failed', notice: expect.stringContaining('interrupted') })
+    }
+    reply = async function* () { yield JSON.stringify({ state: 'accepted', brief: { ...brief, prompt: 'Fresh brief' } }) }
+    ctx.work.start(task.id)
+    await until(() => ctx.projects.task(task.id)?.planning?.state === 'accepted')
+    release()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(requests[0]?.signal.aborted).toBe(true)
+    expect(ctx.projects.task(task.id)).toMatchObject({ prompt: 'Fresh brief', planning: { state: 'accepted', attemptId: expect.not.stringMatching(previous!.attemptId) } })
+  } finally {
+    release?.()
+    await ctx.fiber.dispose()
+  }
+})
 
 it.each(['hand in', 'stop after taking', 'stop before taking'] as const)('clears outside session notices on %s', async finish => {
   const ctx = await core()
@@ -1292,6 +1503,123 @@ describe('agents working their tasks', () => {
     if (mergedSeed) rmSync(mergedSeed, { recursive: true, force: true })
   })
 
+  it('routes workflow review to its independent seat and waits for a person', async () => {
+    const ctx = await core()
+    try {
+      const { task, seat, other, finishReview } = workflowSubmission(ctx)
+      const current = ctx.projects.task(task.id)!
+      const project = ctx.projects.project(task.projectId)!
+      expect(ctx.work.reviewCandidates(current, project).map(({ agent }) => agent.id)).toEqual([seat.id])
+      expect(ctx.work.reviewCandidates({ ...current, agentId: seat.id }, project)).toEqual([])
+      const approve = vi.spyOn(ctx.work, 'approve')
+      expect((await finishReview(other)).reviewApproval).toBeUndefined()
+      const parked = await finishReview()
+      expect(ctx.projects.taskStage(parked).kind).toBe('approve')
+      expect(parked.reviewedBy).toBe(seat.name)
+      expect(approve).not.toHaveBeenCalled()
+      await expect(ctx.work.approve(task.id, true)).rejects.toThrow('Only a person')
+      await expect(ctx.work.approve(task.id, false, { kind: 'sparky' })).rejects.toThrow('Only a person')
+      await expect(ctx.work.approve(task.id, false, { kind: 'person' })).resolves.toMatchObject({ status: 'Done', approvalBy: 'person' })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('returns a reviewer send-back to its builder with the accepted plan', async () => {
+    const ctx = await core()
+    try {
+      const { task, builder, seat, finishReview } = workflowSubmission(ctx)
+      const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+      const returned = await finishReview(seat, 'sent back')
+      expect(returned).toMatchObject({
+        status: 'Backlog', agentId: builder.id, planning: { state: 'accepted' },
+        feedback: 'Correct the error handling.', feedbackBy: 'reviewer',
+      })
+      expect(returned.reviewApproval).toBeUndefined()
+      expect(ctx.projects.taskStage(returned).kind).toBe('build')
+      expect(start).toHaveBeenCalledWith(task.id, { kind: 'reviewer' })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('publishes reviewed files only after human approval and checks evidence again on merge retry', async () => {
+    const repo = join(dataDir, 'repo')
+    cpSync(mergedSeed, repo, { recursive: true })
+    git(repo, 'switch', '-qc', 'workflow')
+    const pr = { number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Workflow', state: 'OPEN' as const }
+    const open = vi.fn(async () => pr)
+    const find = vi.fn(async () => undefined)
+    const github = vi.fn(async (_args: string[]): Promise<string> => { throw new Error('Unexpected GitHub call') })
+    const ctx = await core({ open, find, view: async () => pr }, github)
+    const push = vi.spyOn(gitOperations, 'gitPush').mockImplementation(folder => gitOperations.gitStatus(folder))
+    try {
+      const { task, finishReview } = workflowSubmission(ctx)
+      const person = { kind: 'person' as const }
+      ctx.projects.record(task.id, { worktree: repo, branch: 'workflow', pushRepo: 'test/repo' })
+      writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
+      const tree = await reviewedTree(repo)
+      ctx.projects.record(task.id, { reviewTree: tree })
+      await finishReview()
+      expect(open).not.toHaveBeenCalled()
+      expect(push).not.toHaveBeenCalled()
+      const shipped = await ctx.work.approve(task.id, false, person)
+      expect(open).toHaveBeenCalledOnce()
+      expect(push).toHaveBeenCalledOnce()
+      expect(shipped).toMatchObject({ pr: pr.url, approvalBy: 'person', dispatchState: 'awaiting_merge', reviewApproval: { tree } })
+      ctx.projects.setMerger(task.projectId, { nodeId: ctx.nodes.self().id, agentId: 'merger', name: 'Merger' })
+      const blocked = { id: 'retry', state: 'blocked' as const, reason: MERGE_BASE_MOVED_STOP, head: shipped.approvedHead!, pr: pr.url, summary: '' }
+      ctx.projects.recordMerge(shipped, blocked)
+
+      await ctx.work.mergeDecision(task.id, 'retry', true, { kind: 'sparky' })
+      expect(github).not.toHaveBeenCalled()
+      await expect(ctx.work.mergeDecision(task.id, 'retry', true, person)).rejects.toThrow('Unexpected GitHub call')
+      expect(github).toHaveBeenCalledOnce()
+      ctx.projects.recordMerge(shipped, { ...blocked, state: 'retry', reason: MERGE_BASE_MOVED })
+      github.mockImplementation(async args => {
+        const repository = { full_name: 'test/repo' }
+        if (args[1]?.endsWith('/pulls/1')) return JSON.stringify({
+          state: 'open', mergeable: true, additions: 1, deletions: 1, title: pr.title,
+          head: { sha: shipped.approvedHead, ref: 'workflow', repo: repository }, base: { ref: 'main', repo: repository },
+        })
+        if (args[1]?.includes('/check-runs')) return JSON.stringify({ check_runs: [] })
+        if (args[1]?.endsWith('/status')) return JSON.stringify({ total_count: 0 })
+        if (args[1]?.includes('/files?')) return JSON.stringify([{ filename: 'file.txt', patch: '+reviewed' }])
+        if (args[1] === 'repos/test/repo') return JSON.stringify({ default_branch: 'main' })
+        throw new Error('Unexpected GitHub call')
+      })
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'ready', head: shipped.approvedHead })
+      expect(github.mock.calls.every(([args]) => !args.includes('PUT'))).toBe(true)
+      ctx.projects.recordMerge(shipped, blocked)
+      github.mockClear()
+      writeFileSync(join(repo, 'file.txt'), 'changed after approval\n')
+      await expect(ctx.work.mergeDecision(task.id, 'retry', true, person)).rejects.toThrow('needs another review')
+      const invalidated = ctx.projects.task(task.id)!
+      expect(invalidated.reviewApproval).toBeUndefined()
+      expect(invalidated.approvalBy).toBeUndefined()
+      expect(invalidated.dispatchState).toBeUndefined()
+      expect(ctx.projects.taskStage(invalidated).kind).toBe('review')
+      expect(github).not.toHaveBeenCalled()
+      await expect(ctx.work.approve(task.id, false, person)).rejects.toThrow('current approval')
+      expect(open).toHaveBeenCalledOnce()
+    } finally {
+      push.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('invalidates a parked workflow review when files change before publication', async () => {
+    const repo = join(dataDir, 'repo')
+    cpSync(mergedSeed, repo, { recursive: true })
+    const ctx = await core()
+    try {
+      const { task, finishReview } = workflowSubmission(ctx)
+      ctx.projects.record(task.id, { worktree: repo, branch: 'main', reviewTree: await reviewedTree(repo) })
+      await finishReview()
+      writeFileSync(join(repo, 'file.txt'), 'changed after review\n')
+      await expect(ctx.work.approve(task.id, false, { kind: 'person' })).rejects.toThrow('needs another review')
+      expect(ctx.projects.taskStage(ctx.projects.task(task.id)!).kind).toBe('review')
+      expect(git(repo, 'rev-parse', 'HEAD')).toBe(mergedHead)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['equal', 'changed', 'new', 'multiple', 'removed', 'committed', 'perkos', 'unavailable'] as const)('preserves merged task work when %s', async scenario => {
     const repo = join(dataDir, 'repo')
     // Copy before creating worktrees so each case owns its Git metadata and files.
@@ -2021,7 +2349,10 @@ describe('agents working their tasks', () => {
     const started = seen.find(({ work }) => work[0]?.state === 'working')
     expect(started?.assignmentsChanged).toBe(true)
     expect(started?.work[0]?.taskLabel).toBe(menu.code ?? menu.name)
-    expect(seen.find(({ work }) => work[0]?.text.startsWith('Done:'))?.assignmentsChanged).toBe(false)
+    expect(started?.work[0]?.startedAt).toEqual(expect.any(Number))
+    const streamed = seen.find(({ work }) => work[0]?.text.startsWith('Done:'))
+    expect(streamed?.assignmentsChanged).toBe(false)
+    expect(streamed?.work[0]?.startedAt).toBe(started?.work[0]?.startedAt)
     expect(seen.at(-1)).toEqual({ work: [], assignmentsChanged: true })
     expect(ctx.work.states()).toEqual([])
 
@@ -2048,16 +2379,21 @@ describe('agents working their tasks', () => {
     ctx.work.start(first.id)
     ctx.work.start(second.id)
     await until(() => prompts.length === 1)
-    expect(ctx.work.states().map(work => work.state)).toEqual(['working', 'queued'])
+    const [active, queued] = ctx.work.states()
+    expect(active).toMatchObject({ taskId: first.id, state: 'working', startedAt: expect.any(Number) })
+    expect(queued).toMatchObject({ taskId: second.id, state: 'queued' })
+    expect(queued).not.toHaveProperty('startedAt')
     release()
     await until(() => prompts.length === 2)
     release()
     await until(() => ctx.projects.task(second.id)?.status === 'Review')
 
     expect(() => ctx.work.sendBack(first.id, '  ')).toThrow('Say what to change')
+    await until(() => Date.now() > active!.startedAt!)
     ctx.work.sendBack(first.id, 'Add prices.')
     expect((await ctx.log.query({ eventPrefix: 'task.sent_back' })).entries.reverse().at(-1)).toMatchObject({ taskId: first.id, data: { note: 'Add prices.' } })
     await until(() => prompts.length === 3)
+    expect(ctx.work.states().find(run => run.taskId === first.id)?.startedAt).toBeGreaterThan(active!.startedAt!)
     expect(prompts[2]).toContain('this note: Add prices.')
     expect(prompts[2]).toContain('Your last attempt:\nattempt 1')
     release()
