@@ -385,7 +385,15 @@ function filterHome(ctx: Context, summary: HomeSummary): HomeSummary {
       ...(current === undefined ? {} : { current: current.name }),
     }
   })
-  return { ...summary, projects, agents, pausedReviewers: ctx.projects.pausedReviewers(projects.map(project => project.projectId)), review: summary.review.filter(item => !hiddenIds.has(item.projectId)),
+  const visiblePauses = summary.pausedReviewers?.length
+    ? ctx.projects.pausedReviewers(projects.map(project => project.projectId))
+    : summary.pausedReviewers
+  return { ...summary, projects, agents,
+    ...(visiblePauses === undefined ? {} : {
+      pausedReviewers: visiblePauses.filter(({ nodeId, agentId }) =>
+        summary.pausedReviewers?.some(pause => pause.nodeId === nodeId && pause.agentId === agentId)),
+    }),
+    review: summary.review.filter(item => !hiddenIds.has(item.projectId)),
     graph: {
       nodes: summary.graph.nodes.filter(node => !hiddenNodes.has(node.id)),
       links: summary.graph.links.filter(link => !hiddenNodes.has(link.source) && !hiddenNodes.has(link.target)),
