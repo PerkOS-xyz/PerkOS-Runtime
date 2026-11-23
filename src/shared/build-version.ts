@@ -43,9 +43,19 @@ const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>,
   installing: 'Installing update',
 }
 
+function builderUpdateHold(computer: ComputerVersion): string | undefined {
+  if (!computer.updateDraining && computer.updateWaitReason !== 'installing') return undefined
+  return `Builders held for update · ${updateWaitLabels[computer.updateWaitReason ?? 'current work']}`
+}
+
 export function computerUpdateLine(computer: ComputerVersion): string | undefined {
   if (!computer.updatingTo) return undefined
-  return computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs'
+  if (computer.updatePlannedAt !== undefined) {
+    const time = new Date(computer.updatePlannedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return `Next update planned for ${time}`
+  }
+  return builderUpdateHold(computer)
+    ?? (computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs')
 }
 
 export function forcedStartLine(until: number | undefined, now = Date.now()): string | undefined {
@@ -56,9 +66,13 @@ export function forcedStartLine(until: number | undefined, now = Date.now()): st
 
 export function updateWaitLine(computer: ComputerVersion, now: number): string | undefined {
   if (!computer.updatingTo) return undefined
+  const reason = computer.updateWaitReason
+  const planned = computer.updatePlannedAt === undefined ? undefined : computerUpdateLine(computer)
+  const progress = builderUpdateHold(computer)
+    ?? (planned ? (reason === 'sparky' ? `${planned} · ${updateWaitLabels.sparky}` : planned)
+      : reason ? updateWaitLabels[reason] : computerUpdateLine(computer))
   const waiting = computer.updateBlocked ? `Update blocked (${computer.updateBlocked})`
-    : forcedStartLine(computer.updateForcedUntil, now)
-      ?? (computer.updateWaitReason ? updateWaitLabels[computer.updateWaitReason] : computerUpdateLine(computer))
+    : forcedStartLine(computer.updateForcedUntil, now) ?? progress
   if (computer.updatePendingSince === undefined) return waiting
   const minutes = Math.max(0, Math.floor((now - computer.updatePendingSince) / 60_000))
   return `Update waiting ${minutes < 1 ? 'less than 1 min' : `${minutes} min`} · ${waiting}`
