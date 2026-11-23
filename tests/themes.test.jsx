@@ -9,6 +9,7 @@ import { ThemesSection } from '../src/renderer/src/settings/ThemesSection'
 import { ThemePreview } from '../src/renderer/src/ThemePreview'
 import stellarLogo from '../src/renderer/src/assets/theme-marks/stellar-logo-white.png'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
+import { stellarNotices, themeNotices } from '../src/shared/trademarks'
 
 // Full Settings renders and stylesheet-based palette round trips can exceed five seconds under load.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
@@ -238,6 +239,7 @@ it('shows the verbatim notices under the focused or selected tile and keeps the 
     '"Stellar" is a trademark of the Stellar Development Foundation. All rights reserved.',
     'This is independent software, not affiliated with, sponsored or endorsed by the Stellar Development Foundation.',
   ]
+  expect(stellarNotices).toBe(themeNotices.stellar)
   const card = document.querySelector('button[aria-label="Stellar theme"]')
   const tileNotices = () => [...card.parentElement.querySelectorAll('.theme-notices p')].map(p => p.textContent)
   const credits = document.querySelector('section[aria-labelledby="theme-trademarks-title"]')
@@ -253,6 +255,39 @@ it('shows the verbatim notices under the focused or selected tile and keeps the 
   expect(tileNotices()).toEqual(notices)
   act(() => document.querySelector('.theme-card').click())
   expect(tileNotices()).toEqual([])
+})
+
+it('shows a data-defined network mark and its notices and includes all networks in the credits', () => {
+  const id = 'test-network'
+  const notices = ['Test network trademark.', 'Test network affiliation notice.']
+  const themes = window.perkosTheme.themes
+  themes[id] = { ...themes.stellar, label: 'Test Network', caption: 'A test network' }
+  themeNotices[id] = notices
+  try {
+    openThemes()
+    const card = document.querySelector('button[aria-label="Test Network theme"]')
+    const stellar = document.querySelector('button[aria-label="Stellar theme"]')
+    const readNotices = element => [...element.querySelectorAll('.theme-notices p')].map(p => p.textContent)
+    expect(card.querySelector('.theme-preview-mark').getAttribute('src')).toBe(stellarLogo)
+    expect(readNotices(card.parentElement)).toEqual([])
+    act(() => card.focus())
+    expect(readNotices(card.parentElement)).toEqual(notices)
+    expect(readNotices(stellar.parentElement)).toEqual([])
+    act(() => stellar.focus())
+    expect(readNotices(card.parentElement)).toEqual([])
+    expect(readNotices(stellar.parentElement)).toEqual(stellarNotices)
+    act(() => card.click())
+    expect(card.getAttribute('aria-pressed')).toBe('true')
+    expect(readNotices(card.parentElement)).toEqual(notices)
+    expect(readNotices(document.querySelector('.theme-trademarks'))).toEqual([...stellarNotices, ...notices])
+
+    // Check the Electron entry point's wiring without starting the desktop app.
+    const main = readFileSync('src/main/index.ts', 'utf8')
+    expect(main).toContain("import { themeNotices } from '../shared/trademarks'")
+    expect(main).toContain("credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\\n\\n')")
+  } finally {
+    delete themeNotices[id]
+  }
 })
 
 it.each([

@@ -4,10 +4,14 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemePreview } from '../ThemePreview'
-import stellarLogo from '../assets/theme-marks/stellar-logo-white.png'
-import { stellarNotices } from '../../../shared/trademarks'
+import { themeNotices } from '../../../shared/trademarks'
 
 import type { BuiltInTheme, ProjectTheme, ThemeFile, ThemeScheme } from '../../../shared/themes'
+
+const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
+  eager: true, query: '?url', import: 'default',
+})
+
 type Appearance = NonNullable<Window['perkosTheme']>
 type Form = { kind: 'import'; theme: ThemeFile }
   | { kind: 'duplicate'; theme: ThemeFile; original: ThemeFile }
@@ -86,8 +90,8 @@ function downloadTheme(theme: ThemeFile) {
   setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
-function StellarNotices() {
-  return <div className="theme-notices">{stellarNotices.map(notice => <p key={notice}>{notice}</p>)}</div>
+function ThemeNotices({ notices }: { notices: readonly string[] }) {
+  return <div className="theme-notices">{notices.map((notice, index) => <p key={index}>{notice}</p>)}</div>
 }
 
 export function ThemesSection() {
@@ -99,7 +103,7 @@ export function ThemesSection() {
 function ThemeControls({ appearance }: { appearance: Appearance }) {
   useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
-  const [stellarFocused, setStellarFocused] = useState(false)
+  const [focusedTheme, setFocusedTheme] = useState<string>()
   const [filter, setFilter] = useState('')
   const groupId = useId()
   const [openMenu, setOpenMenu] = useState<string>()
@@ -177,18 +181,19 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
 
   const renderTheme = ([id, { label, scheme, caption, mark }]: [string, BuiltInTheme]) => {
     const theme = appearance.getCustomTheme(id)
-    const stellar = mark === 'stellar-logo-white.png'
+    const markUrl = mark && themeMarks[`../assets/theme-marks/${mark}`]
+    const notices = Object.hasOwn(themeNotices, id) ? themeNotices[id] : undefined
     return (
       <div className="theme-entry" key={id} role="group" aria-label={label}>
         <button type="button" className="theme-card" aria-pressed={selected === id} onClick={() => choose(id)}
-          aria-label={stellar ? 'Stellar theme' : undefined}
-          onFocus={stellar ? () => setStellarFocused(true) : undefined}
-          onBlur={stellar ? () => setStellarFocused(false) : undefined}>
+          aria-label={mark ? `${label} theme` : undefined}
+          onFocus={() => setFocusedTheme(id)}
+          onBlur={() => setFocusedTheme(undefined)}>
           <ThemePreview id={id} theme={theme}
-            mark={stellar ? <img className="theme-preview-mark" src={stellarLogo} alt="" /> : undefined} />
+            mark={markUrl ? <img className="theme-preview-mark" src={markUrl} alt="" /> : undefined} />
           <span className="theme-card-label">{label}{selected === id && <Check size={16} aria-hidden="true" />}</span>
         </button>
-        {stellar && (selected === id || stellarFocused) && <StellarNotices />}
+        {notices?.length && (selected === id || focusedTheme === id) ? <ThemeNotices notices={notices} /> : null}
         {caption && <small className="theme-caption">{caption}</small>}
         <div className="theme-more" onBlur={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) setOpenMenu(current => current === id ? undefined : current)
@@ -344,7 +349,7 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
       {!hasNativeAbout && (
         <section className="theme-trademarks" aria-labelledby="theme-trademarks-title">
           <h4 id="theme-trademarks-title">Trademarks</h4>
-          <StellarNotices />
+          <ThemeNotices notices={Object.values(themeNotices).flat()} />
         </section>
       )}
     </section>
