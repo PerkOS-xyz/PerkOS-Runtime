@@ -1,0 +1,204 @@
+import { createHash, randomUUID } from 'node:crypto'
+import type { Listener, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun } from '../../shared/contract'
+import { compileListenerRule, normalizeListenerEvent } from '../../shared/listeners'
+import type { Db } from './db'
+
+export const LISTENER_LIMITS = {
+  pendingPerListener: 32,
+  ledgerRows: 10_000,
+  pendingMs: 15 * 60_000,
+  retentionMs: 7 * 24 * 60 * 60_000,
+} as const
+
+type ListenerRow = { id: string; project_id: string; owner_node: string; draft: string; enabled: number; created_at: number }
+type RunRow = {
+  id: string
+  project_id: string
+  listener_id: string
+  received_at: number
+  status: ListenerOutcome['status']
+  task_id: string | null
+}
+type Completion = { status: 'no-match' | 'destination-unavailable' | 'dispatch-failed' } |
+  Extract<ListenerOutcome, { status: 'handed-off' }>
+
+function readListener(row: ListenerRow): Listener {
+  const draft = JSON.parse(row.draft) as ListenerDraft
+  return {
+    ...draft, id: row.id, projectId: row.project_id, ownerNode: row.owner_node,
+    enabled: row.enabled === 1, createdAt: row.created_at,
+  }
+}
+
+function readRun(row: RunRow): ListenerRun {
+  const outcome: ListenerOutcome = row.status === 'handed-off'
+    ? { status: row.status, taskId: row.task_id! }
+    : { status: row.status }
+  return { id: row.id, projectId: row.project_id, listenerId: row.listener_id, receivedAt: row.received_at, outcome }
+}
+
+export class ListenerStore {
+  constructor(
+    private readonly db: Pick<Db, 'database' | 'transaction'>,
+    private readonly ownerNode: string,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  get(projectId: string, id: string): Listener | undefined {
+    const row = this.db.database.prepare('SELECT * FROM listeners WHERE project_id = ? AND id = ?')
+      .get(projectId, id) as ListenerRow | undefined
+    if (row) return readListener(row)
+  }
+
+  list(projectId: string): Listener[] {
+    const rows = this.db.database.prepare('SELECT * FROM listeners WHERE project_id = ? ORDER BY created_at, id')
+      .all(projectId) as ListenerRow[]
+    return rows.map(readListener)
+  }
+
+  save(projectId: string, draft: ListenerDraft): Listener {
+    const { id, name, source, rule, action } = draft
+    if (typeof name !== 'string' || !name.trim() || name.length > 120 ||
+      source?.kind !== 'local-webhook' || action?.kind !== 'board-task' ||
+      typeof action.agentId !== 'string' || !action.agentId.trim() || action.agentId.length > 256 ||
+      typeof action.prompt !== 'string' || !action.prompt.trim() || action.prompt.length > 16_384) {
+      throw new Error('Enter a name and a local webhook with a board agent and instructions.')
+    }
+    compileListenerRule(source.kind, rule)
+    const config = JSON.stringify({
+      name: name.trim(), rule, source: { kind: source.kind },
+      action: { kind: action.kind, agentId: action.agentId, prompt: action.prompt },
+    })
+    return this.db.transaction(() => {
+      const listenerId = id ?? randomUUID()
+      if (id === undefined) {
+        this.db.database.prepare('INSERT INTO listeners (project_id, id, owner_node, draft, created_at) VALUES (?, ?, ?, ?, ?)')
+          .run(projectId, listenerId, this.ownerNode, config, this.now())
+      } else {
+        const result = this.db.database.prepare('UPDATE listeners SET draft = ? WHERE project_id = ? AND id = ?')
+          .run(config, projectId, id)
+        if (!result.changes) throw new Error('Listener not found.')
+      }
+      return this.get(projectId, listenerId)!
+    })
+  }
+
+  setEnabled(projectId: string, id: string, enabled: boolean): boolean {
+    return this.db.transaction(() => {
+      const changed = this.db.database.prepare('UPDATE listeners SET enabled = ? WHERE project_id = ? AND id = ?')
+        .run(enabled ? 1 : 0, projectId, id)
+      if (changed.changes && !enabled) {
+        this.db.database.prepare(
+          "UPDATE listener_runs SET status = 'paused', fields = NULL WHERE project_id = ? AND listener_id = ? AND status = 'queued'",
+        ).run(projectId, id)
+      }
+      return Boolean(changed.changes)
+    })
+  }
+
+  remove(projectId: string, id: string): boolean {
+    return Boolean(this.db.database.prepare('DELETE FROM listeners WHERE project_id = ? AND id = ?')
+      .run(projectId, id).changes)
+  }
+
+  removeProject(projectId: string): void {
+    this.db.database.prepare('DELETE FROM listeners WHERE project_id = ?').run(projectId)
+  }
+
+  /** Expire queued data sooner than the deduplication record. */
+  prune(at = this.now()): void {
+    this.db.transaction(() => {
+      this.db.database.prepare('DELETE FROM listener_runs WHERE received_at <= ?')
+        .run(at - LISTENER_LIMITS.retentionMs)
+      this.db.database.prepare(
+        "UPDATE listener_runs SET status = 'expired', fields = NULL WHERE status = 'queued' AND received_at <= ?",
+      ).run(at - LISTENER_LIMITS.pendingMs)
+    })
+  }
+
+  private hasLedgerCapacity(): boolean {
+    const { count } = this.db.database.prepare('SELECT count(*) AS count FROM listener_runs').get() as { count: number }
+    return count < LISTENER_LIMITS.ledgerRows
+  }
+
+  accept(projectId: string, id: string, deliveryId: string, payload: unknown):
+    'queued' | 'duplicate' | 'paused' | 'full' | 'missing' {
+    if (typeof deliveryId !== 'string' || !deliveryId.trim() || deliveryId.length > 256) {
+      throw new Error('A delivery ID of up to 256 characters is required.')
+    }
+    const key = createHash('sha256').update(JSON.stringify(deliveryId)).digest('hex')
+    return this.db.transaction(() => {
+      const listener = this.get(projectId, id)
+      if (!listener) return 'missing'
+      const at = this.now()
+      this.prune(at)
+      const existing = this.db.database.prepare(
+        'SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?',
+      ).get(projectId, id, key)
+      if (existing) return 'duplicate'
+      if (!this.hasLedgerCapacity()) return 'full'
+      const { count } = this.db.database.prepare(
+        "SELECT count(*) AS count FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued'",
+      ).get(projectId, id) as { count: number }
+      if (count >= LISTENER_LIMITS.pendingPerListener) return 'full'
+      const status = listener.enabled ? 'queued' : 'paused'
+      const fields = listener.enabled ? JSON.stringify(normalizeListenerEvent(listener.source.kind, payload).fields) : null
+      this.db.database.prepare(
+        'INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(projectId, id, randomUUID(), key, at, fields, status)
+      return status
+    })
+  }
+
+  nextPending(projectId: string, id: string): { run: ListenerRun; event: ListenerEvent } | undefined {
+    const listener = this.get(projectId, id)
+    if (!listener?.enabled) return
+    const row = this.db.database.prepare(
+      "SELECT * FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued' AND received_at > ? ORDER BY received_at, rowid LIMIT 1",
+    ).get(projectId, id, this.now() - LISTENER_LIMITS.pendingMs) as (RunRow & { fields: string }) | undefined
+    if (row) return { run: readRun(row), event: { source: listener.source.kind, fields: JSON.parse(row.fields) } }
+  }
+
+  complete(projectId: string, id: string, runId: string, outcome: Completion): boolean {
+    const { status } = outcome
+    let taskId: string | null = null
+    if (status === 'handed-off') {
+      if (typeof outcome.taskId !== 'string' ||
+        !/^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[a-f0-9]{64})$/i.test(outcome.taskId)) {
+        throw new Error('Expected a generated task ID.')
+      }
+      taskId = outcome.taskId
+    } else if (status !== 'no-match' && status !== 'destination-unavailable' && status !== 'dispatch-failed') {
+      throw new Error('Unsupported listener outcome.')
+    }
+    return Boolean(this.db.database.prepare(
+      "UPDATE listener_runs SET status = ?, task_id = ?, fields = NULL WHERE project_id = ? AND listener_id = ? AND id = ? AND status = 'queued' AND received_at > ?",
+    ).run(status, taskId, projectId, id, runId, this.now() - LISTENER_LIMITS.pendingMs).changes)
+  }
+
+  recordTest(projectId: string, id: string, matched: boolean): ListenerRun | undefined {
+    return this.db.transaction(() => {
+      if (!this.get(projectId, id)) return
+      const receivedAt = this.now()
+      this.prune(receivedAt)
+      if (!this.hasLedgerCapacity()) throw new Error('Listener ledger is full.')
+      const outcome: ListenerOutcome = { status: matched ? 'test-match' : 'test-no-match' }
+      const run = { id: randomUUID(), projectId, listenerId: id, receivedAt, outcome }
+      this.db.database.prepare(
+        'INSERT INTO listener_runs (project_id, listener_id, id, received_at, status) VALUES (?, ?, ?, ?, ?)',
+      ).run(projectId, id, run.id, receivedAt, outcome.status)
+      return run
+    })
+  }
+
+  log(projectId: string, id: string): ListenerRun[] {
+    const at = this.now()
+    const rows = this.db.database.prepare(
+      `SELECT id, project_id, listener_id, received_at, task_id,
+        CASE WHEN status = 'queued' AND received_at <= ? THEN 'expired' ELSE status END AS status
+      FROM listener_runs WHERE project_id = ? AND listener_id = ? AND received_at > ?
+      ORDER BY received_at DESC, rowid DESC LIMIT 100`,
+    ).all(at - LISTENER_LIMITS.pendingMs, projectId, id, at - LISTENER_LIMITS.retentionMs) as RunRow[]
+    return rows.map(readRun)
+  }
+}

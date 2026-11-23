@@ -1,11 +1,11 @@
 import { SettingRow, SettingSelect } from './SettingControls'
 import { useEffect, useState } from 'react'
-import type { BuilderLimit } from '../../../shared/contract'
+import { MAX_BUILDER_LIMIT, type BuilderLimit } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
 
 export const builderLimitOptions = [
   { value: 'auto', label: 'Auto' },
-  ...Array.from({ length: 8 }, (_, index) => {
+  ...Array.from({ length: MAX_BUILDER_LIMIT }, (_, index) => {
     const value = String(index + 1)
     return { value, label: value }
   }),

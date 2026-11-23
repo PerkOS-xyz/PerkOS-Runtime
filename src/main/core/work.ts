@@ -46,6 +46,7 @@ import { basename, join, matchesGlob } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
+import { MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
@@ -526,7 +527,7 @@ export class Work extends Service {
     this.reviewSpacingMs = config.reviewSpacingMs ?? REVIEW_SPACING_MS
     const builderSettings = readJson(this.builderSettings, {})
     const setting = field(builderSettings, 'limit')
-    this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= 8 ? setting : 'auto'
+    this.builderLimit = typeof setting === 'number' && Number.isInteger(setting) && setting >= 1 && setting <= MAX_BUILDER_LIMIT ? setting : 'auto'
     ctx.get('log')?.write('info', 'work.builder_limit_loaded', { data: { setting: this.builderLimit } })
     const lastStart = field(builderSettings, 'lastStart')
     if (typeof lastStart === 'number' && lastStart <= Date.now()) this.lastBuilderStart = lastStart

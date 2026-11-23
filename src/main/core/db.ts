@@ -107,6 +107,37 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX ops_recorded_at ON ops (COALESCE(recorded_at, at), entity, field);
     `,
   },
+  {
+    version: 5,
+    sql: `
+      CREATE TABLE listeners (
+        project_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        owner_node TEXT NOT NULL,
+        draft TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+      CREATE TABLE listener_runs (
+        project_id TEXT NOT NULL,
+        listener_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        delivery_key TEXT,
+        received_at INTEGER NOT NULL,
+        fields TEXT,
+        status TEXT NOT NULL,
+        task_id TEXT,
+        PRIMARY KEY (project_id, listener_id, id),
+        UNIQUE (project_id, listener_id, delivery_key),
+        FOREIGN KEY (project_id, listener_id) REFERENCES listeners (project_id, id) ON DELETE CASCADE
+      );
+      CREATE INDEX listener_runs_received ON listener_runs (received_at);
+      CREATE INDEX listener_runs_log ON listener_runs (project_id, listener_id, received_at);
+      CREATE INDEX listener_runs_queued ON listener_runs (project_id, listener_id, received_at)
+        WHERE status = 'queued';
+    `,
+  },
 ]
 
 const subjects = new Set([

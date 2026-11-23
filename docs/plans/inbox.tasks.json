@@ -1,0 +1,73 @@
+[
+  {
+    "key": "project-rows",
+    "name": "Project pending task decisions, questions and plans into Inbox rows.",
+    "prompt": "Build a pure projection using needsYou and the existing board action rules. Preserve separate requests, collapse reminders of the same decision and retain provenance and timestamps. Only these files may change: src/shared/inbox.ts, tests/inbox-projection.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover automatic versus person Review, ready and active merges, Done and resolved questions, independent questions on one task, optional rules and proposed versus materialized plans.",
+    "waits": []
+  },
+  {
+    "key": "chat-rows",
+    "name": "Project current tool approvals and Sparky proposals into Inbox rows.",
+    "prompt": "Record approval asking time once in LiveTurns. Extend the projection for current approvals and available proposal cards, with node and conversation identities and stable newest-first sorting. Only these files may change: src/shared/inbox.ts, src/shared/contract.ts, src/main/core/live.ts, tests/inbox-projection.test.ts, tests/inbox-live.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover independent approvals, withdrawn and ended turns, first asking time, completed proposals and stable order.",
+    "waits": [
+      "project-rows"
+    ]
+  },
+  {
+    "key": "proposal-read",
+    "name": "Expose scoped pending Sparky proposal summaries.",
+    "prompt": "Add inbox.proposals to the shared client and API using SparkyDesk availability. Gate it to the desktop and scoped linked computers. Follow linkCall share rules and send peers only permitted pending metadata. Only these files may change: src/shared/contract.ts, src/shared/client.ts, src/main/api.ts, src/main/core/sparky-desk.ts, src/main/link-permission.ts, tests/inbox-proposals.test.ts. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover active Home and project proposals, local preview, denied and revoked scopes, and peer results without proposal content or confirm capability.",
+    "waits": [
+      "chat-rows"
+    ]
+  },
+  {
+    "key": "read-inbox",
+    "name": "Assemble a live Inbox snapshot across computers.",
+    "prompt": "Use projects.list, tasks.list, coordination.get, plans.get, chats.live and inbox.proposals locally and via scoped nodes.call. Read across businesses, reconcile replicas, bound and coalesce reads, and discard results from obsolete shares or requests. Only these files may change: src/shared/inbox.ts, src/renderer/src/inbox/readInbox.ts, src/renderer/src/inbox/useInbox.ts, tests/inbox-read.test.ts, tests/inbox-refresh.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover remote-only projects, replica identity, partial failures and older peers, permission revocation and a decision settled in another window.",
+    "waits": [
+      "project-rows",
+      "chat-rows"
+    ]
+  },
+  {
+    "key": "inbox-view",
+    "name": "Render the Inbox list and its inline decision controls.",
+    "prompt": "Render the ordered snapshot with task context, evidence and proposal previews. Accept injected action and navigation callbacks, show required feedback input, and handle keyboard focus and read states. Only these files may change: src/renderer/src/inbox/InboxView.tsx, src/renderer/src/styles.css, tests/inbox-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover mixed rows across businesses, accessible controls, required feedback, incomplete results and focus after a row resolves.",
+    "waits": []
+  },
+  {
+    "key": "inbox-actions",
+    "name": "Connect Inbox controls to the existing decision APIs.",
+    "prompt": "Implement dispatch for tasks, merges, plans, coordinator messages, live approvals and proposals. Validate current IDs and origin before submit, respect link and window restrictions, and refresh after outcomes including partial settlement. Only these files may change: src/renderer/src/inbox/inboxActions.ts, src/renderer/src/inbox/InboxView.tsx, tests/inbox-actions.test.ts, tests/inbox-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests verify each action and its destination, rejection of stale decisions, required send-back feedback, and refresh after ambiguous failure without repeating a successful task action.",
+    "waits": [
+      "inbox-view"
+    ]
+  },
+  {
+    "key": "inbox-rail",
+    "name": "Open Inbox from the global rail and show its pending count.",
+    "prompt": "Mount the read hook at App level and connect the view and dispatcher to a global AppShell entry beside Home. Add the TopBar location and derive the accessible badge from the list snapshot. Preserve navigation guards and existing shortcuts. Only these files may change: src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, src/renderer/src/nav/TopBar.tsx, src/renderer/src/styles.css, tests/inbox-rail.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover one-click opening, counts before opening and after settlement, results across business switches, and the count in the icon rail.",
+    "waits": [
+      "inbox-view"
+    ]
+  },
+  {
+    "key": "inbox-open",
+    "name": "Open Inbox tasks and their source conversations.",
+    "prompt": "Reuse App's existing versioned task open and chat routes. Create scoped remote-only task details via tasks.snapshot and show origin guidance for full board context or a proposal requiring its desktop. Only these files may change: src/renderer/src/App.tsx, src/renderer/src/inbox/InboxView.tsx, src/renderer/src/inbox/InboxTaskDetails.tsx, tests/inbox-open.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests cover one-time task opening across businesses, routing to the correct linked conversation, and remote detail including revoked sharing and missing tasks.",
+    "waits": [
+      "inbox-view",
+      "inbox-actions",
+      "inbox-rail"
+    ]
+  }
+]

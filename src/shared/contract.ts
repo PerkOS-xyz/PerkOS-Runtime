@@ -10,6 +10,7 @@ import type { StatFacts } from './stats'
 import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
+export const MAX_BUILDER_LIMIT = 25
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
@@ -427,6 +428,42 @@ export interface TaskReviewApproval {
   source: string
   tree?: string
   at: number
+}
+
+export type ListenerSource = { kind: 'local-webhook' }
+export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerField = 'event' | 'environment'
+
+export interface Listener {
+  id: string
+  projectId: string
+  ownerNode: string
+  name: string
+  source: ListenerSource
+  rule: string
+  action: ListenerAction
+  enabled: boolean
+  createdAt: number
+}
+
+export type ListenerDraft = Pick<Listener, 'name' | 'source' | 'rule' | 'action'> & { id?: string }
+
+export interface ListenerEvent {
+  source: ListenerSource['kind']
+  fields: Partial<Record<ListenerField, string>>
+}
+
+export type ListenerOutcome =
+  | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
+  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'handed-off'; taskId: string }
+
+export interface ListenerRun {
+  id: string
+  projectId: string
+  listenerId: string
+  receivedAt: number
+  outcome: ListenerOutcome
 }
 
 export interface Task {
