@@ -15,7 +15,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
 import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
-import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, Task, WorkState } from '../../shared/contract'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, NodeLoad, Project, ProjectDecisions, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -1568,6 +1568,13 @@ export class SparkyDesk extends Service {
 
   private localUpdate(local = this.ctx.nodes.self(), linked = this.ctx.nodes.list(), now = Date.now()): string | undefined {
     return waitingBuildLine(local, latestKnownBuild([local, ...linked]), now)
+  }
+
+  decisions(project: Project): ProjectDecisions {
+    const { at, groups } = this.snapshot(project, undefined, { complete: true })
+    const items = groups.flatMap(group => group.items.flatMap(({ taskId, name, reason, since, causeCode, personAction, repairing }) =>
+      personAction === undefined || repairing ? [] : [{ taskId, name, reason, since, causeCode, personAction }]))
+    return { at, items }
   }
 
   /** Where the project stands now, with the groups its desk shows. */

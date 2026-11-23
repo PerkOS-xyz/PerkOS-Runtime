@@ -93,6 +93,14 @@ export interface RouterSettings {
   mergerBuilds?: 'last' | 'never' | 'any'
 }
 
+export interface ProjectDecisions {
+  at: number
+  /** Project-level decisions have no task ID. */
+  items: Array<Pick<import('./sparky-status').StatusItem, 'taskId' | 'name' | 'reason' | 'since' | 'causeCode'> & {
+    personAction: string
+  }>
+}
+
 export interface Project {
   /** The palette shared with other computers that work on this project. */
   theme?: ProjectTheme
@@ -1867,6 +1875,8 @@ export interface PerkosApi {
       send(id: string, text: string, spokenProposalId?: string): Promise<{ turnId: string }>
       /** Show where the project stands now, without asking the model. */
       status(id: string): Promise<void>
+      /** Read current decisions for a desktop window without posting to Sparky's chat. */
+      decisions(id: string): Promise<ProjectDecisions>
       workload(id: string): Promise<import('./sparky-workload').WorkloadCharts>
       decideProposal(id: string, proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
       /** Say in the chat what the person's button did, and for which tasks. */

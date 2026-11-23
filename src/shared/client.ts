@@ -113,6 +113,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         history: id => call('projects.sparky.history', id),
         send: (id, text, proposalId) => call('projects.sparky.send', id, text, ...(proposalId === undefined ? [] : [proposalId])),
         status: id => call('projects.sparky.status', id),
+        decisions: id => call('projects.sparky.decisions', id),
         workload: id => call('projects.sparky.workload', id),
         decideProposal: (id, proposalId, accept, via) => call('projects.sparky.decideProposal', id, proposalId, accept, via),
         did: (id, action, taskIds, failed, note) => call('projects.sparky.did', id, action, taskIds, failed, note),
