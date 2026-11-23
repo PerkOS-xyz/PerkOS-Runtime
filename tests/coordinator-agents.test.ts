@@ -326,7 +326,8 @@ describe('coordinator project settings and cycles', () => {
   })
 })
 
-describe('the coordinator self-repair score', () => {
+// These integration cases start real statistics workers, sometimes on both fixture computers.
+describe('the coordinator self-repair score', { timeout: 60_000 }, () => {
   let client: Coordinator
   let projectId: string
 
