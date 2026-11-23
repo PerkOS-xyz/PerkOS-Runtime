@@ -3,7 +3,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Listener, ListenerDraft, ListenerTestResult } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { compileListenerRule, matchesListenerRule, normalizeListenerEvent } from '../../shared/listeners'
-import { ListenerStore } from './listener-store'
+import { LISTENER_LIMITS, ListenerStore } from './listener-store'
+import { Scheduler } from './scheduler'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -20,17 +21,6 @@ export class Listeners extends Service {
     super(ctx, 'listeners')
     this.ownerNode = ctx.nodes.self().id
     this.store = new ListenerStore(ctx.db, this.ownerNode, config.now)
-    ctx.effect(() => {
-      const timer = setInterval(() => {
-        try {
-          this.dispatch()
-        } catch (error) {
-          ctx.get('log')?.error('scheduler.look', 'listeners.ts', error)
-        }
-      }, 1_000)
-      timer.unref()
-      return () => clearInterval(timer)
-    })
   }
 
   list(projectId: string): Listener[] {
@@ -103,35 +93,53 @@ export class Listeners extends Service {
     return project !== undefined && agent !== undefined && (agent.orgId === undefined || agent.orgId === project.orgId)
   }
 
-  private dispatch(): void {
+  dispatch(): void {
     this.store.prune()
     for (const listener of this.store.pendingListeners()) {
-      const { projectId } = listener
-      const pending = this.store.nextPending(projectId, listener.id)
-      if (!pending) continue
-      const { run, event, deliveryKey } = pending
-      const complete = (outcome: Parameters<ListenerStore['complete']>[3]) =>
-        this.store.complete(projectId, listener.id, run.id, outcome)
-      try {
-        if (!matchesListenerRule(compileListenerRule(listener.source.kind, listener.rule), event)) {
-          complete({ status: 'no-match' })
-        } else if (!this.validDestination(projectId, listener.action.agentId)) {
-          complete({ status: 'destination-unavailable' })
-        } else {
-          const taskId = createHash('sha256').update(JSON.stringify([projectId, listener.id, deliveryKey])).digest('hex')
-          this.ctx.db.transaction(() => {
-            if (!complete({ status: 'handed-off', taskId })) return
-            const suffix = ' (' + run.id + ')'
-            this.ctx.projects.createTask({
-              projectId, name: listener.name.slice(0, 120 - suffix.length) + suffix,
-              prompt: listener.action.prompt, agentId: listener.action.agentId,
-              ownerNode: this.ownerNode, pin: true, status: 'Backlog',
-            }, { kind: 'computer', nodeId: this.ownerNode, ...BY_ITSELF }, taskId)
-          })
-        }
-      } catch {
-        complete({ status: 'dispatch-failed' })
+      for (let i = 0; i < LISTENER_LIMITS.pendingPerListener; i++) {
+        const pending = this.store.nextPending(listener.projectId, listener.id)
+        if (!pending) break
+        this.dispatchDelivery(listener, pending)
       }
     }
+  }
+
+  private dispatchDelivery(listener: Listener, pending: NonNullable<ReturnType<ListenerStore['nextPending']>>): void {
+    const { projectId } = listener
+    const { run, event, deliveryKey } = pending
+    const complete = (outcome: Parameters<ListenerStore['complete']>[3]) =>
+      this.store.complete(projectId, listener.id, run.id, outcome)
+    try {
+      if (!matchesListenerRule(compileListenerRule(listener.source.kind, listener.rule), event)) {
+        complete({ status: 'no-match' })
+      } else if (!this.validDestination(projectId, listener.action.agentId)) {
+        complete({ status: 'destination-unavailable' })
+      } else {
+        const taskId = createHash('sha256').update(JSON.stringify([projectId, listener.id, deliveryKey])).digest('hex')
+        this.ctx.db.transaction(() => {
+          if (!complete({ status: 'handed-off', taskId })) return
+          const suffix = ' (' + run.id + ')'
+          this.ctx.projects.createTask({
+            projectId, name: listener.name.slice(0, 120 - suffix.length) + suffix,
+            prompt: listener.action.prompt, agentId: listener.action.agentId,
+            ownerNode: this.ownerNode, pin: true, status: 'Backlog',
+          }, { kind: 'computer', nodeId: this.ownerNode, ...BY_ITSELF }, taskId)
+        })
+      }
+    } catch {
+      complete({ status: 'dispatch-failed' })
+    }
+  }
+}
+
+// Use the board scheduler's startup, periodic and change-triggered passes.
+export class ListenerScheduler extends Scheduler {
+  override async look(): Promise<string[]> {
+    try {
+      this.ctx.get('listeners')?.dispatch()
+    } catch (error) {
+      this.ctx.get('log')?.error('scheduler.look', 'listeners.ts', error)
+    }
+    return super.look()
   }
 }

@@ -124,12 +124,9 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close'])
-
-// Listener management is desktop-only across the entire namespace.
-function isWindowOnly(name: string): boolean {
-  return WINDOW_ONLY.has(name) || name.startsWith('listeners.')
-}
+  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'listeners.list', 'listeners.save', 'listeners.pause', 'listeners.test', 'listeners.log', 'listeners.remove',
+])
 
 /**
  * Approval decisions belong to the person, including chat approvals, delegating
@@ -1520,7 +1517,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         })()
       }
       // A paired device cannot do through another computer what it cannot do on this one.
-      if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || isWindowOnly(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local && (COMPUTER_ONLY.has(text(method, 'call')) || WINDOW_ONLY.has(text(method, 'call')))) throw new Error(NOT_FROM_A_DEVICE)
       // Nor can one that may only look do more there. It cannot hop on from that computer either.
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
@@ -1585,7 +1582,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Apply the caller restrictions to the registered handlers.
   const refuse: Handler = () => { throw new Error(NOT_FROM_A_DEVICE) }
   for (const name of COMPUTER_ONLY) if (device) handlers[name] = refuse
-  if (!host.local) for (const name of Object.keys(handlers)) if (isWindowOnly(name)) handlers[name] = refuse
+  if (!host.local) for (const name of WINDOW_ONLY) handlers[name] = refuse
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
   if (coordinate) handlers['projects.sparky.did'] = () => { throw new Error(COORDINATOR_NOT_THE_PERSON) }
