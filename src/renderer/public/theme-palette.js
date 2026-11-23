@@ -81,6 +81,12 @@ export const builtInThemes = {
     muted2: '#F6F7F8', // Use main text for the lighter muted role on surface 2.
     border: '#3A6595', primary: '#FDDA24', secondary: '#B7ACE8', success: '#00C2D1', warning: '#FFB020', danger: '#FF7A6B',
   }),
+  'stellar-light': networkTheme('Stellar Light', {
+    scheme: 'light',
+    bg: '#FFFFFF', surface: '#F6F7F8', surface2: '#ECEDEF', text: '#0F0F0F', muted: '#5A5A5A',
+    muted2: '#0F0F0F', border: '#C9CACC', primary: '#FDDA24', ink: '#0F0F0F', fillOnly: true,
+    secondary: '#5B4BB0', success: '#00707A', warning: '#7A5E00', danger: '#C0392B', bar: '#FFFFFF',
+  }),
   stacks: networkTheme('Stacks', {
     bg: '#141414', surface: '#303030', surface2: '#484747', text: '#F3F2F0', muted: '#B7B4B0',
     muted2: '#F3F2F0', border: '#605D5D', primary: '#FC6432', secondary: '#9985FF',
