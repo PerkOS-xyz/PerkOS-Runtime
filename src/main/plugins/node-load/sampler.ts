@@ -359,4 +359,9 @@ export class NodeLoadSampler extends Service {
       ? this.series.slice()
       : this.series.filter(sample => sample.at > since) }
   }
+
+  get latest(): NodeLoadSample | undefined {
+    this.trim(Date.now())
+    return this.series.at(-1)
+  }
 }

@@ -55,10 +55,16 @@ it('gives the next free slot to a merge check before an older build check', asyn
   const a = line.run({ code: 'A', kind: 'build' }, () => hold.promise)
   const b = line.run({ code: 'B', kind: 'build' }, async () => { order.push('B') })
   const c = line.run({ code: 'C', kind: 'build' }, async () => { order.push('C') })
-  const m1 = line.run({ code: 'M1', kind: 'merge' }, async () => { order.push('M1') })
+  expect(line.mergeWaitingOrRunning).toBe(false)
+  const m1 = line.run({ code: 'M1', kind: 'merge' }, async () => {
+    expect(line.mergeWaitingOrRunning).toBe(true)
+    order.push('M1')
+  })
   const m2 = line.run({ code: 'M2', kind: 'merge' }, async () => { order.push('M2') })
+  expect(line.mergeWaitingOrRunning).toBe(true)
   hold.release()
   await Promise.all([a, b, c, m1, m2])
+  expect(line.mergeWaitingOrRunning).toBe(false)
   expect(order).toEqual(['M1', 'M2', 'B', 'C'])
 })
 
@@ -150,12 +156,25 @@ it('reads the load each time a slot is handed out', async () => {
   const first = latch(), order: string[] = []
   const a = line.run({ code: 'A' }, async ({ workers }) => { expect(workers).toBe(6); order.push('A'); await first.promise })
   load = 12
-  expect(line.status()).toMatchObject({ slots: 1, workers: 6 })
-  const b = line.run({ code: 'B' }, async ({ workers }) => { expect(workers).toBe(6); order.push('B') })
+  expect(line.status()).toMatchObject({ slots: 1, workers: 1 })
+  const b = line.run({ code: 'B' }, async ({ workers }) => { expect(workers).toBe(1); order.push('B') })
   await Promise.resolve()
   expect(order).toEqual(['A'])
   first.release(); await Promise.all([a, b])
   expect(order).toEqual(['A', 'B'])
+})
+
+it.each(['build', 'merge'] as const)('caps %s check workers at free cores', async kind => {
+  await lineOf(1, 14, 10.4).run({ code: 'check', kind }, async slot => {
+    expect(slot.workers).toBe(3)
+  })
+})
+
+it('shares the free core budget between concurrent checks', async () => {
+  const line = lineOf(2, 14, 10)
+  const build = line.run({ code: 'build', kind: 'build' }, async slot => slot.workers)
+  const merge = line.run({ code: 'merge', kind: 'merge' }, async slot => slot.workers)
+  await expect(Promise.all([build, merge])).resolves.toEqual([2, 2])
 })
 
 it('gives each check a worker limit that follows the slots', async () => {

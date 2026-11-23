@@ -204,7 +204,7 @@ it('shows only the original Stellar mark, inside the Stellar tile on its dark sw
     .map(([id, { mark }]) => [id, mark])).toEqual([['stellar', 'stellar-logo-white.png']])
   const card = document.querySelector('button[aria-label="Stellar theme"]')
   const image = card.querySelector('.theme-preview[data-theme="stellar"] > img')
-  expect([...document.querySelectorAll('img')]).toEqual([image])
+  expect([...document.querySelectorAll('.theme-grid img')]).toEqual([image])
   expect(image.getAttribute('src')).toBe(stellarLogo)
   expect(image.getAttribute('alt')).toBe('')
   const style = document.head.appendChild(document.createElement('style'))
@@ -308,7 +308,7 @@ it('shows a data-defined network mark and its notices and includes all networks 
 
     // Check the Electron entry point's wiring without starting the desktop app.
     const main = readFileSync('src/main/index.ts', 'utf8')
-    expect(main).toContain("import { themeNotices } from '../shared/trademarks'")
+    expect(main).toContain("import { networkNotices, themeNotices } from '../shared/trademarks'")
     expect(main).toContain("credits: ['Trademarks', ...Object.values(themeNotices).flat()].join('\\n\\n')")
   } finally {
     delete themeNotices[id]
@@ -810,7 +810,7 @@ function changeInput(input, value) {
   })
 }
 
-it('previews color edits, resets them, and restores a saved copy before rendering', () => {
+it('previews color edits, resets them, and restores a saved copy before rendering', async () => {
   const stylesheet = document.head.appendChild(document.createElement('style'))
   stylesheet.textContent = css
   try {
@@ -819,18 +819,21 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     expect(action('Delete', perkos)).toBeUndefined()
     act(() => action('Duplicate', perkos).click())
     const documentRoot = document.documentElement
-    const picker = () => [...document.querySelectorAll('.theme-color')].find(label => label.textContent === 'bg-rgb').querySelector('input')
+    const picker = () => [...document.querySelectorAll('.theme-studio-swatch label')]
+      .find(label => label.textContent.startsWith('Background')).querySelector('input')
     const initial = picker().value
     changeInput(picker(), '#224466')
-    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
+    expect(document.querySelector('.theme-studio-sample').style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
+    expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
     act(() => action('Reset').click())
     expect(picker().value).toBe(initial)
     act(() => action('Cancel').click())
     expect(documentRoot.style.getPropertyValue('--bg-rgb')).toBe('')
     const reopened = openMore()
     act(() => action('Duplicate', reopened).click())
-    changeInput(picker(), '#336699')
-    act(() => action('Save').click())
+    changeInput(picker(), '#224466')
+    expect(action('Save as local theme').disabled).toBe(false)
+    await act(async () => action('Save as local theme').click())
     const id = window.perkosTheme.getPreference()
     const copy = openMore(document.querySelector('[aria-label="PerkOS copy"]'))
     act(() => action('Rename', copy).click())
@@ -848,7 +851,7 @@ it('previews color edits, resets them, and restores a saved copy before renderin
     })
     try {
       expect(page.document.documentElement.dataset.theme).toBe(id)
-      expect(page.document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('51, 102, 153')
+      expect(page.document.documentElement.style.getPropertyValue('--bg-rgb')).toBe('34, 68, 102')
       expect(page.perkosTheme.themes[id].label).toBe('My palette')
     } finally {
       page.close()
