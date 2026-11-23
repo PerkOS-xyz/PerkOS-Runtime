@@ -4,23 +4,28 @@ Model setup failures can block work, a missed device permission can grant more a
 
 ## Screens reviewed
 
-The table uses the eight PNGs from the app's Settings proof run, under `.perkos/proof/`. The preview tiles inside Themes show samples of other palettes. The live interface in that capture is Stellar.
+The app captured all eight Settings destinations. Find them by screen name in the [task proof folder](../../.perkos/proof/). The Themes capture shows the Stellar interface with palette samples inside the gallery.
 
-| Screen | Capture view | Size | Theme | PNG |
-| --- | --- | --- | --- | --- |
-| Settings menu (open) | No registered view | — | — | Source review in `UserMenu.tsx` |
-| General and Settings rail | `settings` | 1440×900 | PerkOS | `shot-a055e7bd-6dc3-4874-8513-9e07366530a1.png` |
-| This computer | `settings-computer` | 1440×900 | PerkOS | `shot-73378718-b68c-4413-92e8-6a2171a3d534.png` |
-| Models and runtimes (labeled Models) | `settings-models` | 1440×900 | PerkOS | `shot-d5ed439e-37f4-4b7c-8a2d-a3b6b8f2867c.png` |
-| Voice | `settings-voice` | 1024×700 | PerkOS | `shot-02bb8678-d74a-4ead-9307-311503c2e290.png` |
-| Devices | `devices` | 1024×700 | PerkOS | `shot-dddc26c9-23b8-489c-b312-3d0c4b65caba.png` |
-| Themes, scrolled to Networks | `themes-stellar` | 1440×900 | Stellar | `shot-d0696656-3d1b-49f9-a6c4-31595a8fbc5d.png` |
-| Account | `account` | 1024×700 | PerkOS | `shot-124beb11-d799-44ed-b705-c9c63a7ac3a0.png` |
-| Health (in Activity) | `health` | 1024×700 | PerkOS | `shot-8ba33fb9-81cc-4d9f-8f5e-a2780e19f24e.png` |
+| Screen | Proof screen name | Size | Theme |
+| --- | --- | --- | --- |
+| General and Settings rail | `settings` | 1440×900 | PerkOS |
+| This computer | `settings-computer` | 1440×900 | PerkOS |
+| Models and runtimes (labeled Models) | `settings-models` | 1440×900 | PerkOS |
+| Voice | `settings-voice` | 1024×700 | PerkOS |
+| Devices | `devices` | 1024×700 | PerkOS |
+| Themes, scrolled to Networks | `themes-stellar` | 1440×900 | Stellar |
+| Account | `account` | 1024×700 | PerkOS |
+| Health (in Activity) | `health` | 1024×700 | PerkOS |
 
-### Capture limits
+### Missing captures
 
-`npm run shot` exited with Electron `SIGABRT` before it could print the views. Reading the registry confirmed the view names and the theme capabilities. The project workflow leaves the renderer build and desktop captures to the app, which attaches up to eight requests per run. Both requested sizes are represented in the proof. Each destination has one size only. The CLI has no theme override for arbitrary views, PerkOS Light is registered for the board only, and Stellar is registered for the Themes gallery. There is no open Settings menu or expanded-provider view. Closing those fixture gaps would require changes outside this review. The rankings below use the captured layouts and explicitly identified source behavior. Live interaction, other sizes for each screen, and PerkOS Light and Stellar across Settings remain unverified.
+- The open Settings menu was reviewed from `UserMenu.tsx`. The registry has no open-menu view.
+- Expanded Claude Code, Codex and Grok setup, and the open Groq key form, were reviewed from source. The registry has no expanded-provider view.
+- PerkOS Light is missing for all eight screens. The registry offers PerkOS Light for the board only.
+- Stellar is missing for General, This computer, Models, Voice, Devices, Account and Health. Themes has Stellar proof only.
+- At 1024×700, General, This computer, Models and Themes have no capture in this proof. At 1440×900, Voice, Devices, Account and Health have no capture in this proof.
+
+The rankings use the layouts shown above and the component behavior identified in each finding. Keyboard traversal, focus recovery and motion timing remain unverified in the desktop app.
 
 ### Keyboard, type, contrast and movement
 
