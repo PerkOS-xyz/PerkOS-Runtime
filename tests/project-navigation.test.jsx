@@ -608,9 +608,10 @@ it.each([false, true])('shows Live in the agent chat based on paired-device stat
     await start(undefined, false, {}, undefined, onDevice)
     await act(async () => { container.querySelector('[data-home-chat="mia"]').click() })
     expect(container.querySelector('.stage h1').textContent).toBe('Mia')
-    expect(container.querySelector('.stage button[aria-label="Dictate"]')).not.toBeNull()
+    const dictate = container.querySelector('.stage button[aria-label="Dictate"]')
+    expect(dictate?.getAttribute('aria-pressed')).toBe('false')
     const live = container.querySelector('.stage button[aria-label="Live conversation"]')
-    expect(live?.getAttribute('aria-pressed')).toBe(onDevice ? undefined : 'false')
+    expect(live?.getAttribute('aria-pressed')).toBe(onDevice ? undefined : 'true')
   } finally {
     Conversation.mockImplementation(mock)
   }
