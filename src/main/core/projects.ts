@@ -29,7 +29,7 @@ import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
-import { validDigest } from '../../shared/review-coverage'
+import { coverage, validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
@@ -510,6 +510,7 @@ export class Projects extends Service {
 
   setMergeAfterApproval(id: string, on: boolean): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
+    if (on && this.boardColumns(id)) throw new Error('This board requires a person to accept each merge.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeAfterApproval: on })
     return this.project(id)!
   }
@@ -605,6 +606,7 @@ export class Projects extends Service {
 
   setReview(id: string, review: 'person' | 'reviewer'): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
+    if (review !== 'reviewer' && this.boardColumns(id)) throw new Error('This board requires its assigned reviewer.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { review })
     if (review === 'person') {
       for (const task of this.board(id)) {
@@ -1460,20 +1462,54 @@ export class Projects extends Service {
     return this.task(id, projectId)!
   }
 
+  reviewSeat(projectId: string) {
+    const column = this.boardColumns(projectId)?.find(each => each.kind === 'review')
+    return column?.kind === 'review' ? this.desk(projectId).team?.find(each => each.seat === column.seat) : undefined
+  }
+
+  hasWorkflowReview(task: Task): boolean {
+    if (!currentReviewApproval(task) || task.reviewApproval?.source !== reviewSource(task)) return false
+    const seat = this.reviewSeat(task.projectId)
+    const review = task.reviews?.find(each => each.id === task.reviewApproval?.reviewId)
+    if (!seat || review?.agentId !== seat.agentId || review.nodeId !== seat.nodeId
+      || (seat.agentId === task.agentId && seat.nodeId === task.ownerNode)) return false
+    if (!review.part) return true
+    const parts = task.reviews?.filter(each => each.part?.group === review.id) ?? []
+    return review.part.group === review.id && parts.length === review.part.total && new Set(parts.map(part => part.part!.index)).size === review.part.total
+      && parts.every(part => part.agentId === seat.agentId && part.nodeId === seat.nodeId && part.source === review.source
+        && part.tree === review.tree && part.state === 'approved' && part.finishedAt !== undefined && coverage(part) !== 'unproved')
+  }
+
   /** Park a current approval from the bound reviewer for the person's decision. */
-  recordTaskReviewApproval(id: string, reviewId: string): Task {
+  recordTaskReviewApproval(id: string, reviewId: string, record: Pick<WorkRecord, 'reviewedBy' | 'reviewedOn' | 'reviewedAt' | 'lookAfterMerge'> = {}): Task {
     const task = this.task(id)
-    const column = task && this.boardColumns(task.projectId)?.find(each => each.kind === 'review')
-    if (!task || !this.owns(task) || column?.kind !== 'review') throw new Error('This task has no active review workflow.')
-    const seat = this.desk(task.projectId).team?.find(each => each.seat === column.seat)
-    const review = task.reviews?.find(each => each.id === reviewId)
+    const review = task?.reviews?.find(each => each.id === reviewId)
     const reviewApproval = readTaskReviewApproval({ reviewId, source: review?.source, tree: review?.tree, at: review?.finishedAt })
-    if (!seat || !review || review.agentId !== seat.agentId || review.nodeId !== seat.nodeId
-      || review.source !== reviewSource(task) || !currentReviewApproval({ ...task, reviewApproval })) {
+    if (!task || !this.owns(task) || task.reviewAttempt !== reviewId || !this.hasWorkflowReview({ ...task, reviewApproval })) {
       throw new Error('A current approval from the assigned reviewer is needed.')
     }
-    this.ctx.oplog.write(projectScope(task.projectId), TASK, id, { reviewApproval })
-    return this.task(id)!
+    return this.writeWork(task, { ...record, reviewAttempt: null, reviewNotice: null }, undefined, undefined, { reviewApproval })
+  }
+
+  invalidateWorkflowReview(task: Task): Task {
+    return this.writeWork(task, { reviewTree: null }, undefined, undefined, this.resetWorkflowReview())
+  }
+
+  private resetWorkflowReview() {
+    return {
+      reviewApproval: null, reviewAttempt: null, reviewRetry: null, reviewedBy: null, reviewedOn: null,
+      reviewedAt: null, reviewNotice: null, lookAfterMerge: null, dispatchState: null,
+      approvedHead: null, approvalBy: null, mergeApproval: null,
+    }
+  }
+
+  recordWorkflowDecision(id: string, record: WorkRecord & { status: 'Backlog' | 'Done' }, by?: Initiator, merge?: { via: MergePath; at?: number }): Task {
+    const task = this.task(id)
+    if (!task || !this.owns(task) || task.status !== 'Review' || !this.boardColumns(task.projectId)
+      || (record.status === 'Done' && !this.hasWorkflowReview(task))) {
+      throw new Error('This workflow decision is no longer available.')
+    }
+    return this.writeWork(task, record, by, merge)
   }
 
   /**
@@ -1553,9 +1589,10 @@ export class Projects extends Service {
       const repair = record.repair ?? current.repair
       if (repair?.prefer !== undefined) fields.repair = { ...repair, prefer: undefined }
     }
-    if (current.reviewApproval && ['result', 'proof', 'worktree', 'reviewTree', 'splitFrom', 'editedAt', 'diffStart', 'diffBase', 'branch', 'pushRepo', 'status']
+    if (current.reviewApproval && ['reviewedAt', 'result', 'proof', 'blockedProof', 'worktree', 'reviewTree', 'splitFrom', 'editedAt', 'diffStart', 'diffBase', 'branch', 'pushRepo', 'status']
       .some(key => key in fields && !isDeepStrictEqual(fields[key] ?? undefined, current[key as keyof Task]))) {
-      fields.reviewApproval = null
+      if (record.status === 'Done' || record.status === 'Backlog') fields.reviewApproval = null
+      else Object.assign(fields, this.resetWorkflowReview())
     }
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
     this.transition(current, this.task(id)!, by, merge, record.journalDecision)
