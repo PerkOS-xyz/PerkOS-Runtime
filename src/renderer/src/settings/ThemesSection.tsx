@@ -166,12 +166,13 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
   let shown = 0
   for (const entry of Object.entries(appearance.themes)) {
     const [id, { label, scheme, caption }] = entry
-    if (!label.toLowerCase().includes(query)) continue
+    const group = appearance.getCustomTheme(id) ? 'Your themes'
+      : id === 'perkos' || id === 'perkos-light' ? 'PerkOS'
+      : caption ? 'Networks'
+      : scheme === 'dark' ? 'Dark' : 'Light'
+    if (!label.toLowerCase().includes(query) && !group.toLowerCase().includes(query) && !scheme.includes(query)) continue
     shown += 1
-    if (appearance.getCustomTheme(id)) groups['Your themes'].push(entry)
-    else if (id === 'perkos' || id === 'perkos-light') groups.PerkOS.push(entry)
-    else if (caption) groups.Networks.push(entry)
-    else groups[scheme === 'dark' ? 'Dark' : 'Light'].push(entry)
+    groups[group].push(entry)
   }
 
   const closeMenu = (): void => {
