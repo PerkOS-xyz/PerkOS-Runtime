@@ -72,7 +72,10 @@
     "name": "Show and choose the repository on the board",
     "prompt": "Add the repository selector to TaskDialog and carry it through save and start. Display target labels on regular and compact cards, task detail and predecessor links. Show unavailable and archived targets and label the primary workspace. Display the lock from persisted task state and use repository identity for labels when short names collide. Allowed files: src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/CompactTask.tsx, src/renderer/src/work/Dialogs.tsx, tests/compact-board.test.jsx, tests/task-dialog.test.jsx, tests/shot-board.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Both layouts and the dialog show the right repository for three cards, changing a target is disabled once locked, cross-repository waits open the right card, and the legacy single-folder flow is unchanged. Cards with identical short repository names remain distinguishable.",
-    "waits": []
+    "waits": [
+      "identity",
+      "task-target"
+    ]
   },
   {
     "key": "settings",
@@ -96,6 +99,8 @@
       "task-target",
       "build",
       "peers",
+      "sparky",
+      "board",
       "settings"
     ]
   }
