@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from 'react'
 import { compileThemeTemplate } from '../../public/theme-palette.js'
 import type { PortableThemeFile, ThemeScheme, ThemeTemplate, ThemeTemplateColors, ThemeTemplateImage } from '../../../shared/themes'
 import { MAX_THEME_IMAGE_BYTES, validateThemeTemplateImage } from '../../../shared/theme-template-images'
-import { MAX_THEME_TEMPLATE_BYTES } from '../../../shared/theme-template-file'
+import { MAX_THEME_TEMPLATE_BYTES, readThemeTemplate } from '../../../shared/theme-template-file'
 import { networkNotices } from '../../../shared/trademarks'
 import type { NetworkHeaderDraft } from '../ThemeBranding'
 import { ThemeStudioPreview } from './ThemeStudioPreview'
@@ -310,7 +310,14 @@ export function ThemeStudio({ initial, defaults, fresh, focusName, onSave, onExp
       <div className="theme-actions">
         <button type="submit" className="primary" disabled={!valid || saving}>Save as local theme</button>
         <button type="button" className="ghost" disabled={!valid || saving}
-          onClick={() => onExport(output)}>Export theme</button>
+          onClick={() => {
+            setSaveError('')
+            try {
+              onExport(readThemeTemplate(output))
+            } catch (error) {
+              setSaveError(error instanceof Error ? error.message : 'The theme could not be exported.')
+            }
+          }}>Export theme</button>
         <button type="button" className="ghost" disabled={saving || pendingImages > 0} onClick={() => {
           setShowNetwork(Boolean(initial.networkHeader))
           setNetwork(networkDraft(initial.networkHeader))

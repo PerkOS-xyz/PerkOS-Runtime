@@ -394,10 +394,11 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (tests) hearFailure(found, line)
       options.onLine?.(line)
     } : undefined
+    const env = { CI: '1', ...(workers === undefined ? {} : { PERKOS_TEST_MAX_WORKERS: String(workers) }) }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
       result = await runShell({
-        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env: { CI: '1' },
+        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env,
         ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
       })
     } catch (error) {
@@ -425,7 +426,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         const command = options.retryUntouchedInPlace === false ? undefined : await fileCommand(folder, check.command)
         if (!failedFiles.own.length && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
-          result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+          result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs, env, ...(signal === undefined ? {} : { signal }) })
           const passed = result.code === 0 && !result.timedOut
           options.onRetried?.(failedFiles.untouched, passed)
           prefix += passed
@@ -451,7 +452,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
           let output = result.output
           if (command) {
             const quoted = `'./${file.replace(/'/g, "'\\''")}'`
-            const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs, env: { CI: '1' }, ...(signal === undefined ? {} : { signal }) })
+            const isolated = await runShell({ command: `${command} ${quoted}`, cwd: folder, timeoutMs, env, ...(signal === undefined ? {} : { signal }) })
             isolatedPassed &&= isolated.code === 0 && !isolated.timedOut
             if (failedFiles?.own.includes(file)) options.onRetried?.([file], isolated.code === 0 && !isolated.timedOut)
             if (isolated.timedOut) {

@@ -14,6 +14,9 @@ export const MAX_BUILDER_LIMIT = 25
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
+  | { kind: 'load'; load: number; cores: number }
+  | { kind: 'memory'; freePercent: number }
+  | { kind: 'merge' }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
