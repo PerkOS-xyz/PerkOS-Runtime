@@ -254,7 +254,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
   const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
-      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} onOpenProject={onOpenProject}
+      <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} rulesToReview={summary?.rulesToReview} onOpenProject={onOpenProject}
         openTaskGroups={workload === 'failed' ? undefined : workload?.openTaskGroups} graph={summary?.graph}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (

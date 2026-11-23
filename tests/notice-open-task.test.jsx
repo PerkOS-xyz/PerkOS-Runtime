@@ -71,3 +71,14 @@ it('opens the task when the tasks arrive after an empty board', async () => {
   await render([task('b1', 'B'), task('b2', 'B')])
   expect(host.querySelector('[role="dialog"]')?.getAttribute('data-task')).toBe('b1')
 })
+
+it('shows task questions in board notifications and leaves rule proposals to Home', async () => {
+  const question = { id: 'question', to: 'person', kind: 'question', taskId: 'b1', text: 'Which checks should run?' }
+  const rule = { ...question, id: 'rule', text: 'Record test results.', action: { kind: 'accept-rule', label: 'Accept', rule: 'Record test results.' } }
+  window.perkos.coordination.get = async () => ({ messages: [question, rule] })
+  await act(async () => root.render(
+    <ProjectBoard project={project} open={{ taskIds: [], notifications: true, version: 1 }}
+      tasks={[task('b1', 'B')]} agents={[]} crews={[]} work={[]} onEdit={noop} />))
+  expect(host.textContent).toContain(question.text)
+  expect(host.textContent).not.toContain(rule.text)
+})

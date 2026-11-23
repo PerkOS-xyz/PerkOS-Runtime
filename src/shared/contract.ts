@@ -1038,6 +1038,7 @@ export interface HomeSummary {
   agents: AgentLoad[]
   /** Work waiting for the person's review, from any business. */
   review: Array<import('./needs-you').NeedsYouItem & { orgId: string; agentId?: string }>
+  rulesToReview?: { projectId: string; id: string; rule: string; since: number; tasks: string[] }[]
   graph: { nodes: GraphNode[]; links: GraphLink[] }
 }
 

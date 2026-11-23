@@ -2279,7 +2279,6 @@ export class Work extends Service {
     const worktree = task.worktree
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
-      this.ctx.get('coordinator')?.proposeRule(task)
       this.ctx.projects.recordApproval(task, by)
       return this.done(workflow
         ? this.ctx.projects.recordWorkflowDecision(taskId, { status: 'Done', feedback: null, approvalBy: 'person', journalDecision: 'approved' }, by)
@@ -2339,7 +2338,6 @@ export class Work extends Service {
       const comparison = workflow ? undefined : await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree)
       if (this.gone()) throw new Error('Work stopped.')
       if (current && !current()) return this.ctx.projects.task(taskId)!
-      this.ctx.get('coordinator')?.proposeRule(task)
       const approved = this.ctx.projects.record(taskId, {
         ...comparison,
         ...(shipped.summary !== undefined || shipped.pr.url !== task.pr ? { changeSummary: shipped.summary ?? null } : {}),
@@ -2352,7 +2350,6 @@ export class Work extends Service {
     if (reviewer && shipped.kind === 'nothing') return this.finishEmptyApproval(task, by)
     if (reviewer) this.journalEmptyApproval(task, 'The repository has no GitHub origin.', by)
     const local = { ...task, mergeApproval: approval, pr: undefined }
-    this.ctx.get('coordinator')?.proposeRule(task)
     this.ctx.projects.recordApproval(task, by)
     if (shipped.kind === 'branch') {
       const fields = { ...mergeJournal(local), by }
@@ -4905,6 +4902,7 @@ export class Work extends Service {
       this.ctx.projects.recordWorkflowDecision(taskId, { ...patch, status: 'Backlog' }, from)
     } else this.ctx.projects.record(taskId, patch, from)
     const task = this.ctx.projects.task(taskId)!
+    if (by !== 'sparky') this.ctx.get('coordinator')?.proposeRule(task)
     // Retire the old request so a later approval can prepare a fresh card, even for the same head.
     if (previous?.mergeRequest && previous.mergeRequest.state !== 'merged') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', taskId, { id: null })
