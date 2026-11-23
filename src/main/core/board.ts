@@ -57,7 +57,7 @@ export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
+const DISPATCH: readonly DispatchState[] = ['prerequisite_wait', 'command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */

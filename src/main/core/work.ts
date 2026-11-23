@@ -57,13 +57,14 @@ import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { leftover, wasMerged } from '../../shared/leftover'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
+import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { PAUSED } from './brakes'
 import { CATCH_UP_NOTICE, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, DEFAULT_SENSITIVE_PATHS, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, reviewedTree } from './reviewer-merge'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
@@ -191,6 +192,7 @@ interface Run {
   manual?: boolean
   moved?: boolean
   retryBuild?: true
+  preflightInBacklog?: boolean
   connectionFailure?: string
   wait?: ReadyWait
 }
@@ -801,6 +803,10 @@ export class Work extends Service {
       const task = this.ctx.projects.task(id)
       if (!task || !this.ctx.projects.owns(task)) continue
       run.pausedForUpdate = true
+      if (run.preflightInBacklog && task.status === 'Backlog') {
+        run.controller.abort()
+        continue
+      }
       this.deferred.add(id)
       this.noteReady(task, 'updating')
       this.ctx.projects.record(id, { dispatchState: 'after_update', error: 'Paused for an app update' })
@@ -1830,7 +1836,7 @@ export class Work extends Service {
       const task = this.ctx.projects.task(id)
       if (!task || !this.ctx.projects.owns(task)) continue
       this.removeRun(id)
-      this.deferBuild(task)
+      if (!run.preflightInBacklog) this.deferBuild(task)
     }
     this.push(true)
   }
@@ -1885,7 +1891,7 @@ export class Work extends Service {
     if (stage.kind !== 'legacy') {
       if (stage.kind === 'plan' && builderSlot && task.planning !== undefined) return
       const agent = this.stageAgent(task, stage)
-      this.checkDependencies(task)
+      if (!resumed || stage.kind === 'plan') this.checkDependencies(task, by, stage.kind === 'build')
       if (stage.kind === 'plan') {
         if (builderSlot && this.busy(agent.id)) throw new Error('The assigned planner is already working on another task.')
         this.startPlanning(task, agent)
@@ -1917,17 +1923,24 @@ export class Work extends Service {
         throw new Error(NO_ACCESS_BUILDER)
       }
       if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-      this.checkDependencies(task, by, true)
+      if (!resumed) this.checkDependencies(task, by, true)
     }
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
     const defer = this.ctx.nodes.updater?.holdingStarts === true
+    const projectFolder = this.ctx.projects.project(task.projectId)?.folder
+    const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && projectFolder !== undefined
+      && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
+    if (task.dispatchState === 'prerequisite_wait' && defer) return
+    if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
+      this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.' }, by)
+    }
     if (defer) {
       this.deferred.add(taskId)
     } else {
       this.deferred.delete(taskId)
     }
-    this.ctx.projects.recordBuild(taskId, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK ? PERSON_SENT_BACK : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    if (!preflightInBacklog || defer) this.recordQueuedBuild(task, by, resumed, defer)
     if (defer) {
       this.noteReady(task, 'updating')
       this.note()
@@ -1936,19 +1949,33 @@ export class Work extends Service {
     }
     if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, this.ctx.projects.board(task.projectId))
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
-    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
+    this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, preflightInBacklog, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
     this.next()
     return 'build'
   }
 
+  private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK ? PERSON_SENT_BACK : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+  }
+
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
+    const reason = this.dependencyNotice(task)
+    if (reason === undefined) return
+    if (task.status === 'Backlog' && this.ctx.projects.owns(task) && (by !== undefined || reset)) {
+      if (reset && (task.dispatchState !== 'prerequisite_wait' || task.waitNotice === undefined)) this.ctx.projects.record(task.id, { dispatchState: 'prerequisite_wait', waitNotice: reason }, by)
+    } else if (reset && task.status === 'In progress') {
+      this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'prerequisite_wait', waitNotice: reason }, by)
+    }
+    throw new Error(reason)
+  }
+
+  private dependencyNotice(task: Task): string | undefined {
     const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(task.id) ?? []
     if (waits.length === 0) return
-    if (reset) this.ctx.projects.record(task.id, { status: 'Backlog' }, by)
     const names = waits.map(parent => parent.code ?? parent.name).join(', ')
-    throw new Error(`Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`)
+    return `Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`
   }
 
   private stageAgent(task: Task, stage: ReturnType<Context['projects']['taskStage']>): Bot {
@@ -2089,7 +2116,7 @@ export class Work extends Service {
     }
     const run = this.runs.get(taskId)
     if (run === undefined) {
-      if (subject?.status !== 'In progress' || subject.reviewAttempt !== undefined || !this.ctx.projects.owns(subject)) return
+      if ((subject?.status !== 'In progress' && subject?.dispatchState !== 'prerequisite_wait') || subject.reviewAttempt !== undefined || !this.ctx.projects.owns(subject)) return
       this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
       this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject.code, projectId: subject.projectId, agentId: subject.agentId, by })
       this.push(true)
@@ -5033,7 +5060,10 @@ export class Work extends Service {
       // Let the handoff replace this run if dispatch woke before its move handler.
       if (task?.status === 'In progress' && task.dispatchState === 'queued' && task.agentId !== agentId
           && this.movingBuild(task)) continue
-      if (task === undefined || task.status !== 'In progress' || !this.ctx.projects.owns(task) || task.agentId !== agentId || agent === undefined) {
+      const preflightInBacklog = run.preflightInBacklog && task?.status === 'Backlog' && task.dispatchState === 'prerequisite_wait'
+      const stage = task === undefined ? undefined : this.ctx.projects.taskStage(task)
+      const assigned = preflightInBacklog && stage?.kind === 'build' ? stage.seat?.agentId : task?.agentId
+      if (task === undefined || (!preflightInBacklog && task.status !== 'In progress') || !this.ctx.projects.owns(task) || assigned !== agentId || agent === undefined) {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -5044,11 +5074,9 @@ export class Work extends Service {
         this.push(true)
         continue
       }
-      const stage = this.ctx.projects.taskStage(task)
-      if (stage.kind !== 'legacy') {
+      if (stage && stage.kind !== 'legacy') {
         try {
           this.stageAgent(task, stage)
-          this.checkDependencies(task)
         } catch (error) {
           this.removeRun(id)
           this.slotWaits.delete(id)
@@ -5201,11 +5229,22 @@ export class Work extends Service {
     if (review === undefined) this.readyWaits.delete(run.state.taskId)
     const journalRun = new RunJournal(this.ctx, 'build', logFields)
     let failed = false
-    if (review === undefined) journalRun.watch(run.controller.signal)
+    let began = false
     let runtime: string | undefined
     let identity: RuntimeIdentity = { model: '' }
     const start = async (): Promise<void> => {
       run.state.state = 'working'
+      let worktree: string | undefined
+      if (review === undefined && task !== undefined) {
+        const prepared = await this.prepareBuild(task, run)
+        if (prepared === undefined) return
+        worktree = prepared.worktree
+        if (run.preflightInBacklog) {
+          this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
+        }
+      }
+      began = true
+      if (review === undefined) journalRun.watch(run.controller.signal)
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
       this.movement(run, waiting ?? THINKING)
       // Linked computers that show this board see the task being worked here.
@@ -5262,7 +5301,7 @@ export class Work extends Service {
       journalRun.identity = identity
       this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined) {
-        await this.work(run, attempt, agent, picked, journalRun, update => { identity = update }, () => { failed = true })
+        await this.work(run, attempt, agent, picked, worktree, journalRun, update => { identity = update }, () => { failed = true })
       } else { failed = true }
     }
     void start().catch(error => {
@@ -5270,7 +5309,7 @@ export class Work extends Service {
       this.ctx.get('log')?.error('work.step', 'work.ts startRun', error, logFields)
     }).finally(() => {
       clearInterval(orderTimer)
-      if (review === undefined) {
+      if (review === undefined && began) {
         journalRun.finish(run.controller.signal, failed)
         if (task && this.ctx.get('log')) this.ctx.projects.recordWorkDuration(task.id, Math.round(performance.now() - runStarted))
       }
@@ -5294,7 +5333,7 @@ export class Work extends Service {
           }
         }
       }
-      if (review === undefined) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
+      if (review === undefined && began) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
       if (run.connectionFailure !== undefined && !run.controller.signal.aborted) {
         const retry = this.ctx.projects.task(run.state.taskId)
@@ -5324,7 +5363,135 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async prepareBuild(task: Task, run: Run): Promise<{ worktree?: string } | undefined> {
+    const { id, projectId } = task
+    const { signal } = run.controller
+    const folder = this.ctx.projects.project(projectId)?.folder
+    const current = (): Task | undefined => {
+      const latest = this.ctx.projects.task(id)
+      if (!this.gone() && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
+        && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
+        && latest.status === task.status && latest.dispatchState === task.dispatchState
+        && this.ctx.projects.project(projectId)?.folder === folder) return latest
+    }
+    const wait = (reason: string, missing: ReturnType<typeof buildReferences> = []): undefined => {
+      const latest = current()
+      if (!latest || signal.aborted) return
+      const board = this.ctx.projects.board(projectId)
+      const parents = new Set(latest.parents)
+      const labels = missing.map(ref => {
+        const producer = prerequisiteProducer(ref, latest, board)
+        if (!producer) return ref.name
+        // Include links through other projects when checking whether this wait would form a cycle.
+        const pending = [producer]
+        const visited = new Set<string>()
+        while (pending.length > 0) {
+          const next = pending.pop()!
+          if (next.id === id) return ref.name
+          if (visited.has(next.id)) continue
+          visited.add(next.id)
+          for (const parent of next.parents ?? []) {
+            const dependency = this.ctx.projects.task(parent, next.projectId)
+            if (dependency) pending.push(dependency)
+          }
+          for (const outside of next.outsideWaits ?? []) {
+            const dependency = this.ctx.projects.task(outside.taskId, outside.projectId)
+            if (dependency) pending.push(dependency)
+          }
+        }
+        if (parents.size < 50) parents.add(producer.id)
+        return ref.name + ' from ' + (producer.code ?? producer.name)
+      })
+      const notice = labels.length > 0 ? 'Waits for ' + labels.join(', ') : reason
+      if (latest.dispatchState !== 'prerequisite_wait' || latest.waitNotice !== notice || parents.size !== (latest.parents?.length ?? 0)) {
+        this.ctx.projects.recordBuild(id, {
+          status: 'Backlog', dispatchState: 'prerequisite_wait', error: null, waitNotice: notice,
+          ...(parents.size === (latest.parents?.length ?? 0) ? {} : { parents: [...parents] }),
+        })
+      }
+    }
+    if (!current() || signal.aborted) return
+    const dependency = this.dependencyNotice(task)
+    if (dependency !== undefined) return wait(dependency)
+    if (folder === undefined || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return {}
+    try {
+      const repo = await gitStatus(folder)
+      if (!current() || signal.aborted) return
+      if (!repo.repo) return {}
+      const base = await gitBuildBase(folder, signal)
+      if (!current() || signal.aborted) return
+      const refs = buildReferences(task.prompt)
+      if (refs.length > 0) {
+        const missing = base === undefined ? refs : await missingBuildReferences(folder, refs, base.commit, signal)
+        if (!current() || signal.aborted) return
+        if (missing === undefined) return wait('Waits for a readable copy of main to check prerequisites.')
+        if (missing.length > 0) return wait('', missing)
+      }
+      const latest = current()
+      if (!latest || signal.aborted) return
+      if (latest.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
+      const changedWait = this.dependencyNotice(latest)
+      if (changedWait !== undefined) return wait(changedWait)
+      let worktree = latest.worktree
+      let branch = latest.branch
+      if (worktree === undefined || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+        const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: task.name, branch, startAt: base })
+        if (!current()) return
+        worktree = added.worktreePath
+        branch = added.branch
+        const comparison = await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined }, worktree)
+        if (!current()) return
+        this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
+      }
+      if (signal.aborted) return
+      const checkout = await gitStatus(worktree)
+      if (!branch || checkout.branch !== branch || checkout.branch === checkout.base || worktree === folder) {
+        return wait('Waits for its own task branch to become available.')
+      }
+      await gitExclude(worktree, '.perkos/')
+      await gitExclude(worktree, '/.perkos/.perkos-*-tmp-*/')
+      await gitExclude(worktree, 'proof/')
+      if (!current() || signal.aborted) return
+      if (base !== undefined) {
+        const merged = await git(worktree, ['merge-base', '--is-ancestor', base.commit, 'HEAD'], undefined, signal)
+        if (!current() || signal.aborted) return
+        const sentBack = task.feedback !== undefined && task.connectionRetry === undefined && task.editRetries === undefined
+          && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized'
+        if (merged.code !== 0 || sentBack) {
+          const open = await git(worktree, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], undefined, signal)
+          if (!current() || signal.aborted) return
+          if (open.code === 0 && open.stdout.trim() !== base.commit) return wait('Waits for the current merge to be finished before updating from main.')
+          if (open.code !== 0) {
+            if (sentBack) await gitRecordTaskWork(worktree, branch)
+            if (!current() || signal.aborted) return
+            const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit)
+            if (!current() || signal.aborted) return
+            this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
+            if (result.kind === 'dirty' || (result.kind === 'conflicts' && !result.kept)) return wait('Waits for its task branch to be updated from main. ' + mergeBaseMessage(result))
+            if (result.kind === 'conflicts') {
+              const note = resolveConflictsNote(result.files)
+              this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
+            }
+          }
+        }
+      }
+      const ready = current()
+      if (!ready || signal.aborted) return
+      if (ready.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
+      const newWait = this.dependencyNotice(ready)
+      if (newWait !== undefined) return wait(newWait)
+      return { worktree }
+    } catch (error) {
+      return wait('Waits for its task branch to be updated from main. ' + (error instanceof Error ? error.message : String(error)))
+    } finally {
+      const latest = current()
+      if (signal.aborted && latest && !run.pausedForUpdate) {
+        this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', waitNotice: null, error: this.braking ?? 'Stopped before it was done.' })
+      }
+    }
+  }
+
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, worktree: string | undefined, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     let task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -5338,61 +5505,15 @@ export class Work extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     try {
       const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id) ?? ''
-      let folder = project.folder
-      let worktree: string | undefined
+      const folder = worktree ?? project.folder
       if (folder !== undefined && statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
         throw new Error(`The project's folder ${basename(folder)} is gone (it was moved or deleted). Choose it again on the project.`)
       }
-      const repository = folder === undefined ? undefined : await gitStatus(folder)
-      if (this.gone()) return
-      if (folder !== undefined && repository?.repo) {
-        if (task.worktree !== undefined && statSync(task.worktree, { throwIfNoEntry: false })?.isDirectory() === true) {
-          folder = task.worktree
-        } else {
-          const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId: project.id, taskId, shortId: taskId.slice(0, 8), name: task.name, ...(task.branch === undefined ? {} : { branch: task.branch }) })
-          if (this.gone()) return
-          const comparison = await gitTaskComparisonPoints({ ...task, branch: added.branch, diffBase: undefined }, added.worktreePath)
-          const pushRepo = (await gitStatus(folder)).github
-          if (this.gone()) return
-          this.ctx.projects.record(taskId, { ...comparison, branch: added.branch, worktree: added.worktreePath, pushRepo })
-          folder = added.worktreePath
-        }
-        // The app's notes in the worktree (its setup's log) and the agents' proof files never show as the work's changes.
-        await gitExclude(folder, '.perkos/')
-        // A project can allow .perkos itself in .gitignore, for example to track a proof manifest.
-        await gitExclude(folder, '/.perkos/.perkos-*-tmp-*/')
-        await gitExclude(folder, 'proof/')
-        if (this.gone()) return
-        if (task.connectionRetry === undefined && task.editRetries === undefined && task.feedback !== undefined && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized'
-          && (await git(folder, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).code !== 0) {
-          try {
-            let current: MergeBaseResult | undefined
-            try {
-              if (task.branch === undefined) throw new Error('The task has no recorded branch')
-              await gitRecordTaskWork(folder, task.branch)
-            } catch (error) {
-              current = { kind: 'dirty', reason: error instanceof Error ? error.message : String(error) }
-            }
-            if (this.gone()) return
-            current ??= await gitMergeBase(folder, true)
-            if (this.gone()) return
-            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, msg: mergeBaseMessage(current), data: current })
-            if (current.kind === 'conflicts') {
-              const note = current.kept === true ? resolveConflictsNote(current.files) : mergeMainNote(current.files)
-              this.ctx.projects.record(taskId, { feedback: `${task.feedback}\n\n${note}` })
-              task = this.ctx.projects.task(taskId)!
-            }
-          } catch (error) {
-            if (this.gone()) return
-            this.ctx.get('log')?.write('info', 'task.merged_main', { taskId, taskCode: task.code, projectId: project.id, msg: `Left as it was: ${error instanceof Error ? error.message : String(error)}.`, data: { kind: 'unavailable' } })
-            this.ctx.get('log')?.write('warn', 'task.merge_main_unavailable', { taskId, taskCode: task.code, projectId: project.id, msg: 'Could not update from main. Starting the builder on its existing branch.', data: error instanceof Error ? error.message : String(error) })
-          }
-        }
+      if (worktree !== undefined && folder !== undefined) {
         // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
         // It comes from the repository, so in Ask first only a plain install runs on its own.
         const repoRoot = project.folder ?? folder
         await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
-        worktree = folder
       }
       if (this.gone()) return
       // Read the project's check commands so the agent can run them in Ask first without prompts.
