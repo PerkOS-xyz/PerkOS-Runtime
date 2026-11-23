@@ -125,6 +125,7 @@ export type WorkRecord = Partial<{
   splitInto: string[] | null
   changeSize: Task['changeSize'] | null
   files: string[]
+  parents: string[]
   scopeRetried: true
   sizeRepair: Task['sizeRepair'] | null
   splitFrom: Task['splitFrom'] | null
@@ -1705,6 +1706,7 @@ export class Projects extends Service {
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
+    if (record.parents !== undefined) fields.parents = [...new Set(record.parents)].slice(0, 50)
     if (record.files !== undefined) fields.files = readTaskFiles(record.files)
     if (record.scopeRetried !== undefined) fields.scopeRetried = record.scopeRetried
     if (record.mergeChecks !== undefined) fields.mergeChecks = record.mergeChecks

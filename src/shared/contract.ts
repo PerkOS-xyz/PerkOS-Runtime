@@ -328,7 +328,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'prerequisite_wait' | 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
