@@ -56,6 +56,17 @@ it('launches Codex reviews with read-only access even when the workspace grants 
     const fullArgs = vi.mocked(cliLines).mock.lastCall![1]
     expect(fullArgs).toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(fullArgs).not.toContain('--sandbox')
+
+    for await (const _ of runtime.chat({ ...request, workspace: { folder: dir, access: 'ask' } })) { /* drain the turn */ }
+    const askArgs = vi.mocked(cliLines).mock.lastCall![1]
+    expect(askArgs.slice(askArgs.indexOf('--sandbox'), askArgs.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'workspace-write'])
+    expect(askArgs).not.toContain('--dangerously-bypass-approvals-and-sandbox')
+
+    const { workspace: _workspace, ...plainChat } = request
+    for await (const _ of runtime.chat(plainChat)) { /* drain the turn */ }
+    const chatArgs = vi.mocked(cliLines).mock.lastCall![1]
+    expect(chatArgs.slice(chatArgs.indexOf('--sandbox'), chatArgs.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'read-only'])
+    expect(chatArgs).not.toContain('approval_policy="never"')
   } finally {
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })

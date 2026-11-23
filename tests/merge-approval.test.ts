@@ -101,9 +101,9 @@ it('rechecks a legacy ownership refusal once on the same approved head', async (
 
 it('an unsupported summary runtime heals a summary-only block without a model call', async () => {
   const { work, task, project } = fixture()
-  work.ctx.bots.get = () => ({ id: 'codex', runtime: 'codex' })
+  work.ctx.bots.get = () => ({ id: 'codex', runtime: 'hermes' })
   task.mergeRequest.state = 'blocked'
-  task.mergeRequest.reason = 'codex cannot guarantee a review without commands or writes.'
+  task.mergeRequest.reason = 'hermes cannot guarantee a review without commands or writes.'
   await work.prepareMerge(project, task)
   expect(task.mergeRequest).toMatchObject({ id: 'request', state: 'ready', reason: '', summary: 'Add feature · 1 files, +1/-0' })
   expect(work.reviewAnswer).not.toHaveBeenCalled()
