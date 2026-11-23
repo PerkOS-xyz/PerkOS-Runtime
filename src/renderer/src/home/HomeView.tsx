@@ -80,7 +80,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   /** Open the form for a new agent, offered while there is no project yet. */
   onNewAgent: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
-  onStartDesk: (deskId: string, seed: { name?: string; goal?: string }) => void
+  onStartDesk: (deskId: string, seed: { name?: string; goal?: string; folder?: string }) => void
 }) {
   // What Sparky may propose is read against what this computer really has.
   const [desks, setDesks] = useState<DeskCard[]>([])
@@ -227,7 +227,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, runti
   const starts = (
     <div className="home-starts">
       {/* What Sparky proposed: it happens only when the person presses it. */}
-      {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
+      {offered !== undefined && <button type="button" className="home-start" data-primary="true" data-proposed="true" onClick={() => (offered.kind === 'open' ? onOpenProject(offered.projectId, offered.orgId) : onStartDesk(offered.deskId, { ...(offered.name === undefined ? {} : { name: offered.name }), ...(offered.goal === undefined ? {} : { goal: offered.goal }), ...(offered.folder === undefined ? {} : { folder: offered.folder }) }))}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
       {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
       <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />{firstDay ? 'Start a project' : 'Start a new project'}</button>
       {/* Agents are made at a computer: a paired phone or browser is not offered one. */}
