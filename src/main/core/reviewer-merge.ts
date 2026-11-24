@@ -12,7 +12,7 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, matchesGlob } from 'node:path'
 import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
@@ -23,7 +23,7 @@ import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
 import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
@@ -114,6 +114,49 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
 async function removeCheckWorktree(folder: string, path: string, turn?: Pick<CheckTurn, 'log' | 'fields'>, candidate: Candidate = {}): Promise<void> {
   await measureMergePhase(turn, 'cleanup', candidate, () =>
     removeMergeTemp(path, turn?.log, turn?.fields, () => git(folder, ['worktree', 'remove', '--force', path])))
+}
+
+/** Run only the suite configured on the shared base, on the builder's exact unpublished tree. */
+export async function checkPeerBuildSuite(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn, suiteMinutes: number): Promise<TaskProof | undefined> {
+  const folder = project.folder!
+  const signal = turn.signal!
+  const { base, tree, full, buildSuite } = input
+  if (!buildSuite || (!full && !isSafeCheck(buildSuite.command))) return undefined
+  return checkLine.run(turn, async ({ workers }) => {
+    const main = await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal)
+    if ((await git(folder, ['merge-base', '--is-ancestor', base, main], undefined, signal)).code !== 0) return undefined
+    const checks = await readChecks(folder, undefined, async name => {
+      const file = await git(folder, ['show', base + ':' + name], undefined, signal)
+      return file.code === 0 ? file.stdout : undefined
+    })
+    const check = checks.find(check => check.label === 'Tests' && check.command === buildSuite.command)
+    if (!check) return undefined
+    const temporary = await makeMergeTemp('perkos-merge-peer-')
+    const worktree = join(temporary, 'tree')
+    const patch = join(temporary, 'task.patch')
+    const run = (args: string[], cwd = worktree) => git(cwd, args, undefined, signal)
+    try {
+      if ((await run(['worktree', 'add', '--detach', worktree, base], folder)).code !== 0) return undefined
+      if (buildSuite.patch !== '') {
+        await writeFile(patch, buildSuite.patch)
+        if ((await run(['apply', '--index', '--binary', patch])).code !== 0) return undefined
+      }
+      if (await reviewedTree(worktree) !== tree) return undefined
+      const setup = await prepareMergeChecks({
+        projectRoot: folder, worktreePath: worktree, signal, allow: cmd => full || isSafeSetup(cmd),
+      })
+      if (setup === 'skipped' || await reviewedTree(worktree) !== tree) return undefined
+      const [proof] = await runChecks({
+        folder: worktree, base, checks: [check], full, workers, signal, suiteMinutes, retryUntouchedInPlace: false,
+        onFinished: checkJournal(turn.log, turn.fields ?? {}),
+      })
+      signal.throwIfAborted()
+      return proof && await reviewedTree(worktree) === tree ? { ...proof, tree } : undefined
+    } finally {
+      await removeCheckWorktree(folder, worktree, turn, { base, tree })
+      await removeRunTemp(temporary)
+    }
+  })
 }
 
 /** Package scripts can be discovered without perkos.json, so prepare locked npm projects too. */

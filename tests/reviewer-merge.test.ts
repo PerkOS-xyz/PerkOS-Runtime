@@ -15,7 +15,7 @@ import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/mai
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -200,6 +200,31 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
   },
 )
+
+it('runs build proof on the peer only after reconstructing the unpublished task tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const command = 'npm test'
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command }] }))
+  write('unpublished', 'only on the builder\n')
+  const tree = await reviewedTree(repo)
+  const patch = execFileSync('git', ['diff', '--binary', base, tree], { cwd: repo, encoding: 'utf8' })
+  const runner = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    expect(cwd).not.toBe(repo)
+    expect(await reviewedTree(cwd)).toBe(tree)
+    expect(existsSync(join(cwd, 'unpublished'))).toBe(true)
+    return { code: 0, signal: null, timedOut: false, output: 'Finished the suite' }
+  })
+  const input = { base, head: base, tree, full: true, buildSuite: { patch, command, runId: 'build' } }
+  const turn = { code: 'peer-build', kind: 'build' as const, signal: AbortSignal.timeout(20_000) }
+  const linkedProject = { ...project, folder: repo }
+  expect(await checkPeerBuildSuite(linkedProject, task, { ...input, tree: '0'.repeat(40) }, turn, 20)).toBeUndefined()
+  expect(runner).not.toHaveBeenCalled()
+  expect(await checkPeerBuildSuite(linkedProject, task, input, turn, 20)).toMatchObject({
+    label: 'Tests', command, tree, status: 'passed', note: expect.stringContaining('Finished the suite'),
+  })
+  expect(runner).toHaveBeenCalledOnce()
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-peer-')
+})
 
 it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
   vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
