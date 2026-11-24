@@ -41,6 +41,7 @@ import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, Ta
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
+import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -779,6 +780,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'listeners.test': (projectId, id, sample) => ctx.listeners.test(text(projectId, 'project'), text(id, 'listener'), sample),
     'listeners.log': (projectId, id) => ctx.listeners.log(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.endpoint': (projectId, id) => ctx.listenerWebhook.endpoint(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.rotateKey': (projectId, id) => ctx.listenerWebhook.rotateKey(text(projectId, 'project'), text(id, 'listener')),
     'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
@@ -1026,7 +1029,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
-        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
+        const reuseLocalProof = field(request, 'reuseLocalProof') === true
+        const mergeAttemptId = field(request, 'mergeAttemptId')
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
+          ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}) })
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),

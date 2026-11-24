@@ -56,6 +56,7 @@ import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
 import { Listeners, ListenerScheduler } from './listeners'
+import { ListenerWebhook } from './listener-webhook'
 import { watchRoutines } from './routines'
 import { watchOutsideWaits } from './outside-waits'
 import { recoverUpdate } from './update-restore'
@@ -183,6 +184,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(OplogSync)
   await ctx.plugin(Listeners, options.now === undefined ? {} : { now: options.now })
+  await ctx.plugin(ListenerWebhook, { dataDir: options.dataDir, ...(options.now === undefined ? {} : { now: options.now }) })
+  await ctx.listenerWebhook.ready
   await ctx.plugin(ListenerScheduler)
   // Built-in plugins, in this order: the built-in model first, so it heads the models in Settings.
   await ctx.plugin(runtimeBuiltin, { dataDir: options.dataDir })
