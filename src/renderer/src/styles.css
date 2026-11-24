@@ -2096,6 +2096,25 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 }
 @media (max-width: 720px) { .sparky-notes { margin: 12px 12px 0; max-height: 45vh; } }
 @media (prefers-reduced-motion: reduce) { .sparky-note, .sparky-note-detail { animation: none; } .sparky-notes-fold svg, .sparky-note-more svg { transition: none; } }
+
+.question-dialog[open] {
+  display: flex; flex-direction: column; margin: auto; color: var(--text);
+  max-height: calc(100dvh - 32px); padding: clamp(12px, 3vw, 24px); overflow: hidden;
+}
+.question-dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); }
+.question-dialog-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.question-dialog > .dialog-actions { flex: none; }
+.question-dialog .sparky-notes { margin: 0; max-height: none; }
+.question-dialog .sparky-notes-groups { overflow: visible; mask-image: none; }
+.question-dialog .sparky-note { grid-template-columns: 28px minmax(0, 1fr); row-gap: 8px; }
+.question-dialog .sparky-note > .sparky-note-actions { grid-column: 2; min-width: 0; max-width: none; }
+.question-dialog .sparky-note-title { flex-wrap: wrap; }
+.question-dialog .sparky-note-headline { display: block; }
+.question-dialog .sparky-note-detail { max-height: none; overflow: visible; }
+.question-dialog .sparky-note-task,
+.question-dialog .sparky-note-actions button { white-space: normal; overflow-wrap: anywhere; }
+.question-dialog .sparky-note-actions form,
+.question-dialog .sparky-note-actions input:not([type='checkbox']) { min-width: 0; max-width: 100%; }
 .board-lead { margin-left: 8px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); white-space: nowrap; }
 /* Commands also allowed in Ask first, beside the access switch. */
 .allowed { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
