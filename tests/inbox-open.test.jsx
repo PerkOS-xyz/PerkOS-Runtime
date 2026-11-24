@@ -43,11 +43,11 @@ const approval = (chatId, reason) => ({
 
 let host, root, emit, setActive, readRemote
 beforeEach(async () => {
-  vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   const listeners = new Set()
+  const { promise: peerOverviewRead, resolve: markPeerOverviewRead } = Promise.withResolvers()
   emit = event => { for (const listener of listeners) listener(event) }
   setActive = vi.fn(async activeOrgId => emit({ type: 'orgs', orgs, activeOrgId }))
   readRemote = vi.fn(async () => snapshot(remote.id, [
@@ -62,7 +62,10 @@ beforeEach(async () => {
       call: async (nodeId, method, args) => {
         if (method === 'bots.list') return [bot]
         if (method === 'projects.list') return [remote]
-        if (method === 'projects.overview') return [{ projectId: remote.id, orgId: remote.orgId, name: remote.name, threads: [], waiting: 0 }]
+        if (method === 'projects.overview') {
+          if (nodeId === peer.id) markPeerOverviewRead()
+          return [{ projectId: remote.id, orgId: remote.orgId, name: remote.name, threads: [], waiting: 0 }]
+        }
         if (method === 'tasks.list') return nodeId === peer.id ? [remoteTask] : []
         if (method === 'tasks.snapshot') return readRemote(nodeId, args)
         if (method === 'coordination.get') return { messages: [] }
@@ -99,8 +102,13 @@ beforeEach(async () => {
   })
   host = document.body.appendChild(document.createElement('div'))
   root = createRoot(host)
+  // Skip the welcome delay without fast-forwarding App's background timers.
+  const setTimeout = globalThis.setTimeout
+  const startupTimer = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) =>
+    setTimeout(callback, delay === 10000 ? 0 : delay, ...args))
   await act(async () => root.render(<App />))
-  await act(async () => vi.advanceTimersByTimeAsync(10001))
+  startupTimer.mockRestore()
+  await act(async () => { await peerOverviewRead })
   await click(host.querySelector('.rail-tab[aria-label^="Inbox,"]'))
 })
 
@@ -110,7 +118,6 @@ afterEach(async () => {
   localStorage.clear()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
-  vi.useRealTimers()
 })
 
 const click = element => act(async () => element.click())
