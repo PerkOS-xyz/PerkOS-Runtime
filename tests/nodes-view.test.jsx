@@ -235,11 +235,12 @@ it.each([
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
   const overview = routerOverview()
   const status = overview.statuses[mode === 'list' ? 'studio' : 'here']
+  status.builderLoad = { load: 7.3, cores: 14 }
   window.perkos.router = { overview: vi.fn().mockResolvedValue(overview) }
   vi.useFakeTimers()
   await render()
   for (const [limit, hold, line] of [
-    [0, { kind: 'load', load: 38, cores: 14 }, 'Waiting for room: load 38 on 14 cores'],
+    [0, { kind: 'load', load: 38, cores: 14 }, 'Waiting for room: load 38 on 14 cores (last minute)'],
     [0, { kind: 'memory', freePercent: 10 }, 'Waiting for room: 10% memory free'],
     [0, { kind: 'merge' }, 'Waiting for room: merge checks have priority'],
     [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
@@ -251,7 +252,12 @@ it.each([
     Object.assign(status, { limit, hold })
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
     const lines = [...container.querySelector(`${selector} .computer-routing`).children].map(item => item.textContent)
-    expect(lines).toEqual([`2 of ${limit} builders working, 4 agents free`, ...(line === undefined ? [] : [line]), 'Takes moved tasks'])
+    expect(lines).toEqual([
+      `2 of ${limit} builders working, 4 agents free`,
+      ...(line === undefined ? [] : [line]),
+      ...(hold?.kind === 'load' ? [] : ['Builder load · 52% per core (smoothed 1-minute load)']),
+      'Takes moved tasks',
+    ])
   }
 })
 

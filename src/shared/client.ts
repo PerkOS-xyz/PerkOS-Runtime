@@ -82,6 +82,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       overview: () => call('projects.overview'),
       adopt: shared => call('projects.adopt', shared),
       shareRepository: (id, revision) => call('projects.shareRepository', id, revision),
+      folderReadiness: id => call('projects.folderReadiness', id),
       pickFolder: (id, preview) => preview === true ? call('projects.pickFolder', id, true) : call('projects.pickFolder', id),
       setFolderPath: (id, path, picked) => picked === true ? call('projects.setFolderPath', id, path, true) : call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),

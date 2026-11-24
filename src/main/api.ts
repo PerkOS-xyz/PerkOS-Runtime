@@ -1,5 +1,6 @@
 import { parseSetting, personOnlySettings } from '../shared/sparky-settings'
 import { REVIEW_LIMIT } from '../shared/review-limit'
+import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../shared/review'
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
@@ -206,7 +207,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
   'routines.list',
-  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
+  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
@@ -840,6 +841,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return ctx.projects.project(projectId)
     },
+    'projects.folderReadiness': id => {
+      const projectId = text(id, 'project')
+      return visibleToCaller(projectId) ? ctx.projects.folderReadiness(projectId) : undefined
+    },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
@@ -1013,8 +1018,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
-    'tasks.mergeCheckComputer': projectId => {
+    'tasks.mergeCheckComputer': (projectId, suiteCommand) => {
       if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        if (typeof suiteCommand === 'string') return ctx.work.buildSuiteComputer(text(projectId, 'project'), suiteCommand)
         return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
       }
     },
@@ -1026,6 +1032,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
       const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
       const heads = field(request, 'heads')
+      const suite = field(request, 'buildSuite')
+      const patch = field(suite, 'patch'), command = field(suite, 'command'), runId = field(suite, 'runId')
+      const buildSuite = typeof patch === 'string' && Buffer.byteLength(patch) <= MAX_PROOF_PATCH_BYTES
+        && typeof command === 'string' && command.length <= 1024 && typeof runId === 'string' && runId.length <= 128
+        ? { patch, command, runId } : undefined
+      if (suite !== undefined && (!buildSuite || heads !== undefined)) return
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
@@ -1033,7 +1045,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const mergeAttemptId = field(request, 'mergeAttemptId')
         return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
           ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
-          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}) })
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
@@ -1617,6 +1629,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
+      if (method === 'projects.folderReadiness') {
+        return ctx.projects.peerFolderReadiness(text(Array.isArray(args) ? args[0] : undefined, 'project'), computer, through())
+      }
       if (method === 'projects.adopt' && Array.isArray(args)) {
         const value = args[0]
         const id = text(field(value, 'id'), 'project')
