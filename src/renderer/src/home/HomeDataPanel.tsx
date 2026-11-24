@@ -15,6 +15,14 @@ const plural = (value: number, noun: string) => `${value} ${noun}${value === 1 ?
 const activeProjectLimit = 6
 const waitingCount = ({ total, done, review, working }: ProjectProgress) => Math.max(0, total - done - review - working)
 
+function RequestAction({ item, onOpen }: { item: Waiting; onOpen: (item: Waiting) => void }) {
+  const pr = item.action === 'open-pull-request' ? item.pr : undefined
+  const question = !item.mergeStall && item.questionId !== undefined
+  return <button type="button" onClick={() => pr === undefined ? onOpen(item) : void window.perkos.openExternal(pr)}>
+    {pr !== undefined ? 'Open PR' : question ? 'Open question' : item.taskId === undefined ? 'Open project' : 'Open task'}
+  </button>
+}
+
 function taskCounts(project: ProjectProgress) {
   const { done, review, working } = project
   return [
@@ -179,6 +187,8 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
   ] as const
   const building = focus?.building?.[0]
   const queued = focus === undefined ? 0 : waitingCount(focus)
+  const requests = ordered.filter(item => item.projectId === focus?.projectId && item.orgId === focus?.orgId)
+  const oldestRequest = requests[0]
   const problems = focus?.home?.problems
   const issues = problems === undefined ? [] : ([
     [problems.failed, 'failed'], [problems.sentBack, 'sent back'], [problems.mergeBlocked, 'merge blocked'],
@@ -215,7 +225,6 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
           const subject = [item.code, item.taskId === undefined ? project : item.name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
           const sentence = item.mergeStall ? item.reason : type === 'Question' ? `The coordinator has a question about “${subject}”.` :
             type === 'Approve' ? `“${subject}” needs a decision.` : `“${subject}” needs your review.`
-          const pr = item.action === 'open-pull-request' ? item.pr : undefined
           const elapsed = age(item)
           return <li key={JSON.stringify([item.orgId, item.projectId, item.taskId, item.questionId])}>
             <span className="home-chip" data-kind={type}>{type}</span>
@@ -223,9 +232,7 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
             <div className="home-age" data-overdue={elapsed >= day}>
               <time>{duration(elapsed)}</time><i aria-hidden="true" style={width(Math.max(4, Math.min(100, elapsed / day * 100)))} />
             </div>
-            <button type="button" onClick={() => pr === undefined ? onOpenItem(item) : void window.perkos.openExternal(pr)}>
-              {pr !== undefined ? 'Open PR' : type === 'Question' ? 'Open question' : item.taskId === undefined ? 'Open project' : 'Open task'}
-            </button>
+            <RequestAction item={item} onOpen={onOpenItem} />
           </li>
         })}
       </ul>}
@@ -240,9 +247,21 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
         </select>}
       </header>
       {focus === undefined ? <p>No projects yet.</p> : <>
-        <span className="home-chip" data-kind={issues.length ? 'issues' : 'healthy'}>
-          {issues.length ? issues.map(([count, label]) => `${count} ${label}`).join(' · ') : 'No problems'}
-        </span>
+        <section className="home-focus-summary" aria-label="Needs attention">
+          <h3>Needs attention</h3>
+          {oldestRequest === undefined ? <p>No requests for you.</p> : <>
+            <p>{plural(requests.length, 'request')} for you</p>
+            <p><strong>{[oldestRequest.code, oldestRequest.name].filter(Boolean).join(' ')}</strong></p>
+            <p className="home-focus-secondary">{oldestRequest.reason} · Waiting <time>{duration(age(oldestRequest))}</time></p>
+            <RequestAction item={oldestRequest} onOpen={onOpenItem} />
+          </>}
+          {issues.length > 0 && <>
+            <ul className="home-focus-issues" aria-label="Project issues">
+              {issues.map(([count, label]) => <li key={label}>{count} {label}</li>)}
+            </ul>
+            <button type="button" onClick={() => onOpenProject(focus.projectId, focus.orgId)}>Open project</button>
+          </>}
+        </section>
         <div className="home-focus-summary">
           <h3>Happening now</h3>
           <p>{focus.working > 0
