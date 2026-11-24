@@ -1,0 +1,177 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { App } from '../src/renderer/src/App'
+import { projectChatId, sparkyChatId } from '../src/shared/chats'
+
+vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
+vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: () => <main>Home</main> }))
+vi.mock('../src/renderer/src/work/BoardMotion', () => ({
+  BoardMotion: ({ children }) => children,
+  BoardCardMotion: ({ children }) => <li>{children}</li>,
+}))
+vi.mock('../src/renderer/src/work/Dialogs', () => ({
+  STATUSES: ['Backlog', 'In progress', 'Review', 'Done'],
+  TaskDialog: ({ task }) => <div role="dialog" data-task={task?.id} />,
+}))
+vi.mock('../src/renderer/src/nodes/NodeChat', () => ({
+  NodeChat: ({ node, bot }) => <div data-conversation={node.id + ':' + bot.id} />,
+}))
+vi.mock('../src/renderer/src/work/RemoteProjectChat', () => ({
+  RemoteProjectChat: ({ node, projectId, bot }) => <div data-conversation={node.id + ':' + projectChatId(projectId, bot?.id)} />,
+}))
+
+const orgs = [{ id: 'north', name: 'North' }, { id: 'south', name: 'South' }]
+const local = { id: 'local-project', orgId: 'south', name: 'South delivery' }
+const remote = { id: 'remote-project', orgId: 'elsewhere', name: 'Remote delivery' }
+const peer = { id: 'peer', name: 'Studio', state: 'online', linkedAt: 1 }
+const other = { ...peer, id: 'other', name: 'Laptop' }
+const bot = { id: 'builder', name: 'Builder' }
+const task = (projectId, name) => ({
+  id: 'review', projectId, name, code: 'T-1', status: 'Review', priority: 'Medium',
+  prompt: name + ' instructions', result: name + ' result', createdAt: 1, updatedAt: 2,
+})
+const localTask = task(local.id, 'Local review')
+const remoteTask = task(remote.id, 'Remote review')
+const snapshot = (projectId, tasks) => ({ type: 'tasks', projectId, version: 1, revision: 1, tasks })
+const approval = (chatId, reason) => ({
+  chatId, turnId: 'turn', botId: bot.id, tools: [],
+  approvals: [{ id: 'approval', tool: reason, reason, state: 'asking', askedAt: 3 }],
+})
+
+let host, root, emit, setActive, readRemote
+beforeEach(async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  const listeners = new Set()
+  emit = event => { for (const listener of listeners) listener(event) }
+  setActive = vi.fn(async activeOrgId => emit({ type: 'orgs', orgs, activeOrgId }))
+  readRemote = vi.fn(async () => snapshot(remote.id, [
+    remoteTask, { ...remoteTask, id: 'other-task', name: 'Unrelated task', prompt: 'Unrelated instructions' },
+  ]))
+  const empty = async () => []
+  vi.stubGlobal('perkos', {
+    onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    nodes: {
+      self: async () => ({ id: 'here', name: 'Workstation' }),
+      list: async () => [other, peer],
+      call: async (nodeId, method, args) => {
+        if (method === 'bots.list') return [bot]
+        if (method === 'projects.list') return [remote]
+        if (method === 'projects.overview') return [{ projectId: remote.id, orgId: remote.orgId, name: remote.name, threads: [], waiting: 0 }]
+        if (method === 'tasks.list') return nodeId === peer.id ? [remoteTask] : []
+        if (method === 'tasks.snapshot') return readRemote(nodeId, args)
+        if (method === 'coordination.get') return { messages: [] }
+        if (method === 'plans.get') return undefined
+        if (method === 'chats.live') return [
+          approval(projectChatId(remote.id, bot.id), 'project agent tool'),
+          approval(projectChatId(remote.id), 'team tool'),
+          approval(bot.id, 'agent tool'),
+        ]
+        if (method === 'inbox.proposals' && nodeId === peer.id) return [{
+          chatId: sparkyChatId(remote.id), projectId: remote.id, proposalId: 'proposal', at: 4, label: 'Remote proposal',
+        }]
+        return []
+      },
+    },
+    bots: { list: empty },
+    runtimes: { list: empty },
+    connections: { list: empty },
+    folders: { info: async () => ({}) },
+    profile: { get: async () => ({ name: 'You', introduced: true }) },
+    orgs: { list: async () => ({ orgs, activeOrgId: 'north' }), setActive },
+    projects: {
+      list: async () => [local], chat: { history: empty }, sparky: { history: empty },
+      overview: async () => [{ projectId: local.id, orgId: local.orgId, name: local.name, threads: [], waiting: 0 }],
+    },
+    tasks: { work: empty, list: async () => [localTask], snapshot: async id => snapshot(id, [localTask]) },
+    chats: { live: empty },
+    checks: { list: empty },
+    plans: { get: async () => undefined },
+    inbox: { proposals: empty },
+    brakes: { get: async () => ({ stopped: false }) },
+    coordination: { get: async () => ({ messages: [] }) },
+    home: { summary: async () => ({ projects: [], chats: [], agents: [], actions: [], review: [] }) },
+  })
+  host = document.body.appendChild(document.createElement('div'))
+  root = createRoot(host)
+  await act(async () => root.render(<App />))
+  await act(async () => vi.advanceTimersByTimeAsync(10001))
+  await click(host.querySelector('.rail-tab[aria-label^="Inbox,"]'))
+})
+
+afterEach(async () => {
+  await act(async () => root.unmount())
+  host.remove()
+  localStorage.clear()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+const click = element => act(async () => element.click())
+const button = (label, within = host) => [...within.querySelectorAll('button')].find(el => el.textContent === label)
+const row = (...parts) => [...host.querySelectorAll('.inbox-list > li')].find(el => parts.every(part => el.textContent.includes(part)))
+
+it('opens the selected task once across businesses and keeps the board request consumed on return', async () => {
+  await click(button('Open task', row('Local review')))
+  expect(setActive).toHaveBeenCalledExactlyOnceWith('south')
+  expect(host.querySelector('[role="dialog"]')?.dataset.task).toBe(localTask.id)
+
+  await click(host.querySelector('.rail-tab[aria-label^="Inbox,"]'))
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+  await click(host.querySelector('.rail-tab[title^="Projects ("]'))
+  await click(host.querySelector('.project-card:not([data-elsewhere])'))
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+  expect(host.textContent).toContain(localTask.name)
+})
+
+it.each([
+  ['project agent tool', projectChatId(remote.id, bot.id)],
+  ['team tool', projectChatId(remote.id)],
+  ['agent tool', bot.id],
+])('opens the linked %s conversation on its source computer', async (tool, chatId) => {
+  await click(button('Open conversation', row('Allow ' + tool + '?', peer.name)))
+  expect(host.querySelector('[data-conversation]')?.dataset.conversation).toBe(peer.id + ':' + chatId)
+  expect(setActive).not.toHaveBeenCalled()
+})
+
+it('shows where to confirm a linked proposal', () => {
+  const proposal = row('Remote proposal')
+  expect(proposal.textContent).toContain('Confirm this proposal in PerkOS Runtime on Studio.')
+  expect(button('Open conversation', proposal)).toBeUndefined()
+})
+
+it('opens only the selected remote task from the scoped snapshot and clears it when sharing changes', async () => {
+  await click(button('Open task', row('Remote review')))
+  expect(readRemote).toHaveBeenCalledExactlyOnceWith(peer.id, [remote.id])
+  expect(host.textContent).toContain(remoteTask.prompt)
+  expect(host.textContent).toContain(remoteTask.result)
+  expect(host.textContent).not.toContain('Unrelated instructions')
+  expect(host.textContent).toContain('Open PerkOS Runtime on Studio for the full project board.')
+  expect(setActive).not.toHaveBeenCalled()
+
+  let staleResponse
+  readRemote.mockImplementationOnce(() => new Promise(resolve => { staleResponse = resolve }))
+  await act(async () => emit({ type: 'node/reset', nodeId: peer.id }))
+  expect(host.textContent).not.toContain(remoteTask.prompt)
+  readRemote.mockRejectedValueOnce(new Error('Sharing revoked'))
+  await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
+  await act(async () => staleResponse(snapshot(remote.id, [remoteTask])))
+  expect(host.textContent).toContain('This task is unavailable.')
+  expect(host.textContent).not.toContain(remoteTask.prompt)
+
+  await click(button('Back to Inbox'))
+  expect(host.querySelector('.inbox-view h1')?.textContent).toBe('Inbox')
+})
+
+it('shows an unavailable state when the clicked task is missing from the snapshot', async () => {
+  readRemote.mockResolvedValueOnce(snapshot(remote.id, []))
+  await click(button('Open task', row('Remote review')))
+  expect(host.textContent).toContain('This task is unavailable.')
+  expect(host.textContent).not.toContain(remoteTask.prompt)
+})
