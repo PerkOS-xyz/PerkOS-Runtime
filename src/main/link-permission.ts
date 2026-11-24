@@ -31,7 +31,7 @@ const approvalFields = new Set(['review', 'mergeAfterApproval', 'merger', 'merge
 const projectOnly = new Set(`projects.folderReady projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
   projects.git.commit projects.git.push projects.git.pull projects.git.openPullRequest projects.pickFolder
   projects.setFolderPath projects.clearFolder projects.setAllowed projects.setAccess projects.update
-  projects.closeCycle projects.closeCurrentCycle reports.digest`.split(/\s+/))
+  projects.closeCycle projects.closeCurrentCycle projects.folderReadiness reports.digest`.split(/\s+/))
 const unscoped = new Set('nodes.self nodes.named runtimes.list bots.creationOptions folders.info'.split(' '))
 const syncReads = new Set('oplog.vector oplog.since knowledge.sync.hello knowledge.sync.entries knowledge.sync.read'.split(' '))
 

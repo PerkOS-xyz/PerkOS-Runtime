@@ -207,7 +207,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
   'routines.list',
-  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.folderReady', 'projects.plan', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
+  'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
@@ -844,6 +844,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         throw new Error('Choose a shared project with a local checkout.')
       }
       return ctx.projects.project(projectId)
+    },
+    'projects.folderReadiness': id => {
+      const projectId = text(id, 'project')
+      return visibleToCaller(projectId) ? ctx.projects.folderReadiness(projectId) : undefined
     },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
@@ -1675,6 +1679,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
+      if (method === 'projects.folderReadiness') {
+        return ctx.projects.peerFolderReadiness(text(Array.isArray(args) ? args[0] : undefined, 'project'), computer, through())
+      }
       if (method === 'projects.adopt' && Array.isArray(args)) {
         const value = args[0]
         const id = text(field(value, 'id'), 'project')
