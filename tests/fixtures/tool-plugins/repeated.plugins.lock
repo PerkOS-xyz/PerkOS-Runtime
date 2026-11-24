@@ -1,0 +1,4 @@
+{
+  "source": "https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins",
+  "plugins": { "ffmpeg": "0.1.0", "\u0066fmpeg": "0.2.0" }
+}
