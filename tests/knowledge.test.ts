@@ -16,36 +16,40 @@ import { Log } from '../src/main/core/log'
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
-  return { ...fs, watch: vi.fn(fs.watch) }
+  return { ...fs, watch: vi.fn() }
 })
+
+class TestWatcher extends EventEmitter {
+  close(): void { this.removeAllListeners() }
+  ref(): this { return this }
+  unref(): this { return this }
+}
 
 let dataDir: string
 let vault: string
 let ctx: Context
 
 beforeEach(async () => {
+  vi.mocked(watch).mockReset()
+  vi.mocked(watch).mockImplementation(() => new TestWatcher())
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-knowledge-'))
   vault = join(dataDir, 'PerkOS Knowledge')
+  await startKnowledge()
+})
+
+async function startKnowledge(): Promise<void> {
   ctx = new Context()
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: vault })
-})
+}
 
 afterEach(async () => {
   await ctx.fiber.dispose()
   rmSync(dataDir, { recursive: true, force: true })
 })
-
-const until = async (check: () => boolean, ms = 3000): Promise<void> => {
-  const end = Date.now() + ms
-  while (!check()) {
-    if (Date.now() > end) throw new Error('timed out waiting')
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
-}
 
 describe('notes as Markdown files', () => {
   it('reads and writes frontmatter, keeping the keys it does not know', () => {
@@ -301,32 +305,38 @@ describe('knowledge scopes', () => {
     expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[1]!.data).toEqual({ titles: [] })
   })
 
-  it('never sends secret notes or skipped folders, and follows edits, removal and startup', async () => {
+  it('refreshes search after edits and removal', () => {
     const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
     const path = join(vault, note.path)
     expect(ctx.knowledge.search('global', 'snapshots')).toHaveLength(1)
     writeFileSync(path, 'Rollback uses archives.\n')
     ctx.emit('knowledge/changed', 'global')
     expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('archives')).toEqual([{ title: 'Procedure' }])
-    await until(() => ctx.knowledge.search('global', 'archives').length === 1)
+    expect(ctx.knowledge.search('global', 'archives')).toHaveLength(1)
     expect(ctx.knowledge.search('global', 'snapshots')).toEqual([])
+    ctx.knowledge.remove('global', ctx.knowledge.search('global', 'archives')[0]!.id)
+    expect(ctx.knowledge.search('global', 'archives')).toEqual([])
+  })
+
+  it('never sends secret notes or notes in skipped folders', () => {
+    ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
     writeFileSync(join(vault, 'Global', 'Private.md'), 'Rollback token: ' + 'ghp' + '_' + 'a'.repeat(36))
     writeFileSync(join(vault, 'Global', 'Metadata.md'), '---\ntoken: ' + 'ghp' + '_' + 'a'.repeat(36) + '\n---\nRollback instructions')
     mkdirSync(join(vault, 'Global', 'node_modules'), { recursive: true })
     writeFileSync(join(vault, 'Global', 'node_modules', 'Hidden.md'), 'Rollback hidden answer')
-    expect(ctx.knowledge.relevant('rollback')).not.toMatch(/Private|Metadata|ghp_|Hidden/)
+    const knowledge = ctx.knowledge.relevant('rollback')
+    expect(knowledge).toContain('Rollback uses snapshots.')
+    expect(knowledge).not.toMatch(/Private|Metadata|ghp_|Hidden/)
+  })
+
+  it('rebuilds the search index from disk on startup', async () => {
+    const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
     await ctx.fiber.dispose()
-    ctx = new Context()
-    await ctx.plugin(Orgs, { dataDir })
-    await ctx.plugin(Bots, { dataDir })
-    await sharedData(ctx, dataDir)
-    await ctx.plugin(Projects, { dataDir })
-    await ctx.plugin(Knowledge, { dir: vault })
+    writeFileSync(join(vault, note.path), 'Rollback uses archives.\n')
+    await startKnowledge()
     expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('archives')).toEqual([{ title: 'Procedure' }])
     expect(ctx.knowledge.search('global', 'archives')[0]!.title).toBe('Procedure')
-    ctx.knowledge.remove('global', ctx.knowledge.search('global', 'archives')[0]!.id)
-    expect(ctx.knowledge.search('global', 'archives')).toEqual([])
-  })
+  }, 30_000)
 
   it('caps matched bodies and does not repeat matched notes in the remaining list', () => {
     ctx.knowledge.write('global', { title: 'Long procedure', body: 'Rollback ' + 'detail '.repeat(1000) + 'UNSENT END' })
@@ -427,11 +437,7 @@ describe('knowledge scopes', () => {
   })
 
   it('tells the window when a note changes in the folder', () => {
-    const watcher = new class extends EventEmitter {
-      close(): void { this.removeAllListeners() }
-      ref(): this { return this }
-      unref(): this { return this }
-    }()
+    const watcher = new TestWatcher()
     vi.mocked(watch).mockImplementationOnce((_path, options: WatchOptions | WatchListener<string>, listener?: WatchListener<string>) => {
       const onChange = typeof options === 'function' ? options : listener
       if (onChange) watcher.on('change', onChange)
@@ -460,7 +466,6 @@ describe('knowledge scopes', () => {
       expect(search.all('galaxies')).toEqual([{ title: 'From Obsidian' }])
     } finally {
       vi.useRealTimers()
-      vi.mocked(watch).mockReset()
     }
   })
 })

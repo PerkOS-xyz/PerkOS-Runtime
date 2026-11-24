@@ -1,0 +1,47 @@
+{
+  "id": "impeccable",
+  "version": "0.1.0",
+  "runtimeApi": "^0.1.0",
+  "detect": {
+    "probe": {
+      "executable": "impeccable-engine",
+      "args": [
+        "engine-probe"
+      ]
+    },
+    "versionPattern": "^impeccable-engine (\\S+)",
+    "installInstructions": "Install the native engine on the Runtime PATH."
+  },
+  "license": {
+    "policy": "installed-by-person",
+    "name": "Apache-2.0"
+  },
+  "capabilities": [
+    "design.polish-review"
+  ],
+  "use": [
+    {
+      "kind": "skills",
+      "files": [
+        "skills/impeccable-review/SKILL.md"
+      ]
+    },
+    {
+      "kind": "shell",
+      "id": "impeccable-detect",
+      "command": {
+        "executable": "impeccable-engine",
+        "args": [
+          "detect",
+          "--json",
+          "{{target}}"
+        ]
+      }
+    }
+  ],
+  "settings": {
+    "env": {
+      "DO_NOT_TRACK": "1"
+    }
+  }
+}

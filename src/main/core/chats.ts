@@ -57,6 +57,8 @@ export interface ChatThread {
   brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void) => ChatBrief | Promise<ChatBrief>
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
+  /** An ephemeral, tool-free turn whose answer is delivered only to its caller. */
+  internal?: { settled: (answer: string) => void }
   finish?: (message: ChatMessage, turnId: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp) => ChatMessage | Promise<ChatMessage>
   sparky?: {
     canPropose: boolean
@@ -453,8 +455,8 @@ export class Chats extends Service {
       ...(messageId === undefined ? {} : { id: messageId }),
       ...(thread.sparky === undefined ? {} : { id: requestId, sparkyRequest: { canPropose: thread.sparky.canPropose } }),
     }
-    if (user !== undefined) this.saveHistory(thread.id, [...this.history(thread.id), user])
-    this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
+    if (user !== undefined && thread.internal === undefined) this.saveHistory(thread.id, [...this.history(thread.id), user])
+    if (thread.internal === undefined) this.note(thread.id, { botId: thread.botId, shared: thread.shared === true })
     this.running.set(thread.id, controller)
     if (thread.sparky !== undefined && user !== undefined) this.ctx.emit('turn/event', {
       type: 'turn/message', botId: thread.botId, chatId: thread.id, turnId, message: user,
@@ -463,7 +465,7 @@ export class Chats extends Service {
     const previous = thread.sparky?.resume === undefined ? undefined : waitingForSparky(this.history(thread.id)).get(requestId)?.sparkyFailure?.checkpoint
     const checkpoint: SparkyCheckpoint | undefined = thread.sparky === undefined ? undefined : { tasks: previous?.tasks ?? [], draft: previous?.draft ?? '' }
     const run = this.runAll(thread, content, turnId, controller, checkpoint, previous)
-    const completion = thread.sparky === undefined ? run : Promise.race([run, new Promise<void>((_resolve, reject) => {
+    const completion = thread.sparky === undefined && thread.internal === undefined ? run : Promise.race([run, new Promise<string>((_resolve, reject) => {
       timer = setTimeout(() => {
         const timeout = new DOMException('Sparky timed out.', 'TimeoutError')
         controller.abort(timeout)
@@ -471,7 +473,8 @@ export class Chats extends Service {
       }, SPARKY_TIMEOUT_MS)
       timer.unref()
     })])
-    void completion.catch((error: unknown) => {
+    let internalAnswer = ''
+    void completion.then(answer => { internalAnswer = answer ?? '' }).catch((error: unknown) => {
       if (this.disposed) return
       const detail = error instanceof Error ? error.message : String(error)
       if (thread.sparky !== undefined) {
@@ -487,7 +490,8 @@ export class Chats extends Service {
       clearTimeout(timer)
       this.running.delete(thread.id)
       if (!this.disposed) {
-        this.note(thread.id, undefined)
+        if (thread.internal === undefined) this.note(thread.id, undefined)
+        thread.internal?.settled(internalAnswer)
         thread.sparky?.settled()
       }
     }).catch(error => this.ctx.get('log')?.error('work.step', 'Finish chat turn', error))
@@ -511,8 +515,9 @@ export class Chats extends Service {
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
-  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<void> {
-    const answer = await this.run(thread, thread.botId, turnId, controller, checkpoint, previous)
+  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<string | void> {
+    const answer = await this.run(thread, thread.botId, turnId, controller, checkpoint, previous, thread.internal === undefined ? undefined : message)
+    if (thread.internal !== undefined) return answer
     if (this.disposed || thread.shared !== true || thread.next === undefined || answer === '') return
     const after = [...new Set(thread.next({ message, answer }))].filter(id => id !== thread.botId).slice(0, FOLLOWERS)
     for (const botId of after) {
@@ -527,11 +532,11 @@ export class Chats extends Service {
   }
 
   /** @returns the answer, empty when there was none. */
-  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<string> {
+  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint, internalInput?: string): Promise<string> {
     const { id: chatId } = thread
     const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
-      if (!this.disposed) this.ctx.emit('turn/event', event)
+      if (!this.disposed && thread.internal === undefined) this.ctx.emit('turn/event', event)
     }
     const configured = this.ctx.bots.get(botId)
     if (configured === undefined) {
@@ -561,6 +566,11 @@ export class Chats extends Service {
       return ''
     }
     const { runtime, status, model } = picked
+    // Folder-capable runtimes can retain native tools even without a project workspace.
+    if (thread.internal !== undefined && runtime.worksInFolders === true) {
+      journalRun.finish(controller.signal, true)
+      return ''
+    }
     journalRun.runtime = runtime.id
     const selection = { model, status, effort: bot.effort, useDefault: !bot.model, lastModel: runtime.id === bot.runtime ? lastRunModel(bot) : undefined }
     journalRun.identity = resolveRuntimeIdentity(selection)
@@ -574,7 +584,7 @@ export class Chats extends Service {
     emit({ type: 'turn/start', botId, chatId, turnId, source })
     if (limit.warn !== undefined) emit({ type: 'turn/status', botId, chatId, turnId, text: limit.warn })
 
-    const folder = shared || thread.readOnly === true ? undefined : (this.folder(chatId) ?? thread.folder?.())
+    const folder = shared || thread.readOnly === true || thread.internal !== undefined ? undefined : (this.folder(chatId) ?? thread.folder?.())
     const access = this.folder(chatId) === undefined && thread.access !== undefined ? thread.access() : this.access(chatId)
     const engine = this.ctx.get('engine')
     if (folder !== undefined && !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
@@ -636,7 +646,7 @@ export class Chats extends Service {
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
-      const stored = this.history(chatId)
+      const stored: ChatMessage[] = internalInput === undefined ? this.history(chatId) : [{ role: 'user', content: internalInput, at: Date.now() }]
       const requestId = thread.sparky?.resume ?? `request-${turnId}`
       const waiting = waitingForSparky(stored)
       const history = stored.filter(message => message.card === undefined && message.sparkyFailure === undefined
@@ -673,7 +683,10 @@ export class Chats extends Service {
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
-          if (thread.sparky !== undefined && controller.signal.aborted) break
+          if (controller.signal.aborted && (thread.sparky !== undefined || thread.internal !== undefined)) break
+          if (thread.internal !== undefined && (chunk.type === 'tool' || chunk.type === 'approval' || chunk.type === 'command')) {
+            throw new Error('An internal chat returned a tool event.')
+          }
           journalRun.chunk(chunk)
           if (this.disposed) return ''
           if (chunk.type === 'identity') {
@@ -689,6 +702,10 @@ export class Chats extends Service {
             if (fresh) answer = answer.trimEnd()
             afterTool = false
             answer += delta
+            if (thread.internal !== undefined && answer.length >= 2_000) {
+              answer = answer.slice(0, 2_000)
+              break
+            }
             if (checkpoint !== undefined) checkpoint.draft = answer.slice(0, 3_000)
             emit({ type: 'turn/text', botId, chatId, turnId, delta })
           } else if (chunk.type === 'command') {
@@ -721,6 +738,7 @@ export class Chats extends Service {
     } finally { journalRun.finish(controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
+    if (thread.internal !== undefined) return failure === undefined && !controller.signal.aborted ? answer.trim() : ''
     if (thread.sparky !== undefined) {
       if (controller.signal.aborted) {
         if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)

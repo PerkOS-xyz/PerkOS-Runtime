@@ -2523,6 +2523,151 @@ describe('agents working their tasks', () => {
     }
   })
 
+  it.each(['retry', 'restart'])('recovers an interrupted checkout on %s', async recovery => {
+    const repo = join(dataDir, 'repo')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '-b', 'main', repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    let ctx = await core()
+    const add = gitOperations.worktreeAdd
+    let added: Awaited<ReturnType<typeof add>> | undefined
+    let release!: () => void
+    const hold = new Promise<void>(resolve => { release = resolve })
+    const prepare = vi.spyOn(gitOperations, 'worktreeAdd').mockImplementationOnce(async options => {
+      added = await add(options)
+      await hold
+      return added
+    })
+    try {
+      const item = setup(ctx).task('Recover retained work')
+      const { projectId, id } = item
+      ctx.projects.setFolder(projectId, repo)
+      ctx.work.start(id)
+      await until(() => added !== undefined)
+      const { worktreePath, branch, startCommit } = added!
+      writeFileSync(join(worktreePath, 'shared.txt'), 'staged bytes\n')
+      git(worktreePath, 'add', 'shared.txt')
+      writeFileSync(join(worktreePath, 'shared.txt'), 'unstaged bytes\n')
+      writeFileSync(join(worktreePath, 'new.txt'), 'untracked bytes\n')
+      ctx.work.stop(id)
+      release()
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+      expect(ctx.projects.task(id)?.worktree).toBeUndefined()
+      if (recovery === 'restart') {
+        ctx.projects.record(id, { branch, diffStart: startCommit })
+        await ctx.fiber.dispose()
+        ctx = await core()
+        ctx.work.recover()
+      }
+      let opened: string | undefined
+      reply = async function* (request) {
+        opened = request.workspace?.folder
+        yield 'Recovered.'
+      }
+      ctx.work.start(id)
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(id)?.error).toBeUndefined()
+      expect(opened).toBe(worktreePath)
+      expect(ctx.projects.task(id)).toMatchObject({ branch, worktree: worktreePath, diffStart: git(repo, 'rev-parse', 'HEAD') })
+      expect(git(worktreePath, 'show', ':shared.txt')).toBe('staged bytes')
+      expect(readFileSync(join(worktreePath, 'shared.txt'), 'utf8')).toBe('unstaged bytes\n')
+      expect(readFileSync(join(worktreePath, 'new.txt'), 'utf8')).toBe('untracked bytes\n')
+      expect(git(worktreePath, 'status', '--porcelain')).toBe('MM shared.txt\n?? new.txt')
+    } finally {
+      release()
+      prepare.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['advanced main', 'foreign saved path', 'unrelated merge', 'manual main merge', 'app main merge'])('checks the retained checkout when preparation sees %s', async scenario => {
+    const repo = join(dataDir, 'repo')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '-b', 'main', repo)
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    const shared = 'shared.txt'
+    writeFileSync(join(repo, shared), 'original\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Initial')
+    const ctx = await core()
+    try {
+      const item = setup(ctx).task('Retain changes')
+      const { id, projectId } = item
+      ctx.projects.setFolder(projectId, repo)
+      const { worktreePath, branch, startCommit } = await gitOperations.worktreeAdd({
+        repoPath: repo, dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: item.name,
+      })
+      const savedPath = scenario === 'foreign saved path' ? repo : worktreePath
+      ctx.projects.record(id, { branch, worktree: savedPath, diffStart: startCommit, feedback: 'Earlier feedback', reviewNotice: 'Stopped by the person.' })
+      let reason = 'still has uncommitted work'
+      if (scenario.endsWith('merge')) {
+        const target = scenario === 'unrelated merge' ? 'other' : 'main'
+        if (target === 'other') git(repo, 'switch', '-qc', target)
+        writeFileSync(join(repo, shared), 'other\n')
+        git(repo, 'commit', '-qam', 'Other')
+        if (target === 'other') git(repo, 'switch', '-q', 'main')
+        writeFileSync(join(worktreePath, shared), 'task\n')
+        git(worktreePath, 'commit', '-qam', 'Task')
+        if (scenario === 'app main merge') {
+          expect(await gitOperations.gitMergeBase(worktreePath, true, git(repo, 'rev-parse', 'main')))
+            .toMatchObject({ kind: 'conflicts', kept: true, files: [shared] })
+        } else expect(() => git(worktreePath, 'merge', target)).toThrow()
+        reason = 'unfinished merge'
+      } else {
+        writeFileSync(join(worktreePath, shared), 'staged\n')
+        git(worktreePath, 'add', shared)
+        writeFileSync(join(worktreePath, shared), 'unstaged\n')
+        if (scenario === 'advanced main') {
+          writeFileSync(join(repo, shared), 'main\n')
+          git(repo, 'commit', '-qam', 'Advance main')
+        } else {
+          reason = 'outside this task’s app-owned folder'
+        }
+      }
+      const untracked = join(worktreePath, 'untracked')
+      writeFileSync(untracked, Buffer.from([0, 255, 10]))
+      const before = {
+        head: git(worktreePath, 'rev-parse', 'HEAD'),
+        index: git(worktreePath, 'ls-files', '--stage'),
+        content: readFileSync(join(worktreePath, shared)),
+      }
+      if (scenario === 'app main merge') {
+        let prompt: string | undefined
+        reply = async function* (request) {
+          prompt = request.messages.at(-1)?.content
+          expect(readFileSync(join(request.workspace!.folder, shared))).toEqual(before.content)
+          writeFileSync(join(request.workspace!.folder, shared), 'task and main\n')
+          yield 'Resolved the conflict.'
+        }
+        ctx.work.start(id)
+        await until(() => ctx.work.states().length === 0)
+        expect(prompt).toContain('Open those files and resolve every conflict marker')
+        expect(ctx.projects.task(id)?.proof).toContainEqual(expect.objectContaining({ label: 'Latest main', status: 'passed' }))
+        expect(readFileSync(untracked)).toEqual(Buffer.from([0, 255, 10]))
+        expect(git(worktreePath, 'log', '-1', '--format=%P').split(' ')).toEqual([before.head, git(repo, 'rev-parse', 'main')])
+        return
+      }
+      const opened = vi.fn()
+      reply = async function* () { opened(); yield 'Unexpected builder run.' }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        ctx.work.start(id)
+        await until(() => ctx.work.states().length === 0)
+        expect(ctx.projects.task(id)).toMatchObject({ status: 'Backlog', dispatchState: 'failed', error: expect.stringContaining(reason) })
+        expect(opened).not.toHaveBeenCalled()
+        expect(git(worktreePath, 'rev-parse', 'HEAD')).toBe(before.head)
+        expect(git(worktreePath, 'ls-files', '--stage')).toBe(before.index)
+        expect(readFileSync(join(worktreePath, shared))).toEqual(before.content)
+        expect(readFileSync(untracked)).toEqual(Buffer.from([0, 255, 10]))
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('recreates a task\'s worktree on its existing branch when the folder was deleted', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
