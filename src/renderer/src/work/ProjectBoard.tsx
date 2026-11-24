@@ -383,6 +383,27 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     return () => { clearInterval(timer); unsubscribe() }
   }, [project.id, moves])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
+  const boardRef = useRef<HTMLElement>(null)
+  const questionElement = useRef<HTMLDialogElement>(null)
+  const questionDialog = useCallback((element: HTMLDialogElement | null) => {
+    if (element === null) return
+    questionElement.current = element
+    element.showModal()
+    element.querySelector<HTMLButtonElement>('.dialog-actions button')?.focus()
+    return () => {
+      if (element.open) element.close()
+      questionElement.current = null
+    }
+  }, [])
+  const dismissQuestion = (): void => {
+    const element = questionElement.current
+    if (element === null) return
+    element.close()
+    setOpenQuestion(undefined)
+    if (document.activeElement === document.body || element.contains(document.activeElement)) {
+      boardRef.current?.querySelector<HTMLButtonElement>('.project-notifications-button')?.focus()
+    }
+  }
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true && message.action?.kind !== 'accept-rule')
   const askedTasks = new Set(questions.map(question => question.taskId))
   const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
@@ -664,7 +685,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const renderControls = (items: readonly HeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
   const board = (
-    <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
+    <main ref={boardRef} className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
       <ThemeNetworkHeader network={template?.networkHeader} />
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary"><ThemeLogo image={template?.logo} />{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
@@ -851,11 +872,18 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           </aside>
         )}
       </div>
-      {question !== undefined && <dialog open className="modal" aria-label="Coordinator question" onKeyDown={event => {
-        if (event.key === 'Escape') setOpenQuestion(undefined)
-      }}>
-        <SparkyNotes key={question.id} projectId={project.id} sparky={sparky} questions={[question]} handled={[]} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} initiallyExpanded />
-        <button type="button" className="ghost" autoFocus onClick={() => setOpenQuestion(undefined)}>Close</button>
+      {question !== undefined && <dialog ref={questionDialog} className="dialog question-dialog" aria-label="Coordinator question"
+        onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+        onCancel={event => { event.preventDefault(); dismissQuestion() }}>
+        <div className="question-dialog-body">
+          <SparkyNotes key={question.id} projectId={project.id} sparky={sparky} questions={[question]} handled={[]} tasks={tasks} onOpen={task => {
+            dismissQuestion()
+            setDialog({ task })
+          }} onError={setError} initiallyExpanded />
+        </div>
+        <div className="dialog-actions">
+          <button type="button" className="ghost" onClick={dismissQuestion}>Close</button>
+        </div>
       </dialog>}
       {archivedTask !== undefined && <dialog open aria-label="Past cycle task" className="modal">
         <h2>{archivedTask.code} {archivedTask.name}</h2>
