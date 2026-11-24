@@ -2286,7 +2286,19 @@ it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back
   expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
 })
 
-it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', 'Checked.\n**VERDICT:** send back\n**VERDICT:** approve', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
+it.each(['Verdict: Approve', 'VERDICT: approve.', '**VERDICT:** Approve.', 'VERDICT: approve\n```'])('reads a final approval a small model words loosely: %s', line => {
+  expect(readVerdict(`Checked.\n${line}`)).toEqual({ kind: 'approve', note: 'Checked.' })
+})
+
+it.each(['Verdict: Send back.', 'VERDICT: send-back', 'VERDICT: SEND_BACK\n```text'])('reads a loosely worded send back: %s', line => {
+  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
+})
+
+it.each(['Checked.\nverdict: approve\nVerdict: send back', 'Checked.\nVERDICT: approve\n```\nExtra'])('still rejects conflicting loose verdicts: %s', answer => {
+  expect(readVerdict(answer)).toBeUndefined()
+})
+
+it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`','Checked.\n**VERDICT:** send back\n**VERDICT:** approve', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
   expect(readVerdict(answer)).toBeUndefined()
 })
 

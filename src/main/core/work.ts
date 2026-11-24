@@ -6275,10 +6275,11 @@ function short(text: string): string {
  */
 function labelled(line: string, label: 'LOOK' | 'DECISION' | 'REASON' | 'VERDICT'): string | undefined {
   const trimmed = line.trim()
-  const inline = new RegExp(`^(\\*\\*|__|\`|\\*|_)?${label}:\\1(.*)$`).exec(trimmed)
+  const flags = label === 'VERDICT' ? 'i' : ''
+  const inline = new RegExp(`^(\\*\\*|__|\`|\\*|_)?${label}:\\1(.*)$`, flags).exec(trimmed)
   if (inline !== null) return inline[2]!.trim()
   const whole = /^(\*\*|__|`|\*|_)(.+)\1$/.exec(trimmed)
-  const unwrapped = whole === null ? undefined : new RegExp(`^${label}:(.*)$`).exec(whole[2]!.trim())
+  const unwrapped = whole === null ? undefined : new RegExp(`^${label}:(.*)$`, flags).exec(whole[2]!.trim())
   return unwrapped == null ? undefined : unwrapped[1]!.trim()
 }
 
@@ -6305,8 +6306,11 @@ export function readVerdict(answer: string, emptyChange = false): Verdict | unde
     try { metadata = verdictMetadata(JSON.parse(line!.slice('VERDICT JSON: '.length))) }
     catch { /* Older verdicts still work without metadata. */ }
   }
+  // A small model often closes a code fence after the verdict; the fence is not an extra line.
+  while (rawLines.length > 1 && /^```\w*$/.test(rawLines.at(-1)!.trim())) rawLines.pop()
   const raw = rawLines.pop()?.trim() ?? ''
-  const kind = labelled(raw, 'VERDICT')
+  // Models vary the case, end with a full stop or hyphenate: "Verdict: Approve." still names one verdict.
+  const kind = labelled(raw, 'VERDICT')?.toLowerCase().replace(/[.!\s]+$/, '').replace(/[-_]+/g, ' ')
   const reasons: string[] = []
   const lines = rawLines.filter(line => {
     const reason = labelled(line, 'REASON')
@@ -6317,7 +6321,7 @@ export function readVerdict(answer: string, emptyChange = false): Verdict | unde
     return false
   })
   // Another line that is itself a verdict (even in markdown) is ambiguous; a note that quotes the word is not.
-  if (lines.some(line => line.trim().replace(/^[*_`>#\s-]+/, '').startsWith('VERDICT:'))) return undefined
+  if (lines.some(line => line.trim().replace(/^[*_`>#\s-]+/, '').toUpperCase().startsWith('VERDICT:'))) return undefined
   if (kind === 'approve') {
     // What to look at after the merge runs from its LOOK: line to the verdict, apart from the note, so a long
     // note never cuts it.
