@@ -44,7 +44,7 @@ import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
-import { basename, join, matchesGlob } from 'node:path'
+import { basename, isAbsolute, join, matchesGlob, relative } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
@@ -58,7 +58,7 @@ import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins
 import { leftover, wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript } from './proof'
 import { checksOf } from '../../shared/proof'
@@ -5503,7 +5503,7 @@ export class Work extends Service {
       if (base !== undefined) {
         const merged = await git(worktree, ['merge-base', '--is-ancestor', base.commit, 'HEAD'], undefined, signal)
         if (!current() || signal.aborted) return
-        const sentBack = task.feedback !== undefined && task.connectionRetry === undefined && task.editRetries === undefined
+        const sentBack = task.feedback !== undefined && !task.feedback.startsWith(RESULT_MISMATCH) && task.connectionRetry === undefined && task.editRetries === undefined
           && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized'
         if (merged.code !== 0 || sentBack) {
           const open = await git(worktree, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], undefined, signal)
@@ -5541,7 +5541,7 @@ export class Work extends Service {
 
   private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, worktree: string | undefined, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
-    let task = this.ctx.projects.task(taskId)
+    const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined) return
     if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')
@@ -5752,6 +5752,26 @@ export class Work extends Service {
       })
       if (this.gone()) return
       const proof = checked === undefined ? undefined : [...merge, ...checked]
+      if (proposal === undefined) {
+        const mismatches = await resultMismatches(answer, worktree, checked ?? [])
+        if (this.gone()) return
+        run.controller.signal.throwIfAborted()
+        const current = this.ctx.projects.task(taskId)
+        if (current?.status !== 'In progress' || current.attempt?.runId !== attempt.runId || current.agentId !== agent.id || !this.ctx.projects.owns(current)) return
+        if (mismatches.length) {
+          const feedback = RESULT_MISMATCH + mismatches.join('\n') +
+            '\nCheck the branch diff and the app proof, then correct the result before handing it in again.'
+          const repeated = current.feedbackBy === 'sparky' && current.feedback?.startsWith(RESULT_MISMATCH)
+          this.ctx.projects.recordBuild(taskId, {
+            status: repeated ? 'Backlog' : 'In progress', dispatchState: repeated ? 'held' : 'queued',
+            journalDecision: 'sent-back', feedbackBy: 'sparky', feedback, result: answer.trim(),
+            sendBackNotes: [...(current.sendBackNotes ?? []), feedback.slice(0, 4000)].slice(-8),
+            error: repeated ? feedback : null, ...(proof === undefined ? {} : { proof }),
+          })
+          if (!repeated) run.retryBuild = true
+          return
+        }
+      }
       const current = this.ctx.projects.task(taskId)
       if (worktree && current && !current.pr && current.pushRepo && current.branch && this.ctx.projects.owns(current)) {
         const pr = await this.pullRequests.find(worktree, { github: current.pushRepo, branch: current.branch }).catch(this.caught('work.pull_request', 'work.ts find', undefined, { taskId: current.id }))
@@ -5772,6 +5792,7 @@ export class Work extends Service {
       const notice = sizeNotice ?? personNotice
       const reviewed = this.ctx.projects.recordBuild(taskId, {
         status: 'Review', result: answer.trim(), mergeCheckReuse: null, editRetries: null, blockedProof: blockedProof.length ? blockedProof : null, error: null, dispatchState: null, failures: null,
+        ...(ready.feedbackBy === 'sparky' && ready.feedback?.startsWith(RESULT_MISMATCH) ? { feedback: null, feedbackBy: null } : {}),
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
         ...(notice === undefined ? (ready.reviewNotice === PERSON_SENT_BACK ? { reviewNotice: null } : {}) : { reviewNotice: notice, reviewRetry: null }),
         ...(proof === undefined ? {} : { proof }),
@@ -6470,6 +6491,70 @@ function editsFiles(command: string): boolean {
 
 function launchFailure(output: string | undefined): string | undefined {
   return output?.split('\n').find(line => /Electron terminated by SIG\w+|abort trap|trace\/BPT trap|\bSIGABRT\b|\bspawn .+ (?:ENOENT|EACCES|EPERM)\b|(?:command not found|: (?:not found|permission denied|operation not permitted)\s*$)|failed to (?:launch|start)|could not (?:launch|start)/i.test(line))?.trim()
+}
+
+const RESULT_MISMATCH = 'The builder result contradicts the branch diff or app proof.\n'
+
+async function resultMismatches(answer: string, folder: string | undefined, proof: TaskProof[]): Promise<string[]> {
+  const mismatches: string[] = []
+  const noChanges = /\b(?:no (?:files?|changes) (?:were |was )?(?:changed|made|modified|edited)|no changes(?=[.!?\r\n]|$)|nothing (?:was )?(?:changed|modified|edited)|(?:did not|didn't) (?:change|modify|edit) (?:any files?|anything))\b(?!\s+(?:to|in|under|outside|except)\b)/i.exec(answer)?.[0]
+  const noPlanChanges = /\bneither (?:of the )?plan files? (?:was |were )?(?:changed|modified|edited)\b/i.exec(answer)?.[0]
+  // Read paths only for explicit edit claims. File references elsewhere can describe dependencies or verification.
+  const paths = new Set<string>()
+  const file = /\s*(?:`([^`\r\n]+)`|((?:[\w.-]+\/)*[\w.-]*\.[\w-]+)|\[[^\]\r\n]+\]\(<?([^>\r\n)]+)>?\))(?=$|[\s,.;:!?])/y
+  for (const claim of answer.matchAll(/(?:^|[.!?]\s+|\n)\s*(?:[-*]\s+)?(?:\*\*)?(?:(?:changed files|files changed):(?:\*\*)?\s*|(?:I\s+)?(?:changed|updated|edited|modified|rewrote|added|removed|deleted|created|renamed|fixed)\s+)/gi)) {
+    file.lastIndex = claim.index + claim[0].length
+    const list = claim[0].includes(':')
+    if (list) file.lastIndex += /^[-*]\s+/.exec(answer.slice(file.lastIndex))?.[0].length ?? 0
+    let path: RegExpExecArray | null
+    while ((path = file.exec(answer)) !== null) {
+      const named = (path[1] ?? path[2] ?? path[3]!).replace(/:\d+$/, '').replace(/^\.\//, '')
+      const local = folder !== undefined && isAbsolute(named) ? relative(folder, named) : named
+      if (/[./]/.test(local) && !local.startsWith('../') && !/[:\r\n]/.test(local)) paths.add(local)
+      const rest = answer.slice(file.lastIndex)
+      const separator = /^\s*(?:,\s*(?:and\s+)?|\band\s+|\bto\s+(?=`))/i.exec(rest) ?? (list ? /^\s*\n\s*[-*]\s+/.exec(rest) : null)
+      if (!separator) break
+      file.lastIndex += separator[0].length
+    }
+  }
+  if (folder !== undefined && (noChanges || noPlanChanges || paths.size)) {
+    // Silent: an unreadable diff cannot establish a file mismatch, and proof claims can still be checked.
+    const diff = await gitTaskDiff(folder, Infinity, true).catch(() => undefined)
+    if (diff) {
+      const changed = new Set(diff.files.flatMap(({ path, oldPath }) => oldPath === undefined ? [path] : [path, oldPath]))
+      const denied = noChanges ? [...changed] : noPlanChanges ? [...changed].filter(path => /(?:^|[\/_.-])plans?(?:[\/_.-]|$)/i.test(path)) : []
+      if (denied.length) mismatches.push(`You wrote “${noChanges ?? noPlanChanges}”, but the diff changes ${denied.map(path => JSON.stringify(path)).join(', ')}.`)
+      for (const path of paths) {
+        const present = changed.has(path) || (!path.includes('/') && [...changed].some(file => basename(file) === path))
+        if (!present) mismatches.push(`You reported changing ${JSON.stringify(path)}, but that path is absent from the diff.`)
+      }
+    }
+  }
+
+  const checks = new Map<string, TaskProof[]>()
+  for (const check of proof) {
+    const capture = /^Screenshots?$|^Screenshot \d+$/.test(check.label)
+    const command = capture ? check.command?.replace(/ --out \S+$/, '') : check.command
+    const names = [check.label, check.command, command, ...(capture && command?.startsWith('npm run shot -- ') ? ['npm run shot'] : [])]
+    for (const name of new Set(names)) {
+      if (!name) continue
+      const existing = checks.get(name)
+      if (existing) existing.push(check)
+      else checks.set(name, [check])
+    }
+  }
+  for (const [name, runs] of checks) {
+    if (!runs.every(check => check.status === 'passed')) continue
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const subject = '(?<![\\w./-])' + escaped + '(?![\\w./-])'
+    const failure = /(?:failed|crashed|aborted|did not pass|exited (?:with )?(?:code )?[1-9]\d*)\b/.source
+    const claims = answer.matchAll(new RegExp(subject + '[`*\'" \\t:–—-]*' + failure +
+      '|\\bfailed(?: check)?:[ \\t]+[`*\'"]*' + subject, 'gi'))
+    const claim = [...claims].find(match => !/\b(?:no|zero|0|none of the)[ `*'"]*$/i.test(answer.slice(0, match.index)))
+    if (!claim) continue
+    mismatches.push(`You reported “${claim[0].trim()}”, but the app proof passed ${JSON.stringify(name)}${runs.length > 1 ? ` in all ${runs.length} runs` : ''}.`)
+  }
+  return mismatches
 }
 
 function suppliesBlockedProof(check: TaskProof, command: string): boolean {
