@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { Listener, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun } from '../../shared/contract'
+import type { Listener, ListenerCloudBinding, ListenerCloudEnvelope, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun } from '../../shared/contract'
 import { compileListenerRule, listenerWakeNoteId, normalizeListenerEvent } from '../../shared/listeners'
 import type { Db } from './db'
 
@@ -94,6 +94,9 @@ export class ListenerStore {
         this.db.database.prepare(
           "UPDATE listener_runs SET status = 'paused', fields = NULL WHERE project_id = ? AND listener_id = ? AND status = 'queued'",
         ).run(projectId, id)
+        this.db.database.prepare(
+          "UPDATE listener_runs SET fields = NULL WHERE project_id = ? AND listener_id = ? AND status = 'cloud-received'",
+        ).run(projectId, id)
       }
       return Boolean(changed.changes)
     })
@@ -116,12 +119,50 @@ export class ListenerStore {
       this.db.database.prepare(
         "UPDATE listener_runs SET status = 'expired', fields = NULL WHERE status = 'queued' AND received_at <= ?",
       ).run(at - LISTENER_LIMITS.pendingMs)
+      this.db.database.prepare(
+        "UPDATE listener_runs SET fields = NULL WHERE status = 'cloud-received' AND json_extract(fields, '$.expiresAt') <= ?",
+      ).run(at)
     })
   }
 
   private hasLedgerCapacity(): boolean {
     const { count } = this.db.database.prepare('SELECT count(*) AS count FROM listener_runs').get() as { count: number }
     return count < LISTENER_LIMITS.ledgerRows
+  }
+
+  /** Commit an isolated receipt before the adapter acknowledges the event.
+   * Only 'queued' rows are eligible for local dispatch.
+   */
+  acceptCloud(binding: ListenerCloudBinding, event: ListenerCloudEnvelope): 'accepted' | 'duplicate' | 'refused' | 'full' {
+    const { database } = this.db
+    if (database.isTransaction) throw new Error('Cloud receipts require a top-level transaction.')
+    const { projectId, listenerId, nodeId, accountId } = binding
+    const deliveryKey = createHash('sha256').update(JSON.stringify([accountId, nodeId, event.eventId])).digest('hex')
+    const { synchronous } = database.prepare('PRAGMA synchronous').get() as { synchronous: number }
+    // The local ledger uses WAL/NORMAL. Sync this commit before telling ingress it may drop its copy.
+    if (synchronous < 2) database.exec('PRAGMA synchronous = FULL')
+    try {
+      return this.db.transaction(() => {
+        const listener = this.get(projectId, listenerId)
+        const at = this.now()
+        if (nodeId !== this.ownerNode || listener?.ownerNode !== nodeId || !listener.enabled || event.expiresAt <= at) {
+          return 'refused'
+        }
+        this.prune(at)
+        const existing = database.prepare(
+          'SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?',
+        ).get(projectId, listenerId, deliveryKey)
+        if (existing) return 'duplicate'
+        if (!this.hasLedgerCapacity()) return 'full'
+        const { fields } = normalizeListenerEvent('local-webhook', event.fields)
+        database.prepare(
+          "INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, 'cloud-received')",
+        ).run(projectId, listenerId, randomUUID(), deliveryKey, at, JSON.stringify({ fields, expiresAt: event.expiresAt }))
+        return 'accepted'
+      })
+    } finally {
+      if (synchronous < 2) database.exec(synchronous === 0 ? 'PRAGMA synchronous = OFF' : 'PRAGMA synchronous = NORMAL')
+    }
   }
 
   accept(projectId: string, id: string, deliveryId: string, payload: unknown):

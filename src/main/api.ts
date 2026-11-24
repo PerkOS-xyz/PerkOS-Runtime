@@ -765,7 +765,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const listenerId = optionalText(field(value, 'id'), 'listener')
       const action = field(value, 'action')
       const kind = field(action, 'kind')
-      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
+      const source = field(field(value, 'source'), 'kind')
+      if (source === 'cloud-webhook') {
+        const availability = ctx.listeners.cloud.availability()
+        if (availability.state === 'unavailable') throw new Error(availability.reason)
+      }
+      if (source !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
         throw new Error('Choose a local webhook and a supported listener action.')
       }
       return ctx.listeners.save(text(id, 'project'), {
