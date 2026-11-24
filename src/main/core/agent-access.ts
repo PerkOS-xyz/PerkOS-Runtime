@@ -64,7 +64,7 @@ export async function runAgentAccess(
       } catch {
         // The agent can still attempt the file and Git checks after setup fails.
       }
-      const checks = await readChecks(folder, project.folder).catch(() => []) // An unreadable configuration fails the run row.
+      const checks = await readChecks(folder, project.folder).catch(() => []) // Silent: An unreadable configuration fails the run row.
       const runnable = checks.filter(check => isSafeCheck(check.command) || project.access === 'full' || project.allow?.includes(check.command))
       const check = runnable.find(each => each.label.toLowerCase() === 'typecheck') ?? runnable[0]
       const prompt = [
@@ -89,7 +89,7 @@ export async function runAgentAccess(
         // Only evidence and fixed result text leave this turn, even on runtime failure.
       }
       if (!stop.aborted) {
-        const info = await lstat(path).catch(() => undefined)
+        const info = await lstat(path).catch(() => undefined) // Silent: A missing or unreadable probe file fails the edit row.
         passed.edit = !!info?.isFile() && info.size <= edited.length + 2 && (await readFile(path, 'utf8')).trim() === edited
         const verify = (args: string[]) => gitFresh(folder, args, 5_000, stop)
         const [head, current, content] = await Promise.all([
@@ -102,7 +102,7 @@ export async function runAgentAccess(
   } catch {
     // Setup, filesystem and Git errors can contain local paths or command output.
   } finally {
-    if (temporary !== undefined) await rm(temporary, { recursive: true, force: true }).catch(() => undefined) // Cleanup is best effort.
+    if (temporary !== undefined) await rm(temporary, { recursive: true, force: true }).catch(() => undefined) // Silent: Cleanup is best effort.
   }
   passed.github = await github
   return { at: Date.now(), folderReady, passed }
