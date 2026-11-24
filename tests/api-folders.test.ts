@@ -184,6 +184,48 @@ it('verifies configured checkouts in place and checks the folder and origin afre
   }
 })
 
+it('previews a matching checkout only for an authorized desktop and keeps a verified configured folder', async () => {
+  const gitAtSite = (...args: string[]) => fixtureGit('git', args, { cwd: site })
+  await gitAtSite('init', '-q')
+  await gitAtSite('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--allow-empty', '-qm', 'Initial')
+  await gitAtSite('config', 'remote.origin.url', 'git@github.com:Cafe/Website.git')
+  const repository = { owner: 'cafe', name: 'website', revision: 1 }
+  const project = ctx.projects.adopt({ id: 'shared-cafe', name: 'Cafe', repository })
+  vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', dataDir)
+  const method = 'projects.folderPreview'
+  const desktop = createApi(ctx, { ...linkedComputer, asking: { for: { kind: 'person' } } })
+  const grant: LinkPermission = {
+    projects: [project.id], agents: [], may: ['change folders and settings'], givenAt: Date.now(), givenBy: 'person', completed: 0,
+  }
+  expect(linkCall(ctx, grant, method, [project.id]).allowed).toBe(true)
+  expect(linkCall(ctx, grant, method, ['another']).allowed).toBe(false)
+  expect(linkCall(ctx, { ...grant, may: ['see state'] }, method, [project.id]).allowed).toBe(false)
+  for (const host of [device, linkedComputer, { ...linkedComputer, asking: { for: { kind: 'person' as const, device: 'Phone' }, scope: 'act' as const } }]) {
+    await expect(call(createApi(ctx, host).handlers, method, project.id, site)).rejects.toThrow('desktop window')
+  }
+
+  expect(await call(desktop.handlers, method, project.id, site)).toEqual({
+    status: 'confirm',
+    proposal: { version: 1, projectId: project.id, nodeId: ctx.nodes.self().id, repository, destination: site, action: 'reuse' },
+  })
+  const forward = vi.spyOn(ctx.nodes, 'call').mockResolvedValueOnce({ status: 'ready', destination: site })
+  try {
+    const local = createApi(ctx, windowHost(site))
+    await expect(call(local.handlers, 'nodes.call', 'studio', method, [project.id])).resolves.toEqual({ status: 'ready', destination: site })
+    expect(forward).toHaveBeenCalledWith('studio', method, [project.id], { for: { kind: 'person' } })
+    await expect(call(createApi(ctx, device).handlers, 'nodes.call', 'studio', method, [project.id])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(forward).toHaveBeenCalledTimes(1)
+  } finally {
+    forward.mockRestore()
+  }
+  expect(ctx.projects.project(project.id)?.folder).toBeUndefined()
+  await gitAtSite('config', 'remote.origin.url', 'https://github.com/Cafe/Other.git')
+  expect(await call(desktop.handlers, method, project.id, site)).toEqual({ status: 'blocked', destination: site, reason: 'occupied' })
+  await gitAtSite('config', 'remote.origin.url', 'https://github.com/Cafe/Website.git')
+  ctx.projects.setFolder(project.id, site)
+  expect(await call(desktop.handlers, method, project.id)).toEqual({ status: 'ready', destination: site })
+})
+
 it('requires project visibility and rejects stale, unbound and older peer reports', async () => {
   const method = 'projects.folderReadiness'
   const repository = { owner: 'cafe', name: 'website', revision: 2 }
