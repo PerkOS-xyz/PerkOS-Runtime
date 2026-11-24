@@ -331,6 +331,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the reviewer asks you to decide': "Read the reviewer's question, then approve it or send it back with your note.",
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
+  'the pull request needs GitHub merge clearance': 'Open the pull request on GitHub, resolve what is blocking the merge, then try merging again.',
   'the person stopped it': 'Review it yourself, or start it again.',
   'the task changed during merge checks': 'Review the updated task before merging.',
   'the task branch changed during merge checks': 'Review the updated branch before merging.',
