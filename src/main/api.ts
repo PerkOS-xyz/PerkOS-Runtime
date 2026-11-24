@@ -60,6 +60,7 @@ import type { WorkOrders } from './core/work-orders'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
+import type { RouterStatus } from '../shared/routing'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -648,6 +649,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return handler(...args)
   }
 
+  const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task) => {
+    if (host.peer !== undefined || !agentId || !ownerNode || ownerNode === ctx.nodes.self().id) return save()
+    const project = ctx.projects.project(projectId)
+    if (project === undefined || !ctx.projects.remoteAssigneeAccessNotice(project, agentId, ownerNode)) return save()
+    // A recent router report can confirm an assignment even if the roster is older.
+    return ctx.nodes.call(ownerNode, 'router.status', [], through()).then(
+      status => save(status as RouterStatus | undefined),
+      () => save(),
+    )
+  }
+
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
     if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
@@ -1048,7 +1060,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
-    'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
+    'tasks.create': value => {
+      const draft = { projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }
+      return withAssigneeStatus(draft.projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
+    },
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
@@ -1070,12 +1085,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const update = taskPatch(patch)
       const taskId = text(id, 'task')
       const projectId = project === undefined ? undefined : text(project, 'project')
-      if (coordinate && update.status !== undefined && update.status !== (projectId === undefined
-        ? ctx.projects.task(taskId)
-        : ctx.projects.resolveTask(projectId, taskId))?.status) {
+      const task = update.ownerNode !== undefined || (coordinate && update.status !== undefined)
+        ? projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
+        : undefined
+      if (coordinate && update.status !== undefined && update.status !== task?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId))
+      const save = (status?: RouterStatus) => taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId, status))
+      if (task === undefined || update.ownerNode === undefined) return save()
+      const agentId = update.agentId ?? task.agentId
+      if (agentId === task.agentId && update.ownerNode === task.ownerNode) return save()
+      return withAssigneeStatus(task.projectId, agentId, update.ownerNode, save)
     },
     'tasks.remove': async id => {
       if (coordinate) {

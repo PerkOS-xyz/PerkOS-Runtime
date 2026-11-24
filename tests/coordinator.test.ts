@@ -75,6 +75,46 @@ it('carries a window request to the named computer', async () => {
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
+it('refuses incompatible assignments from the app and task_update without changing the task', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Plugins' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Add a plugin' })
+  const boardBefore = ctx.projects.board(project.id)
+  const agent = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
+  const notice = 'Grok works only in projects with Full access. This project uses Ask first. Choose a compatible agent or change the assigned agent’s runtime.'
+  const app = createApi(ctx, { ...apiHost, local: true }).handlers
+  const coordinator = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[]) => coordinator[method]!(...args) } as unknown as CoordinatorClient
+
+  expect(() => app['tasks.update']!(task.id, { agentId: agent.id })).toThrow(notice)
+  expect(() => app['tasks.create']!({ projectId: project.id, name: 'Another task', agentId: agent.id })).toThrow(notice)
+  await expect(callTool(client, 'task_update', { project: project.id, task: task.code, agent: agent.id })).rejects.toThrow(notice)
+  expect(ctx.projects.board(project.id)).toEqual(boardBefore)
+  expect(ctx.projects.project(project.id)?.access ?? 'ask').toBe('ask')
+
+  ctx.projects.setAccess(project.id, 'full')
+  expect(app['tasks.update']!(task.id, { agentId: agent.id })).toMatchObject({ agentId: agent.id })
+})
+
+it('refuses an assignment when a linked agent cannot build under its computer’s project access', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Plugins' })
+  ctx.projects.setAccess(project.id, 'full')
+  const peer = { id: 'studio', name: 'Mac Studio', url: 'https://studio.test', state: 'online' as const, linkedAt: 0, queued: [] }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([{
+    nodeId: peer.id, name: peer.name, busy: 0,
+    agents: [{ id: 'studio-grok', name: 'Grok 1', role: 'builder', runtime: 'grok', accessLevels: ['full'] }],
+  }])
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Add a plugin' })
+  const app = createApi(ctx, { ...apiHost, local: true }).handlers
+
+  await expect(app['tasks.update']!(task.id, { agentId: 'studio-grok', ownerNode: peer.id }))
+    .rejects.toThrow('Grok works only in projects with Full access. This project on Mac Studio uses Ask first.')
+  expect(ctx.projects.task(task.id)?.agentId).toBeUndefined()
+  expect(ctx.projects.project(project.id)?.access).toBe('full')
+})
+
 it('lets a coordinator set, read and clear cross-project waits through the task API', async () => {
   const { ctx } = await machine()
   const orgId = ctx.orgs.active()

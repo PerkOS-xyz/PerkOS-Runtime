@@ -9,7 +9,8 @@ const { BotDialog } = await import('../src/renderer/src/BotDialog')
 
 const WARNING = 'Hermes cannot review. A review runs with no commands and no file writes, which Hermes cannot promise. With this choice, finished tasks wait until a reviewer agent that can review takes them, or until you open each one and review it yourself.'
 const runtime = (id, label) => ({ id, label, where: 'On this computer', state: 'ready', detail: '', models: [], local: true })
-const RUNTIMES = [runtime('builtin', 'Built-in model'), runtime('claude-code', 'Claude Code'), runtime('codex', 'Codex'), runtime('grok', 'Grok'), runtime('hermes', 'Hermes')]
+const RUNTIMES = [runtime('builtin', 'Built-in model'), runtime('claude-code', 'Claude Code'), runtime('codex', 'Codex'), runtime('grok', 'Grok'), runtime('hermes', 'Hermes'),
+  { ...runtime('ask-only', 'Ask-only runtime'), accessLevels: ['ask'] }]
 
 it('says what a reviewer on something that cannot review costs, and nothing for any other agent', () => {
   expect(reviewerModelWarning('reviewer', 'hermes', 'Hermes')).toBe(WARNING)
@@ -29,6 +30,11 @@ beforeEach(() => {
   window.perkos = {
     bots: { create: vi.fn(async draft => ({ id: 'b1', ...draft })), update: vi.fn(async (id, draft) => ({ id, ...draft })) },
     runtimes: { refresh: vi.fn(async () => {}) },
+    projects: { list: vi.fn(async () => [
+      { id: 'plugins', name: 'Plugins', orgId: 'work' },
+      { id: 'allowed', name: 'Full project', access: 'full', orgId: 'work' },
+      { id: 'other', name: 'Other business', orgId: 'other' },
+    ]) },
   }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)
@@ -42,6 +48,20 @@ const choose = async (selector, value) => {
   await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(field, value); field.dispatchEvent(new Event('change', { bubbles: true })) })
 }
 const role = name => [...container.querySelectorAll('button.role')].find(button => button.textContent.trim() === name)
+
+it('lists supported access levels and the projects they rule out for this agent', async () => {
+  await show({ id: 'g1', name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '', createdAt: 1, orgId: 'work' })
+  expect(container.textContent).toContain('Builds with Full access.')
+  expect(container.textContent).toContain('Cannot build in Plugins (Ask first).')
+  expect(container.textContent).not.toContain('Other business')
+  expect(container.textContent).not.toContain('Full project')
+  await choose('#bot-runtime', 'codex')
+  expect(container.textContent).toContain('Builds with Ask first or Full access.')
+  expect(container.textContent).not.toContain('Cannot build in')
+  await choose('#bot-runtime', 'ask-only')
+  expect(container.textContent).toContain('Builds with Ask first.')
+  expect(container.textContent).toContain('Cannot build in Full project (Full access).')
+})
 
 it('warns in the agent form the moment a reviewer is put on something that cannot review, and stops when either changes', async () => {
   await show({ id: 'r1', name: 'Reviewer', role: 'reviewer', runtime: 'builtin', model: '', instructions: '', createdAt: 1 })

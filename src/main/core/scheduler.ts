@@ -331,6 +331,7 @@ export class Scheduler extends Service {
       if (!updating && free > 0) {
         for (const task of board) {
           if (local(task) && task.status === 'Backlog' && task.dispatchState !== 'prerequisite_wait' && task.waitNotice !== undefined
+            && this.ctx.work.assignedAccessNotice(task) === undefined
             && (hold.held || task.dispatchState !== undefined || (waiting.get(task.id)?.length ?? 0) > 0)) {
             this.ctx.projects.record(task.id, { waitNotice: null })
           }
@@ -360,9 +361,10 @@ export class Scheduler extends Service {
           }
           const currentProject = this.ctx.projects.project(project.id)
           if (currentProject === undefined) continue
-          if (buildAgentExclusion(currentProject, self, current.agentId) !== undefined) continue
+          const accessNotice = this.ctx.work.assignedAccessNotice(current)
+          if (accessNotice === undefined && buildAgentExclusion(currentProject, self, current.agentId) !== undefined) continue
           const exclusion = buildNodeExclusion(currentProject, self)
-          if (exclusion !== undefined && neverStarted(current)) {
+          if (accessNotice === undefined && exclusion !== undefined && neverStarted(current)) {
             const moved = await this.rebalance(current, currentProject, reserved)
             const waiting = this.ctx.projects.task(current.id)
             const latest = this.ctx.projects.project(project.id)
@@ -379,6 +381,7 @@ export class Scheduler extends Service {
           const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true) : current
           const agentId = assigned ?? picked.agentId
           if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
+          if (accessNotice !== undefined && picked.agentId === current.agentId) continue
           // One task at a time per agent: the next one starts when it is free.
           const agent = this.ctx.bots.get(agentId ?? '')
           if (cannotRunCommands(agent)) continue

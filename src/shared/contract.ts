@@ -1212,6 +1212,8 @@ export interface RuntimeModel {
 
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
+  /** Project access levels this runtime supports for builds. */
+  accessLevels?: readonly AccessMode[]
   /** Agents on this runtime can work in a folder with tools. */
   tools?: boolean
   /** How to set it up, in order, while it is not installed. */

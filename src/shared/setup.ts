@@ -55,6 +55,16 @@ export function runtimeAccess(runtime?: string, levels?: readonly AccessMode[]):
   return levels ?? (runtime === 'grok' ? ['full'] : ['ask', 'full'])
 }
 
+export const ACCESS_LABEL: Record<AccessMode, string> = { ask: 'Ask first', full: 'Full access' }
+export const RUNTIME_ACCESS_ACTION = 'Choose a compatible agent or change the assigned agent’s runtime.'
+
+export function runtimeAccessNotice(label: string, levels: readonly AccessMode[], access: AccessMode, computer?: string): string | undefined {
+  if (levels.includes(access)) return undefined
+  const restriction = levels.length === 0 ? `${label} cannot build tasks.` : `${label} works only in projects with ${levels.map(level => ACCESS_LABEL[level]).join(' or ')}.`
+  const project = computer === undefined ? 'This project' : `This project on ${computer}`
+  return `${restriction} ${project} uses ${ACCESS_LABEL[access]}.`
+}
+
 /** A peer must be able to take the task under both computers’ settings. */
 export function supportsRemoteAccess(
   project: Pick<Project, 'id' | 'access'>,

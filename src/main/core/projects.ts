@@ -29,7 +29,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { BY_ITSELF, type Asking } from '../../shared/initiator'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted } from '../../shared/routing'
+import { neverStarted, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -45,6 +45,8 @@ import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
 import { gitFresh, notItsOwn, originAddress } from './git'
+import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
+import { localRuntimeAccess } from './runtime'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -1272,7 +1274,7 @@ export class Projects extends Service {
    * @param sharedId - optional identity for a task that linked computers may create independently.
    * @returns the new task.
    */
-  createTask(draft: TaskDraft, by?: Initiator, sharedId?: string): Task {
+  createTask(draft: TaskDraft, by?: Initiator, sharedId?: string, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const columns = this.boardColumns(project.id)
@@ -1292,7 +1294,7 @@ export class Projects extends Service {
     const now = Date.now()
     const unassigned = (draft.agentId ?? '') === '' && draft.ownerNode === undefined
     const place = !columns && unassigned && this.router(project.id)?.moves === true
-    const assignee = unassigned && !place ? {} : this.assign(project, draft.agentId ?? '', place ? this.ctx.nodes.self().id : draft.ownerNode)
+    const assignee = unassigned && !place ? {} : this.assign(project, draft.agentId ?? '', place ? this.ctx.nodes.self().id : draft.ownerNode, routerStatus)
     this.ctx.oplog.write(projectScope(project.id), TASK, id, {
       cycleId: this.currentCycleId(project.id),
       allocation, code: allocation,
@@ -1476,7 +1478,7 @@ export class Projects extends Service {
    * @param projectId - the project that owns the reference, when supplied.
    * @returns the updated task.
    */
-  updateTask(reference: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator, projectId?: string): Task {
+  updateTask(reference: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator, projectId?: string, routerStatus?: RouterStatus): Task {
     const current = projectId === undefined ? this.task(reference) : this.resolveTask(projectId, reference)
     if (current === undefined) throw new Error('That task no longer exists.')
     const project = this.items.find(item => item.id === current.projectId)
@@ -1513,7 +1515,7 @@ export class Projects extends Service {
     const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode : undefined)
     const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
-    const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode) : current
+    const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode, routerStatus) : current
     const waiting = current.dispatchState === 'queued' || current.dispatchState === 'after_update'
     const move: BuildMove | undefined = reassigned && current.status === 'In progress'
       && (waiting || current.dispatchState === 'working')
@@ -1539,7 +1541,7 @@ export class Projects extends Service {
       ...(columns && changesInputs && current.planning ? { planning: null } : {}),
       ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...(reassigned || place ? assignment : {}),
-      ...(reassigned ? { error: null, waitNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
+      ...(reassigned ? { error: null, waitNotice: null, rebalanceNotice: null, ...(current.connectionRetry === undefined ? {} : { connectionRetry: null }) } : {}),
       ...(current.connectionRetry !== undefined && patch.status !== undefined && patch.status !== 'In progress' ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       // Given to someone else, a task the last computer stopped trying starts fresh.
       ...(reassigned && (current.dispatchState === 'failed' || current.dispatchState === 'held') ? { dispatchState: null, failures: null } : {}),
@@ -1970,8 +1972,8 @@ export class Projects extends Service {
    * works for every business, or an agent of a linked computer, which checks
    * it when the task starts there.
    */
-  private assign(project: Project, agentId: string, ownerNode: string | undefined): Assignee {
-    if (agentId !== '') return this.assignee(project, agentId, ownerNode)
+  private assign(project: Project, agentId: string, ownerNode: string | undefined, routerStatus?: RouterStatus): Assignee {
+    if (agentId !== '') return this.assignee(project, agentId, ownerNode, routerStatus)
     // A computer without an agent: that computer picks one when the task starts.
     return ownerNode === undefined ? NOBODY : { agentId: null, agentName: null, ...this.computer(ownerNode) }
   }
@@ -1984,17 +1986,46 @@ export class Projects extends Service {
     return { ownerNode, ownerName: node.name }
   }
 
-  private assignee(project: Project, agentId: string, ownerNode: string | undefined): Assignee {
+  private assignee(project: Project, agentId: string, ownerNode: string | undefined, routerStatus?: RouterStatus): Assignee {
     const self = this.ctx.nodes.self()
     if (ownerNode === undefined || ownerNode === self.id) {
       const agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+      const notice = this.localAssigneeAccessNotice(project, agent.runtime)
+      if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
       return { agentId, agentName: agent.name, ownerNode: self.id, ownerName: self.name }
     }
     const node = this.ctx.nodes.list().find(each => each.id === ownerNode)
     if (node === undefined) throw new Error('That computer is not linked to this one.')
+    const notice = this.remoteAssigneeAccessNotice(project, agentId, ownerNode, routerStatus)
+    if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
+  }
+
+  remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
+    const fresh = status?.nodeId === ownerNode && status.version === ROUTING_VERSION && Date.now() - status.at <= ROUTER_STATUS_MAX_AGE_MS
+    const builder = fresh ? status.builders.find(each => each.id === agentId) : undefined
+    if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
+      return runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
+    }
+    const peer = this.ctx.get('roster')?.list().find(each => each.nodeId === ownerNode)
+    const announced = peer?.agents.find(each => each.id === agentId)
+    const runtime = announced?.runtime ?? this.ctx.nodes.knownBots(ownerNode)?.find(each => each.id === agentId)?.runtime
+    if (runtime === undefined) return undefined
+    const levels = runtimeAccess(runtime, announced?.accessLevels)
+    const label = this.runtimeLabel(runtime)
+    return runtimeAccessNotice(label, levels, project.access ?? 'ask')
+      ?? (peer === undefined ? undefined : runtimeAccessNotice(label, levels, peer.fullAccessProjects?.includes(project.id) ? 'full' : 'ask', peer.name))
+  }
+
+  localAssigneeAccessNotice(project: Project, runtime: string): string | undefined {
+    return runtimeAccessNotice(this.runtimeLabel(runtime), localRuntimeAccess(this.ctx, runtime), project.access ?? 'ask')
+  }
+
+  private runtimeLabel(runtime: string): string {
+    return this.ctx.get('runtimes')?.known().find(each => each.id === runtime)?.label
+      ?? runtime.charAt(0).toUpperCase() + runtime.slice(1)
   }
 
   private event(task: Task, event: JournalEvent, data?: unknown, reviewId?: string, agentId = task.agentId, by?: Initiator): void {
