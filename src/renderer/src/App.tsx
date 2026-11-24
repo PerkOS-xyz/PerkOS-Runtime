@@ -1,4 +1,5 @@
 import { type InboxRow } from '../../shared/inbox'
+import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
 import { type InboxReadApi } from './inbox/readInbox'
@@ -659,6 +660,10 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     setDeskAsk({ projectId: id, open: 'chat' })
     setView('project')
   })
+  const openNodeChat = (nodeId: string, botId: string): void => navigate(() => {
+    setNodeChat({ nodeId, botId })
+    setView('node-chat')
+  })
   /** Open a project chat on a linked node. */
   const openRemoteThread = (nodeId: string, projectIdRemote: string, botId: string | undefined): void => navigate(() => {
     const joined = allProjects.find(item => item.projectId === projectIdRemote)
@@ -773,6 +778,25 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     if (projectRef.current !== id || view !== 'project') openProject(id, orgId)
     setDeskAsk({ projectId: id, open: 'sparky' })
   })
+  const openInboxConversation = (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean): void => {
+    const { chatId, project, sourceNode } = row
+    if (project !== undefined && chatId === sparkyChatId(project.id)) {
+      if (here) openSparky(project.id, project.orgId)
+      return
+    }
+    const botId = row.kind === 'approval' ? row.botId : undefined
+    if (project !== undefined) {
+      const speaker = chatId === projectChatId(project.id) ? undefined : botId
+      if (chatId !== projectChatId(project.id, speaker)) return
+      if (here) openLocalThread(project.id, project.orgId, speaker)
+      else openRemoteThread(sourceNode, project.id, speaker)
+    } else if (here && chatId === sparky?.id) {
+      navigateRail('home')
+    } else if (chatId === botId) {
+      if (here) openChat(botId, bots.find(item => item.id === botId)?.orgId)
+      else openNodeChat(sourceNode, botId)
+    }
+  }
   const inProject = view === 'project' && project !== undefined
   const projectTheme = screen === 'app' && inProject ? project.theme : undefined
   useLayoutEffect(() => {
@@ -1091,7 +1115,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
           />
         )
         : view === 'inbox'
-        ? <InboxPage projects={projects} orgs={orgs} nodes={nodes} />
+        ? <InboxPage projects={projects} orgs={orgs} nodes={nodes} onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
         : view === 'my-tasks' || view === 'my-agents-work'
         ? <CrossProjectPage
             tasksPage={view === 'my-tasks'}
@@ -1109,10 +1133,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
             org={activeOrg}
             onChat={(botId, node) => {
               if (node === undefined) openChat(botId)
-              else {
-                setNodeChat({ nodeId: node.id, botId })
-                setView('node-chat')
-              }
+              else openNodeChat(node.id, botId)
             }}
             onEdit={(bot, computer) => setDialog({ bot, ...(computer === undefined ? {} : { computer }) })}
             onNew={() => setDialog({})}
@@ -1212,8 +1233,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
                 openChat(botId, bots.find(item => item.id === botId)?.orgId)
                 return
               }
-              setNodeChat({ nodeId, botId })
-              setView('node-chat')
+              openNodeChat(nodeId, botId)
             }}
             onEditLocal={bot => setDialog({ bot })}
             onSignIn={() => openSettings('models')}
@@ -1297,13 +1317,35 @@ function InboxShell(shell: ComponentProps<typeof AppShell>) {
   return <AppShell {...shell} inboxCount={inbox.rows.length} />
 }
 
-function InboxPage({ projects, orgs, nodes }: { projects: Project[]; orgs: Org[]; nodes: NodeView[] }) {
+function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {
+  projects: Project[]
+  orgs: Org[]
+  nodes: NodeView[]
+  onOpenTask: (projectId: string, taskIds: string[]) => void
+  onOpenConversation: (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean) => void
+}) {
   const inbox = useContext(InboxContext)!
   const onDevice = useOnDevice()
+  const [taskDetails, setTaskDetails] = useState<ComponentProps<typeof InboxTaskDetails>['target']>()
+  if (taskDetails !== undefined) {
+    return <InboxTaskDetails target={taskDetails} node={nodes.find(node => node.id === taskDetails.nodeId)}
+      onBack={() => setTaskDetails(undefined)} />
+  }
   return <InboxView
     snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
     onAction={createInboxActionHandler({ api: window.perkos, refresh: inbox.refresh, atWindow: () => !onDevice })}
-    onNavigate={(_row, pullRequest) => { void window.perkos.openExternal(pullRequest) }}
+    onNavigate={(item, destination) => {
+      const row = inbox.rows.find(row => row.id === item.id)
+      if (row === undefined) return
+      if (destination === 'task' && (row.kind === 'task' || row.kind === 'question') && row.task !== undefined) {
+        if (projects.some(project => project.id === row.project.id)) onOpenTask(row.project.id, [row.task.id])
+        else setTaskDetails({ nodeId: row.sourceNode, projectId: row.project.id, taskId: row.task.id, computer: item.computer })
+      } else if (destination === 'conversation' && (row.kind === 'approval' || row.kind === 'proposal')) {
+        onOpenConversation(row, row.sourceNode === inbox.localId)
+      } else if (row.kind === 'task' && row.actions.some(action => action.kind === 'open-pull-request' && action.pr === destination)) {
+        void window.perkos.openExternal(destination)
+      }
+    }}
     onRetry={inbox.refresh}
   />
 }
@@ -1320,11 +1362,13 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     ...(row.project === undefined ? {} : { project: row.project.name }),
     ...(task === undefined ? {} : { task: { code: task.code ?? 'Task', name: task.name } }),
   }
+  const openTask = task === undefined ? [] : [{ id: 'task', label: 'Open task' }]
+  const openConversation = [{ id: 'conversation', label: 'Open conversation' }]
   const source = { nodeId: row.sourceNode }
   if (row.kind === 'task') {
     const target = { projectId: row.project.id, taskId: row.task.id, revision: taskDecisionRevision(row.task) }
     const actions: InboxViewAction[] = []
-    const destinations = []
+    const destinations = [...openTask]
     for (const action of row.actions) {
       if (action.kind === 'open-pull-request') {
         destinations.push({ id: action.pr, label: 'Open pull request' })
@@ -1355,7 +1399,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     if (message.action) actions.unshift({
       id: 'act', label: message.action.label, decision: { ...target, kind: 'coordination', choice: 'act' },
     })
-    return { ...base, title: message.text, ...(message.detail === undefined ? {} : { detail: message.detail }), actions }
+    return { ...base, title: message.text, ...(message.detail === undefined ? {} : { detail: message.detail }), actions, destinations: openTask }
   }
   if (row.kind === 'plan') {
     return {
@@ -1368,8 +1412,11 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     }
   }
   if (row.kind === 'approval') {
+    const needsOrigin = row.sourceNode !== localId && row.project !== undefined && row.chatId === sparkyChatId(row.project.id)
     return {
-      ...base, title: 'Allow ' + row.approval.tool + '?', detail: row.approval.reason,
+      ...base,
+      ...(needsOrigin ? { guidance: 'Open this conversation in PerkOS Runtime on ' + computer + '.' } : { destinations: openConversation }),
+      title: 'Allow ' + row.approval.tool + '?', detail: row.approval.reason,
       actions: [true, false].map(allow => ({
         id: allow ? 'allow' : 'refuse', label: allow ? 'Allow' : 'Refuse',
         decision: { ...source, kind: 'approval', chatId: row.chatId, turnId: row.turnId, approvalId: row.approval.id, allow },
@@ -1380,7 +1427,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     return { ...base, title: row.label ?? 'Sparky proposal', guidance: 'Confirm this proposal in PerkOS Runtime on ' + computer + '.' }
   }
   return {
-    ...base, title: row.label ?? 'Sparky proposal', proposal: row.proposal,
+    ...base, title: row.label ?? 'Sparky proposal', proposal: row.proposal, destinations: openConversation,
     actions: [true, false].map(accept => ({
       id: accept ? 'confirm' : 'cancel', label: accept ? 'Do it' : 'Cancel',
       decision: {
