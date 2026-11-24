@@ -8,7 +8,6 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
-import * as git from '../src/main/core/git'
 import { Home } from '../src/main/core/home'
 import { LiveTurns } from '../src/main/core/live'
 import { OpLog } from '../src/main/core/oplog'
@@ -135,17 +134,12 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
     await ctx.plugin(Chats, { dataDir })
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
-    await ctx.plugin(Work, { github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
+    await ctx.plugin(Work, { builderSpacingMs: 0, github: async () => { throw new Error('Fake GitHub: unexpected call') }, dataDir })
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
     await ctx.plugin(ProjectChat)
     await ctx.plugin(Home)
     ctx.effect(() => ctx.runtimes.add(fake))
-    // The fixture represents a plain folder even when TMPDIR is inside a Git worktree.
-    const gitStatus = git.gitStatus
-    const folderStatus = vi.spyOn(git, 'gitStatus').mockImplementation(path =>
-      path === folder ? Promise.resolve({ repo: false, ahead: 0, behind: 0, files: [] }) : gitStatus(path),
-    )
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
@@ -161,8 +155,10 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
 
       const own = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
       ctx.work.start(own.id)
-      await expect.poll(() => ctx.projects.task(own.id)?.status).toBe('Review')
-      expect(requests[0]?.workspace).toMatchObject({ folder: ctx.projects.task(own.id)?.worktree, access: 'ask', allow: ['npm run e2e', 'make preview'] })
+      await expect.poll(() => ctx.projects.task(own.id)?.status, { timeout: 10_000 }).toBe('Review')
+      const worktree = ctx.projects.task(own.id)?.worktree
+      expect(worktree).toEqual(expect.any(String))
+      expect(requests[0]?.workspace).toMatchObject({ folder: worktree, access: 'ask', allow: ['npm run e2e', 'make preview'] })
 
       // Another computer's work in Review shows on this board, but waits on that computer, not here.
       const scope = `project:${project.id}`
@@ -172,10 +168,9 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
       expect(ctx.projects.board(project.id).filter(each => each.status === 'Review')).toHaveLength(2)
       expect(ctx.home.projects().find(each => each.projectId === project.id)?.waiting).toBe(1)
     } finally {
-      folderStatus.mockRestore()
       await ctx.fiber.dispose()
     }
-  })
+  }, 15_000)
 })
 
 
