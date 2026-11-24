@@ -1,44 +1,64 @@
 [
   {
-    "key": "github-read-files",
-    "name": "Add read_file, list_files and diff to the perkos_github tool.",
-    "prompt": "Extend src/main/plugins/runtime-subscriptions/github.ts with read-only read_file, list_files and diff tools that take only a path (no repository or ref), reuse the pinned identity and check() before and after, resolve real paths inside the task folder, refuse .git and secrets paths, and cap sizes. Exact files allowed to change: src/main/plugins/runtime-subscriptions/github.ts and its test file. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Tests cover reading inside the folder, refusing paths outside it and symlink escapes, .git and secrets paths, size caps, diff against the recorded base, and refusal after identity drift.",
+    "key": "github-task-scope",
+    "name": "Bind and audit host GitHub calls",
+    "prompt": "Add task-attempt authorization and sanitized activity records around perkos_github calls. Preserve existing CLI reads. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests cover revocation, expiry, wrong agent or task, identity drift, PR mismatches and ambiguity, and credential-free allowed and refused records.",
     "waits": []
   },
   {
+    "key": "github-read-files",
+    "name": "Provide bounded task repository reads",
+    "prompt": "Add task-scoped list_files, read_file and diff with scope and output controls. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests cover task files and base diffs, traversal and symlink escapes, Git metadata and configured secret exclusions, size limits and identity drift.",
+    "waits": [
+      "github-task-scope"
+    ]
+  },
+  {
     "key": "github-push-branch",
-    "name": "Add a push_branch tool that pushes only the task's own branch.",
-    "prompt": "Add push_branch to the perkos_github tool. The host runs git push with the pinned origin and the explicit refspec refs/heads/<branch>:refs/heads/<branch>, fast-forward only, using the person's git sign-in through a one-shot credential helper. Refuse the default branch, the recorded base, force, delete, tags and non-fast-forward, cap pushes per run, and filter token-shaped text from output. Exact files allowed to change: src/main/plugins/runtime-subscriptions/github.ts, src/main/core/git.ts and their tests. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Tests with a local bare remote show the task branch is pushed, and that other branches, other repositories, the default branch, force, delete, non-fast-forward, drift after a folder change and the per-run cap are refused, and that no token appears in output, config or the remote URL.",
-    "waits": ["github-read-files"]
+    "name": "Route task branch pushes through app publication",
+    "prompt": "Add a no-argument push_branch request that records intent and gates publication on app approval for the exact prepared commit. Reuse the host publication and credential paths. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests verify single-ref fast-forward publication, duplicate and uncertain-result reconciliation, no remote updates before approval, cleared intent on supersession, and refusal after drift, protected refs, destination overrides and sanitized audit records.",
+    "waits": [
+      "github-task-scope"
+    ]
   },
   {
-    "key": "github-action-log",
-    "name": "Record every GitHub action and refusal in the project activity log.",
-    "prompt": "Write one activity record per perkos_github action, allowed or refused: time, agent, task, tool, repository, branch, result, short reason and pushed commit range, with token-shaped strings redacted. Exact files allowed to change: src/main/plugins/runtime-subscriptions/github.ts, the activity log module it calls and their tests. Name the log module before editing; if anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Tests show a record for each allowed and refused action with the fixed refusal wording, no token in any record, and that a logging failure does not allow a refused action.",
-    "waits": ["github-push-branch"]
+    "key": "github-local-runtime-wiring",
+    "name": "Connect local non-CLI runtimes to the host tool",
+    "prompt": "Wire supported local Hermes, OpenClaw, ZeroClaw and locally paired A2A runs to the task tools. Verify capability support for each adapter. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Supported runtimes read the assigned task and request approved publication. Unsupported adapters report the missing capability. The tool closes with the attempt and credentials stay out of agent data.",
+    "waits": [
+      "github-read-files",
+      "github-push-branch"
+    ]
   },
   {
-    "key": "github-agent-wiring",
-    "name": "Give non-command-line agents the perkos_github endpoint and keep write tools from A2A peers on other computers.",
-    "prompt": "Attach the perkos_github endpoint to runs of Hermes, OpenClaw, ZeroClaw and locally paired A2A agents, with write tools only when the person has turned push on for the agent, and relay calls for remote agents through the existing runtime connection with the run binding. Never attach write tools to an A2A agent on another computer. Exact files allowed to change are the runtime launch files that start these agents and their tests; name them before editing and stop if more are needed.",
-    "acceptance": "Tests show each agent kind receives only the tools it is allowed, remote relay calls end with the run, A2A agents on other computers receive no write tools and no token, and no GitHub token appears in any launch argument, environment or prompt.",
-    "waits": ["github-action-log"]
+    "key": "github-remote-runtime-wiring",
+    "name": "Relay task tools to supported remote runtimes",
+    "prompt": "Verify authenticated per-attempt tool calls and edit handoff before enabling each remote adapter. Exclude external A2A peers. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests cover connectivity, edit handoff, cross-attempt replay, cancellation and expiry, unsupported adapters and external A2A exclusion.",
+    "waits": [
+      "github-local-runtime-wiring"
+    ]
   },
   {
     "key": "github-check-access",
-    "name": "Show GitHub in Check access for non-command-line agents.",
-    "prompt": "Add a GitHub row to Check access for these agents with the states Ready, Read only, Not available and Not needed, using a host-side dry run (git push --dry-run to the task branch) and never creating a branch or showing a token. Exact files allowed to change are the Check access handler and view and their tests; name them before editing and stop if more are needed.",
-    "acceptance": "Tests show each state with its detail line and fix hint, that command-line agents and A2A agents on other computers show Not needed, and that the check sends no commits.",
-    "waits": ["github-agent-wiring"]
+    "name": "Show GitHub capability in Check access",
+    "prompt": "Locate the access surface and add host-derived GitHub status for the selected agent and task. Report connectivity, read access, push policy and approval separately. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests cover ready, read-only, unavailable and own-access details, pending assignment and approval, offline relay, and a check that changes no refs and exposes no credentials.",
+    "waits": [
+      "github-remote-runtime-wiring"
+    ]
   },
   {
-    "key": "github-a2a-remote-branch",
-    "name": "Fetch the branch an A2A agent on another computer pushed, as untrusted input.",
-    "prompt": "When an A2A result names a branch and commit, fetch it with the person's own access into a review branch, treat it as untrusted, show it as the task's change, and report an unreachable branch. Exact files allowed to change are the A2A result handler and its tests; name them before editing and stop if more are needed.",
-    "acceptance": "Tests show a reachable branch becomes the task's change for review, an unreachable one is reported clearly, nothing runs from the fetched branch, and no token is sent to the other computer.",
-    "waits": ["github-check-access"]
+    "key": "github-a2a-result-access",
+    "name": "Verify branches pushed with an external peer's access",
+    "prompt": "Wait for the A2A board delivery and result import contracts before enabling external dispatch. Verify destination assignment and result fetching. Start with the shared repository and gate forks on preauthorization and publication support. Follow docs/plans/agent-github-access.md.",
+    "acceptance": "Tests verify separate credentials, host tool exclusion, assigned ref and SHA, base ancestry, rejection of an unapproved fork or wrong attempt, unreachable results and approval before PR creation.",
+    "waits": [
+      "github-check-access"
+    ]
   }
 ]
