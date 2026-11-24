@@ -127,6 +127,8 @@ describe('the checks a task goes through', () => {
     try {
       const cook = ctx.bots.create({ name: 'Cook', role: 'cook', runtime: 'fake', model: '', instructions: '' })
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      // Keep the task available for manual checks while it waits in Review.
+      ctx.projects.setReview(project.id, 'person')
       ctx.projects.setFolder(project.id, repo)
       ctx.projects.setAccess(project.id, 'full')
       ctx.projects.setMergePolicy(project.id, [], 600, undefined, 25)
