@@ -13,7 +13,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, matchesGlob } from 'node:path'
+import { join } from 'node:path'
 import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
@@ -27,7 +27,20 @@ import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
 
-export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
+import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitiveMergePath } from './merge-sensitive'
+
+export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
+
+/** Use the current base for dependency acceptance and the PR's diff for path selection. */
+export async function blockedSensitivePath(project: Project, paths: string[], read: (ref: string, path: string) => Promise<string | undefined>,
+  base: string, head: string, approved: readonly string[] = []): Promise<string | undefined> {
+  for (const path of paths) {
+    if (!sensitiveMergePath(project, path) || approved.includes(path)) continue
+    if (inspectSensitivePath(path) && safeSensitiveChange(path, await read(base, path), await read(head, path))) continue
+    return path
+  }
+  return undefined
+}
 
 /** GitHub check runs and legacy commit statuses both gate a person-approved merge. */
 export async function requireGithubChecks(repo: string, head: string, github = hostGithub): Promise<void> {
@@ -172,10 +185,19 @@ export interface MergeOptions {
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<boolean>
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
+  waitForEarlier?: () => boolean
   groupFollowers?: () => string[]
   groupStarted?: (heads: string[]) => void
   groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean }) => void
-  groupProof?: (head: string) => { heads: string[]; tree: string; note: string } | undefined
+  sensitivePaths?: readonly string[]
+  train?: {
+    eligible: (heads: string[], baseName: string) => Promise<string[]>
+    advance: (folder: string, repo: string, baseName: string, base: string, commit: string, signal?: AbortSignal) => Promise<'advanced' | 'moved'>
+    taskCodes?: (heads: string[]) => string[]
+    invalidate?: () => void
+    reject: (head: string, cause: string, files?: string[]) => boolean
+  }
+  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string } | undefined
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
@@ -366,6 +388,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
             return await checked(turn)
           } catch (error) {
             if (!(error instanceof CheckedBaseMoved)) throw error
+            options.train?.invalidate?.()
             recheckedMain = true
           }
         }
@@ -373,7 +396,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         if ('finish' in finished) throw new Error('Merge completion requires its project turn.')
         return finished
       }
-      if (options.beforeTurn && options.runAttempt) {
+      if (options.beforeTurn && options.runAttempt && !options.waitForEarlier?.()) {
         validate()
         options.beforeTurn()
         const checked = await run(undefined, true)
@@ -407,6 +430,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       }
       saveOverruns(undefined)
       if (error instanceof MergeBaseMoved) {
+        options.train?.invalidate?.()
+        recheckedMain = true
         consecutiveBaseMoves += 1
         const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
         log?.write('info', 'merge.base_moved', { ...fields, data: { attempt } })
@@ -544,11 +569,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
-    if (pr.mergeable === false) conflict('the pull request has conflicts with the default branch')
-    if (acceptedHead && pr.mergeable !== true) wait('GitHub is still checking whether the pull request can merge')
+    const inspectTrainConflict = pr.mergeable === false && options.train && options.groupFollowers?.().length
+    if (pr.mergeable === false && !inspectTrainConflict) conflict('the pull request has conflicts with the default branch')
+    if (acceptedHead && pr.mergeable !== true && !inspectTrainConflict) wait('GitHub is still checking whether the pull request can merge')
     if (acceptedHead) await requireGithubChecks(repo, pr.head.sha, github)
     await command(['fetch', 'origin'])
-    const baseName = await defaultBranch(repo, github)
+    const repository = JSON.parse(await github(['api', 'repos/' + repo]))
+    const baseName = String(repository.default_branch)
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
     const base = await command(['rev-parse', remoteBranch(baseName)])
     options.observedBase?.(base)
@@ -597,7 +624,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     }
     if (!acceptedHead && diffLength > mergeMaxDiff) wait(`the diff has ${diffLength} characters, over the ${mergeMaxDiff}-character limit for automatic merge`)
     const paths = (await command(['diff', '--no-renames', '--name-only', '-z', ancestor, head])).split('\0').filter(Boolean)
-    for (const path of paths) if (['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)].some(glob => matchesGlob(path.toLowerCase(), glob.toLowerCase()))) manual(`changes ${path} (a sensitive path)`)
+    const readBlob = (ref: string, path: string) => readSensitiveBlob(folder, ref, path, signal)
+    const sensitive = await blockedSensitivePath(project, paths, readBlob, base, head, options.sensitivePaths)
+    if (sensitive !== undefined) manual('changes ' + sensitive + ' (a sensitive path)')
     const stats = await command(['diff', '--numstat', ancestor, head])
     const { lines, binary } = countNumstat(stats)
     if (binary) manual('the size of a binary change cannot be counted')
@@ -615,7 +644,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     temporary = await makeMergeTemp('perkos-merge-')
     await command(['worktree', 'add', '--detach', temporary, base])
     const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
-    if (merged.code !== 0) conflict('conflicts with the default branch')
+    if (merged.code !== 0) {
+      const files = (await command(['diff', '--name-only', '--diff-filter=U', '-z'], temporary)).split('\0').filter(Boolean)
+      if (inspectTrainConflict && files.length) return { outcome: 'blocked', notice: 'Merge train conflict in ' + files.join(', ') }
+      conflict('conflicts with the default branch' + (files.length ? ' in ' + files.join(', ') : ''))
+    }
+    if (inspectTrainConflict) conflict('the pull request has conflicts with the default branch')
     const tree = await command(['write-tree'], temporary)
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
     const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
@@ -624,10 +658,40 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     )
     await validateChecks()
     let groupPassed = false
+    let testedHeads: string[] | undefined
     const record = options.groupProof?.(head)
-    if (record && await groupCovers(folder, record, base, head, signal)) {
+    const hostBase = async () => JSON.parse(await github(['api', 'repos/' + repo + '/git/ref/heads/' + baseName])).object.sha as string
+    const validateTrain = async (heads: string[]) => {
+      if (!options.train) return
+      const remaining = heads.slice(1)
+      const live = JSON.parse(await github(['api', prRoute]))
+      if (live.state !== 'open' || live.head?.sha !== head || live.head.ref !== task.branch || live.base?.ref !== baseName) {
+        options.train.invalidate?.()
+        wait(BRANCH_CHANGED)
+      }
+      if ((await options.train.eligible(remaining, baseName)).length !== remaining.length || await hostBase() !== base) throw new MergeBaseMoved()
       await validateChecks()
-      groupPassed = true
+    }
+    const followsCheckedPrefix = async (original: string, heads: string[]) => {
+      if (heads.length === 0) return base === original
+      const rows = (await command(['rev-list', '--first-parent', '--parents', '--max-count=' + heads.length, base])).split('\n')
+      if (rows.length !== heads.length) return false
+      return rows.every((row, index) => {
+        const [, parent, merged, ...rest] = row.split(' ')
+        const position = heads.length - index - 1
+        return merged === heads[position] && rest.length === 0 && (position !== 0 || parent === original)
+      })
+    }
+    if (record && (!record.base || await followsCheckedPrefix(record.base, record.heads.slice(0, record.heads.indexOf(head))))
+      && await groupCovers(folder, record, base, head, signal)) {
+      const remaining = record.heads.slice(record.heads.indexOf(head))
+      if (!options.train || (await options.train.eligible(remaining.slice(1), baseName)).length === remaining.length - 1) {
+        testedHeads = remaining
+        await validateTrain(remaining)
+        groupPassed = true
+      }
+    }
+    if (groupPassed && record) {
       options.reusedChecks?.(record.note)
       log?.write('info', 'merge.group_reused', { ...fields, data: { tree: record.tree, heads: record.heads.length } })
     } else {
@@ -636,7 +700,107 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const followers = !groupPassed && (precheck || options.mergeTurn) ? options.groupFollowers?.() : undefined
     if (!precheck && options.mergeTurn && followers?.length) throw new RecheckTogether()
     if (recheck && !groupPassed) options.waitingToRetry?.(MERGE_BASE_MOVED)
-    if (followers?.length) {
+    if (followers?.length && options.train) {
+      const train = options.train
+      const started = performance.now()
+      const eligible = await train.eligible(followers, baseName)
+      const candidates: string[] = []
+      for (const follower of eligible) {
+        if ((await runGit(folder, ['cat-file', '-e', follower + '^{commit}'])).code !== 0) {
+          const fetched = await runGit(folder, ['fetch', 'origin', follower])
+          if (fetched.code !== 0) break
+        }
+        const start = await command(['merge-base', base, follower])
+        const files = (await command(['diff', '--no-renames', '--name-only', '-z', start, follower])).split('\0').filter(Boolean)
+        const change = await runGit(folder, ['diff', '--unified=0', start, follower])
+        const size = countNumstat(await command(['diff', '--numstat', start, follower]))
+        if (size.binary || size.lines > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES)
+          || change.code !== 0 || diffCharacters(change.stdout) > (project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF)
+          || looksSecret(change.stdout.split('\n').filter(line => line.startsWith('+') && !line.startsWith('+++')).join('\n'))
+          || await blockedSensitivePath(project, files, readBlob, base, follower) !== undefined) break
+        candidates.push(follower)
+      }
+      const conflicts = new Map<string, string[]>()
+      const combined = await mergeChain(folder, base, [head, ...candidates], {
+        skipConflicts: true, signal, onConflict: (member, files) => conflicts.set(member, files),
+      })
+      if (combined?.heads[0] === head) {
+        let heads = combined.heads
+        if (conflicts.size) {
+          await validateTrain([head, ...candidates])
+          const attempted = [head, ...candidates]
+          const tasks = train.taskCodes?.(attempted)
+          for (const [member, files] of conflicts) {
+            if (!files.length || !train.reject(member, 'Merge train conflict in ' + files.join(', '), files)) throw new MergeBaseMoved()
+            log?.write('info', 'merge.group_checked', { ...fields, data: {
+              result: 'conflict', heads: attempted, tasks, files, durationMs: Math.round(performance.now() - started),
+            } })
+          }
+        }
+        const runTrain = async (chain: typeof combined) => {
+          const started = performance.now()
+          const failures: string[] = []
+          await validateTrain(heads)
+          options.groupStarted?.(chain.heads.slice(1))
+          const passed = await checkGroup({
+            folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
+            checkMinutes: project.checkMinutes, turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
+            onFinished: (check, _duration, output, files) => {
+              if (check.status !== 'failed') return
+              if (check.timedOut || checkStartupError(output)) return
+              const names = [...(files?.own ?? []), ...(files?.untouched ?? [])]
+              const diagnostic = (output ?? '').split('\n').map(errorLine).find(line => line && line.priority > 0
+                && (/\bFAIL\s+\S|\.[a-z0-9]+(?:[:(]\d|\s|$)/i.test(line.line) || names.length))?.line
+              if (names.length || diagnostic) failures.push([check.label, ...names, ...(diagnostic ? [String(redact(diagnostic))] : [])].join(' · '))
+            },
+          })
+          log?.write('info', 'merge.group_checked', { ...fields, data: { base, heads: chain.heads, tasks: train.taskCodes?.(chain.heads), tree: chain.tree, passed, durationMs: Math.round(performance.now() - started) } })
+          await validateTrain(heads)
+          return { passed, failures }
+        }
+        let chain = combined
+        while (heads.length > 1 || (heads.length === 1 && (conflicts.size > 0 || chain !== combined))) {
+          const result = await runTrain(chain)
+          if (result.passed) {
+            groupPassed = true
+            testedHeads = heads
+            if (heads.length > 1) options.groupChecked?.({ base, heads, tree: chain.tree, passed: true })
+            reportChecks(heads.length === 1 ? 'Merge checks ran again after an approved task left the train.'
+              : 'Merge checks ran once for this task and ' + (heads.length - 1) + ' more approved tasks.')
+            break
+          }
+          if (!result.failures.length) break
+          // Find an adjacent passing and failing prefix. Later members can also fix earlier failures.
+          let low = 0
+          let high = heads.length
+          let failure = result.failures
+          while (high - low > 1) {
+            const middle = Math.floor((low + high) / 2)
+            const prefix = await mergeChain(folder, base, heads.slice(0, middle), { signal })
+            if (!prefix) break
+            const isolated = await runTrain(prefix)
+            if (isolated.passed) low = middle
+            else if (isolated.failures.length) {
+              high = middle
+              failure = isolated.failures
+            } else break
+          }
+          if (high - low !== 1) break
+          const cause = 'Merge train checks failed in ' + failure.join('; ')
+          if (high === 1) {
+            const baseline = await mergeChain(folder, base, [], { signal })
+            if (baseline && (await runTrain(baseline)).passed) return { outcome: 'blocked', notice: cause }
+            break
+          }
+          const member = heads[high - 1]!
+          if (!train.reject(member, cause)) break
+          heads = heads.filter(candidate => candidate !== member)
+          const rebuilt = await mergeChain(folder, base, heads, { signal })
+          if (!rebuilt || rebuilt.heads.length !== heads.length) throw new MergeBaseMoved()
+          chain = rebuilt
+        }
+      }
+    } else if (followers?.length) {
       const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {
         const { heads, tree } = chain
@@ -755,7 +919,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       turn?.assertHeld()
       validate()
       // The checked tree was made from this head and base. Read the base again with the turn held.
-      const current = JSON.parse(await github(['api', `repos/${repo}/git/ref/heads/${baseName}`]))
+      const current = await hostBase()
       if (acceptedHead) await requireGithubChecks(repo, head, github)
       const currentPr = JSON.parse(await github(['api', prRoute]))
       if (currentPr.head.sha !== head) wait(BRANCH_CHANGED)
@@ -763,17 +927,50 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (currentPr.state !== 'open' || currentPr.base.ref !== baseName) wait('pull request identity changed')
       await validateChecks(turn?.signal)
       turn?.assertHeld()
-      if (current.object.sha !== base) {
+      if (current !== base) {
         if (precheck) throw new CheckedBaseMoved()
         wait('default branch changed during checks')
       }
-      const raw = await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]).catch(error => {
-        if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
-        throw error
-      })
-      const result = JSON.parse(raw)
-      if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved()
-      if (result.merged !== true) wait('GitHub refused the merge')
+      let checkedCommit: string | undefined
+      if (testedHeads && options.train) {
+        // A guarded branch update still needs a pull request that GitHub considers ready to merge.
+        if (currentPr.mergeable === null || currentPr.mergeable_state === 'unknown') wait('GitHub is still checking whether the pull request can merge')
+        if (repository.allow_merge_commit === false || currentPr.mergeable_state !== 'clean') {
+          wait('GitHub has not cleared this pull request for a merge train')
+        }
+        const next = await mergeChain(folder, base, [head], { signal: turn?.signal ?? signal })
+        if (!next || next.tree !== tree || next.heads[0] !== head) throw new MergeBaseMoved()
+        await validateTrain(testedHeads)
+        turn?.assertHeld()
+        const advanced = await options.train.advance(folder, repo, baseName, base, next.commit, turn?.signal ?? signal)
+        if (advanced === 'moved') throw new MergeBaseMoved()
+        checkedCommit = next.commit
+      } else {
+        turn?.assertHeld()
+        const raw = await github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head]).catch(error => {
+          if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
+          throw error
+        })
+        const result = JSON.parse(raw)
+        if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new MergeBaseMoved()
+        if (result.merged !== true) wait('GitHub refused the merge')
+      }
+      if (testedHeads && options.train) {
+        try {
+          const actual = await hostBase()
+          await command(['fetch', 'origin', actual])
+          const mergedTree = await command(['rev-parse', actual + '^{tree}'])
+          if (actual !== checkedCommit || mergedTree !== tree) throw new Error('Main differs from the tested train')
+          log?.write('info', 'merge.group_checked', { ...fields, data: {
+            result: testedHeads.length === 1 ? 'train verified' : 'merge verified', heads: testedHeads, tree,
+          } })
+          if (testedHeads.length === 1) options.train.invalidate?.()
+        } catch (error) {
+          log?.write('error', 'merge.group_checked', { ...fields, data: { result: 'tree mismatch', heads: testedHeads, expected: tree, reason: String(error) } })
+          options.groupChecked?.({ base, heads: record?.heads ?? testedHeads, tree: record?.tree ?? tree, passed: false })
+          reportChecks('Main could not be verified after this merge. Remaining tasks must be checked again.')
+        }
+      }
       options.checksMerged?.(checksToRun.length)
       return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
     }

@@ -1261,6 +1261,29 @@ it('person approval cannot bypass sensitive paths', async () => {
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('sensitive path')
   expect(merged).toBe(false)
 })
+it.each([
+  ['on: pull_request\npermissions: read-all\njobs: {}\n', true],
+  ['on: pull_request_target\npermissions: read-all\njobs: {}\n', false],
+])('checks the committed workflow before granting the sensitive path exception', async (contents, allowed) => {
+  write('.github/workflows/check.yml', contents)
+  commit()
+  expect(await run()).toContain(allowed ? 'Merged by' : 'sensitive path')
+  expect(merged).toBe(allowed)
+})
+it('allows an explicitly accepted sensitive path and still runs the merge gates', async () => {
+  write('.github/test', 'change')
+  commit()
+  task.approvedHead = head
+  const personGithub = async (args: string[]) => {
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head, {
+    sensitivePaths: ['.github/test'],
+  })).toContain('Merged by')
+  expect(merged).toBe(true)
+})
 it('blocks failed GitHub checks and shows their names', async () => {
   const personGithub = async (args: string[]) => {
     if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [{ name: 'Tests', conclusion: 'failure' }] })
