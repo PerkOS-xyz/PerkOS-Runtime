@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -15,6 +15,8 @@ import * as projectEnv from '../src/main/core/project-env'
 import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
+import { linkCall } from '../src/main/link-permission'
+import type { LinkPermission } from '../src/shared/contract'
 
 let dataDir: string
 let site: string
@@ -138,6 +140,89 @@ it('keeps the target folder local and applies only newer, sanitized repository r
   }
 })
 
+it('verifies configured checkouts in place and checks the folder and origin afresh on each read', async () => {
+  const gitAtSite = (...args: string[]) => fixtureGit('git', args, { cwd: site })
+  await gitAtSite('init', '-q')
+  await gitAtSite('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '--allow-empty', '-qm', 'Initial')
+  await gitAtSite('config', 'remote.origin.url', 'https://user:secret@github.com/Cafe/Website.git')
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  ctx.projects.setFolder(project.id, site)
+  const peer = createApi(ctx, linkedComputer)
+  const check = () => call(peer.handlers, 'projects.folderReadiness', project.id)
+  try {
+    expect(await check()).toBeUndefined()
+    const repository = await ctx.projects.resolveRepository(project.id)
+    expect(await check()).toEqual({
+      version: 1, projectId: project.id, nodeId: ctx.nodes.self().id, repository, status: 'ready',
+    })
+
+    const pending = check()
+    ctx.projects.setFolder(project.id, undefined)
+    expect(await pending).toMatchObject({ status: 'stale' })
+    expect(await check()).toMatchObject({ status: 'missing' })
+
+    const linked = join(dataDir, 'linked')
+    const moved = join(dataDir, 'moved-linked')
+    await gitAtSite('worktree', 'add', '--detach', linked)
+    ctx.projects.setFolder(project.id, linked)
+    expect(await check()).toMatchObject({ status: 'ready' })
+    renameSync(linked, moved)
+    ctx.projects.setFolder(project.id, moved)
+    expect(await check()).toMatchObject({ status: 'moved' })
+    ctx.projects.setFolder(project.id, site)
+
+    await gitAtSite('config', 'remote.origin.url', 'git@github.com:Cafe/Other.git')
+    expect(await check()).toMatchObject({ repository, status: 'mismatched' })
+    await ctx.projects.resolveRepository(project.id, { replaceRevision: 1 })
+    expect(await check()).toMatchObject({ repository: { name: 'other', revision: 2 }, status: 'ready' })
+    renameSync(site, join(dataDir, 'moved'))
+    expect(await check()).toMatchObject({ status: 'missing' })
+    mkdirSync(site)
+    expect(await check()).toMatchObject({ status: 'unusable' })
+  } finally {
+    peer.dispose()
+  }
+})
+
+it('requires project visibility and rejects stale, unbound and older peer reports', async () => {
+  const method = 'projects.folderReadiness'
+  const repository = { owner: 'cafe', name: 'website', revision: 2 }
+  const project = ctx.projects.adopt({ id: 'shared-cafe', name: 'Cafe', repository })
+  const grant: LinkPermission = {
+    agents: [], projects: [project.id], may: ['see state'], givenAt: Date.now(), givenBy: 'person', completed: 0,
+  }
+  expect(linkCall(ctx, grant, method, [project.id]).allowed).toBe(true)
+  expect(linkCall(ctx, grant, method, ['another']).allowed).toBe(false)
+  expect(linkCall(ctx, { ...grant, may: ['change folders and settings'] }, method, [project.id]).allowed).toBe(false)
+  const report = { version: 1, projectId: project.id, nodeId: 'studio', repository, status: 'ready' }
+  const forward = vi.spyOn(ctx.nodes, 'call')
+  const desktop = createApi(ctx, windowHost(site))
+  const check = () => call(desktop.handlers, 'nodes.call', 'studio', method, [project.id])
+  try {
+    forward.mockResolvedValueOnce(report)
+    expect(await check()).toEqual(report)
+    expect(forward.mock.lastCall?.slice(0, 3)).toEqual(['studio', method, [project.id]])
+    forward.mockResolvedValueOnce({ ...report, repository: { ...repository, revision: 1 } })
+    expect(await check()).toMatchObject({ status: 'stale' })
+    forward.mockResolvedValueOnce({ ...report, nodeId: 'elsewhere' })
+    expect(await check()).toBeUndefined()
+    forward.mockResolvedValueOnce({ folder: site })
+    expect(await check()).toBeUndefined()
+    forward.mockRejectedValueOnce(new Error(`Unknown call ${method}.`))
+    expect(await check()).toBeUndefined()
+    forward.mockRejectedValueOnce(new Error('That linked computer is offline.'))
+    expect(await check()).toBeUndefined()
+
+    forward.mockResolvedValueOnce(report)
+    const pending = check()
+    ctx.projects.adopt({ id: project.id, name: project.name, repository: { ...repository, revision: 3 } })
+    expect(await pending).toMatchObject({ status: 'stale' })
+  } finally {
+    desktop.dispose()
+    forward.mockRestore()
+  }
+})
+
 it('forwards valid combined peer checks and drops malformed heads', async () => {
   const peerMergeCheck = vi.fn(() => 'running')
   ctx.provide('work')
@@ -156,9 +241,15 @@ it('forwards valid combined peer checks and drops malformed heads', async () => 
   const reuse = { ...input, reuseLocalProof: true, mergeAttemptId: token }
   await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, reuse)).resolves.toBe('running')
   expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, reuse)
+  const buildSuite = { patch: 'diff --git a/menu b/menu\n', command: 'npm test', runId: 'run' }
+  await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, buildSuite })).resolves.toBe('running')
+  expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, { ...input, buildSuite })
   peerMergeCheck.mockClear()
   for (const heads of [null, head, [], [head], [...Array(10).fill(first), head], [first, 'g'.repeat(40), head], [head, first], [1, head]]) {
     await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, heads })).resolves.toBeUndefined()
+  }
+  for (const buildSuite of [null, {}, { patch: 'x'.repeat(220_001), command: 'npm test', runId: 'run' }]) {
+    await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, buildSuite })).resolves.toBeUndefined()
   }
   expect(peerMergeCheck).not.toHaveBeenCalled()
 })

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { checkBudget, checkLoad, findCheckComputer, typicalCheckTime } from '../src/main/core/merge-check-computer'
+import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, recentSuiteTimes, typicalCheckTime } from '../src/main/core/merge-check-computer'
 import type { Log } from '../src/main/core/log'
 import { MergeTurnWaitExpired, withMergeTurn, type MergeTurnHolder, type MergeTurnStore } from '../src/main/core/merge-turn'
 import type { NodeLoad, Task } from '../src/shared/contract'
@@ -46,6 +46,24 @@ it('gives recent suites a margin inside the project cap', async () => {
   expect(checkBudget(typical, 5)).toBe(120_000)
   expect(checkBudget(500_000, 5)).toBe(300_000)
   expect(checkBudget(3_600_000, 60)).toBeLessThan(3_600_000)
+})
+
+it('sets the build suite limit from recent runs on this computer', async () => {
+  const minute = 60_000
+  const entry = (minutes: number, data = {}) => ({ data: {
+    kind: 'build', label: 'Tests', command: 'npm test', status: 'passed', durationMs: minutes * minute, ...data,
+  } })
+  const query = vi.fn(async () => ({ entries: [
+    entry(2, { reused: true }), entry(20, { status: 'skipped', timedOut: true }), entry(1, { label: 'Typecheck' }),
+    entry(23), entry(24, { kind: 'merge' }), entry(29), entry(1, { command: 'pnpm test' }),
+    entry(2, { ownFailedFiles: [] }),
+  ] }))
+  const { typicalMs, stoppedMs } = await recentSuiteTimes({ query } as unknown as Log, 'project', 'npm test')
+  expect(typicalMs).toBe(24 * minute)
+  expect(stoppedMs).toBe(20 * minute)
+  expect(buildSuiteMinutes(typicalMs, 20)).toBe(36)
+  expect(buildSuiteMinutes(undefined, 20)).toBe(20)
+  expect(buildSuiteMinutes(55 * minute, 20)).toBe(60)
 })
 
 it('excludes a whole suite when any of its checks was reused', async () => {

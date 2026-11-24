@@ -43,6 +43,7 @@ export type BuilderHold =
 
 export interface BuilderStatus {
   cores: number
+  load?: number
   limit: number
   running: number
   queued: number
@@ -130,6 +131,17 @@ export interface ProjectRepository {
   owner: string
   name: string
   revision: number
+}
+
+export type ProjectFolderStatus = 'ready' | 'missing' | 'moved' | 'mismatched' | 'unusable' | 'stale'
+
+/** A live check by the computer that owns the folder. Paths stay on that computer. */
+export interface ProjectFolderReadiness {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  status: ProjectFolderStatus
 }
 
 export interface Project {
@@ -319,6 +331,8 @@ export interface ProofCaptureRun {
 }
 
 export interface TaskProof {
+  /** Computer that executed this suite. */
+  computer?: string
   timedOut?: true
   reusedFrom?: number
   savedMs?: number
@@ -474,7 +488,9 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
-export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerAction =
+  | { kind: 'board-task'; agentId: string; prompt: string }
+  | { kind: 'wake-sparky'; prompt: string }
 export type ListenerField = 'event' | 'environment'
 
 export interface Listener {
@@ -515,7 +531,8 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
-  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
+  | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
 
 export interface ListenerRun {
@@ -528,7 +545,10 @@ export interface ListenerRun {
 
 export interface ListenerTestResult {
   run: ListenerRun
-  preview?: ListenerAction & { name: string }
+  preview?: { name: string } & (
+    | Extract<ListenerAction, { kind: 'board-task' }>
+    | (Extract<ListenerAction, { kind: 'wake-sparky' }> & { fields: ListenerEvent['fields'] })
+  )
 }
 
 export interface Task {
@@ -1933,6 +1953,7 @@ export interface PerkosApi {
     adopt(shared: { id: string; name: string; goal?: string; business?: string; repository?: ProjectRepository }): Promise<Project>
     /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
+    folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

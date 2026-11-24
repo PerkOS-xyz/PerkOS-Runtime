@@ -1,59 +1,59 @@
 [
   {
-    "key": "startup-status",
-    "name": "Make startup checks easy to follow while setup is waiting.",
-    "prompt": "Give the running check and outcome a stable position and announce meaningful changes. Preserve timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test waiting, running, failed and ready checks. Capture startup with and without rows, showing that the status stays in the same place. Use 1024×700 in the default PerkOS theme.",
-    "waits": []
-  },
-  {
-    "key": "agent-model-action",
-    "name": "Put model recovery beside the warning in the Agents directory.",
-    "prompt": "Move the Edit action next to the unavailable-model warning and explain restrictions when editing is disabled. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test the warning for editable and restricted agents, and keyboard activation of Edit. Capture the unavailable-model warning and adjacent action. Use 1024×700 in the default PerkOS theme.",
-    "waits": [
-      "startup-status"
-    ]
-  },
-  {
     "key": "computer-summary",
-    "name": "Show which computers are online before the diagnostic detail.",
-    "prompt": "Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked computer names and states before diagnostics. Use 1024×700 in the default PerkOS theme.",
-    "waits": [
-      "startup-status",
-      "agent-model-action"
-    ]
+    "name": "Show which computers are online before diagnostics.",
+    "prompt": "Both Nodes captures show “2 linked · 1 online now” but the first viewport gives priority to the router warning, local fingerprint, update control and load gauges. Linux workstation is named only in the board warning. Show computer names and connection states before diagnostics. Preserve router warnings, updates, fingerprints and linking. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test local-only and mixed online and offline lists. Capture the summary at both proof sizes and verify update controls and warnings remain available.",
+    "waits": []
   },
   {
     "key": "map-detail-layout",
     "name": "Keep the selected computer identifiable while browsing map details.",
-    "prompt": "Adjust the placement of the details and provide a keyboard route back to the drawing. Preserve map geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Verify keyboard navigation from a computer to its agent actions and back. Capture initial and scrolled details to verify selection context and the existing drawing. Use 1024×700 in the default PerkOS theme.",
+    "prompt": "The scrolled Nodes map shows Add an agent, Chat and Edit while the selected computer’s heading is out of view. Keep its name visible while details scroll. Preserve the drawing, geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture initial and scrolled agent actions at 1440×900 and verify the heading follows selection and the actions are keyboard accessible.",
     "waits": [
-      "startup-status",
-      "agent-model-action",
       "computer-summary"
+    ]
+  },
+  {
+    "key": "agent-model-action",
+    "name": "Put model recovery beside the warning in the Agents directory.",
+    "prompt": "Both Agents captures show four counters and weekly totals between Codex 1’s unavailable-model warning and Edit. Put the existing edit action beside the warning where editing is allowed. Preserve Chat, permissions and save behavior. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the adjacent warning and action at both sizes. Test keyboard activation and preserve restricted and offline behavior.",
+    "waits": [
+      "computer-summary",
+      "map-detail-layout"
     ]
   },
   {
     "key": "desk-picker-status",
     "name": "Explain which choices work when the desk catalogue is unavailable.",
-    "prompt": "Say that cached desks still work, keep Blank project visible and distinguish loading, failures and zero search matches. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test all four catalogue states with Blank project available and verify Tab and Escape. Capture the cached notice and usable choices. Use 1024×700 in the default PerkOS theme.",
+    "prompt": "The desk picker reports that PerkOS could not be reached above two saved desk choices and Blank project. Say the displayed desks can still be used. Preserve the saved date, refresh behavior and all choices. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test selection of saved desks and Blank project and capture the notice and choices at 1440×900.",
     "waits": []
+  },
+  {
+    "key": "startup-status",
+    "name": "Make the startup status easy to read while setup is waiting.",
+    "prompt": "The Welcome screenshot shows the only current status in a small monospace line under the progress bar and above the checklist. Give the status the size and weight of supporting copy. Preserve status announcements, timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the checking splash at 1440×900 and verify the status is legible without crowding the checklist. Exercise existing checking and ready states.",
+    "waits": [
+      "computer-summary",
+      "map-detail-layout",
+      "agent-model-action"
+    ]
   },
   {
     "key": "desk-question-layout",
     "name": "Keep short desk questions and their previews close together.",
-    "prompt": "Close the gap between short questions and previews. Keep actions reachable while longer steps scroll, and preserve defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Capture short and long question layouts. Verify Back, validation and access to Next and Create, including on final review. Show the preview near a short question and the footer within reach on a long step. Use 1024×700 in the default PerkOS theme.",
+    "prompt": "The compact wizard leaves about 157 pixels between the project name input and the theme preview label, with Next visible in the footer. Move the preview closer to the question. Preserve its appearance, footer access and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the first question with the preview and Next visible at both sizes. Verify Back, validation and access to Next and Create on later steps.",
     "waits": [
-      "startup-status",
-      "agent-model-action",
       "computer-summary",
       "map-detail-layout",
-      "desk-picker-status"
+      "agent-model-action",
+      "desk-picker-status",
+      "startup-status"
     ]
   }
 ]
