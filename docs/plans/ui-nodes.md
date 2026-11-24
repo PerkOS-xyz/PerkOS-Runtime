@@ -2,7 +2,7 @@
 
 ## Desktop evidence
 
-The ranking uses the eight PNGs from the PerkOS capture run on November 23, 2026, at 09:16 UTC. The run used the default PerkOS theme, with six screens at 1440×900 and compact repeats for the computer list and desk wizard. The files are in `.perkos/proof/`.
+The eight PNGs below were opened and checked in the app proof folder, `.perkos/proof/`. They show six screens in the default PerkOS theme at 1440×900, plus the computer list and first desk question at 1024×700.
 
 | ID | Requested view | Size | Capture file | Visible state |
 | --- | --- | --- | --- | --- |
@@ -15,13 +15,13 @@ The ranking uses the eight PNGs from the PerkOS capture run on November 23, 2026
 | N3 | `nodes` | 1024×700 | `shot-074d8fc5-8d98-4325-b24f-6100f0d7d7ef.png` | Compact list and local diagnostics |
 | D3 | `desk-wizard` | 1024×700 | `shot-4f206d13-b232-4c26-ba5e-1c440ed8cf73.png` | Compact first question and theme preview |
 
-## Screens and states that need capture
+## Needs capture
 
 | Screen or state | Why it is missing |
 | --- | --- |
 | Compact repeats and theme variants | Needs capture for Map, Agents, Welcome and the desk picker at 1024×700, and for PerkOS Light and Ethereum. |
 | Initial map and empty, offline or updating computers | Needs capture. N2 shows the scrolled map state. N1 and N3 show the mixed list with an update waiting. |
-| Join form and approval wait | The earlier Join form (`shot-0861edf4-1660-4606-9b4a-8e32d601b642.png`) and approval wait (`shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png`) attempts both show the Nodes list with Join highlighted. |
+| Join form and approval wait | Both screens are missing from the app proof. Capture the form and the replacement waiting view. |
 | Invite permissions, sharing and incoming approval | No capture recorded. Review own-computer and guest permissions, the invitation with code and fingerprint, and the incoming request with its decision controls. |
 | Agent creation and editing | The Agents capture opens the directory. Its fixture uses no-op handlers for New agent and Edit, so it never opens the local or linked agent dialog. |
 | Startup check rows and ready state | No capture recorded. The Welcome fixture renders only the initial checking splash with an empty check list. |
@@ -30,21 +30,21 @@ The ranking uses the eight PNGs from the PerkOS capture run on November 23, 2026
 | Desk picker loading, hard failure and no matches | Needs capture. D1 shows the cached catalogue. |
 | Desk wizard team questions, final review and Blank project form | Needs capture. D2 and D3 show Studio’s first question and theme preview. |
 
+- **Join approval focus.** In `JoinComputer.tsx`, waiting removes the fields and disables the submit control. Check keyboard focus in the Join form and waiting view. If focus loses its place, move it to the waiting status and return it to the form after cancellation, denial or expiry.
+- **Linked agent model status.** `BotDialog.tsx` starts discovery with an empty list and disables saving while it is empty. Review local and linked create and edit dialogs, including waiting, empty and failure states. If people cannot tell what is happening, show the state beside the picker and retain entered details.
+
+- **Other states to verify.** Capture the restricted agent warning, Blank project placement during loading and errors, and footer access on longer wizard steps. Record startup with check rows to verify whether the status moves. Keyboard focus, live updates and reduced motion need interaction checks.
+
 ## Ranked problems
 
 The order favors obstacles to getting started or resuming work, then friction in routine navigation and project setup.
 
 1. **Startup gives little information while a person waits.** W1 places the progress bar and its small monospace label below the large welcome headline and introductory copy. The label says “Checking this computer for models and agents…” without identifying the current check. `Welcome.tsx` renders check rows when supplied and uses a timed animation for the bar. Give the current check and its result the clearest position, keep that position stable when rows appear, and announce status changes. Verify failed and slow checks in the desktop.
-2. **The Agents directory buries the route to model recovery.** A1 says “Unknown model” and “Its model is not available.” Edit sits below four task counters and weekly totals. Put the existing Edit action beside the warning when allowed. The restricted variant needs capture.
+2. **The Agents directory buries the route to model recovery.** A1 says “Unknown model” and “Its model is not available.” Edit sits below four task counters and weekly totals. Put the existing Edit action beside the warning when allowed.
 3. **The first computer’s diagnostics push linked computer states below the fold.** N1 and N3 show the aggregate “2 linked · 1 online now,” followed by routing, fingerprint, updates and load gauges before any linked computer card. Put computer names and connection states before diagnostics in `NodesView.tsx` and use a plain connection summary in the heading. Keep update outcomes and the fingerprint available.
-4. **The cached desk notice leaves people guessing whether they can continue.** D1 shows a dated notice ending in “Could not reach PerkOS just now” above Development, Theme Studio and Blank project. Say that displayed cached desks remain usable. Blank project placement during loading and errors needs capture.
+4. **The cached desk notice leaves people guessing whether they can continue.** D1 shows a dated notice ending in “Could not reach PerkOS just now” above Development, Theme Studio and Blank project. Say that displayed cached desks remain usable.
 5. **The scrolled map details lose the selected computer’s heading.** N2 shows the agent actions while the computer heading is above the viewport and most of the drawing is offscreen. Keep the selected computer identifiable while browsing details and provide a clear route back to the drawing. Capture the initial state before settling on a panel layout.
-6. **The first desk question is far from its preview.** D2 and D3 show roughly 160 pixels of empty space between the project name field and the theme preview label, with Next visible at the bottom right. Bring the preview closer to short questions. Footer access on longer steps needs capture.
-
-## Unranked problems that need capture
-
-- **Needs capture — Join approval focus.** In `JoinComputer.tsx`, waiting removes the fields and disables the submit control. Check keyboard focus in the Join form and waiting view. If focus loses its place, move it to the waiting status and return it to the form after cancellation, denial or expiry.
-- **Needs capture — linked agent model status.** `BotDialog.tsx` starts discovery with an empty list and disables saving while it is empty. Review local and linked create and edit dialogs, including waiting, empty and failure states. If people cannot tell what is happening, show the state beside the picker and retain entered details.
+6. **The first desk question is far from its preview.** D2 and D3 show roughly 160 pixels of empty space between the project name field and the theme preview label, with Next visible at the bottom right. Bring the preview closer to short questions.
 
 ## Component review and desktop checks
 

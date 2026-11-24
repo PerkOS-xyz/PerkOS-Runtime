@@ -9,7 +9,7 @@
   {
     "key": "agent-model-action",
     "name": "Put model recovery beside the warning in the Agents directory.",
-    "prompt": "Move the Edit action next to the unavailable-model warning and explain restrictions when editing is disabled. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Move the Edit action next to the unavailable-model warning when editing is allowed. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test the warning for editable and restricted agents, and keyboard activation of Edit. Capture the unavailable-model warning and adjacent action. Use 1440×900 in the default PerkOS theme.",
     "waits": [
       "startup-status"
@@ -28,8 +28,8 @@
   {
     "key": "desk-picker-status",
     "name": "Explain which choices work when the desk catalogue is unavailable.",
-    "prompt": "Say that cached desks still work, keep Blank project visible and distinguish loading, failures and zero search matches. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test all four catalogue states with Blank project available and verify Tab and Escape. Capture the cached notice and usable choices. Use 1440×900 in the default PerkOS theme.",
+    "prompt": "Say that the displayed cached desks still work when the catalogue cannot refresh. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test that the cached notice explains that the displayed desks are usable and that cached desks and Blank project can still be selected. Capture those choices at 1440×900 in the default PerkOS theme.",
     "waits": []
   },
   {
@@ -46,8 +46,8 @@
   {
     "key": "desk-question-layout",
     "name": "Keep short desk questions and their previews close together.",
-    "prompt": "Close the gap between short questions and previews. Keep actions reachable while longer steps scroll, and preserve defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Capture short and long question layouts. Verify Back, validation and access to Next and Create, including on final review. Show the preview near a short question and the footer within reach on a long step. Use 1440×900 and 1024×700 in the default PerkOS theme.",
+    "prompt": "Close the gap between short questions and previews. Preserve access to actions, defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the first question with its preview nearby and Next visible at 1440×900 and 1024×700 in the default PerkOS theme. Verify Back, validation and access to Next and Create on later steps as regression checks.",
     "waits": [
       "startup-status",
       "agent-model-action",
@@ -55,19 +55,5 @@
       "desk-picker-status",
       "map-detail-layout"
     ]
-  },
-  {
-    "key": "join-approval-focus",
-    "name": "Keep keyboard focus with the current computer linking step.",
-    "prompt": "Move focus to the approval status after Join succeeds and return it to the form after cancellation, denial or expiry. Keep the verification number, fingerprint and approval behavior. Allowed files are src/renderer/src/nodes/JoinComputer.tsx, tests/link-form.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Needs capture before implementation. Record keyboard focus before submission and in the approval wait. Test focus on the approval status after keyboard submission and return to the form after cancellation, denial and expiry. Check that the verification number and Cancel remain reachable at 1024×700 and 1440×900.",
-    "waits": []
-  },
-  {
-    "key": "linked-agent-model-status",
-    "name": "Explain why the model picker is empty when creating or editing a linked agent.",
-    "prompt": "Show distinct loading, empty and failure states beside the model picker in the linked agent dialog. Preserve entered details, save gating and runtime selection behavior. Allowed files are src/renderer/src/BotDialog.tsx, tests/agents-remote-edit.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Needs capture before implementation. Record the linked dialog during model discovery and after an empty result. Test pending, empty, failed and successful model discovery, including retention of entered details and unchanged local create and edit behavior. Check that status and save controls remain reachable by keyboard at 1024×700 and 1440×900.",
-    "waits": []
   }
 ]
