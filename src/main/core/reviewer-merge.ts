@@ -1,3 +1,4 @@
+import { mergePhase, measureMergePhase, type Candidate } from './merge-telemetry'
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckTurn } from './check-line'
 import { checkGroup, groupCovers, mergeChain } from './merge-group'
@@ -8,7 +9,7 @@ import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, isMergeTu
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtemp } from 'node:fs/promises'
@@ -89,31 +90,35 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
     const project = currentProject()
     if (project?.folder !== folder) return false
     const full = project.access === 'full'
+    const candidate = { base, scope: 'base-recheck' as const }
     const temporary = await makeMergeTemp('perkos-base-recheck-')
     try {
-      const added = await git(folder, ['worktree', 'add', '--detach', temporary, base], undefined, signal)
-      if (added.code !== 0) throw new Error('Could not prepare the base check folder')
+      await measureMergePhase(turn, 'checkout', candidate, async () => {
+        const added = await git(folder, ['worktree', 'add', '--detach', temporary, base], undefined, signal)
+        if (added.code !== 0) throw new Error('Could not prepare the base check folder')
+      })
       const checks = (await readChecks(temporary)).filter(check => labels.includes(check.label))
       if (!labels.length || !labels.every(label => checks.some(check => check.label === label))) return false
       const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
       const setup = await prepareMergeChecks({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
       if (setup === 'skipped') return false
-      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, signal, onFinished })
+      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onFinished })
       signal?.throwIfAborted()
       return results.every(check => check.status === 'passed')
     } finally {
-      await removeCheckWorktree(folder, temporary, { log, fields })
+      await removeCheckWorktree(folder, temporary, { log, fields }, candidate)
     }
   })
 }
 
-async function removeCheckWorktree(folder: string, path: string, turn?: Pick<CheckTurn, 'log' | 'fields'>): Promise<void> {
-  await removeMergeTemp(path, turn?.log, turn?.fields, () => git(folder, ['worktree', 'remove', '--force', path]))
+async function removeCheckWorktree(folder: string, path: string, turn?: Pick<CheckTurn, 'log' | 'fields'>, candidate: Candidate = {}): Promise<void> {
+  await measureMergePhase(turn, 'cleanup', candidate, () =>
+    removeMergeTemp(path, turn?.log, turn?.fields, () => git(folder, ['worktree', 'remove', '--force', path])))
 }
 
 /** Package scripts can be discovered without perkos.json, so prepare locked npm projects too. */
 function prepareMergeChecks(options: Parameters<typeof runWorktreeSetup>[0]): ReturnType<typeof runWorktreeSetup> {
-  return runWorktreeSetup({ ...options, implicitNpm: true })
+  return runWorktreeSetup({ ...options, implicitNpm: true, reportMode: true })
 }
 
 /** Recreate the coordinator's checked tree from this project's own origin and configuration. */
@@ -121,6 +126,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
   const folder = project.folder!
   const signal = turn.signal!
   const { base, head, heads, tree, full } = input
+  const candidate = { base, head, tree, scope: 'peer' as const }
   if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
     || heads.at(-1) !== head || !heads.every(sha => typeof sha === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)))) return false
   return checkLine.run(turn, async ({ workers }) => {
@@ -130,12 +136,16 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
     const temporary = await makeMergeTemp('perkos-merge-peer-')
     const run = (args: string[], cwd = temporary) => git(cwd, args, undefined, signal)
     try {
-      if ((await run(['worktree', 'add', '--detach', temporary, chain?.commit ?? base], folder)).code !== 0) return false
-      const checks = await readChecks(temporary, undefined, async name => {
-        const result = await run(['show', base + ':' + name])
-        return result.code === 0 ? result.stdout : undefined
+      const checks = await measureMergePhase(turn, 'checkout', candidate, async () => {
+        if ((await run(['worktree', 'add', '--detach', temporary, chain?.commit ?? base], folder)).code !== 0) return false
+        const configured = await readChecks(temporary, undefined, async name => {
+          const result = await run(['show', base + ':' + name])
+          return result.code === 0 ? result.stdout : undefined
+        })
+        if (!configured.length || (!chain && (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0)) return false
+        return configured
       })
-      if (!checks.length || (!chain && (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0)) return false
+      if (!checks) return false
       const matches = async () => {
         const indexed = await run(['write-tree'])
         return indexed.code === 0 && indexed.stdout.trim() === tree && (await run(['diff', '--quiet'])).code === 0
@@ -147,13 +157,13 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       })
       if (setup === 'skipped') return false
       const results = await runChecks({
-        folder: temporary, base, checks, full, workers, signal, expectedTree: tree, retryUntouchedInPlace: false,
+        folder: temporary, base, checks, full, workers, measureWorkers: true, signal, expectedTree: tree, retryUntouchedInPlace: false,
         checkMinutes: project.checkMinutes, onFinished: journal('merge'),
       })
       signal.throwIfAborted()
       return results.length === checks.length && results.every(check => check.status === 'passed') && await matches()
     } finally {
-      await removeCheckWorktree(folder, temporary, turn)
+      await removeCheckWorktree(folder, temporary, turn, candidate)
     }
   })
 }
@@ -166,6 +176,7 @@ export interface MergeAttempt {
   reason: string | null
   permanent: boolean
   retryAt: number | null
+  mergeAttemptId?: string
 }
 
 export interface MergeOptions {
@@ -187,7 +198,7 @@ export interface MergeOptions {
   /** A try made again for untouched tests: its checks wait for an idle check line and it does not wait 10 minutes for another. */
   idle?: boolean
   /** Serialize merge attempts while letting other tasks merge during the retry delay. */
-  runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void, fullTime?: boolean, beforeTake?: (signal: AbortSignal) => Promise<void>) => Promise<T>
+  runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void, fullTime?: boolean, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string) => Promise<T>
   turnOverruns?: (overruns: MergeTurnOverruns | undefined) => void
   observedBase?: (base: string) => void
   waitingToRetry?: (notice: string) => void
@@ -326,12 +337,16 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   }
   let attempt = 1
   for (;;) {
+    const mergeAttemptId = options.checkTurn?.log && randomUUID()
+    const attemptFields = { ...(options.checkTurn?.fields ?? mergeJournal(task)), mergeAttemptId }
+    const telemetry = { log: options.checkTurn?.log, fields: attemptFields }
+    const approvalAt = task.mergeApproval?.at ?? review.finishedAt
     let base: string | undefined
     const startedAt = performance.now()
     let head = acceptedHead ?? task.approvedHead ?? null
     const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
       options.attemptFinished?.({
-        attempt, head, durationMs: Math.round(performance.now() - startedAt), outcome, reason,
+        attempt, head, ...(mergeAttemptId ? { mergeAttemptId } : {}), durationMs: Math.round(performance.now() - startedAt), outcome, reason,
         permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE && !MERGE_CHECK_TIMEOUT.test(reason ?? ''),
         retryAt: retryMs === undefined ? null : Date.now() + retryMs,
       })
@@ -347,7 +362,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           recheckedMain,
           observedBase: (sha: string) => { base = sha },
           checkTurn: options.checkTurn || turn ? {
-            code: task.code ?? task.id, ...options.checkTurn,
+            code: task.code ?? task.id, ...options.checkTurn, fields: attemptFields,
             signal: turn?.signal ?? signal,
             ...(retryingBaseMove || recheck ? { waiting: undefined, ready: undefined } : {}),
           } : undefined,
@@ -377,15 +392,28 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         if ('finish' in finished) throw new Error('Merge completion requires its project turn.')
         return finished
       }
+      const runInTurn: NonNullable<MergeOptions['runAttempt']> = async (run, validate, waiting, fullTime, beforeTake) => {
+        const finishWait = mergePhase(telemetry, 'project-queue', { base, head: head ?? undefined, approvalAt })
+        let entered = false
+        try {
+          return await options.runAttempt!(turn => {
+            entered = true
+            finishWait()
+            return run(turn)
+          }, validate, waiting, fullTime, beforeTake, mergeAttemptId)
+        } finally {
+          if (!entered) finishWait(signal?.aborted ? 'stopped' : 'failed')
+        }
+      }
       if (options.beforeTurn && options.runAttempt) {
         validate()
         options.beforeTurn()
         const checked = await run(undefined, true)
         result = 'finish' in checked
-          ? await options.runAttempt(turn => finishInTurn(turn, checked.finish), validate, options.waitingToRetry, fullTime, checked.beforeTake)
+          ? await runInTurn(turn => finishInTurn(turn, checked.finish), validate, options.waitingToRetry, fullTime, checked.beforeTake)
           : checked
       } else {
-        result = await (options.runAttempt ? options.runAttempt(finishInTurn, validate, options.waitingToRetry, fullTime) : finishInTurn())
+        result = await (options.runAttempt ? runInTurn(finishInTurn, validate, options.waitingToRetry, fullTime) : finishInTurn())
       }
       saveOverruns(undefined)
     } catch (error) {
@@ -535,6 +563,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
   }
   let temporary: string | undefined
   let baseWorktree: string | undefined
+  const candidate: Candidate = { scope: 'solo', approvalAt: task.mergeApproval?.at ?? review.finishedAt }
+  const comparisonCandidate: Candidate = { scope: 'comparison' }
+  const finishPreflight = mergePhase(options.checkTurn, 'preflight', candidate)
+  let checkoutStarted = false
   try {
     options.checkTurn?.signal?.throwIfAborted()
     if (!acceptedHead && task.ownerNode !== nodeId) wait('only the owner computer may merge')
@@ -547,8 +579,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const prRoute = `repos/${repo}/pulls/${task.pr!.split('/').pop()}`
     const pr = JSON.parse(await github(['api', prRoute]))
     if (pr.number !== Number(task.pr!.split('/').pop()) || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== repo.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== repo.toLowerCase()) wait('pull request identity changed')
+    candidate.head = pr.head.sha
     observedHead(pr.head.sha)
-    if (pr.state === 'closed' && pr.merged === true) return { outcome: 'already_merged', notice: 'Already merged' }
+    if (pr.state === 'closed' && pr.merged === true) {
+      finishPreflight()
+      return { outcome: 'already_merged', notice: 'Already merged' }
+    }
     if (pr.state !== 'open') wait('pull request identity changed')
     if (acceptedHead && task.approvedHead !== acceptedHead) wait('The pull request changed after you approved it. Review it again.')
     if (acceptedHead && pr.head.sha !== acceptedHead) wait('The pull request changed after you looked at it')
@@ -560,6 +596,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const baseName = await defaultBranch(repo, github)
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
     const base = await command(['rev-parse', remoteBranch(baseName)])
+    candidate.base = base
     options.observedBase?.(base)
     const checkBranch = async (activeSignal = signal) => {
       // A tracked edit can be staged before the commit changes HEAD.
@@ -621,13 +658,18 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (checksToRun.length === 0) wait('checks: no project checks configured')
     const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
-    await command(['worktree', 'prune'])
-    temporary = await makeMergeTemp('perkos-merge-')
-    await command(['worktree', 'add', '--detach', temporary, base])
-    const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
-    if (merged.code !== 0) conflict('conflicts with the default branch')
-    const tree = await command(['write-tree'], temporary)
-    if (tree === await command(['rev-parse', base + '^{tree}'])) throw new EmptyMerge()
+    finishPreflight()
+    checkoutStarted = true
+    const tree = await measureMergePhase(options.checkTurn, 'checkout', candidate, async () => {
+      await command(['worktree', 'prune'])
+      temporary = await makeMergeTemp('perkos-merge-')
+      await command(['worktree', 'add', '--detach', temporary, base])
+      const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
+      if (merged.code !== 0) conflict('conflicts with the default branch')
+      return candidate.tree = await command(['write-tree'], temporary)
+    })
+    const baseTree = await command(['rev-parse', base + '^{tree}'])
+    if (tree === baseTree) throw new EmptyMerge()
     const progress = options.mergeTurn?.progress
     progress?.()
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
@@ -641,6 +683,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (record && await groupCovers(folder, record, base, head, signal)) {
       await validateChecks()
       groupPassed = true
+      mergePhase(options.checkTurn, 'proof', { ...candidate, tree: record.tree, proofSource: 'group' })()
       options.reusedChecks?.(record.note)
       log?.write('info', 'merge.group_reused', { ...fields, data: { tree: record.tree, heads: record.heads.length } })
     } else {
@@ -656,7 +699,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
         let waited = false
         startGroup?.()
-        const peerGroupPassed = await options.peerChecks?.({ base, head: heads.at(-1)!, tree, full, heads }, options.mergeTurn, options.checkTurn?.ready)
+        const peerGroupPassed = await options.peerChecks?.({ base, head: heads.at(-1)!, tree, full, heads, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
         groupPassed = peerGroupPassed || await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
@@ -673,13 +716,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         })
         await validateChecks()
         const others = heads.length - 1
+        if (groupPassed) mergePhase(options.checkTurn, 'proof', { base, head, tree, scope: 'group', proofSource: peerGroupPassed ? 'peer' : 'local-group' })()
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
         options.groupChecked?.({ base, heads, tree, passed: groupPassed })
         if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
         reportChecks(`Merge checks ran once for this task and ${others} more approved tasks.`)
       }
     }
-    const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full }, options.mergeTurn, options.checkTurn?.ready)
+    const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
+    if (peerPassed) mergePhase(options.checkTurn, 'proof', { ...candidate, proofSource: 'peer' })()
     const blocked = groupPassed || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
       progress?.()
@@ -688,12 +733,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       progress?.()
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
       const checks = await runChecks({
-        folder: temporary!, base, cache: options.checkCache, fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, signal: options.checkTurn?.signal,
+        folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
         onLine: progress,
-        onFinished: (check, duration, output, files, startLoad, outsideTest) => {
+        onFinished: (check, duration, output, files, startLoad, outsideTest, metrics) => {
           progress?.()
-          onFinished(check, duration, output, files, startLoad)
+          onFinished(check, duration, output, files, startLoad, outsideTest, metrics)
           if (check.status === 'failed') failures.set(check, { output, files, outsideTest })
         },
       })
@@ -719,9 +764,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       const failedCommands = failed.map(({ index }) => checksToRun[index]!)
       const comparison = JSON.stringify([base, failedCommands])
       if (!compared.has(comparison) && failed.every(({ check, files }) => check.status === 'failed' && !files?.own.length)) {
-        baseWorktree = await makeMergeTemp('perkos-merge-base-')
-        await command(['worktree', 'add', '--detach', baseWorktree, base])
-        const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree, signal, allow: cmd => full || isSafeSetup(cmd) })
+        comparisonCandidate.base = base
+        comparisonCandidate.head = head
+        comparisonCandidate.tree = baseTree
+        await measureMergePhase(options.checkTurn, 'checkout', comparisonCandidate, async () => {
+          baseWorktree = await makeMergeTemp('perkos-merge-base-')
+          await command(['worktree', 'add', '--detach', baseWorktree, base])
+        })
+        const baselineJournal = (phase: 'setup' | 'merge') => checkJournal(log, fields, { kind: 'merge', phase, tree: baseTree, scope: 'comparison' })
+        const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: baseWorktree!, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: baselineJournal('setup') })
         if (setup !== 'skipped') {
           let currentError: ReturnType<typeof errorLine>
           let firstError: string | undefined
@@ -732,11 +783,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             const candidate = errorLine(line)
             if (candidate && (!currentError || candidate.priority > currentError.priority)) currentError = candidate
           }
+          const baselineFinished = baselineJournal('merge')
           const baseline = await runChecks({
-            folder: baseWorktree, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
-            retryUntouchedInPlace: false, workers, signal,
+            folder: baseWorktree!, base, checks: failedCommands, full, checkMinutes: project.checkMinutes,
+            retryUntouchedInPlace: false, workers, measureWorkers: true, signal,
             onLine: considerLine,
-            onFinished: (check, _duration, raw, files) => {
+            onFinished: (check, duration, raw, files, startLoad, outside, metrics) => {
+              baselineFinished(check, duration, raw, files, startLoad, outside, metrics)
               if (check.status === 'failed') {
                 const startupError = !files && checkStartupError(raw)
                 if (startupError) startupErrors.set(check, startupError)
@@ -768,8 +821,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     })
     signal?.throwIfAborted()
     if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
-    if ((await runGit(temporary, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
-    const finish: FinishCheckedMerge = async turn => {
+    if ((await runGit(temporary!, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
+    const finish: FinishCheckedMerge = turn => measureMergePhase(options.checkTurn, 'finalization', candidate, async () => {
       turn?.assertHeld()
       validate()
       // The checked tree was made from this head and base. Read the base again with the turn held.
@@ -787,7 +840,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         if (precheck) throw new CheckedBaseMoved()
         wait('default branch changed during checks')
       }
-      const raw = await github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`]).catch(error => {
+      const raw = await measureMergePhase(options.checkTurn, 'github-merge', candidate, () => github(['api', '--method', 'PUT', `repos/${repo}/pulls/${pr.number}/merge`, '-f', 'merge_method=merge', '-f', `sha=${head}`])).catch(error => {
         if (isMergeBaseMoved(error instanceof Error ? error.message : String(error))) throw new MergeBaseMoved()
         throw error
       })
@@ -796,7 +849,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (result.merged !== true) wait('GitHub refused the merge')
       options.checksMerged?.(checksToRun.length)
       return { outcome: 'merged', notice: `Merged by PerkOS Runtime after ${review.agentName}'s review` }
-    }
+    })
     const beforeTake = async (activeSignal: AbortSignal) => {
       const latest = JSON.parse(await untilStopped(github(['api', prRoute]), activeSignal))
       if (latest.state !== 'open') return
@@ -804,9 +857,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (latest.base.sha && latest.base.sha !== base) throw new MergeBaseMoved()
     }
     return precheck ? { finish, beforeTake } : await finish(options.mergeTurn)
+  } catch (error) {
+    if (!checkoutStarted) finishPreflight(signal?.aborted ? 'stopped' : 'failed')
+    throw error
   } finally {
     // Both removals update the same repository's worktree metadata.
-    if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn)
-    if (baseWorktree !== undefined) await removeCheckWorktree(folder, baseWorktree, options.checkTurn)
+    if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn, candidate)
+    if (baseWorktree !== undefined) await removeCheckWorktree(folder, baseWorktree, options.checkTurn, comparisonCandidate)
   }
 }

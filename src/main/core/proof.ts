@@ -19,7 +19,7 @@ import { readProofShot } from '../../shared/proof'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
-import { checkIdentity, type CheckCache } from './check-cache'
+import { checkIdentity, type CheckCache, type CheckProofProducer } from './check-cache'
 import { MAX_SHOTS, SHOT_MANIFEST, SHOT_MANIFEST_DIR } from './proof-manifest'
 
 export interface Check {
@@ -30,7 +30,14 @@ export interface Check {
 interface FailedFiles { own: string[]; untouched: string[] }
 export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
-export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError) => void
+interface CheckMetrics {
+  setupMode?: 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
+  proofProducer?: CheckProofProducer | 'unknown'
+  workerCap?: number
+  effectiveWorkers?: number | null
+}
+
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError, metrics?: CheckMetrics) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
 export function failingNames(output: string): string[] {
@@ -45,15 +52,16 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string } = {}): CheckFinished {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string; scope?: 'comparison' } = {}): CheckFinished {
   const phaseStartLoad = log && loadavg()
-  return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad) => log?.write('info', 'check.finished', {
+  return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad, _outsideTest, metrics) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...metrics, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
-      ...(check.reusedFrom === undefined ? {} : { reused: true, proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
+      ...(check.reusedFrom === undefined ? {} : { reused: true, proofSource: 'local-cache', proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
       ...(check.captureToolFailure ? { captureToolFailure: check.captureToolFailure } : {}),
+      ...(context.kind === 'merge' && context.phase !== 'setup' && check.reusedFrom === undefined && check.status !== 'skipped' ? { proofSource: 'fresh' } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
   })
@@ -352,7 +360,7 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const checkMinutes = options.checkMinutes ?? DEFAULT_CHECK_MINUTES
   const timeoutMs = checkMinutes * 60_000
@@ -382,7 +390,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       const reusedCheck: TaskProof = { ...check, status: 'passed', tree: before.tree, at: Date.now(),
         note: `Reused the passing run from ${time} (same code)`, reusedFrom: reused.at, savedMs: reused.durationMs }
       proof.push(reusedCheck)
-      options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad)
+      options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad, undefined, { proofProducer: reused.producer ?? 'unknown' })
       continue
     }
     started = performance.now()
@@ -390,20 +398,28 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const tests = check.label.toLowerCase() === 'tests'
     // The output kept is only its end, so the failures are heard from every line while the tests run.
     const found: FailedNames = { files: new Set(), frames: new Set(), mentions: new Map(), heading: undefined }
+    const metrics: CheckMetrics | undefined = options.measureWorkers && tests ? { ...(workers === undefined ? {} : { workerCap: workers }), effectiveWorkers: null } : undefined
     const onLine = tests || options.onLine ? (line: string) => {
+      const reported = metrics && /^PERKOS_TEST_WORKERS=([1-9]\d*)$/.exec(line.trim())
+      if (metrics && reported && Number.isSafeInteger(Number(reported[1]))) metrics.effectiveWorkers = Number(reported[1])
       if (tests) hearFailure(found, line)
       options.onLine?.(line)
     } : undefined
     const env = { CI: '1', ...(workers === undefined ? {} : { PERKOS_TEST_MAX_WORKERS: String(workers) }) }
+    const finishEarly = (line: TaskProof, output?: string) => {
+      const duration = Math.round(performance.now() - started)
+      if (metrics) options.onFinished?.(line, duration, output, undefined, startLoad, undefined, metrics)
+      else options.onFinished?.(line, duration, output, undefined, startLoad)
+    }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
       result = await runShell({
-        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env,
+        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env: metrics ? { ...env, PERKOS_REPORT_TEST_WORKERS: '1' } : env,
         ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
       })
     } catch (error) {
       if (before && !signal?.aborted) await cache?.record(before, check.command)
-      options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started), undefined, undefined, startLoad)
+      finishEarly({ ...check, status: 'failed', at: Date.now() })
       throw error
     }
     const suitePassed = result.code === 0 && !result.timedOut
@@ -438,7 +454,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     if (result.timedOut) {
       const stoppedCheck: TaskProof = { ...check, status: 'skipped', timedOut: true, note: stopped, at: Date.now() }
       proof.push(stoppedCheck)
-      options.onFinished?.(stoppedCheck, Math.round(performance.now() - started), stopped, undefined, startLoad)
+      finishEarly(stoppedCheck, stopped)
       continue
     }
     if (tests) {
@@ -472,10 +488,10 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const duration = Math.round(performance.now() - started)
     const after = before && suitePassed && isolatedPassed ? await identity() : undefined
     const stable = after && after.tree === before?.tree && after.versions === before.versions
-    if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration } : undefined)
+    if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration, ...(options.proofProducer ? { producer: options.proofProducer } : {}) } : undefined)
     proof.push({ ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at })
     options.onFinished?.(proof.at(-1)!, duration, result.output, failedFiles, startLoad,
-      result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined)
+      result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined, metrics)
   }
   return proof
 }

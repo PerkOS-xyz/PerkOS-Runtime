@@ -13,6 +13,8 @@ npm install
 npm run dev
 ```
 
+Source checkouts with automatic updates enabled batch new versions for 60 minutes. Set `"batchMinutes": 30` (or your preferred interval) in `auto-update.json` in the app's data directory and restart the app to change the interval. **Update now** starts an update outside the automatic schedule.
+
 ## Local coordinator (MCP)
 
 With Node 24 and dependencies installed, add this checkout to Claude Code (replace the path with its absolute path):

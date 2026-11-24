@@ -269,40 +269,47 @@ it.each(['labeled', 'older', 'local'])('shows addresses for %s status', async ki
   }
 })
 
-it('opens a code, copies the selected client configuration and tests the same pairing', async () => {
+it('copies the invitation for the selected client and project and revokes a connected agent', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const writeText = vi.fn(async () => {})
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-  const pair = vi.fn(async () => ({ id: 'pairing', code: '012345', expiresAt: Date.now() + 30_000 }))
-  const test = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
-  window.runtimeAgentConnection = { launch: async () => ({ command: '/PerkOS Bot', script: '/app/index.cjs', port: 3170 }), pair, test }
+  const pair = vi.fn(async () => ({ id: 'pairing', code: 'agent-invitation', expiresAt: Date.now() + 900_000 }))
+  let agents = [{ id: 'local', name: 'Existing agent', permission: 'work', projectId: 'project', lastCallAt: Date.now() }]
+  const revoke = vi.fn(async () => { agents = [] })
+  window.runtimeAgentConnection = {
+    launch: async () => ({ command: '/PerkOS Bot', script: '/app/index.cjs', port: 3170 }),
+    pair,
+    list: async () => agents,
+  }
   window.perkos = {
-    remote: { status: async () => ({ enabled: true, urls: ['http://127.0.0.1:3170'], devices: [], port: 3170 }) },
+    remote: { status: async () => ({ enabled: true, urls: ['http://127.0.0.1:3170'], devices: [], port: 3170 }), revoke },
+    projects: { list: async () => [{ id: 'project', name: 'Menu board' }] },
     onEvent: () => () => {},
   }
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
-  const click = name => act(async () => {
-    [...container.querySelectorAll('button')].find(button => button.textContent === name).click()
-  })
+  const choose = async (label, value) => {
+    await act(async () => { container.querySelector(`button[aria-label="${label}"]`).click() })
+    await act(async () => { [...container.querySelectorAll('[role="option"]')].find(option => option.textContent === value).click() })
+  }
+  const copyButton = () => [...container.querySelectorAll('button')].find(button => button.textContent === 'Copy invitation prompt')
   try {
     await act(async () => { root.render(<DevicesSection />) })
-    await click('Open pairing code')
-    expect(pair).toHaveBeenCalledOnce()
-    expect(container.textContent).toContain('012345')
-    expect(container.textContent).toContain('~/.claude.json')
-    const select = container.querySelector('button[aria-label="MCP client"]')
-    await act(async () => { select.click() })
-    await act(async () => { [...container.querySelectorAll('[role="option"]')].find(option => option.textContent === 'OpenClaw').click() })
-    expect(container.textContent).toContain('~/.openclaw/openclaw.json')
-    await click('Copy configuration')
-    expect(JSON.parse(writeText.mock.calls[0][0]).mcp.servers.perkos.args).toEqual(['/app/index.cjs', '3170', 'openclaw'])
-    await click('Test')
-    expect(container.querySelector('[role="status"]').textContent).toContain('No pairing call')
-    await click('Test')
-    expect(test.mock.calls).toEqual([['pairing'], ['pairing']])
-    expect(container.querySelector('[role="status"]').textContent).toContain('PerkOS received')
-    expect(container.textContent).not.toContain('012345')
+    expect(container.textContent).toContain('Connect local agents')
+    expect(container.textContent).toContain('Existing agent')
+    expect(container.textContent).toContain('Last call')
+    await choose('MCP client', 'OpenClaw')
+    await choose('Agent permission', 'Work on tasks')
+    expect(copyButton().disabled).toBe(true)
+    await choose('Project or board', 'Menu board')
+    await act(async () => { copyButton().click() })
+    expect(pair).toHaveBeenCalledExactlyOnceWith('work', 'project')
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('openclaw mcp set perkos'))
+    expect(writeText.mock.calls[0][0]).toContain('agent-invitation')
+    expect(writeText.mock.calls[0][0]).toContain('work_next')
+    await act(async () => { container.querySelector('button[aria-label="Revoke Existing agent"]').click() })
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('local')
+    expect(container.textContent).not.toContain('Existing agent')
   } finally {
     act(() => root.unmount())
     container.remove()

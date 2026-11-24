@@ -132,6 +132,7 @@ export class CheckLine {
     const queueFields = () => ({
       phase: turn.phase ?? (turn.kind === 'merge' ? 'merge' : 'work'),
       kind: turn.kind ?? 'build', tasksAhead,
+      ...(turn.kind === 'merge' ? { whenIdle: turn.whenIdle === true, active: this.running, pending: this.depth } : {}),
     })
     const waitMs = () => waited ? Math.round(performance.now() - since) : 0
     const abandoned = () => notice(() => turn.log?.write('info', 'check.abandoned', { ...turn.fields, data: { ...queueFields(), waitMs: waitMs() } }))
@@ -170,7 +171,8 @@ export class CheckLine {
       if (turn.signal?.aborted && waited) abandoned()
       turn.signal?.throwIfAborted()
       const durationMs = waitMs()
-      notice(() => turn.log?.write('info', 'check.started', { ...turn.fields, data: { ...queueFields(), waitMs: durationMs, durationMs, waited, startLoad: this.machine.load() } }))
+      notice(() => turn.log?.write('info', 'check.started', { ...turn.fields, data: { ...queueFields(), waitMs: durationMs, durationMs, waited, startLoad: this.machine.load(),
+        ...(turn.kind === 'merge' ? { workerCap: slot.workers, slots: this.slots(), processors: this.machine.cores() } : {}), } }))
       turn.signal?.throwIfAborted()
       notice(() => turn.ready?.())
       turn.signal?.throwIfAborted()
