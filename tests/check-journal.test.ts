@@ -106,6 +106,7 @@ it('reports setup failures with their named files', async () => {
 it('records the worker cap and the runner-reported effective limit independently', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'check-workers-'))
   const write = vi.fn()
+  vi.stubEnv('PERKOS_TEST_MAX_WORKERS', undefined)
   try {
     vi.mocked(runShell).mockImplementationOnce(async ({ env, onLine }) => {
       expect(env).toMatchObject({ PERKOS_TEST_MAX_WORKERS: '6', PERKOS_REPORT_TEST_WORKERS: '1' })
@@ -118,5 +119,8 @@ it('records the worker cap and the runner-reported effective limit independently
       await runChecks({ folder: dir, full: true, checks: [check], measureWorkers: true, workers: 6, onFinished })
     }
     expect(write.mock.calls.map(([, , { data }]) => [data.workerCap, data.effectiveWorkers])).toEqual([[6, 4], [6, null]])
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally {
+    vi.unstubAllEnvs()
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
