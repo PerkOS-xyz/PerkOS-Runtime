@@ -2086,6 +2086,9 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .bulk-merge-list label { display: flex; align-items: start; gap: 8px; }
 .bulk-merge-list p { margin: 6px 0; font-size: 12px; }
 .bulk-merge-results [role="alert"] { color: var(--danger); }
+.bulk-merge-status { display: flex; align-items: flex-start; gap: 8px; }
+.bulk-merge-spinner { flex: none; margin-top: 2px; color: var(--ember-soft); }
+@media (prefers-reduced-motion: no-preference) { .bulk-merge-spinner { animation: spin 0.8s linear infinite; } }
 .sparky-notes-bulk p { margin: 6px 0 0; }
 .sparky-notes > header label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
 .sparky-note-actions input:not([type='checkbox']) { min-width: 120px; width: 180px; }

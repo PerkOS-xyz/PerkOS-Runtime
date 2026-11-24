@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { LoaderCircle } from 'lucide-react'
 import type { Project, Task } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
 import { acceptSelectedMerges, readyMerges, type MergeOutcome } from './bulk-merges'
@@ -91,10 +92,13 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
             <strong>{outcome.target.code} {outcome.target.name}</strong>: {outcome.message}
           </li>)}</ul>}
       </div>
-      <p role="status">{working}</p>
+      <p className="bulk-merge-status" role="status">
+        {busy && <LoaderCircle className="bulk-merge-spinner" size={18} aria-hidden="true" />}
+        <span>{working}</span>
+      </p>
       <div className="dialog-actions">
         <button type="button" className="ghost" autoFocus onClick={close}>{busy ? 'Stop remaining and close' : 'Close'}</button>
-        <button type="button" className="primary" disabled={busy || !chosen.length} onClick={() => void merge()}>{busy ? 'Sending decisions…' : `Merge selected (${chosen.length})`}</button>
+        <button type="button" className="primary" aria-busy={busy} disabled={busy || !chosen.length} onClick={() => void merge()}>{busy ? 'Sending decisions…' : `Merge selected (${chosen.length})`}</button>
       </div>
     </dialog>}
   </div>
