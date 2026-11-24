@@ -5,6 +5,8 @@ import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
+const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
+
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
@@ -65,9 +67,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       await act(async () => { root.render(<ShotHome />) })
       if (view === 'home') {
         const notice = host.querySelector('.home-dashboard .builder-idle-notice')
-        expect(notice?.textContent).toBe(idleBuilders
-          ? 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
-          : undefined)
+        expect(notice?.textContent).toBe(idleBuilders ? idleNotice : undefined)
         return
       }
       if (view === 'home-rules') {
@@ -100,7 +100,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       const header = host.querySelector('.project-head')
       expect(header.hasAttribute('data-builder-idle')).toBe(false)
       expect(header.textContent).not.toContain('Nothing is ready to build.')
-      expect(host.querySelector('.board-builder-idle')?.title).toBe('Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.')
+      expect(host.querySelector('.board-builder-idle')?.title).toBe(idleNotice)
       return
     }
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
