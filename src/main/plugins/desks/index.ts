@@ -22,9 +22,14 @@ import type {} from '../../core/orgs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
+import { socialVideoDesk, socialVideoTags } from './releases'
 import { DeskCatalogue } from './catalogue'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
-import { PluginReadiness } from '../tool-plugins/readiness'
+import { resolveDeskPlugins } from '../tool-plugins/resolver'
+import { PluginReadiness, supportsUse } from '../tool-plugins/readiness'
+import { SeatToolScope, commandAllowed, executeSeatCommand, pluginArgv } from '../tool-plugins/seat'
+import type { BotRuntime } from '../../core/runtime'
+import type { Command } from '../../../shared/plugin-api'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
 
 declare module '@deepseek-ai/cordis' {
@@ -39,19 +44,23 @@ export const AT_THE_COMPUTER = 'Who merges, merging after approval and what happ
 export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
+  private readonly releaseDesks = new Map<string, Promise<Desk>>()
+  private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
   private readonly activations: PluginActivations
   private readonly plugins: PluginReadiness | undefined
 
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
+    this.fetcher = config.fetcher ?? fetch
     this.activations = new PluginActivations(ctx)
     ctx.effect(() => () => this.activations.dispose())
     const discard = () => this.activations.discardChanged()
     ctx.on('projects/changed', discard)
     ctx.on('bots/changed', discard)
     ctx.on('nodes/changed', discard)
-    this.plugins = config.dataDir === undefined ? undefined : new PluginReadiness(config.dataDir)
+    ctx.on('runtimes/changed', discard)
+    this.plugins = config.dataDir === undefined ? undefined : new PluginReadiness(config.dataDir, (dir, lock) => resolveDeskPlugins(dir, lock, this.fetcher))
     this.catalogue = new DeskCatalogue(config.dataDir, config.fetcher ?? fetch, (event, data) => {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
     })
@@ -83,6 +92,7 @@ export class Desks extends Service {
     capability: string
     execute: PluginExecutor
     signal?: AbortSignal
+    integrations?: Pick<Parameters<PluginActivations['activate']>[0], 'shell' | 'stage' | 'onStop' | 'cleanup'>
   }) {
     const { projectId, lock, pin, seat, agentId, capability, execute, signal } = options
     const plugins = this.plugins
@@ -91,6 +101,7 @@ export class Desks extends Service {
     const configuration = JSON.stringify(this.pluginProject(projectId, lock, node))
     return this.activations.activate({
       key: JSON.stringify([projectId, node, pin.id, seat, agentId, capability]),
+      ...options.integrations,
       projectId, pluginId: pin.id, execute, signal,
       current: () => {
         const project = this.ctx.projects.project(projectId)
@@ -101,6 +112,81 @@ export class Desks extends Service {
       invalidate: token => plugins.invalidate(token),
       executionFailed: token => plugins.executionFailed(token),
     })
+  }
+
+  async seatTools(projectId: string, seatId: string | undefined, agentId: string, runtime: BotRuntime,
+    workspace: { folder: string; access: 'ask' | 'full' | 'read-only'; allow?: string[] } | undefined, signal: AbortSignal) {
+    const project = this.ctx.projects.project(projectId)
+    const node = this.ctx.nodes.self().id
+    const desk = project?.desk?.descriptor
+    const matching = (project?.team ?? []).filter(seat =>
+      seat.agentId === agentId && seat.nodeId === node && (seatId === undefined || seat.seat === seatId))
+    const requesting = matching.filter(seat => desk?.seats.some(each => each.id === seat.seat && each.uses?.length))
+    if (!requesting.length) return
+    if (matching.length !== 1) throw new Error('Assign this agent to one seat or select a task with an explicit seat.')
+    const seat = requesting[0]!.seat
+    const lock = desk?.pluginsLock
+    if (lock === undefined || !this.plugins) throw new Error(`${seat} has no available desk plugin lock.`)
+    if (!workspace) throw new Error(`${seat} needs a working folder to use its desk plugins.`)
+    const { folder, access, allow = [] } = workspace
+    if (access === 'full' && project?.access !== 'full') throw new Error('Project permissions changed. Start the task again.')
+    const commands = runtime.seatPluginCommands === true || (runtime.route !== undefined && runtime.chatOnly !== true && access !== 'read-only')
+    const configuration = this.pluginProject(projectId, lock, node)
+    const assigned = configuration.seats.find(each => each.seat === seat)
+    if (assigned?.runtime !== runtime.id) throw new Error(`${seat} requires its assigned runtime to use desk plugins.`)
+    const native = runtime.seatPluginCommands === true && ['claude-code', 'codex'].includes(runtime.id)
+    const providers = await this.plugins.seatProviders(configuration, seat, runtime.id, commands, native)
+    const scope = new SeatToolScope(signal)
+    const registered = new Set<string>()
+    try {
+      for (const { capability, release } of providers) {
+        const allowed = (command: Command) => access === 'read-only'
+          ? commandAllowed('claude-code', folder, 'ask', allow, command)
+          : commandAllowed(runtime.id, folder, access, allow, command)
+        const uses = release.manifest.use.filter(use => supportsUse(use, runtime.id, commands, native)
+          && (use.kind === 'skills' || allowed(use.command)))
+        if (!uses.length) throw new Error(`${seat} · ${capability}. The project’s command permissions block its integrations.`)
+        if (registered.has(release.id)) {
+          await this.requirePluginReady(projectId, lock, release, seat, agentId, capability)
+          continue
+        }
+        const activation = await this.activatePlugin({
+          projectId, lock, pin: release, seat, agentId, capability, signal: scope.signal,
+          execute: (command, settings, signal) => executeSeatCommand(this.ctx, folder, access, command, settings, signal),
+          integrations: {
+            shell: (_id, command) => commands && allowed(command),
+            stage: async ({ release: approved }, signal) => {
+              for (const use of uses) {
+                signal.throwIfAborted()
+                if (use.kind === 'skills') {
+                  for (const skill of use.files) await scope.stageSkill(approved.directory, skill)
+                } else if (use.kind === 'mcp') {
+                  const key = `perkos_${approved.id}_${use.id}`
+                  if (Object.hasOwn(scope.servers, key)) throw new Error(`Duplicate plugin MCP server ${key}.`)
+                  const argv = await pluginArgv(this.ctx, folder, access, use.command, approved.manifest.settings.env, signal)
+                  scope.servers[key] = { argv, folder, ready: () => this.requirePluginReady(projectId, lock, approved, seat, agentId, capability).catch(error => { scope.cancel(); throw error }) }
+                } else {
+                  await pluginArgv(this.ctx, folder, access, use.command, approved.manifest.settings.env, signal)
+                }
+              }
+            },
+            onStop: () => scope.cancel(),
+            cleanup: () => scope.clearSkills(),
+          },
+        })
+        scope.cleanups.push(activation.dispose)
+        for (const id of activation.commands) {
+          const key = `perkos_${release.id}_${id}`
+          scope.commands[key] = async signal => String(await activation.invoke(id, signal))
+        }
+        registered.add(release.id)
+      }
+      scope.signal.throwIfAborted()
+      return scope
+    } catch (error) {
+      await scope.dispose()
+      throw error
+    }
   }
 
   private pluginProject(projectId: string, lock: string, nodeId: string) {
@@ -115,7 +201,35 @@ export class Desks extends Service {
       return agent && (agent.orgId === undefined || agent.orgId === project.orgId)
         ? [{ seat: seat.seat, agentId: agent.id, agentName: agent.name, runtime: agent.runtime }] : []
     }).sort((left, right) => left.seat.localeCompare(right.seat))
-    return { lock, seats, folder: project.folder }
+    const desk = project.desk.descriptor
+    const declared = desk.seats.some(seat => seat.uses !== undefined)
+    return {
+      lock, folder: project.folder, access: project.access, allow: project.allow,
+      seats: seats.map(seat => {
+        if (!declared) return seat
+        const runtime = this.ctx.runtimes.get(seat.runtime)
+        return { ...seat, uses: desk.seats.find(each => each.id === seat.seat)?.uses ?? [],
+          native: runtime?.seatPluginCommands === true && ['claude-code', 'codex'].includes(runtime.id),
+          commands: runtime?.seatPluginCommands === true || (runtime?.route !== undefined && runtime.chatOnly !== true) }
+      }),
+    }
+  }
+
+  socialVideoReleases(): Promise<string[]> {
+    return socialVideoTags(this.fetcher)
+  }
+
+  chosenDesk(id: string, version?: number): Desk | Promise<Desk> {
+    if (!id.startsWith('social-video@')) return this.get(id, version)
+    let desk = this.releaseDesks.get(id)
+    if (!desk) {
+      desk = socialVideoDesk(this.fetcher, id.slice('social-video@'.length)).catch(error => {
+        this.releaseDesks.delete(id)
+        throw error
+      })
+      this.releaseDesks.set(id, desk)
+    }
+    return desk
   }
 
   picker(): Promise<DeskPickerCatalogue> {
@@ -167,7 +281,7 @@ export class Desks extends Service {
    * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
    */
   async create(input: { deskId: string; version?: number; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
-    const desk = this.get(input.deskId)
+    const desk = await this.chosenDesk(input.deskId)
     if (input.version !== undefined && desk.version !== input.version) throw new Error('This desk has changed. Open the desk again to start a project.')
     let answers: DeskAnswers
     try {
@@ -175,6 +289,7 @@ export class Desks extends Service {
     } catch (error) {
       throw error instanceof DeskError ? new Error(error.message) : error
     }
+    if (desk.release && desk.pluginsLock && this.plugins) await this.plugins.resolveLock(desk.pluginsLock)
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
     if (desk.columns) {
@@ -203,7 +318,10 @@ export class Desks extends Service {
 
     const self = this.ctx.nodes.self()
     const made: Bot[] = []
-    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal: answerFor(desk, answers, 'project.goal') ?? '' }, desk.columns !== undefined)
+    const goal = [answerFor(desk, answers, 'project.goal'), ...desk.steps.flatMap(step => step.questions.flatMap(question =>
+      (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith('social-video.') && answers.values[question.id]
+        ? [`${question.label}: ${answers.values[question.id]}`] : []))].filter(Boolean).join('\n')
+    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal }, desk.columns !== undefined)
     try {
       if (desk.theme !== undefined) this.ctx.projects.update(project.id, { theme: desk.theme })
       if (folder !== undefined) this.ctx.projects.setFolder(project.id, folder)

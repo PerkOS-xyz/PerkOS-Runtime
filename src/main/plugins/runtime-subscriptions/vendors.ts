@@ -638,7 +638,9 @@ export const CODEX: Vendor = {
       const id = text(field(item, 'id')) ?? `item-${state.tools?.size ?? 0}`
       const changes = field(item, 'changes')
       const paths = Array.isArray(changes) ? changes.map(change => text(field(change, 'path'))).filter((path): path is string => path !== undefined) : []
-      const name = itemType === 'command_execution' ? 'bash' : itemType === 'file_change' ? 'edit' : itemType === 'web_search' ? 'search' : 'tool'
+      const server = text(field(item, 'server'))
+      const name = itemType === 'command_execution' ? 'bash' : itemType === 'file_change' ? 'edit' : itemType === 'web_search' ? 'search'
+        : server ? `mcp__${server}__${text(field(item, 'tool')) ?? ''}` : 'tool'
       const command = itemType === 'command_execution' ? unwrapShell(text(field(item, 'command')) ?? '').trim() : undefined
       const title = itemType === 'command_execution'
         ? toolTitle('bash', { command }, state.folder)
@@ -855,6 +857,31 @@ export function readLogin(output: string, hosts: readonly string[]): LoginPrompt
   const fromUrl = url === undefined ? undefined : new URL(url).searchParams.get('user_code') ?? undefined
   const code = fromUrl ?? /\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/.exec(plain)?.[1]
   return { ...(url === undefined ? {} : { url }), ...(code === undefined ? {} : { code }) }
+}
+
+/** Configure only this turn’s MCP endpoints, preserving existing approval and sandbox flags. */
+export function addSeatMcpArgs(runtime: string, args: string[], servers: Record<string, string>, tokenEnv: string): void {
+  const entries = Object.entries(servers)
+  if (!entries.length) return
+  if (runtime === 'codex') {
+    for (const [name, url] of entries) {
+      args.splice(-1, 0, '-c', `mcp_servers."${name}".url=${JSON.stringify(url)}`,
+        '-c', `mcp_servers."${name}".bearer_token_env_var=${JSON.stringify(tokenEnv)}`)
+    }
+  }
+  if (runtime === 'claude-code') {
+    const mcp = args.indexOf('--mcp-config')
+    const existing = mcp === -1 ? {} : JSON.parse(args[mcp + 1]!).mcpServers
+    const configured = Object.fromEntries(entries.map(([name, url]) =>
+      [name, { type: 'http', url, headers: { Authorization: 'Bearer ${' + tokenEnv + '}' } }]))
+    const config = JSON.stringify({ mcpServers: { ...existing, ...configured } })
+    if (mcp === -1) args.push('--mcp-config', config)
+    else args[mcp + 1] = config
+    const allowed = entries.map(([name]) => `mcp__${name}__*`)
+    const permissions = args.indexOf('--allowedTools')
+    if (permissions === -1) args.push('--allowedTools', ...allowed)
+    else args.splice(permissions + 1, 0, ...allowed)
+  }
 }
 
 /** Folder reviews use the vendor's read-only tools. */

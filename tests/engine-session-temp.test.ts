@@ -80,3 +80,32 @@ it('reports execution from a process exit even when the sandbox flags its stderr
     rmSync(dir, { recursive: true, force: true })
   }
 }, 60_000)
+
+it('registers a command only in its engine seat for one turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-engine-seat-'))
+  const kernel = await DshKernel.start(dir)
+  try {
+    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const first = await kernel.open(undefined, dir, route)
+    const other = await kernel.open(undefined, dir, route)
+    const name = 'perkos_fixture_trim'
+    const signal = new AbortController().signal
+    const invoke = vi.fn(async () => 'trimmed')
+    let result: Promise<unknown> | undefined
+    vi.spyOn(first, 'followup').mockImplementation(() => {
+      const registration = kernel.ctx.tools.get(name, first)
+      expect(registration).toBeDefined()
+      expect(kernel.ctx.tools.get(name, other)).toBeUndefined()
+      expect(kernel.ctx.tools.get(name)).toBeUndefined()
+      result = registration!.execute({}, { signal } as never)
+    })
+    await kernel.turn(first, { route, persona: '', text: 'Trim', access: 'confined', signal,
+      commands: { [name]: invoke }, onEvent: () => {}, ask: async () => false })
+    await expect(result).resolves.toBe('trimmed')
+    expect(invoke).toHaveBeenCalledWith(signal)
+    expect(kernel.ctx.tools.get(name, first)).toBeUndefined()
+  } finally {
+    await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)

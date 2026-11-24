@@ -54,6 +54,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     desks: {
       list: () => call('desks.list'),
       picker: () => call('desks.picker'),
+      socialVideoReleases: () => call('desks.socialVideoReleases'),
       pluginReviews: (id, lock, action) => action === undefined
         ? call('desks.pluginReviews', id, lock)
         : call('desks.pluginReviews', id, lock, action),

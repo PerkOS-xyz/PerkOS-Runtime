@@ -383,10 +383,11 @@ it('opens one exact plugin review and rechecks on the computer running the seat'
     probe: { executable: 'ffmpeg', args: ['-version'] }, guidance: 'Install FFmpeg using Homebrew.' }
   const pending = { id: 'ffmpeg', version: '0.2.0', sha256: 'a'.repeat(64), status: 'review', token: 'review-mini',
     license: { name: 'LGPL', policy: 'installed-by-person' }, settings: { env: { EXAMPLE_TELEMETRY: 'off' } },
-    capabilities: ['video.trim'], grants: [{ seat: 'editor', agentName: 'Codex', runtime: 'codex' }],
+    capabilities: ['video.trim'], grants: [{ seat: 'editor', agentName: 'Codex', runtime: 'codex', capabilities: ['video.trim'] }],
     requirements: [requirement] }
   api.nodes = { call: vi.fn(async (node, _method, [, , action]) => ({
-    node: { id: node, name: node === 'mini' ? 'Mac mini' : 'Other Mac' }, plugins: [
+    node: { id: node, name: node === 'mini' ? 'Mac mini' : 'Other Mac' },
+    seats: [{ seat: 'editor', agentName: 'Codex', capability: 'video.record-window', reason: 'No verified release in the desk lock provides this capability.' }], plugins: [
       action?.kind === 'decline' ? { ...pending, status: 'declined' } :
         action ? { ...pending, status: 'approved', requirements: [{ ...requirement,
         readiness: { status: 'missing', executionNodeId: node } }] } : pending,
@@ -394,6 +395,7 @@ it('opens one exact plugin review and rechecks on the computer running the seat'
   })) }
   try {
     await render({ shown })
+    expect(host.textContent).toContain('Codex (editor) · video.record-window · No verified release')
     await click(button('Review plugin'))
     const dialog = host.querySelector('dialog[open]')
     expect(dialog.textContent).toContain('ffmpeg@0.2.0')

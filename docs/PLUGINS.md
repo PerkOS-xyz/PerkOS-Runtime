@@ -55,9 +55,11 @@ Runtime downloads `plugin.zip` from the catalogue's exact `id@version` release. 
 
 ## How capabilities reach desk seats
 
-A future desk descriptor field maps each seat ID to the capability IDs it requests. Validate the seat references when reading the desk, resolve capabilities from the project's pinned releases, and require an unambiguous provider for each requested capability. At seat launch, intersect those requests with the person's grants, the node's detected tools and the adapter's supported integrations. Bind all resulting registrations to that project, seat and node. Surface missing or blocked capabilities in seat setup and hold dependent work until its requirements are met.
+The desk picker lists published Social Video releases. Installing a release reads `desk.json` and `plugins.lock` from the same commit and records that tag, commit and lock with the project. Each seat can declare a `uses` array of capability IDs. Runtime requires an unambiguous provider from the project's pinned releases, and the consent review lists the requested capabilities granted to each eligible seat. A grant exposes the eligible integrations declared by that plugin release.
 
-The shell adapter exposes named commands under the seat's existing execution and folder permissions. The Claude Code and Codex adapters register eligible MCP servers and stage eligible skill files in seat-local configuration. The host applies the mandatory environment settings to each invocation and removes its registrations and files on disposal. Seat instructions and capability names carry no authority to widen the seat's filesystem or execution permissions. A node without a supported adapter reports the capability as unavailable for that seat.
+At launch, the team seat, assigned agent, execution node, consent and current detection determine the available tools. Seat setup shows unavailable capabilities and the board holds dependent work until setup succeeds.
+
+Engine-backed runtimes receive named command tools for the turn. Claude Code and Codex also receive turn-local MCP configuration and guidance from the seat's staged skill files. Runtime launches the exact command and arguments under the seat's existing execution and folder permissions and applies the mandatory environment settings. Revocation cancels the active seat scope, removes its staged files and stops its owned processes. Runtimes without a compatible integration report the capability as unavailable.
 
 ## Next build tasks
 
