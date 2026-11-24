@@ -28,6 +28,24 @@ const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
 
+it('offers bulk merge review in the actual Review column without approving on open', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const mergeDecision = vi.fn()
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {}, tasks: { mergeDecision } }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const pr = 'https://github.com/a/b/pull/81'
+  const ready = { ...task, status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr, approvedHead: 'abc',
+    mergeRequest: { id: 'request', head: 'abc', pr, state: 'ready', summary: 'Reviewed change', reason: '' } }
+  const settings = { ...project, review: 'person', merger: { nodeId: 'local', agentId: 'a', name: 'Studio' } }
+  await act(async () => root.render(<ProjectBoard project={settings} tasks={[ready]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const entry = [...host.querySelectorAll('.board-col[data-status="Review"] button')].find(button => button.textContent === 'Review ready merges (1)')
+  expect(entry).toBeTruthy()
+  await act(async () => entry.click())
+  expect(host.querySelector('.bulk-merge-dialog').open).toBe(true)
+  expect(host.querySelector('.bulk-merge-dialog').textContent).toContain(pr)
+  expect(mergeDecision).not.toHaveBeenCalled()
+})
+
 it('shows the person-approved conflict and builder handoff on full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
