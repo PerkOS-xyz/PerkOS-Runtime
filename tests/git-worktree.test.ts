@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
@@ -50,6 +50,70 @@ afterEach(() => {
 })
 
 describe('worktrees', () => {
+  const taskOptions = () => ({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })
+
+  it.each(['clean', 'dirty'])('reuses a %s retained checkout with its original base after main moves', async state => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const { worktreePath, startCommit } = first
+    const index = sh(worktreePath, 'rev-parse', '--git-path', 'index')
+    const tracked = join(worktreePath, 'a.md')
+    const loose = join(worktreePath, 'loose.bin')
+    if (state === 'dirty') {
+      writeFileSync(tracked, 'staged\n')
+      sh(worktreePath, 'add', 'a.md')
+      writeFileSync(tracked, 'unstaged\n')
+      writeFileSync(loose, Buffer.from([0, 255, 13, 10]))
+    }
+    const indexBefore = readFileSync(index)
+    const trackedBefore = readFileSync(tracked)
+    commit(repo, 'later.md')
+    sh(repo, 'push', '-q', 'origin', 'trunk')
+    const again = await worktreeAdd({ ...options, startAt: { ref: 'origin/trunk', commit: sh(repo, 'rev-parse', 'HEAD') } })
+    expect(again).toEqual({ ...first, retained: true })
+    expect(sh(worktreePath, 'rev-parse', 'HEAD')).toBe(startCommit)
+    expect(readFileSync(index)).toEqual(indexBefore)
+    expect(readFileSync(tracked)).toEqual(trackedBefore)
+    if (state === 'dirty') expect(readFileSync(loose)).toEqual(Buffer.from([0, 255, 13, 10]))
+  })
+
+  it.each(['saved path', 'symlink', 'repository', 'branch', 'saved start', 'missing start', 'unrelated start'] as const)(
+    'refuses a checkout with the wrong %s without replacing it', async mismatch => {
+      const options = taskOptions()
+      const candidate = join(data, 'worktrees', 'p', 'a')
+      if (mismatch === 'repository' || mismatch === 'symlink') {
+        mkdirSync(join(data, 'worktrees', 'p'), { recursive: true })
+        const foreign = join(dir, 'foreign')
+        sh(dir, 'init', '-q', '-b', 'main', foreign)
+        commit(foreign, 'untouched')
+        if (mismatch === 'repository') sh(foreign, 'worktree', 'add', '-qb', 'perkos/work-1', candidate)
+        else symlinkSync(foreign, candidate, 'dir')
+        await expect(worktreeAdd(options)).rejects.toThrow(mismatch === 'repository' ? 'project repository' : 'redirected')
+        expect(readFileSync(join(candidate, 'untouched'), 'utf8')).toBe('untouched')
+        return
+      }
+      const { branch, worktreePath, startCommit } = await worktreeAdd(options)
+      writeFileSync(join(worktreePath, 'loose'), 'untouched')
+      let expected = 'base metadata'
+      if (mismatch === 'branch') {
+        sh(worktreePath, 'switch', '-qc', 'other')
+        expected = 'off its expected task branch'
+      }
+      if (mismatch === 'missing start') sh(repo, 'config', '--unset', `branch.${branch}.perkos-start`)
+      if (mismatch === 'unrelated start') {
+        commit(repo, 'later.md')
+        sh(repo, 'config', `branch.${branch}.perkos-start`, sh(repo, 'rev-parse', 'HEAD'))
+        expected = 'does not contain its recorded starting commit'
+      }
+      const savedPath = mismatch === 'saved path' ? join(data, 'worktrees', 'p', 'another-task') : worktreePath
+      if (mismatch === 'saved path') expected = 'outside this task’s app-owned folder'
+      const savedStart = mismatch === 'saved start' ? '0'.repeat(startCommit.length) : undefined
+      await expect(worktreeAdd({ ...options, branch, savedPath, savedStart })).rejects.toThrow(expected)
+      expect(readFileSync(join(worktreePath, 'loose'), 'utf8')).toBe('untouched')
+      expect(sh(worktreePath, 'rev-parse', 'HEAD')).toBe(startCommit)
+    },
+  )
+
   it('keeps the starting commit for changes viewed after the base branch moves', async () => {
     const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 't', shortId: 's' })
     const start = sh(repo, 'rev-parse', 'origin/trunk')
@@ -141,6 +205,19 @@ describe('worktrees', () => {
     writeFileSync(join(taken, 'in-the-way.txt'), 'x')
     await expect(worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })).rejects.toThrow()
     expect(sh(repo, 'branch', '--list', 'perkos/*')).toBe('')
+  })
+
+  it('preserves a missing checkout’s staged work when only its Git index remains', async () => {
+    const options = taskOptions()
+    const { worktreePath, branch } = await worktreeAdd(options)
+    writeFileSync(join(worktreePath, 'a.md'), 'staged work\n')
+    sh(worktreePath, 'add', 'a.md')
+    const index = sh(worktreePath, 'rev-parse', '--git-path', 'index')
+    const before = readFileSync(index)
+    rmSync(worktreePath, { recursive: true, force: true })
+    await expect(worktreeAdd({ ...options, branch, savedPath: worktreePath })).rejects.toThrow('may still have staged work')
+    expect(existsSync(worktreePath)).toBe(false)
+    expect(readFileSync(index)).toEqual(before)
   })
 
   it('removes the worktree but keeps the branch unless asked', async () => {

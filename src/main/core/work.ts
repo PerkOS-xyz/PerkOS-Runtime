@@ -59,7 +59,7 @@ import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins
 import { leftover, wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
-import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
+import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { checksOf } from '../../shared/proof'
@@ -2006,7 +2006,7 @@ export class Work extends Service {
   }
 
   private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
-    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK ? PERSON_SENT_BACK : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
   }
 
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
@@ -5334,6 +5334,7 @@ export class Work extends Service {
           dispatchState: 'working',
           attempt,
           observedRuntime: null,
+          ...(task.reviewNotice === PERSON_STOPPED ? { reviewNotice: null } : {}),
           ...(waiting !== undefined ? { waitNotice: waiting }
             : run.moved || task.connectionRetry !== undefined ? { waitNotice: null } : {}),
         })
@@ -5501,11 +5502,14 @@ export class Work extends Service {
     if (!current() || signal.aborted) return
     const dependency = this.dependencyNotice(task)
     if (dependency !== undefined) return wait(dependency)
-    if (folder === undefined || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return {}
+    const hasCheckout = task.worktree !== undefined || task.branch !== undefined
+    if (folder === undefined || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
+      return hasCheckout ? refuse('Could not find the project repository for the saved task worktree.') : {}
+    }
     try {
       const repo = await gitStatus(folder)
       if (!current() || signal.aborted) return
-      if (!repo.repo) return {}
+      if (!repo.repo) return hasCheckout ? refuse('The project folder is no longer a Git repository for the saved task worktree.') : {}
       // Silent: the refusal below puts Git remote guidance on the card and in the journal.
       const base = await gitBuildBase(folder, signal).catch(() => null)
       if (!current() || signal.aborted) return
@@ -5522,48 +5526,48 @@ export class Work extends Service {
       if (latest.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
       const changedWait = this.dependencyNotice(latest)
       if (changedWait !== undefined) return wait(changedWait)
-      let worktree = latest.worktree
-      let branch = latest.branch
-      if (worktree === undefined || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
-        const added = await worktreeAdd({ repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: task.name, branch, startAt: base })
-        if (!current()) return
-        worktree = added.worktreePath
-        branch = added.branch
-        const comparison = await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined }, worktree)
-        if (!current()) return
-        this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
-      }
-      if (signal.aborted) return
-      const checkout = await gitStatus(worktree)
-      if (!branch || checkout.branch !== branch || checkout.branch === checkout.base || worktree === folder) {
-        return refuse('The task folder is off its own branch. Switch to the task branch in that folder.')
+      const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
+        repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8),
+        name: latest.name, branch: latest.branch, savedPath: latest.worktree, savedStart: latest.diffStart, startAt: base,
+      })
+      if (!current() || signal.aborted) return
+      const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
+        ? await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined, diffStart: startCommit }, worktree)
+        : undefined
+      const open = await gitTaskMergePending(worktree, base)
+      const unmerged = await git(worktree, ['diff', '--name-only', '--diff-filter=U', '-z'], undefined, signal)
+      if (!current() || signal.aborted) return
+      if (unmerged.code !== 0) return refuse('Could not verify the task folder’s merge state.')
+      if (!open && unmerged.stdout !== '') {
+        return refuse('The task folder has unresolved conflicts. Finish the operation in the task folder.')
       }
       await gitExclude(worktree, '.perkos/')
       await gitExclude(worktree, '/.perkos/.perkos-*-tmp-*/')
       await gitExclude(worktree, 'proof/')
       if (!current() || signal.aborted) return
-      if (base !== undefined) {
+      if (open && unmerged.stdout !== '') {
+        const note = resolveConflictsNote(unmerged.stdout.split('\0').filter(Boolean), task.approvedHead !== undefined)
+        if (!task.feedback?.includes(note)) this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
+      }
+      if (base !== undefined && !open) {
         const merged = await git(worktree, ['merge-base', '--is-ancestor', base.commit, 'HEAD'], undefined, signal)
         if (!current() || signal.aborted) return
         const sentBack = task.feedback !== undefined && !task.feedback.startsWith(RESULT_MISMATCH) && task.connectionRetry === undefined && task.editRetries === undefined
           && task.sizeRepair !== 'retried' && task.sizeRepair !== 'split' && task.sizeRepair !== 'sized'
         if (merged.code !== 0 || sentBack) {
-          const open = await git(worktree, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], undefined, signal)
+          // Keep the send-back flow for a recorded checkout. Recovery never records loose edits.
+          if (retained && latest.worktree !== undefined && latest.feedback !== undefined && latest.reviewNotice !== PERSON_STOPPED) {
+            await gitRecordTaskWork(worktree, branch)
+          }
           if (!current() || signal.aborted) return
-          if (open.code === 0 && open.stdout.trim() !== base.commit) return refuse('The task folder has an unfinished merge. Finish it in the task folder.')
-          if (open.code !== 0) {
-            // Retry metadata can hide the send-back reason, but the saved task branch still owns this work.
-            if (worktree === latest.worktree) await gitRecordTaskWork(worktree, branch)
-            if (!current() || signal.aborted) return
-            const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit)
-            if (!current() || signal.aborted) return
-            if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
-            if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
-            this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
-            if (result.kind === 'conflicts') {
-              const note = resolveConflictsNote(result.files)
-              this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
-            }
+          const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
+          if (!current() || signal.aborted) return
+          if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
+          if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
+          this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
+          if (result.kind === 'conflicts') {
+            const note = resolveConflictsNote(result.files)
+            this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
           }
         }
       }
@@ -5572,6 +5576,7 @@ export class Work extends Service {
       if (ready.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
       const newWait = this.dependencyNotice(ready)
       if (newWait !== undefined) return wait(newWait)
+      if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       return { worktree }
     } catch (error) {
       if (error instanceof CommitSecretError) {
@@ -5579,6 +5584,7 @@ export class Work extends Service {
         const location = file.length <= 40 ? ` in ${file}` : ' in the task folder'
         return refuse(`Possible secret${location}. Move it to Settings or an ignored .env file.`)
       }
+      if (error instanceof WorktreeRecoveryError) return refuse(error.message)
       return refuse('Could not prepare the task branch. Check Git in the task folder.')
     } finally {
       const latest = current()
