@@ -15,3 +15,11 @@ it('requires complete untouched-only proof', () => {
     expect(countsAsRound(review, proof)).toBe(true)
   }
 })
+
+it('excludes the app suite limit only when the app recorded a timeout and there is no other issue', () => {
+  const stopped: TaskProof = { label: 'Tests', status: 'skipped', timedOut: true, at: 1 }
+  const review = { state: 'sent back' as const, reasons: ['suite-limit'] }
+  expect(countsAsRound(review, [stopped])).toBe(false)
+  expect(countsAsRound(review, [tests])).toBe(true)
+  expect(countsAsRound({ ...review, reasons: ['suite-limit', 'defect'] }, [stopped])).toBe(true)
+})
