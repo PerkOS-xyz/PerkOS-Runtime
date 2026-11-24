@@ -63,6 +63,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       test: (projectId, id, sample) => call('listeners.test', projectId, id, sample),
       log: (projectId, id) => call('listeners.log', projectId, id),
       remove: (projectId, id) => call('listeners.remove', projectId, id),
+      endpoint: (projectId, id) => call('listeners.endpoint', projectId, id),
+      rotateKey: (projectId, id) => call('listeners.rotateKey', projectId, id),
     },
     routines: {
       list: projectId => call('routines.list', projectId),
@@ -79,6 +81,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       plan: id => call('projects.plan', id),
       overview: () => call('projects.overview'),
       adopt: shared => call('projects.adopt', shared),
+      shareRepository: (id, revision) => call('projects.shareRepository', id, revision),
+      folderReadiness: id => call('projects.folderReadiness', id),
       pickFolder: (id, preview) => preview === true ? call('projects.pickFolder', id, true) : call('projects.pickFolder', id),
       setFolderPath: (id, path, picked) => picked === true ? call('projects.setFolderPath', id, path, true) : call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),

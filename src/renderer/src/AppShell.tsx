@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { Activity, ClipboardList, House, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users, Workflow } from 'lucide-react'
+import { Activity, ClipboardList, House, Inbox, MessagesSquare, MonitorSmartphone, PanelLeftClose, PanelLeftOpen, SquareKanban, Users, Workflow } from 'lucide-react'
 import type { Org } from '../../shared/contract'
 import { BusinessTile } from './nav/TopBar'
 import logoName from './assets/logo-name.png'
@@ -7,6 +7,7 @@ import logoName from './assets/logo-name.png'
 /** The rail's sections, in PerkOS Cloud's order, with their keyboard shortcuts. */
 export const TABS = [
   { id: 'home', label: 'Home', Icon: House, key: '1' },
+  { id: 'inbox', label: 'Inbox', Icon: Inbox },
   { id: 'my-tasks', label: 'My tasks', Icon: ClipboardList, key: '7' },
   { id: 'my-agents-work', label: 'My agents’ work', Icon: Workflow, key: '8' },
   { id: 'projects', label: 'Projects', Icon: SquareKanban, key: '2' },
@@ -17,7 +18,7 @@ export const TABS = [
   { id: 'chats', label: 'Chat', Icon: MessagesSquare, key: '5' },
 ] as const
 /** Sections that span every business, above the open business's sections. */
-const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'my-tasks', 'my-agents-work', 'nodes', 'activity'])
+const GLOBAL_TABS: ReadonlySet<string> = new Set(['home', 'inbox', 'my-tasks', 'my-agents-work', 'nodes', 'activity'])
 /** Sections that span every business too, shown under the open business's own: Chat lists the agents of all of them. */
 const AFTER_TABS: ReadonlySet<string> = new Set(['chats'])
 const SHORTCUT = typeof navigator !== 'undefined' && navigator.userAgent.includes('Mac') ? '⌘' : 'Ctrl+'
@@ -39,6 +40,7 @@ type ShellProps = {
   onlineNodeCount: number
   /** How many projects wait for the person, in any business and on any computer. */
   projectsWaiting?: number
+  inboxCount?: number
   projects?: ReactNode
   userMenu?: ReactNode
   overlays?: ReactNode
@@ -47,9 +49,20 @@ type ShellProps = {
 }
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
-export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
-  const railTab = ({ id, label, Icon, key }: typeof TABS[number]) => (
-    <button key={id} type="button" className="rail-tab"
+export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, inboxCount = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
+  const inboxLabel = `Inbox, ${inboxCount} pending ${inboxCount === 1 ? 'decision' : 'decisions'}`
+  const railTab = (item: typeof TABS[number]) => {
+    const { id, label, Icon } = item
+    if (id === 'inbox') {
+      return <button key={id} type="button" className="rail-tab"
+        aria-label={inboxLabel} aria-current={tab === id ? 'page' : undefined} title={inboxLabel} onClick={() => onNavigate(id)}>
+        <Icon aria-hidden="true" />
+        <span>{label}</span>
+        {inboxCount > 0 && <span className="rail-count rail-inbox-count" aria-hidden="true">{inboxCount}</span>}
+      </button>
+    }
+    const { key } = item
+    return <button key={id} type="button" className="rail-tab"
       aria-label={id === 'my-tasks' || id === 'my-agents-work' ? label : undefined}
       aria-current={tab === id ? 'page' : undefined} title={`${label} (${SHORTCUT}${key})`} onClick={() => onNavigate(id)}>
       <Icon aria-hidden="true" />
@@ -60,7 +73,7 @@ export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded,
       {id === 'projects' && <span className="rail-count">{projectCount}</span>}
       {id === 'nodes' && nodeCount > 0 && <span className="rail-count" title={`${onlineNodeCount} of ${nodeCount} online`}>{onlineNodeCount}/{nodeCount}</span>}
     </button>
-  )
+  }
   return (
     <div className="app" data-board-maximized={boardMaximized || undefined} data-rail-expanded={railExpanded} data-rail-minimized={railMinimized || undefined} data-shot-ready={shotReady || undefined}>
       {!boardMaximized && railExpanded && <button className="rail-backdrop" type="button" aria-label="Close sidebar" onClick={() => onRailExpanded(false)} />}

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { CheckCache } from '../src/main/core/check-cache'
-import { runChecks } from '../src/main/core/proof'
+import { reuseChecks, runChecks } from '../src/main/core/proof'
 import * as shell from '../src/main/core/shell'
 
 let dir: string
@@ -119,4 +119,32 @@ it('does not cache a suite that failed and then passed an isolated retry', async
   const [second] = await runChecks(options)
   expect(second?.reusedFrom).toBeUndefined()
   expect(command).toHaveBeenCalledTimes(3)
+})
+
+it('requires complete exact local proof before setup and recognizes app-run reviewer checks', async () => {
+  const command = vi.spyOn(shell, 'runShell').mockResolvedValue(pass)
+  const cache = new CheckCache(dir, 'local')
+  const tree = git('rev-parse', 'HEAD^{tree}').toString().trim()
+  const checks = [check, { label: 'Tests', command: 'node check.cjs suite' }]
+  const options = { folder, full: true, checks, cache, expectedTree: tree, proofProducer: 'manual' as const }
+  await runChecks({ ...options, checks: [check] })
+  expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
+  await runChecks(options)
+  const finished = vi.fn()
+  const reused = await reuseChecks(folder, tree, checks, true, cache, undefined, finished)
+  expect(reused).toHaveLength(2)
+  expect(finished).toHaveBeenCalledWith(expect.objectContaining({ tree, status: 'passed' }), 0, undefined, undefined, expect.any(Array), undefined, { proofProducer: 'manual' })
+  expect(command).toHaveBeenCalledTimes(2)
+  expect(await reuseChecks(folder, tree, checks, false, cache)).toBeUndefined()
+  writeFileSync(join(folder, 'package-lock.json'), '{}')
+  expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
+  rmSync(join(folder, 'package-lock.json'))
+  writeFileSync(join(folder, 'untracked.txt'), 'drift')
+  expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
+  rmSync(join(folder, 'untracked.txt'))
+  command.mockResolvedValueOnce({ ...pass, code: 1 })
+  await runChecks({ ...options, checks: [check], fresh: true })
+  expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 60 * 60_000)
+  expect(await reuseChecks(folder, tree, [checks[1]!], true, cache)).toBeUndefined()
 })

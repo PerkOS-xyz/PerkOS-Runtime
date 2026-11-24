@@ -45,6 +45,7 @@ function routerOverview(): RouterOverview {
   const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
     nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
     takes: true, limit: held ? 0 : 3, builderSetting: nodeId === 'here' ? 3 : 'auto', working: 0, queued: 0,
+    ...(shot.has('builderRoom') && nodeId === 'here' ? { builderLoad: { load: 7.3, cores: 14 } } : {}),
     ...(held ? { hold: nodeId === 'studio' && shot.has('builderRoom')
       ? { kind: 'load', load: 38, cores: 14 }
       : nodeId === 'studio'
@@ -77,6 +78,10 @@ if (shot.get('shot') === 'nodes') {
       self: async () => ({
         name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
+        ...(shot.has('updateBatch') ? {
+          updateForcedUntil: undefined,
+          ...(shot.get('updateBatch') === 'draining' ? { updateDraining: true } : { updatePlannedAt: now + 15 * 60_000 }),
+        } : {}),
         ...(shot.has('mergeUpdateWait') ? { mergeUpdateWaitSince: now - 5 * 60_000, updateWaitReason: 'merge gap' as const, updateForcedUntil: undefined } : {}),
       }),
       link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),

@@ -57,7 +57,7 @@ export const PROJECT = 'project'
 
 export const TASK_STATUSES: readonly TaskStatus[] = ['Backlog', 'In progress', 'Review', 'Done']
 export const TASK_PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
-const DISPATCH: readonly DispatchState[] = ['command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
+const DISPATCH: readonly DispatchState[] = ['prerequisite_wait', 'command_retry', 'after_update', 'queued', 'working', 'awaiting_merge', 'held', 'failed']
 const PROOF: readonly TaskProof['status'][] = ['passed', 'failed', 'skipped']
 
 /** @returns the scope of a project's shared data. */
@@ -106,6 +106,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
     const command = text(raw['command'])
     const note = text(raw['note'])
+    const computer = text(raw.computer)?.slice(0, 120)
     const reusedFrom = raw['status'] === 'passed' && typeof raw['reusedFrom'] === 'number' && Number.isFinite(raw['reusedFrom']) ? raw['reusedFrom'] : undefined
     const failedFiles: Pick<TaskProof, 'ownFailedFiles' | 'untouchedFailedFiles'> = {}
     for (const key of ['ownFailedFiles', 'untouchedFailedFiles'] as const) {
@@ -114,7 +115,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
     const capture = readCapture(taskId, raw.capture)
     const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
-    return [{ ...failedFiles, ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -318,6 +319,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       key: checksWithout.key, base: checksWithout.base, checks: checksWithout.checks, firstError: checksWithout.firstError, at: checksWithout.at,
       ...(typeof checksWithout.since === 'number' && Number.isFinite(checksWithout.since) ? { since: checksWithout.since } : {}),
     }
+  }
+  const turn = fields['mergeTurn'] as Partial<NonNullable<Task['mergeTurn']>> | null | undefined
+  if (turn && typeof turn.startedAt === 'number' && Number.isFinite(turn.startedAt)
+    && typeof turn.expiresAt === 'number' && Number.isFinite(turn.expiresAt) && turn.expiresAt > turn.startedAt
+    && typeof turn.computer === 'string') {
+    optional.mergeTurn = { startedAt: turn.startedAt, expiresAt: turn.expiresAt, computer: turn.computer }
   }
   const overruns = readMergeTurnOverruns(fields['mergeTurnOverruns'])
   if (overruns) optional.mergeTurnOverruns = overruns

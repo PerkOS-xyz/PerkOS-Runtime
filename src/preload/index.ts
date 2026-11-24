@@ -4,7 +4,7 @@
  */
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import { buildApi } from '../shared/client'
-import type { CoreEvent } from '../shared/contract'
+import type { CoreEvent, RuntimeThemeCatalogue } from '../shared/contract'
 import type { AgentConnection } from '../shared/agent-setup'
 
 /** Electron prefixes an error that crosses IPC with the channel name; the window only needs the core's sentence. */
@@ -26,10 +26,14 @@ const api = buildApi(call, listener => {
 
 contextBridge.exposeInMainWorld('perkos', api)
 
+contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {
+  list: () => call('themes.list'),
+} satisfies RuntimeThemeCatalogue)
+
 contextBridge.exposeInMainWorld('runtimeAgentConnection', {
   launch: () => call('mcp.launch'),
-  pair: () => call('mcp.pair'),
-  test: id => call('mcp.test', id),
+  pair: (permission, projectId) => call('mcp.pair', permission, projectId),
+  list: () => call('mcp.list'),
 } satisfies AgentConnection)
 
 // Desktop lifecycle stays separate from the API exposed to linked computers.

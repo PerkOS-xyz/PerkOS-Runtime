@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Listener, ListenerDraft, ListenerTestResult } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -13,9 +13,11 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export class Listeners extends Service {
-  static readonly inject = ['db', 'nodes', 'bots', 'projects']
+  static readonly inject = ['db', 'nodes', 'bots', 'projects', 'secrets']
   private readonly store: ListenerStore
   private readonly ownerNode: string
+  private readonly rotatingKeys = new Set<string>()
+  private keyRevision = 0
 
   constructor(ctx: Context, config: { now?: () => number } = {}) {
     super(ctx, 'listeners')
@@ -60,11 +62,65 @@ export class Listeners extends Service {
 
   remove(projectId: string, id: string): void {
     this.requireListener(projectId, id)
+    this.revokeWebhookKey(projectId, id)
     this.store.remove(projectId, id)
   }
 
   removeProject(projectId: string): void {
+    for (const listener of this.store.list(projectId)) this.revokeWebhookKey(projectId, listener.id)
     this.store.removeProject(projectId)
+  }
+
+  webhookKeyIssued(projectId: string, id: string): boolean {
+    this.requireWebhook(projectId, id)
+    return this.ctx.secrets.has(this.webhookKeyRef(projectId, id))
+  }
+
+  async rotateWebhookKey(projectId: string, id: string): Promise<string> {
+    this.requireWebhook(projectId, id)
+    const ref = this.webhookKeyRef(projectId, id)
+    if (this.rotatingKeys.has(ref)) throw new Error('The webhook key is already being issued.')
+    this.rotatingKeys.add(ref)
+    try {
+      const key = randomBytes(32).toString('hex')
+      await this.ctx.secrets.set(ref, key)
+      // Keychain encryption can finish after a concurrent listener or project deletion.
+      if (!this.ownsWebhook(projectId, id)) {
+        this.ctx.secrets.delete(ref)
+        throw new Error('Listener not found on this computer.')
+      }
+      return key
+    } finally {
+      this.keyRevision++
+      this.rotatingKeys.delete(ref)
+    }
+  }
+
+  async webhookCredential(projectId: string, id: string) {
+    if (!this.ownsWebhook(projectId, id)) return
+    const ref = this.webhookKeyRef(projectId, id)
+    const revision = this.keyRevision
+    const key = await this.ctx.secrets.get(ref)
+    if (key) return { key, current: () => revision === this.keyRevision && !this.rotatingKeys.has(ref) }
+  }
+
+  private revokeWebhookKey(projectId: string, id: string): void {
+    this.keyRevision++
+    this.ctx.secrets.delete(this.webhookKeyRef(projectId, id))
+  }
+
+  private webhookKeyRef(projectId: string, id: string): string {
+    return 'listener-webhook/' + JSON.stringify([projectId, id])
+  }
+
+  private requireWebhook(projectId: string, id: string): void {
+    if (this.requireListener(projectId, id).source.kind !== 'local-webhook') throw new Error('Choose a local webhook listener.')
+  }
+
+  private ownsWebhook(projectId: string, id: string): boolean {
+    const listener = this.store.get(projectId, id)
+    return listener?.ownerNode === this.ownerNode && listener.source.kind === 'local-webhook' &&
+      this.ctx.projects.project(projectId) !== undefined
   }
 
   /** Internal ingress for authenticated deliveries. */

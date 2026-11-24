@@ -449,6 +449,10 @@ console.log(JSON.stringify(value));
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })
     const taken = entries.find(entry => entry.event === 'merge.turn_taken')!
     const released = entries.find(entry => entry.event === 'merge.turn_released')!
+    for (const event of [taken, released]) {
+      expect(event).toMatchObject({ taskId: task.id, nodeId: ctx.nodes.self().id, computer: ctx.nodes.self().name })
+    }
+    expect(ctx.projects.task(task.id)?.mergeTurn).toBeUndefined()
     const { expiresAt } = taken.data as { expiresAt: number }
     expect(expiresAt - Date.parse(taken.ts)).toBeGreaterThan(35_000)
     expect(expiresAt - Date.parse(taken.ts)).toBeLessThanOrEqual(40_000)
@@ -686,6 +690,7 @@ else process.exit(1);
       ? { label: 'Committed', status: 'passed', note: expect.stringContaining('On the branch task.') }
       : { label: 'Nothing to merge', status: 'passed', note: reason }))
     expect(closed).toEqual([expect.objectContaining({ data: { reason } })])
+    expect((await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })).entries).toEqual([])
     expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${task.code} is done:`))).toHaveLength(1)
   }
   if (scenario === 'in main') {

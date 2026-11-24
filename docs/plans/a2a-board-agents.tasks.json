@@ -1,0 +1,54 @@
+[
+  {
+    "key": "a2a-contract",
+    "name": "Agree on the board delivery contract",
+    "prompt": "Coordinate shared schemas, authenticated delivery, leases, presence and invite operations. Add the Runtime adapter. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Shared fixtures cover all messages, project scope, malformed payloads and incompatible peers. Confirm the supported account token exchange.",
+    "waits": []
+  },
+  {
+    "key": "a2a-roster",
+    "name": "List paired agents on the board",
+    "prompt": "Register the a2a runtime and project-scoped roster, with presence in the builder picker and scheduler. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Tests cover stable identity, project scope, stale and busy presence, pins, exclusions and local placement.",
+    "waits": [
+      "a2a-contract"
+    ]
+  },
+  {
+    "key": "a2a-dispatch",
+    "name": "Push tasks and show progress",
+    "prompt": "Add owner-fenced remote dispatch, readiness, delivery recovery and card activity. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Tests cover automatic and manual start, folder and access gates, duplicate delivery, restart, expiry and stale progress.",
+    "waits": [
+      "a2a-roster"
+    ]
+  },
+  {
+    "key": "a2a-results",
+    "name": "Import results and hand off to Review",
+    "prompt": "Verify pushed heads, import work, run Runtime checks and handle release or failure. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Tests cover exact head and base, duplicate results, restart, fetch failure and separation of reported checks from Runtime proof.",
+    "waits": [
+      "a2a-dispatch"
+    ]
+  },
+  {
+    "key": "a2a-publish",
+    "name": "Publish approved work and send back fixes",
+    "prompt": "Use existing approval, publication and merge gates. Redispatch feedback on a fresh attempt branch. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Tests cover approval before PR, moved heads, checks, merge, conflict feedback and stale results after send-back.",
+    "waits": [
+      "a2a-results"
+    ]
+  },
+  {
+    "key": "a2a-connect",
+    "name": "Invite and revoke agents in Settings",
+    "prompt": "Implement account-scoped invitation prompts, claim status and revocation. Preserve local MCP pairing. Follow docs/plans/a2a-board-agents.md.",
+    "acceptance": "Tests cover sign-out, permissions, expiry, copy, claim and revocation during a lease. Verify push delivery for all five runtimes and session forks where supported.",
+    "waits": [
+      "a2a-publish"
+    ]
+  }
+]

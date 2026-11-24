@@ -23,10 +23,11 @@ import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
-import { isAbsolute, join, dirname } from 'node:path'
+import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
+import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { BY_ITSELF, type Asking } from '../../shared/initiator'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -43,6 +44,7 @@ import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
+import { gitFresh, notItsOwn, originAddress } from './git'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -66,6 +68,58 @@ export interface ProjectsConfig {
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+function readRepository(value: unknown): ProjectRepository | undefined {
+  const owner = text(field(value, 'owner'))
+  const name = text(field(value, 'name'))
+  const revision = field(value, 'revision')
+  if (!owner || /[^\w-]/.test(owner) || !name
+    || /[^\w.-]/.test(name) || name === '.' || name === '..'
+    || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return undefined
+  return { owner: owner.toLowerCase(), name: name.toLowerCase(), revision }
+}
+
+const FOLDER_CHECK_MS = 5_000
+const FOLDER_REPORT_MS = 10_000
+const folderStatuses: readonly ProjectFolderStatus[] = ['ready', 'missing', 'moved', 'mismatched', 'unusable', 'stale']
+
+async function checkoutStatus(folder: string | undefined, repository: ProjectRepository): Promise<ProjectFolderStatus> {
+  if (folder === undefined) return 'missing'
+  try {
+    const before = lstatSync(folder, { bigint: true, throwIfNoEntry: false })
+    if (before === undefined) return 'missing'
+    if (!before.isDirectory()) return 'unusable'
+    const path = realpathSync(folder)
+    // Git can discover a parent repository. A configured checkout must have its own Git entry.
+    const entry = lstatSync(join(path, '.git'), { throwIfNoEntry: false })
+    if (entry === undefined || (!entry.isDirectory() && !entry.isFile())) return 'unusable'
+    const signal = AbortSignal.timeout(FOLDER_CHECK_MS)
+    const check = (args: string[]) => gitFresh(folder, args, FOLDER_CHECK_MS, signal)
+    const root = await check(['rev-parse', '--show-toplevel'])
+    if (notItsOwn(root)) return 'moved'
+    if (root.code !== 0) return 'unusable'
+    if (realpathSync(root.stdout.replace(/\r?\n$/, '')) !== path) return 'moved'
+    const [head, worktrees, common] = await Promise.all([
+      check(['rev-parse', '--verify', 'HEAD^{commit}']),
+      check(['worktree', 'list', '--porcelain']),
+      check(['rev-parse', '--git-common-dir']),
+    ])
+    if (head.code !== 0 || worktrees.code !== 0 || common.code !== 0) return 'unusable'
+    accessSync(resolve(folder, common.stdout.replace(/\r?\n$/, '')), constants.W_OK | constants.X_OK)
+    const origin = await check(['config', '--local', '--includes', '--null', '--get-all', 'remote.origin.url'])
+    if (notItsOwn(origin)) return 'moved'
+    if (signal.aborted || (origin.code !== 0 && origin.code !== 1)) return 'unusable'
+    const after = lstatSync(folder, { bigint: true, throwIfNoEntry: false })
+    if (after === undefined) return 'missing'
+    if (before.dev !== after.dev || before.ino !== after.ino || realpathSync(folder) !== path) return 'stale'
+    const url = origin.code === 0 ? origin.stdout.split('\0', 1)[0] : undefined
+    const repo = url ? originAddress(url, folder)?.repo?.toLowerCase() : undefined
+    return repo === `${repository.owner}/${repository.name}` ? 'ready' : 'mismatched'
+  } catch {
+    // Files can disappear during the check. Raw Git errors can include local paths or credentials.
+    return existsSync(folder) ? 'unusable' : 'missing'
+  }
+}
 
 /** Match the source format used by work.ts when it records a review. */
 function reviewSource(task: Task): string {
@@ -125,6 +179,7 @@ export type WorkRecord = Partial<{
   splitInto: string[] | null
   changeSize: Task['changeSize'] | null
   files: string[]
+  parents: string[]
   scopeRetried: true
   sizeRepair: Task['sizeRepair'] | null
   splitFrom: Task['splitFrom'] | null
@@ -299,7 +354,7 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme, project?.repository])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -393,7 +448,8 @@ export class Projects extends Service {
     const columns = this.boardColumns(project.id)
     const allow = this.allowed(project.id)
     const business = this.sharedBusiness(project.id)
-    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }) }
+    const repository = this.sharedRepository(project.id)
+    project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }), ...(repository === undefined ? {} : { repository }) }
     const router = this.router(project.id)
     const theme = this.projectTheme(project.id)
     const excluded = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildNodes']
@@ -830,22 +886,91 @@ export class Projects extends Service {
     return this.setReview(project.id, 'reviewer')
   }
 
+  private sharedRepository(id: string): ProjectRepository | undefined {
+    return readRepository(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.repository)
+  }
+
+  /** Verify the current folder in place, including checkouts configured before enrollment. */
+  async folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined> {
+    const project = this.items.find(item => item.id === id)
+    const repository = this.sharedRepository(id)
+    if (project === undefined || repository === undefined || this.isLocalOnly(id)) return undefined
+    const status = await checkoutStatus(project.folder, repository)
+    const current = this.items.find(item => item.id === id)
+    if (current === undefined || this.isLocalOnly(id)) return undefined
+    return {
+      version: 1, projectId: id, nodeId: this.ctx.nodes.self().id, repository,
+      status: current !== project || !isDeepStrictEqual(repository, this.sharedRepository(id)) ? 'stale' : status,
+    }
+  }
+
+  /** Ask the target live. An offline or older peer cannot supply readiness through a cached project list. */
+  async peerFolderReadiness(id: string, nodeId: string, asking: Asking = BY_ITSELF): Promise<ProjectFolderReadiness | undefined> {
+    const repository = this.sharedRepository(id)
+    if (repository === undefined || !this.items.some(item => item.id === id) || this.isLocalOnly(id)) return undefined
+    const started = performance.now()
+    // Silent: An unreachable peer or one that lacks this RPC supplies no readiness report.
+    const result = await this.ctx.nodes.call(nodeId, 'projects.folderReadiness', [id], asking).catch(() => undefined)
+    if (field(result, 'version') !== 1 || field(result, 'projectId') !== id || field(result, 'nodeId') !== nodeId) return undefined
+    const status = folderStatuses.find(value => value === field(result, 'status'))
+    if (status === undefined || !this.items.some(item => item.id === id) || this.isLocalOnly(id)) return undefined
+    const fresh = performance.now() - started <= FOLDER_REPORT_MS
+      && isDeepStrictEqual(repository, readRepository(field(result, 'repository')))
+      && isDeepStrictEqual(repository, this.sharedRepository(id))
+    return { version: 1, projectId: id, nodeId, repository, status: fresh ? status : 'stale' }
+  }
+
+  /** Read the checkout afresh before publishing an identity or sending an adoption. */
+  async resolveRepository(id: string, decision?: { replaceRevision?: number }): Promise<ProjectRepository | undefined> {
+    const project = this.items.find(item => item.id === id)
+    if (project === undefined || this.isLocalOnly(id)) return undefined
+    const folder = project.folder
+    const origin = folder === undefined ? undefined
+      : await gitFresh(folder, ['config', '--local', '--includes', '--null', '--get-all', 'remote.origin.url'], 5_000)
+    if (!this.items.includes(project) || this.isLocalOnly(id)) {
+      if (decision !== undefined) throw new Error('Project settings changed. Try again.')
+      return undefined
+    }
+    // Git fetches from the first URL when an origin has several configured URLs.
+    const url = origin?.code === 0 ? origin.stdout.split('\0', 1)[0] : undefined
+    const repo = folder !== undefined && url ? originAddress(url, folder)?.repo : undefined
+    if (repo === undefined) {
+      if (decision !== undefined) {
+        throw new Error(url ? 'The checkout origin is not a supported GitHub address.' : 'Choose a checkout with a GitHub origin.')
+      }
+      return undefined
+    }
+    const [owner, name] = repo.toLowerCase().split('/')
+    if (owner === undefined || name === undefined) return undefined
+    const current = this.sharedRepository(id)
+    if (current?.owner === owner && current.name === name) return current
+    if (current !== undefined && current.revision !== decision?.replaceRevision) {
+      if (decision !== undefined) throw new Error('The shared repository changed. Review the current setting and try again.')
+      return undefined
+    }
+    const repository = { owner, name, revision: (current?.revision ?? 0) + 1 }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { repository })
+    return repository
+  }
+
   /**
    * Take on a project another computer works on, under the same id, so both
    * computers' work on it shows as one project. It goes into the business of
    * the same name here, creating it when needed; its folder here is chosen here.
-   * A project this computer already has stays as it is.
-   * @param shared - the project's id, name and goal, and its business's name.
+   * Repeat adoption preserves local settings and can bring a newer repository revision.
+   * @param shared - project metadata from the source computer.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
     if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
     const business = shared.business?.trim() || this.sharedBusiness(shared.id)
-    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) {
-      this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, { business })
-    }
+    const fields: Record<string, unknown> = {}
+    if (business !== undefined && this.sharedBusiness(shared.id) === undefined) fields.business = business
+    const repository = readRepository(shared.repository)
+    if (repository !== undefined && repository.revision > (this.sharedRepository(shared.id)?.revision ?? 0)) fields.repository = repository
+    if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
     if (known !== undefined) return this.withBoard(known)
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
@@ -1705,6 +1830,7 @@ export class Projects extends Service {
       if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
       if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
+    if (record.parents !== undefined) fields.parents = [...new Set(record.parents)].slice(0, 50)
     if (record.files !== undefined) fields.files = readTaskFiles(record.files)
     if (record.scopeRetried !== undefined) fields.scopeRetried = record.scopeRetried
     if (record.mergeChecks !== undefined) fields.mergeChecks = record.mergeChecks

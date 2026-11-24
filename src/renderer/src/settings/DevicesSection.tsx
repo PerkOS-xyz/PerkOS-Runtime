@@ -61,6 +61,7 @@ export function DevicesSection() {
       </section>
     )
   }
+  const devices = status.devices.filter(device => !('invitedAgent' in device && device.invitedAgent === true && window.runtimeAgentConnection?.list))
   const left = pairing === undefined ? 0 : Math.max(0, Math.ceil((pairing.expiresAt - now) / 1000))
   return (
     <section className="settings-section devices" aria-labelledby="devices-title">
@@ -115,9 +116,9 @@ export function DevicesSection() {
 
       {window.runtimeAgentConnection && <ConnectAgent connection={window.runtimeAgentConnection} enabled={status.enabled} />}
 
-      {status.devices.length > 0 && (
+      {devices.length > 0 && (
         <ul className="devices-list" aria-label="Linked computers and paired devices">
-          {status.devices.map(device => (
+          {devices.map(device => (
             <li key={device.id}>
               <span className="devices-dot" data-online={device.online} aria-label={device.online ? 'Connected' : 'Not connected'} />
               <div>

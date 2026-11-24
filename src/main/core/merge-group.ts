@@ -1,3 +1,4 @@
+import { measureMergePhase } from './merge-telemetry'
 import type { CheckCache } from './check-cache'
 import { checkLine, type CheckTurn } from './check-line'
 import { git } from './git'
@@ -98,22 +99,25 @@ export async function checkGroup(input: {
   const { folder, projectRoot, base, chain, checks, full, checkMinutes, cache, turn } = input
   const { signal, log, fields } = turn
   signal?.throwIfAborted()
+  const candidate = { base, head: chain.heads[0], tree: chain.tree, scope: 'group' as const }
   const temporary = await makeMergeTemp('perkos-merge-group-')
   try {
-    const added = await git(folder, ['worktree', 'add', '--detach', temporary, chain.commit], undefined, signal)
-    signal?.throwIfAborted()
-    if (added.code !== 0) return false
+    if (!await measureMergePhase(turn, 'checkout', candidate, async () => {
+      const added = await git(folder, ['worktree', 'add', '--detach', temporary, chain.commit], undefined, signal)
+      signal?.throwIfAborted()
+      return added.code === 0
+    })) return false
 
     return await checkLine.run({ ...turn, kind: 'merge' }, async ({ workers }) => {
       const journal = (phase: 'setup' | 'merge') => checkJournal(log, fields ?? {}, { kind: 'merge', phase, tree: chain.tree })
       const setup = await runWorktreeSetup({
-        projectRoot, worktreePath: temporary, signal, implicitNpm: true, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
+        projectRoot, worktreePath: temporary, signal, implicitNpm: true, reportMode: true, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
       signal?.throwIfAborted()
       if (setup === 'skipped') return false
 
       const results = await runChecks({
-        folder: temporary, base, checks, full, workers, signal, cache, fresh: input.onFinished !== undefined, expectedTree: chain.tree,
+        folder: temporary, base, checks, full, workers, measureWorkers: true, signal, cache, proofProducer: 'group', fresh: input.onFinished !== undefined, expectedTree: chain.tree,
         retryUntouchedInPlace: false, checkMinutes, onFinished: (...args) => {
           journal('merge')(...args)
           input.onFinished?.(...args)
@@ -126,7 +130,8 @@ export async function checkGroup(input: {
       return (await git(temporary, ['diff', '--quiet'], undefined, signal)).code === 0
     })
   } finally {
-    await removeMergeTemp(temporary, log, fields, () => git(folder, ['worktree', 'remove', '--force', temporary]))
+    await measureMergePhase(turn, 'cleanup', candidate, () =>
+      removeMergeTemp(temporary, log, fields, () => git(folder, ['worktree', 'remove', '--force', temporary])))
     signal?.throwIfAborted()
   }
 }

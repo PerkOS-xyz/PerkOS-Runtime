@@ -943,6 +943,20 @@ describe('builder slots', () => {
     expect(builderCapacity(8, 14, 38).limit).toBe(0)
   })
 
+  it('allows builders when recent load is low despite high older averages', async () => {
+    const ctx = await core()
+    const load = vi.mocked(os.loadavg)
+    const cores = os.cpus().length
+    load.mockReturnValue([cores * 0.52, cores * 2.5, cores * 3])
+    try {
+      expect(ctx.work.builderStatus()).toMatchObject({ limit: 8, load: expect.any(Number) })
+      expect(ctx.work.builderStatus().load).toBeLessThanOrEqual(cores * 0.52)
+    } finally {
+      load.mockReset()
+      await ctx.fiber.dispose()
+    }
+  })
+
   function holdBuilders(): Map<string, () => void> {
     const release = new Map<string, () => void>()
     reply = async function* ({ bot, signal }) {
@@ -970,7 +984,9 @@ describe('builder slots', () => {
       ctx.work.setBuilderLimit(8)
       const release = holdBuilders()
       const task = setup(ctx).task('Build when there is room')
+      const second = setup(ctx).task('Build once another slot opens')
       ctx.work.start(task.id)
+      ctx.work.start(second.id)
       await vi.advanceTimersByTimeAsync(0)
       expect(ctx.work.builderStatus()).toMatchObject({ limit: 0, hold: { kind } })
       expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('queued')
@@ -982,6 +998,9 @@ describe('builder slots', () => {
       await merge
       await vi.advanceTimersByTimeAsync(30_000)
       expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('working')
+      expect(ctx.work.states().find(run => run.taskId === second.id)?.state).toBe('queued')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.work.states().find(run => run.taskId === second.id)?.state).toBe('working')
     } finally {
       finishMerge()
       await merge
@@ -1308,7 +1327,7 @@ it('lets a builder choose the files when the task names none', async () => {
   }
 })
 
-it('uses free builder slots until a forced turn and resumes held starts in request order after a newer update', async () => {
+it('uses free builder slots until the scheduled update and resumes held starts in request order', async () => {
   const updaterRoot = join(dataDir, 'runtime')
   mkdirSync(join(updaterRoot, 'out'), { recursive: true })
   let ctx = await core(undefined, undefined, undefined, true)
@@ -1331,9 +1350,9 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
     const updater = new AutoUpdate({
       port: 0, recoveryLog: join(updaterRoot, 'recovery.log'), root: updaterRoot, version: 'old', enabled: true,
+      batchMinutes: 12,
       busy: () => ctx.work.computerBusy(true),
       changed: () => ctx.nodes.publishVersion(),
-      drainForUpdate: pause => ctx.work.drainForUpdate(pause),
       relaunch, log,
       run: async (cwd, command, args) => {
         if (command === 'npm') mkdirSync(join(cwd, 'out'))
@@ -1352,13 +1371,14 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     clock.mockReturnValue(now)
     await updater.check(true)
     clock.mockReturnValue(now + 10 * 60_000)
+    target = 'batched-target'
     expect(await updater.beforeWork()).toBe(false)
-    expect(updater.updating).toBe(true)
+    expect(updater.updating).toBe(false)
     ctx.work.start(duringWait.id)
     await until(() => ctx.projects.task(duringWait.id)?.dispatchState === 'working')
     expect(ctx.work.builderStatus().running).toBe(2)
 
-    clock.mockReturnValue(now + 40 * 60_000)
+    clock.mockReturnValue(now + 12 * 60_000)
     await updater.check(true)
     expect(await updater.beforeWork()).toBe(true)
     ctx.work.start(first.id)
@@ -1366,12 +1386,13 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     expect([first, second].map(item => ctx.projects.task(item.id)?.dispatchState)).toEqual(['after_update', 'after_update'])
     expect(relaunch).not.toHaveBeenCalled()
 
+    const drainingTarget = target
     target = 'newer-target'
     await updater.check(true, true)
     release()
     await until(() => !ctx.work.computerBusy(true))
     await updater.workFinished()
-    expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target, heldStarts: 2 }))
+    expect(relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: drainingTarget, heldStarts: 2 }))
     expect(log.mock.calls.filter(([event]) => event === 'update.starts_allowed')).toHaveLength(1)
     ctx.work.start(late.id)
     expect(ctx.projects.task(late.id)?.dispatchState).toBe('after_update')
@@ -1383,7 +1404,7 @@ it('uses free builder slots until a forced turn and resumes held starts in reque
     const starts = (await ctx.log.query({ eventPrefix: 'task.started' })).entries.reverse()
     expect(starts.filter(entry => [first.id, second.id, late.id].includes(entry.taskId!)).map(entry => entry.taskId)).toEqual([first.id, second.id, late.id])
     expect((await ctx.log.query({ eventPrefix: 'update.relaunched' })).entries).toEqual([
-      expect.objectContaining({ data: { target, waitedMs: expect.any(Number), heldStarts: 3, heldReviews: 0, beganStarts: 3 } }),
+      expect.objectContaining({ data: { target: drainingTarget, waitedMs: expect.any(Number), heldStarts: 3, heldReviews: 0, beganStarts: 3 } }),
     ])
   } finally {
     release()
@@ -1472,7 +1493,7 @@ it('keeps the agent and wait in Backlog until every parent is Done', async () =>
     ctx.projects.updateTask(child.id, { parents: [parent.id, other.id] })
     await expect(ctx.work.assignAndStart(child.id)).rejects.toThrow(`Waits for ${parent.code}, ${other.code}; it starts when those are Done.`)
     expect(ctx.work.states()).toEqual([])
-    expect(ctx.projects.task(child.id)).toMatchObject({ status: 'Backlog', agentId: child.agentId, parents: [parent.id, other.id] })
+    expect(ctx.projects.task(child.id)).toMatchObject({ status: 'Backlog', agentId: child.agentId, parents: [parent.id, other.id], waitNotice: expect.stringContaining('Waits for') })
     ctx.projects.record(other.id, { status: 'Done' })
     expect(() => ctx.work.start(child.id)).toThrow(`Waits for ${parent.code}; it starts when that one is Done.`)
     ctx.projects.record(parent.id, { status: 'Done' })
@@ -1482,6 +1503,70 @@ it('keeps the agent and wait in Backlog until every parent is Done', async () =>
   } finally {
     await ctx.fiber.dispose()
   }
+})
+
+it.each(['file', 'export', 'api'] as const)('waits for a missing %s on main and starts when it lands', async kind => {
+  const repo = join(dataDir, 'repo')
+  mkdirSync(repo)
+  const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  git('commit', '--allow-empty', '-qm', 'Initial')
+  const [reference, source] = {
+    file: ['inbox.ts', 'export const inbox = true'],
+    export: ['useInbox', 'export const useInbox = () => true'],
+    api: ['inbox.proposals', "api.handle('inbox.proposals', () => [])"],
+  }[kind]
+  if (kind !== 'file') {
+    writeFileSync(join(repo, 'inbox.ts'), kind === 'export' ? 'const useInbox = () => true\n' : "const refresh = () => call('inbox.proposals')\n")
+    git('add', 'inbox.ts')
+    git('commit', '-qm', 'Reference without an export or handler')
+  }
+  git('switch', '-qc', 'unmerged')
+  writeFileSync(join(repo, 'inbox.ts'), source + '\n')
+  git('add', 'inbox.ts')
+  git('commit', '-qm', 'Unmerged prerequisite')
+  const landed = git('rev-parse', 'HEAD')
+  const ctx = await core()
+  try {
+    const { task, scout } = setup(ctx)
+    const child = task('Read Inbox', 'Use ' + reference + '.')
+    const producer = kind === 'export' ? ctx.projects.createTask({
+      projectId: child.projectId, agentId: scout, name: 'Add useInbox', prompt: 'Implement useInbox.', files: ['inbox.ts'],
+    }) : undefined
+    ctx.projects.setFolder(child.projectId, repo)
+    let starts = 0
+    reply = async function* (request) {
+      starts++
+      expect(readFileSync(join(request.workspace!.folder, 'inbox.ts'), 'utf8')).toContain(source)
+      yield 'Finished'
+    }
+    ctx.work.start(child.id)
+    expect(ctx.projects.task(child.id)?.status).toBe('Backlog')
+    const notice = 'Waits for ' + reference + (producer ? ' from ' + producer.code : '')
+    await until(() => ctx.projects.task(child.id)?.waitNotice === notice && ctx.work.states().length === 0)
+    expect(ctx.projects.task(child.id)).toMatchObject({ status: 'Backlog', dispatchState: 'prerequisite_wait' })
+    expect(ctx.projects.task(child.id)?.worktree).toBeUndefined()
+    expect(starts).toBe(0)
+    if (producer) expect(ctx.projects.task(child.id)?.parents).toEqual([producer.id])
+
+    await ctx.plugin(Scheduler)
+    if (kind === 'api') {
+      await ctx.scheduler.look()
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(child.id)).toMatchObject({ status: 'Backlog', waitNotice: notice })
+    }
+    git('update-ref', 'refs/heads/main', landed)
+    if (producer) {
+      expect(await ctx.scheduler.look()).not.toContain(child.id)
+      expect(ctx.projects.task(child.id)?.waitNotice).toBe(notice)
+      ctx.projects.record(producer.id, { status: 'Done' })
+    }
+    await until(() => ctx.projects.task(child.id)?.status === 'Review')
+    expect(ctx.projects.task(child.id)?.waitNotice).toBeUndefined()
+    expect(starts).toBe(1)
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('starts immediately after the person drops an unfinished wait', async () => {
@@ -2108,7 +2193,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.error).toBeUndefined()
     } finally { release?.(); await ctx.fiber.dispose() }
   })
-  it.each(['moved', 'conflicts', 'offline', 'dirty-moved', 'dirty-conflicts', 'current', 'cannot-record'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
+  it.each(['moved', 'conflicts', 'offline', 'dirty-moved', 'dirty-conflicts', 'dirty-retry', 'dirty-deferred', 'current', 'cannot-record'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -2154,13 +2239,9 @@ describe('agents working their tasks', () => {
       let head = ''
       reply = async function* (request) {
         content = readFileSync(join(request.workspace!.folder, 'shared.txt'), 'utf8')
-        if (scenario.startsWith('dirty') || scenario === 'cannot-record') {
+        if (scenario.startsWith('dirty')) {
           expect(readFileSync(join(request.workspace!.folder, 'new.txt'), 'utf8')).toBe('new work')
           expect(readFileSync(join(request.workspace!.folder, 'tracked.txt'), 'utf8')).toBe('changed tracked work')
-          if (scenario === 'cannot-record') {
-            expect(git(request.workspace!.folder, 'diff', '--cached', '--name-only')).toBe('tracked.txt')
-            expect(readFileSync(join(request.workspace!.folder, 'secret.txt'), 'utf8')).toContain('OPENAI_API_KEY=')
-          }
           expect(readFileSync(join(request.workspace!.folder, '.perkos', 'private.txt'), 'utf8')).toBe('private proof')
           expect(git(request.workspace!.folder, 'ls-files', '.perkos')).toBe('')
         }
@@ -2168,26 +2249,59 @@ describe('agents working their tasks', () => {
         head = git(request.workspace!.folder, 'rev-parse', 'HEAD')
         yield 'Finished'
       }
-      ctx.work.sendBack(item.id, 'Try again')
-      await expect.poll(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review', { timeout: workTimeout }).toBe(true)
+      if (scenario === 'dirty-retry' || scenario === 'dirty-deferred') {
+        ctx.projects.recordBuild(item.id, {
+          status: 'Backlog', dispatchState: 'prerequisite_wait', feedback: 'Try again', feedbackBy: 'person', sizeRepair: 'retried',
+        })
+        const updater = { holdingStarts: true, beforeWork: async () => true }
+        if (scenario === 'dirty-deferred') ctx.nodes.updater = updater as never
+        ctx.work.start(item.id, { kind: 'person' })
+        if (scenario === 'dirty-deferred') {
+          expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update' })
+          expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries).toHaveLength(1)
+          expect(ctx.work.states()).toEqual([])
+          updater.holdingStarts = false
+          updater.beforeWork = async () => false
+          ctx.nodes.publishVersion()
+        }
+      } else ctx.work.sendBack(item.id, 'Try again')
+      if (scenario === 'offline' || scenario === 'cannot-record') {
+        await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed' && ctx.work.states().length === 0)
+        const stopped = ctx.projects.task(item.id)!
+        expect(stopped).toMatchObject({ status: 'Backlog', error: expect.stringContaining('Then press Start.') })
+        expect(stopped.error).toContain(scenario === 'cannot-record' ? 'Possible secret in secret.txt' : 'Check access to the project’s Git remote')
+        expect(stopped.error).not.toMatch(/[\r\n]/)
+        expect(needsYou(ctx.projects.project(item.projectId)!, [stopped])).toEqual([
+          expect.objectContaining({ taskId: item.id, reason: 'Stopped trying: ' + stopped.error }),
+        ])
+        expect(prompt).toBe('')
+        expect(readFileSync(join(saved.worktree!, 'shared.txt'), 'utf8')).toBe('original\n')
+        if (scenario === 'cannot-record') {
+          expect(git(saved.worktree!, 'diff', '--cached', '--name-only')).toBe('tracked.txt')
+          expect(readFileSync(join(saved.worktree!, 'secret.txt'), 'utf8')).toContain('OPENAI_API_KEY=')
+        }
+        ctx.projects.setAutoRun(item.projectId, true)
+        await ctx.plugin(Scheduler)
+        for (let pass = 0; pass < 2; pass++) expect(await ctx.scheduler.look()).not.toContain(item.id)
+        expect(ctx.projects.task(item.id)?.error).toBe(stopped.error)
+        expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries).toEqual([
+          expect.objectContaining({ taskId: item.id, msg: stopped.error }),
+        ])
+        return
+      }
+      await until(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review')
       expect(prompt).toContain('Try again')
-      if (scenario === 'moved' || scenario === 'dirty-moved' || scenario === 'current') {
-        if (scenario !== 'dirty-moved') expect(head).toBe(main)
+      if (!scenario.includes('conflicts')) {
+        if (!scenario.startsWith('dirty')) expect(head).toBe(main)
         else expect(git(saved.worktree!, 'merge-base', '--is-ancestor', main, head)).toBe('')
         expect(content).toBe('main change\n')
       } else if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
         expect(content).toContain('<<<<<<<')
         expect(prompt).toContain('shared.txt')
         expect(prompt).toContain('conflict')
-      } else {
-        expect(content).toBe('original\n')
-        expect(head).not.toBe(main)
-        if (scenario === 'offline') expect((await ctx.log.query({ eventPrefix: 'task.merge_main_unavailable' })).entries.reverse()).toEqual([
-          expect.objectContaining({ taskId: item.id, msg: expect.stringContaining('Starting the builder on its existing branch') }),
-        ])
       }
       expect((await ctx.log.query({ eventPrefix: 'task.merged_main' })).entries.reverse()).toEqual([
-        expect.objectContaining({ msg: scenario === 'offline' ? expect.stringContaining('Left as it was:') : scenario === 'current' ? 'Already had the latest main.' : scenario === 'cannot-record' ? expect.stringContaining('Left as it was:') : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
+        expect.objectContaining({ msg: scenario === 'current' ? 'Already had the latest main.' : scenario.includes('conflicts') ? 'Conflicts in 1 files left for the builder.' : 'Brought the latest main.' }),
       ])
     } finally {
       await ctx.fiber.dispose()

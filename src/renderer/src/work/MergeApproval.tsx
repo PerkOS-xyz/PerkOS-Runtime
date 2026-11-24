@@ -5,7 +5,7 @@ import { canRetryMergeCard, mergeCardState, mergeFailureOutput, mergeTurnCardNot
 import { isMergeBaseMoved, MERGE_BASE_MOVED } from '../../../shared/review-exits'
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
-export function MergeApproval({ project, task, named = false }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean }) {
+export function MergeApproval({ project, task, named = false, turnNotice: boardTurnNotice }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean; turnNotice?: string | undefined }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest
@@ -19,7 +19,8 @@ export function MergeApproval({ project, task, named = false }: { project: Pick<
     finally { setBusy(false) }
   }
   const movingBase = request.reason === MERGE_BASE_MOVED || isMergeBaseMoved(request.reason)
-  const turnNotice = mergeTurnCardNotice(request)
+  const savedTurnNotice = mergeTurnCardNotice(request)
+  const turnNotice = savedTurnNotice === undefined ? undefined : boardTurnNotice ?? savedTurnNotice
   const reason = movingBase || turnNotice !== undefined ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`
