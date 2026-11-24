@@ -20,7 +20,7 @@ const KEEP_CHARS = 16_384
 const KEEP_LINES = 50
 
 /**
- * @param options.command - the command line, run by the shell.
+ * @param options.command - a shell command line or an exact executable and arguments.
  * @param options.cwd - the folder it runs in.
  * @param options.env - variables the caller gives the command. They are added to the app's environment, which
  * goes without the variables that hold a secret and without the app's own build mode (see `agentEnvironment`).
@@ -30,8 +30,16 @@ const KEEP_LINES = 50
  * longer keeps. A line longer than `output` keeps is heard by its start.
  * @returns how it ended and what it printed last.
  */
-export async function runShell(options: { command: string; cwd: string; env?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; onLine?: (line: string) => void }): Promise<ShellResult> {
-  const { command, cwd, env = {}, signal, timeoutMs, onLine } = options
+export function runShell(options: { command: string; cwd: string; env?: Record<string, string>; signal?: AbortSignal; timeoutMs?: number; onLine?: (line: string) => void }): Promise<ShellResult> {
+  return runCommand(options, [options.command], true)
+}
+
+export function runArgv(argv: readonly [string, ...string[]], options: { cwd: string; signal: AbortSignal; timeoutMs: number }): Promise<ShellResult> {
+  return runCommand(options, argv, false)
+}
+
+async function runCommand(options: Omit<Parameters<typeof runShell>[0], 'command'>, [file, ...args]: readonly [string, ...string[]], shell: boolean): Promise<ShellResult> {
+  const { cwd, env = {}, signal, timeoutMs, onLine } = options
   signal?.throwIfAborted()
   let output = ''
   const append = (chunk: string): void => {
@@ -54,8 +62,8 @@ export async function runShell(options: { command: string; cwd: string; env?: Re
   Object.assign(isolated.env, env, { GH_TOKEN: isolated.env.GH_TOKEN, GH_CONFIG_DIR: isolated.env.GH_CONFIG_DIR })
   try {
     return await new Promise<ShellResult>((resolve, reject) => {
-      const child = spawn(command, {
-        shell: true,
+      const child = spawn(file, args, {
+        shell,
         cwd,
         detached: process.platform !== 'win32',
         env: isolated.env,

@@ -897,16 +897,17 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   project.folder = join(dir, 'main')
   sh(repo, 'worktree', 'add', '--detach', project.folder, base)
   const runShell = shell.runShell
-  const installed: string[] = []
+  const installed = new Set<string>()
   const checked: string[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async args => {
     if (args.command === 'npm ci --include=dev --ignore-scripts --no-audit --no-fund') {
-      const result = await runShell({ ...args, env: { npm_config_cache: join(dir, 'npm-cache') } })
+      const result = await runShell({ ...args, env: { ...args.env, npm_config_cache: join(dir, 'npm-cache') } })
       expect(result.output, 'npm ci output').not.toMatch(/npm error/i)
       expect(result.code).toBe(0)
-      installed.push(args.cwd)
+      installed.add(args.cwd)
       return result
     }
+    if (process.platform !== 'darwin') expect(installed.has(args.cwd)).toBe(true)
     expect(existsSync(join(args.cwd, 'node_modules', 'fixture-dependency', 'index.js'))).toBe(true)
     checked.push(args.cwd)
     return runShell(args)
@@ -915,7 +916,8 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   expect(await run()).toContain('Waiting for you: checks: Tests')
   expect(checked.some(path => path.includes('perkos-merge-base-'))).toBe(true)
   expect(checked.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
-  expect(installed).toHaveLength(process.platform === 'darwin' ? 1 : 2)
+  // Retrying the candidate creates another copy. On macOS copies can reuse the first install.
+  expect(installed.size).toBeGreaterThan(0)
   expect(existsSync(join(repo, 'node_modules'))).toBe(false)
   expect(merged).toBe(false)
 })
@@ -1399,6 +1401,27 @@ it('person approval cannot bypass sensitive paths', async () => {
   task.approvedHead = head
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('sensitive path')
   expect(merged).toBe(false)
+})
+it('sends a read-only pull request workflow to the person even with custom sensitive paths', async () => {
+  project.mergeSensitivePaths = ['custom/**']
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
+  commit()
+  expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/check.yml')
+  expect(merged).toBe(false)
+})
+it('allows an explicitly accepted workflow path and still runs the merge gates', async () => {
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
+  commit()
+  task.approvedHead = head
+  const personGithub = async (args: string[]) => {
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head, {
+    sensitivePaths: ['.github/workflows/check.yml'],
+  })).toContain('Merged by')
+  expect(merged).toBe(true)
 })
 it('blocks failed GitHub checks and shows their names', async () => {
   const personGithub = async (args: string[]) => {

@@ -14,7 +14,7 @@ import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as shipping from '../src/main/core/ship'
 import { Work, reviewSource } from '../src/main/core/work'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 
 let ctx: Context
 let dir: string
@@ -73,7 +73,7 @@ const shipment = {
 
 function createTask() {
   const bot = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Disposal' })
+  const project = projectWithCheckout(ctx, dir, { orgId: ctx.orgs.active(), name: 'Disposal' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: bot.id })
   return { project, task }
 }

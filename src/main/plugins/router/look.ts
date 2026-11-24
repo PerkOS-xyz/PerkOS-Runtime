@@ -281,7 +281,7 @@ export class RouterLook {
         const asked = task?.placement?.at
         if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
           || task.ownerNode !== placement.from || this.placed.get(task.id) === asked || statuses[placement.from] === undefined) continue
-        const reason = await this.handover({ ...placement, rule: 'placed', text: placement.reason }, self, undefined, asked)
+        const reason = await this.handover(project.id, { ...placement, rule: 'placed', text: placement.reason }, self, undefined, asked)
         if (reason !== undefined) continue
         this.placed.set(task.id, asked)
         this.write('router.placed', { projectId: project.id, taskId: task.id, taskCode: task.code,
@@ -307,7 +307,7 @@ export class RouterLook {
           || task.status !== before.status || task.pin?.nodeId !== before.pin?.nodeId
           || task.pin?.agentId !== before.pin?.agentId || task.dispatchState !== before.dispatchState) continue
 
-        const reason = await this.handover(move, self, before.agentId)
+        const reason = await this.handover(project.id, move, self, before.agentId)
         const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
         // The winner also appears in candidates. Keep both in the journal.
         const data = { ...move, to: { ...move.to } }
@@ -326,13 +326,14 @@ export class RouterLook {
     }
   }
 
-  private async handover(move: {
+  private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
   }, self: string, agentId: string | undefined, expectedPlacementAt?: number): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
     const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
     let timer: NodeJS.Timeout | undefined
     try {
+      if (move.from === self && !await this.ctx.projects.computerFolderReady(projectId, to.ownerNode)) return 'no folder'
       const result = move.from === self
         ? this.ctx.router.handover(move.taskId, to, why)
         : await Promise.race([

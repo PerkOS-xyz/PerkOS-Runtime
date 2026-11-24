@@ -28,7 +28,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
 const byMethod = new Map(groups.flatMap(([action, names]) => names.split(/\s+/).map(name => [name, action] as const)))
 const approvalSettings = new Set(['projects.setReview', 'projects.setMergePolicy', 'projects.setMergeAfterApproval', 'projects.setMerger'])
 const approvalFields = new Set(['review', 'mergeAfterApproval', 'merger', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes'])
-const projectOnly = new Set(`projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
+const projectOnly = new Set(`projects.folderReady projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
   projects.git.commit projects.git.push projects.git.pull projects.git.openPullRequest projects.pickFolder
   projects.setFolderPath projects.clearFolder projects.setAllowed projects.setAccess projects.update
   projects.closeCycle projects.closeCurrentCycle projects.folderReadiness projects.folderPreview reports.digest`.split(/\s+/))

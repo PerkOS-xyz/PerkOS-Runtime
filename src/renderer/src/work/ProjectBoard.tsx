@@ -27,6 +27,7 @@ import { TaskChip } from './TaskChip'
 import { TaskSteps } from './TaskSteps'
 import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
+import { BulkMergeApproval } from './BulkMergeApproval'
 import { SparkyNotes } from './SparkyNotes'
 import { ProjectNotifications } from './ProjectNotifications'
 import { SettingSelect } from '../settings/SettingControls'
@@ -44,6 +45,7 @@ import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeSt
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { ProjectPlugins } from './ProjectPlugins'
 import { ProjectSettings, type ProjectSettingsHandle } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
@@ -201,7 +203,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus; terminal?: boolean } | undefined>()
   const openTask = useCallback((task: Task, terminal = false) => setDialog({ task, terminal }), [])
   const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
-    && (task.status === 'Backlog' || task.dispatchState === 'queued'))
+    && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
   useEffect(() => {
     const read = window.perkos?.tasks?.buildWaits
@@ -383,6 +385,27 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     return () => { clearInterval(timer); unsubscribe() }
   }, [project.id, moves])
   const [openQuestion, setOpenQuestion] = useState<{ projectId: string; id: string }>()
+  const boardRef = useRef<HTMLElement>(null)
+  const questionElement = useRef<HTMLDialogElement>(null)
+  const questionDialog = useCallback((element: HTMLDialogElement | null) => {
+    if (element === null) return
+    questionElement.current = element
+    element.showModal()
+    element.querySelector<HTMLButtonElement>('.dialog-actions button')?.focus()
+    return () => {
+      if (element.open) element.close()
+      questionElement.current = null
+    }
+  }, [])
+  const dismissQuestion = (): void => {
+    const element = questionElement.current
+    if (element === null) return
+    element.close()
+    setOpenQuestion(undefined)
+    if (document.activeElement === document.body || element.contains(document.activeElement)) {
+      boardRef.current?.querySelector<HTMLButtonElement>('.project-notifications-button')?.focus()
+    }
+  }
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true && message.action?.kind !== 'accept-rule')
   const askedTasks = new Set(questions.map(question => question.taskId))
   const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
@@ -663,8 +686,11 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   // These wrappers supply project-control-plan/settings for the responsive More menu.
   const renderControls = (items: readonly HeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
+  const pluginLock = project.desk?.descriptor?.pluginsLock
+  const pluginNodes = [...new Set(project.team?.map(seat => seat.nodeId) ?? [])]
+
   const board = (
-    <main className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
+    <main ref={boardRef} className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
       <ThemeNetworkHeader network={template?.networkHeader} />
       <header className="stage-head project-head" style={{ '--project-more-anchor': moreAnchor } as React.CSSProperties}>
         <div className="project-head-row project-head-primary"><ThemeLogo image={template?.logo} />{renderControls(maximized ? ['title', 'progress', 'needsYou', 'task', 'plan'] : header.row1)}</div>
@@ -708,6 +734,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
             </div>
           )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
+          {!onDevice && pluginLock && (pluginNodes.length ? pluginNodes : [localId]).filter(Boolean).map(nodeId =>
+            <ProjectPlugins key={JSON.stringify([project.id, pluginLock, nodeId, project.team])}
+              projectId={project.id} lock={pluginLock} nodeId={nodeId} localId={localId}
+              nodeName={crews.find(crew => crew.nodeId === nodeId)?.name} />)}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
           {routinesOpen && <ProjectRoutines key={project.id} projectId={project.id} crews={crews} tasks={tasks}
             onOpenTask={task => { showBoard(); openTask(task) }} />}
@@ -775,6 +805,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
                     line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
                     onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
+                  {!readOnly && (status === 'Review' || (typeof entry !== 'string' && entry.kind === 'approve')) &&
+                    <BulkMergeApproval key={`bulk:${scope}`} project={project} tasks={column} onOpenTask={openTask} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={finishedColumn ? 10 : 20} showAll={compact && finishedColumn}
                     renderCard={(task, index) => {
@@ -851,11 +883,18 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           </aside>
         )}
       </div>
-      {question !== undefined && <dialog open className="modal" aria-label="Coordinator question" onKeyDown={event => {
-        if (event.key === 'Escape') setOpenQuestion(undefined)
-      }}>
-        <SparkyNotes key={question.id} projectId={project.id} sparky={sparky} questions={[question]} handled={[]} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} initiallyExpanded />
-        <button type="button" className="ghost" autoFocus onClick={() => setOpenQuestion(undefined)}>Close</button>
+      {question !== undefined && <dialog ref={questionDialog} className="dialog question-dialog" aria-label="Coordinator question"
+        onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation() }}
+        onCancel={event => { event.preventDefault(); dismissQuestion() }}>
+        <div className="question-dialog-body">
+          <SparkyNotes key={question.id} projectId={project.id} sparky={sparky} questions={[question]} handled={[]} tasks={tasks} onOpen={task => {
+            dismissQuestion()
+            setDialog({ task })
+          }} onError={setError} initiallyExpanded />
+        </div>
+        <div className="dialog-actions">
+          <button type="button" className="ghost" onClick={dismissQuestion}>Close</button>
+        </div>
       </dialog>}
       {archivedTask !== undefined && <dialog open aria-label="Past cycle task" className="modal">
         <h2>{archivedTask.code} {archivedTask.name}</h2>
@@ -1017,7 +1056,7 @@ const TaskCard = memo(function TaskCard({
   const afterUpdate = task.dispatchState === 'after_update'
   const owner = crewOf(crews, task)
   const queuedNotice = afterUpdate
-    ? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? task.waitNotice ?? 'Starts after the update'
+    ? task.waitNotice ?? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? 'Starts after the update'
     : task.dispatchState === 'queued' ? task.waitNotice : undefined
   // Run on a linked computer: its state arrives with the board, its words stay there.
   const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
@@ -1049,7 +1088,9 @@ const TaskCard = memo(function TaskCard({
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
-    && (task.status === 'Backlog' || task.dispatchState === 'queued') && task.dispatchState !== 'working'
+    && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
+    && task.dispatchState !== 'working'
+    && task.waitNotice !== buildWait.notice
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly || custom} />
   const connectionWait = !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
     && <span className="board-card-live" role="status">{task.waitNotice}</span>
