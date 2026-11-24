@@ -227,7 +227,7 @@ it.each([
   vi.useFakeTimers()
   await render()
   for (const [limit, hold, line] of [
-    [0, { kind: 'load', load: 38, cores: 14 }, 'Waiting for room: load 38 on 14 cores'],
+    [0, { kind: 'load', load: 38, cores: 14 }, 'Waiting for room: load 38 on 14 cores (last minute)'],
     [0, { kind: 'memory', freePercent: 10 }, 'Waiting for room: 10% memory free'],
     [0, { kind: 'merge' }, 'Waiting for room: merge checks have priority'],
     [0, { kind: 'pressure', memoryFreePercent: 6, swapUsedPercent: 89 }, 'Memory pressure · 6% memory free, 89% swap used'],
