@@ -381,6 +381,10 @@ describe('approving work done in a repository', () => {
           writeFileSync(join(request.workspace.folder, '.env.production'), 'ENV_PRIVATE_CONTENT')
           writeFileSync(join(request.workspace.folder, 'package-lock.json'), 'LOCK_PRIVATE_CONTENT')
         }
+        if (write === undefined) {
+          yield { type: 'text', delta: 'Counted the chairs. No files changed.' }
+          return
+        }
         yield { type: 'text', delta: "I'll write the menu." }
         yield { type: 'tool', tool: { id: 't1', name: 'write', title: 'menu.txt', state: 'done' } }
         yield { type: 'text', delta: 'Added menu.txt with the dishes. Prices are in dollars. Third one.' }
@@ -497,6 +501,7 @@ describe('approving work done in a repository', () => {
       // Work that changed no file is Done without a pull request.
       write = undefined
       const chairs = await run('Count the chairs')
+      expect(ctx.projects.task(chairs)?.result).toBe('Counted the chairs. No files changed.')
       const before = opened.length
       expect((await ctx.work.approve(chairs)).status).toBe('Done')
       expect(opened.length).toBe(before)
