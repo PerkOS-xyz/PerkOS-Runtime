@@ -18,6 +18,8 @@ export interface FreeProvider {
   modelsUrl?: string
   /** An authenticated URL that rejects a bad key, for providers whose model list is public. */
   keyCheckUrl?: string
+  /** Native chat endpoint used for a small, authenticated probe on connect. */
+  keyChatCheckUrl?: string
   /** A prefix the model list adds to ids that chat requests leave out. */
   stripPrefix?: string
   /**
@@ -113,8 +115,7 @@ export const FREE_PROVIDERS: FreeProvider[] = [
     summary: 'Hosted models from Ollama. Usage is subject to your Ollama plan limits.',
     keyUrl: 'https://ollama.com/settings/keys',
     baseUrl: 'https://ollama.com/v1',
-    // The hosted model list is public. Check the key on the running-models endpoint first.
-    keyCheckUrl: 'https://ollama.com/api/ps',
+    keyChatCheckUrl: 'https://ollama.com/api/chat',
     prefer: ['kimi-k3.1-pro', 'glm-5.3', 'deepseek-v4.1-flash'],
   },
   {
