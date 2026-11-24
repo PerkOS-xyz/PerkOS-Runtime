@@ -27,6 +27,7 @@ import { TaskChip } from './TaskChip'
 import { TaskSteps } from './TaskSteps'
 import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
+import { BulkMergeApproval } from './BulkMergeApproval'
 import { SparkyNotes } from './SparkyNotes'
 import { ProjectNotifications } from './ProjectNotifications'
 import { SettingSelect } from '../settings/SettingControls'
@@ -796,6 +797,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     open={detailsOpen(status)} onToggle={open => toggleDetails(status, open)}
                     line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
                     onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
+                  {!readOnly && (status === 'Review' || (typeof entry !== 'string' && entry.kind === 'approve')) &&
+                    <BulkMergeApproval key={scope} project={project} tasks={column} onOpenTask={openTask} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={finishedColumn ? 10 : 20} showAll={compact && finishedColumn}
                     renderCard={(task, index) => {
