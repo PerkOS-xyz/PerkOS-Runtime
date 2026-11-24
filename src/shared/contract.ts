@@ -1,3 +1,4 @@
+import type { AgentAccessResult } from './agent-access'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -63,6 +64,7 @@ export type CommandOutcome = 'ran' | 'denied'
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
+  accessCheck?: AgentAccessResult
   /** Its latest build or chat reported a command ran. */
   commandOutcome?: 'ran'
   /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
@@ -966,7 +968,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number>; accessCheck?: AgentAccessResult }>
   /** Projects configured for Full access on this computer. */
   fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
@@ -1106,7 +1108,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1871,6 +1873,7 @@ export interface PerkosApi {
   notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
+    checkAccess(id: string, projectId?: string): Promise<void>
     create(draft: BotDraft): Promise<Bot>
     update(id: string, patch: Partial<BotDraft>): Promise<Bot>
     remove(id: string): Promise<void>

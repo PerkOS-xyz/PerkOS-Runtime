@@ -84,6 +84,8 @@ async function core(pullRequests?: PullRequests, github: (args: string[]) => Pro
   await ctx.plugin(Projects, { dataDir })
   if (log) await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Work, { dataDir, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
+  // Keep background access probes out of the task runtime streams controlled by these tests.
+  vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
   if (options === undefined) ctx.work.setBuilderLimit(8)
   ctx.effect(() => ctx.runtimes.add(fake))
   return ctx

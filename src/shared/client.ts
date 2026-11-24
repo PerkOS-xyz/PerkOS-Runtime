@@ -35,6 +35,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       list: () => call('bots.list'),
       create: draft => call('bots.create', draft),
       update: (id, patch) => call('bots.update', id, patch),
+      checkAccess: (id, projectId) => call('bots.checkAccess', id, projectId),
       remove: id => call('bots.remove', id),
     },
     runtimes: {

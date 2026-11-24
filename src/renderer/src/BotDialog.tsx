@@ -1,4 +1,5 @@
 import { readTheme } from './theme'
+import { CheckAccess } from './agents/CheckAccess'
 import { RuntimeModelOptions } from './RuntimeModelOptions'
 import { agentModel, modelEffort } from '../../shared/model'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
@@ -222,6 +223,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
           <label htmlFor="bot-instructions">Instructions</label>
           <textarea id="bot-instructions" value={draft.instructions} placeholder="What this agent does and how it should answer." onChange={event => set({ instructions: event.target.value })} />
         </div>
+        {bot && <CheckAccess bot={bot} computerId={computerId} disabled={saving || draft.runtime !== bot.runtime || draft.model !== bot.model || draft.effort !== bot.effort} />}
         <div className="dialog-actions">
           <button type="button" className="ghost" onClick={onClose}>Cancel</button>
           <button type="button" className="primary" onClick={save} disabled={saving || draft.name.trim() === '' || (computer !== undefined && runtimes.length === 0)}>{bot === undefined ? 'Create agent' : 'Save'}</button>

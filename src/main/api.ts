@@ -113,7 +113,7 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
+  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'bots.checkAccess', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
@@ -639,6 +639,21 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (project === undefined) throw new Error('That project no longer exists.')
     return project
   }
+  const setProjectFolder = (id: string, folder: string): Project => {
+    const firstFolder = ctx.projects.project(id)?.folder === undefined
+    const updated = ctx.projects.setFolder(id, folder)
+    const work = ctx.get('work')
+    const project = ctx.projects.project(id) ?? updated
+    if (firstFolder && work) {
+      // Agents created before a folder was available can now run their first check.
+      for (const agent of ctx.bots.list()) {
+        if (agent.accessCheck === undefined && (agent.orgId === undefined || agent.orgId === project.orgId)) {
+          work.checkAgentAccess(agent.id, project)
+        }
+      }
+    }
+    return project
+  }
   const requireCoordinator = (): void => {
     if (!coordinate) throw new Error(NOT_FROM_A_DEVICE)
   }
@@ -712,6 +727,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'notices.prefs': () => ctx.profile.noticePrefs(),
     'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
+    'bots.checkAccess': (id, projectId) => {
+      if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
+      const project = projectId == null ? undefined : projectForAction(projectId)
+      if (project && !visibleToCaller(project.id)) throw new Error('That project is unavailable on this link.')
+      ctx.work.checkAgentAccess(text(id, 'agent'), project)
+    },
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.copy': (id, names) => {
       if (!host.local && behind?.for.kind !== 'person') throw new Error(NOT_FROM_A_DEVICE)
@@ -844,7 +865,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
       if (folder === undefined) return undefined
-      if (preview !== true) ctx.projects.setFolder(projectId, folder)
+      if (preview !== true) setProjectFolder(projectId, folder)
       return folder
     },
     'projects.setFolderPath': (id, path, picked) => {
@@ -852,7 +873,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
       const folder = text(path, 'folder')
       if (picked === true) onThisComputer()
-      return ctx.projects.setFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
+      return setProjectFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
