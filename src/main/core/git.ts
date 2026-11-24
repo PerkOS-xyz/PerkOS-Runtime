@@ -1233,6 +1233,14 @@ export async function gitPullRequestAt(folder: string, ref: string): Promise<Git
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
+/** Read only the state of a GitHub PR, without relying on a local project checkout. */
+export async function gitHubPullRequestState(url: string): Promise<GitPullRequest['state'] | undefined> {
+  if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(url)) return undefined
+  const result = await run(ghBinary(), ['pr', 'view', url, '--json', 'state', '--jq', '.state'], tmpdir(), 8_000)
+  const state = result.stdout.trim()
+  return result.code === 0 && (state === 'OPEN' || state === 'CLOSED' || state === 'MERGED') ? state : undefined
+}
+
 /** Find an open or merged PR from this repository's exact task branch to its default branch.
  * Use the host CLI outside the agent-controlled worktree's gh configuration.
  */
