@@ -72,7 +72,10 @@ it.each(['conflict', 'missing'])('can skip a %s head and continue merging', asyn
   const heads = [first, skipped, last]
   expect(await mergeChain(repo, base, heads)).toBeUndefined()
 
-  const chain = await mergeChain(repo, base, heads, { skipConflicts: true })
+  const onConflict = vi.fn()
+  const chain = await mergeChain(repo, base, heads, { skipConflicts: true, onConflict })
+  if (kind === 'conflict') expect(onConflict).toHaveBeenCalledExactlyOnceWith(skipped, ['shared'])
+  else expect(onConflict).not.toHaveBeenCalled()
   expect(chain?.heads).toEqual([first, last])
   expect(sh('ls-tree', '--name-only', chain!.tree)).toBe('last\nshared')
   expect(sh('show', chain!.tree + ':shared')).toBe('first edit')

@@ -148,6 +148,16 @@ if (shotOptions.has('mergeConflict')) {
     mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', reason: MERGE_CARD_CONFLICT, summary: '' },
   } satisfies Partial<Task>)
 }
+if (shotOptions.has('mergeSensitive')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  const task = tasks[4]!
+  const pr = 'https://github.com/perkos/runtime/pull/416'
+  Object.assign(task, { name: 'Update the release workflow', pr, dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'approved',
+    mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: changes .github/workflows/release.yml (a sensitive path)',
+    },
+  } satisfies Partial<Task>)
+}
 if (shotOptions.has('mergeSendBack')) {
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   const task = tasks[1]!

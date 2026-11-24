@@ -2008,6 +2008,38 @@ export async function removePublishedWorktree(options: {
 /** When a turn no computer can read gives way. Each merge attempt makes its own store, so the deadline is kept here. */
 const unreadableTurns = new Map<string, MergeTurnLease>()
 
+/**
+ * Publish an already checked merge commit, only if the default branch still has its first parent.
+ * GitHub's branch rules still apply to the update.
+ */
+export async function gitAdvanceCheckedMain(folder: string, repo: string, branch: string, base: string, commit: string,
+  signal?: AbortSignal): Promise<'advanced' | 'moved'> {
+  const url = 'https://github.com/' + repo + '.git'
+  const ref = 'refs/heads/' + branch
+  if (githubRepo(url) !== repo || ![base, commit].every(oid => /^[a-f0-9]{40}$/.test(oid))
+    || (await git(folder, ['check-ref-format', ref], undefined, signal)).code !== 0) throw new Error('Invalid merge train destination.')
+  const parent = await gitFresh(folder, ['rev-parse', commit + '^1'], undefined, signal)
+  if (parent.code !== 0 || parent.stdout.trim() !== base) throw new Error('The checked merge is no longer based on main.')
+  const objects = await git(folder, ['rev-parse', '--git-path', 'objects'], undefined, signal)
+  if (objects.code !== 0) throw failure(objects, 'Git could not find the checked commit.')
+  const isolated = await hostTemp('perkos-train-push-')
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
+  Object.assign(env, { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_OBJECT_DIRECTORY: resolve(folder, objects.stdout.trim()) })
+  try {
+    const initialized = await run(gitBinary(), ['-c', 'init.templateDir=', 'init', '--bare', isolated], isolated, LOCAL_MS, env, signal)
+    if (initialized.code !== 0) throw failure(initialized, 'Git could not prepare the merge train update.')
+    const helper = '!"' + ghBinary().replaceAll('"', '\\"') + '" auth git-credential'
+    const result = await run(gitBinary(), [
+      '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
+      'push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + base, url, commit + ':' + ref,
+    ], isolated, NETWORK_MS, env, signal, undefined, true)
+    if (result.code === 0) return 'advanced'
+    if (/^!\t[^\n]*\[rejected\] \(stale info\)$/m.test(result.stdout) || /cannot lock ref .* is at .* but expected /.test(result.stderr)) return 'moved'
+    throw failure(result, 'GitHub could not advance main to the checked merge.')
+  } finally { await removeRunTemp(isolated) }
+}
+
 /** Atomic compare-and-swap on GitHub, using an isolated repository with no task code or config. */
 export function gitMergeTurnStore(repo: string, projectId: string, taskCode?: string): MergeTurnStore {
   const url = 'https://github.com/' + repo + '.git'
