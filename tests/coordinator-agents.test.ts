@@ -1,8 +1,10 @@
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type ApiHost, COORDINATOR_CANNOT_APPROVE, COORDINATOR_NO_AGENTS, createApi, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -11,7 +13,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Stats, StatsReader } from '../src/main/core/stats'
+import { Stats, StatsReader, type StatsWorker } from '../src/main/core/stats'
 import { fromJson, RemoteAccess } from '../src/main/remote'
 import type { Bot, NodeView, ReviewRecord, Routine } from '../src/shared/contract'
 import { buildApi } from '../src/shared/client'
@@ -329,12 +331,31 @@ describe('coordinator project settings and cycles', () => {
 describe('the coordinator self-repair score', () => {
   let client: Coordinator
   let projectId: string
+  let worker: StatsWorker
+
+  beforeAll(async () => {
+    // Compile once so each fixture starts a real worker without loading TypeScript on its first read.
+    const { build } = await import('vite')
+    const result = await build({
+      configFile: false,
+      logLevel: 'silent',
+      build: {
+        ssr: fileURLToPath(new URL('../src/main/core/stats-worker.ts', import.meta.url)),
+        write: false,
+        rolldownOptions: { output: { format: 'cjs', codeSplitting: false } },
+      },
+    })
+    const output = Array.isArray(result) ? result[0] : result
+    const entry = output && 'output' in output && output.output.find(chunk => chunk.type === 'chunk' && chunk.isEntry)
+    if (!entry || entry.type !== 'chunk') throw new Error('Statistics worker bundle has no entry.')
+    worker = options => new Worker(entry.code, { ...options, eval: true })
+  })
 
   beforeEach(async () => {
     for (const [index, ctx] of [here, studio].entries()) {
       const dataDir = dirs[index]!
       await ctx.plugin(Projects, { dataDir })
-      await ctx.plugin(Stats, { dataDir })
+      await ctx.plugin(Stats, { dataDir, worker })
     }
     // Finish the fixture's board publication before any test spies on board reads.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
