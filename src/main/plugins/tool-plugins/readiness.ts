@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { satisfies } from 'semver'
 import {
-  classifyToolVersion, PREREQUISITE_RUNTIME_API, type Command, type PluginManifest, type PluginRequirementReview,
+  classifyToolVersion, parsePluginsLock, PREREQUISITE_RUNTIME_API, type Command, type PluginManifest, type PluginRequirementReview,
   type PluginReview, type PluginReviewAction, type PluginReviews, type PluginSeatGrant, type PrerequisiteReadiness,
   type ToolPlatform, type VerifiedPluginPin,
 } from '../../../shared/plugin-api'
@@ -103,6 +103,7 @@ function hash(value: unknown): string {
 }
 
 export class PluginReadiness {
+  private readonly failedCalls = new Set<string>()
   private readonly results = new Map<string, PrerequisiteReadiness[]>()
   private readonly pending = new Map<string, Promise<PrerequisiteReadiness[]>>()
 
@@ -118,6 +119,11 @@ export class PluginReadiness {
     action?: PluginReviewAction): Promise<PluginReviews> {
     const project = current()
     const releases = await this.resolve(this.dataDir, project.lock)
+    return this.reviewReleases(projectId, node, current, project, releases, action, true)
+  }
+
+  private async reviewReleases(projectId: string, node: PluginReviews['node'], current: () => ProjectRequirements,
+    project: ProjectRequirements, releases: Resolution[], action: PluginReviewAction | undefined, manual?: boolean): Promise<PluginReviews> {
     const checkCurrent = () => {
       if (hash(current()) !== hash(project)) throw new Error('The desk lock or seats changed. Review the plugins again.')
     }
@@ -136,7 +142,10 @@ export class PluginReadiness {
       }
       if (shown.reason) throw new Error(shown.reason)
       if (action.kind !== 'recheck') {
-        if (shown.status !== 'review') throw new Error('A decision has already been recorded for this review.')
+        const revoking = action.kind === 'decline' && (shown.status === 'approved' || shown.status === 'ready')
+        const approving = action.kind === 'approve' && shown.status === 'declined'
+        if (shown.status !== 'review' && !revoking && !approving) throw new Error('A decision has already been recorded for this review.')
+        this.invalidate(shown.token)
         const approved = action.kind === 'approve'
         writeJson(this.decisionFile(projectId, node.id, shown.id), {
           projectId, nodeId: node.id, id: shown.id, version: shown.version, sha256: shown.sha256,
@@ -145,13 +154,16 @@ export class PluginReadiness {
       }
       const decision = this.decision(projectId, node.id, shown)
       if (decision?.approved) {
+        if (manual) this.failedCalls.delete(shown.token)
         this.results.delete(shown.token)
         const pending = this.pending.get(shown.token) ?? this.detect(node.id, release.manifest, shown.requirements, project.folder)
         this.pending.set(shown.token, pending)
         try {
           const results = await pending
           checkCurrent()
-          if (this.decision(projectId, node.id, shown)?.approved) this.results.set(shown.token, results)
+          if (this.pending.get(shown.token) === pending && this.decision(projectId, node.id, shown)?.approved) {
+            this.results.set(shown.token, results)
+          }
         } finally {
           if (this.pending.get(shown.token) === pending) this.pending.delete(shown.token)
         }
@@ -162,17 +174,56 @@ export class PluginReadiness {
 
   /** Adapters must acquire fresh readiness before activation and before a plugin call. */
   async requireReady(projectId: string, node: PluginReviews['node'], current: () => ProjectRequirements,
-    pin: VerifiedPluginPin & { id: string }, seat: string, agentId: string, capability: string): Promise<void> {
-    const find = ({ plugins }: PluginReviews) => plugins.find(plugin => plugin.id === pin.id)
-    const granted = (plugin: PluginReview | undefined): plugin is Review =>
-      (plugin?.status === 'approved' || plugin?.status === 'ready') &&
-      plugin.sha256 === pin.sha256 && plugin.version === pin.version &&
-      plugin.grants.some(grant => grant.seat === seat && grant.agentId === agentId && grant.capabilities.includes(capability))
-    const reviewed = find(await this.reviews(projectId, node, current))
-    const blocked = () => new Error(`${pin.id} is unavailable for ${seat} on ${node.name}. Review its tool requirements on the project board.`)
-    if (!granted(reviewed)) throw blocked()
-    const checked = find(await this.reviews(projectId, node, current, { kind: 'recheck', id: pin.id, token: reviewed.token }))
-    if (!granted(checked) || checked.status !== 'ready') throw blocked()
+    pin: VerifiedPluginPin & { id: string }, seat: string, agentId: string, capability: string) {
+    const project = current()
+    const blocked = (notice?: string) => new Error(
+      `${pin.id} is unavailable for ${seat} on ${node.name}. ${notice ? notice + ' ' : ''}Review its tool requirements on the project board.`)
+    const { source, plugins: pins } = parsePluginsLock(project.lock)
+    const pinned = pins[pin.id]
+    if (!pinned || typeof pinned === 'string' || pinned.sha256 !== pin.sha256 || pinned.version !== pin.version) {
+      throw blocked('Check the exact plugin version and digest in the desk lock.')
+    }
+    const [release] = await this.resolve(this.dataDir, JSON.stringify({ source, plugins: { [pin.id]: pinned } }))
+    if (!release || release.status === 'unavailable') throw blocked(release?.reason)
+    if (release.id !== pin.id || release.sha256 !== pin.sha256 || release.version !== pin.version) throw blocked()
+    const sameProject = () => {
+      const latest = current()
+      if (hash(project) !== hash(latest)) throw blocked('The project configuration changed.')
+      return latest
+    }
+    sameProject()
+    const reviewed = this.review(projectId, node.id, project, release)
+    if ((reviewed.status !== 'approved' && reviewed.status !== 'ready') ||
+      !reviewed.grants.some(grant => grant.seat === seat && grant.agentId === agentId && grant.capabilities.includes(capability))) {
+      throw blocked(reviewed.reason)
+    }
+    if (this.failedCalls.has(reviewed.token)) throw blocked('A plugin command failed. Recheck its tool requirements before retrying.')
+    const { plugins } = await this.reviewReleases(projectId, node, sameProject, project, [release],
+      { kind: 'recheck', id: pin.id, token: reviewed.token })
+    const checked = plugins[0]
+    if (this.failedCalls.has(reviewed.token)) throw blocked('A plugin command failed. Recheck its tool requirements before retrying.')
+    if (checked?.status !== 'ready') {
+      const notice = checked && checked.status !== 'unavailable' ? checked.requirements
+        .filter(check => check.readiness?.status !== 'ready').map(check => {
+          const state = check.readiness
+          const reason = state && 'reason' in state ? state.reason : ''
+          const detected = state && 'detectedVersion' in state ? ` Detected ${state.detectedVersion}.` : ''
+          return `${check.label} (${state?.status ?? 'unchecked'}). Expected ${check.expected}.${detected} ${reason} ${check.guidance}`.trim()
+        }).join(' ') : undefined
+      throw blocked(notice)
+    }
+    return { release, token: checked.token }
+  }
+
+  invalidate(token: string): void {
+    this.results.delete(token)
+    this.pending.delete(token)
+    this.failedCalls.delete(token)
+  }
+
+  executionFailed(token: string): void {
+    this.invalidate(token)
+    this.failedCalls.add(token)
   }
 
   private decisionFile(project: string, node: string, plugin: string): string {
@@ -189,7 +240,7 @@ export class PluginReadiness {
     const grants = project.seats.filter(seat => manifest.use.some(use => use.kind !== 'mcp' ||
       use.seats.some(runtime => runtime === seat.runtime)))
       .map(seat => ({ ...seat, capabilities: manifest.capabilities }))
-    const token = hash([projectId, node, id, version, sha256, manifest.detect ? project.folder : undefined, grants.map(({ seat, agentId, runtime, capabilities }) =>
+    const token = hash([projectId, node, id, version, sha256, project.folder, manifest.settings, grants.map(({ seat, agentId, runtime, capabilities }) =>
       [seat, agentId, runtime, capabilities])])
     const checks = requirements(manifest, this.platform)
     const review: Review = { id, version, sha256, token, status: 'review', requirements: checks,

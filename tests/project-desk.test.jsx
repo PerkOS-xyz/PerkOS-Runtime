@@ -387,7 +387,8 @@ it('opens one exact plugin review and rechecks on the computer running the seat'
     requirements: [requirement] }
   api.nodes = { call: vi.fn(async (node, _method, [, , action]) => ({
     node: { id: node, name: node === 'mini' ? 'Mac mini' : 'Other Mac' }, plugins: [
-      action ? { ...pending, status: 'approved', requirements: [{ ...requirement,
+      action?.kind === 'decline' ? { ...pending, status: 'declined' } :
+        action ? { ...pending, status: 'approved', requirements: [{ ...requirement,
         readiness: { status: 'missing', executionNodeId: node } }] } : pending,
     ],
   })) }
@@ -410,6 +411,16 @@ it('opens one exact plugin review and rechecks on the computer running the seat'
     await click(button('Recheck'))
     expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
       ['shop', lock, { kind: 'recheck', id: 'ffmpeg', token: pending.token }])
+
+    await click(button('View plugin review'))
+    await click(button('Revoke approval'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'decline', id: 'ffmpeg', token: pending.token }])
+    expect(host.textContent).toContain('Declined for these seats.')
+    await click(button('View plugin review'))
+    await click(button('Approve and check'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'approve', id: 'ffmpeg', token: pending.token }])
 
     await render({ shown: { ...shown, team: [{ ...shown.team[0], nodeId: 'other' }] } })
     expect(host.textContent).not.toContain('Mac mini')

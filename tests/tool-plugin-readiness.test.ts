@@ -89,7 +89,7 @@ test('a missing manual tool can be installed and rechecked through failure, wron
   app.probe.mockRejectedValueOnce(Object.assign(new Error('Removed'), { code: 'ENOENT' }))
   await expect(gate()).rejects.toThrow('unavailable')
   expect(review(await app.review()).requirements[0]?.readiness).toMatchObject({ status: 'missing' })
-  await expect(gate()).resolves.toBeUndefined()
+  await expect(gate()).resolves.toMatchObject({ release: pin })
 })
 
 test('moving the seat to another computer and changing only the digest both require fresh consent', async () => {

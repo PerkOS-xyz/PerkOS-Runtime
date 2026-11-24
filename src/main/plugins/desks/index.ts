@@ -23,6 +23,7 @@ import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import { DeskCatalogue } from './catalogue'
+import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { PluginReadiness } from '../tool-plugins/readiness'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
 
@@ -39,10 +40,17 @@ export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
   private readonly catalogue: DeskCatalogue
+  private readonly activations: PluginActivations
   private readonly plugins: PluginReadiness | undefined
 
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
+    this.activations = new PluginActivations(ctx)
+    ctx.effect(() => () => this.activations.dispose())
+    const discard = () => this.activations.discardChanged()
+    ctx.on('projects/changed', discard)
+    ctx.on('bots/changed', discard)
+    ctx.on('nodes/changed', discard)
     this.plugins = config.dataDir === undefined ? undefined : new PluginReadiness(config.dataDir)
     this.catalogue = new DeskCatalogue(config.dataDir, config.fetcher ?? fetch, (event, data) => {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
@@ -50,20 +58,53 @@ export class Desks extends Service {
     ctx.effect(() => () => this.catalogue.dispose())
   }
 
-  pluginReviews(projectId: string, lock: string, action?: PluginReviewAction): Promise<PluginReviews> {
+  async pluginReviews(projectId: string, lock: string, action?: PluginReviewAction): Promise<PluginReviews> {
     const node = this.ctx.nodes.self()
     if (!this.plugins) throw new Error('Plugin detection is unavailable on this computer.')
-    return this.plugins.reviews(projectId, node, () => this.pluginProject(projectId, lock, node.id), action)
+    const reviews = await this.plugins.reviews(projectId, node, () => this.pluginProject(projectId, lock, node.id), action)
+    if (action?.kind === 'decline') await this.activations.revoke(projectId, action.id)
+    return reviews
   }
 
   requirePluginReady(projectId: string, lock: string, pin: VerifiedPluginPin & { id: string },
-    seat: string, agentId: string, capability: string): Promise<void> {
+    seat: string, agentId: string, capability: string) {
     const node = this.ctx.nodes.self()
     if (!this.plugins) throw new Error('Plugin detection is unavailable on this computer.')
     return this.plugins.requireReady(projectId, node, () => this.pluginProject(projectId, lock, node.id), pin, seat, agentId, capability)
   }
 
+  /** Runtime entry point for the seat's permission-aware shell executor. */
+  activatePlugin(options: {
+    projectId: string
+    lock: string
+    pin: VerifiedPluginPin & { id: string }
+    seat: string
+    agentId: string
+    capability: string
+    execute: PluginExecutor
+    signal?: AbortSignal
+  }) {
+    const { projectId, lock, pin, seat, agentId, capability, execute, signal } = options
+    const plugins = this.plugins
+    if (!plugins) throw new Error('Plugin detection is unavailable on this computer.')
+    const node = this.ctx.nodes.self().id
+    const configuration = JSON.stringify(this.pluginProject(projectId, lock, node))
+    return this.activations.activate({
+      key: JSON.stringify([projectId, node, pin.id, seat, agentId, capability]),
+      projectId, pluginId: pin.id, execute, signal,
+      current: () => {
+        const project = this.ctx.projects.project(projectId)
+        return this.ctx.nodes.self().id === node && project?.desk?.descriptor?.pluginsLock === lock &&
+          JSON.stringify(this.pluginProject(projectId, lock, node)) === configuration
+      },
+      ready: () => this.requirePluginReady(projectId, lock, pin, seat, agentId, capability),
+      invalidate: token => plugins.invalidate(token),
+      executionFailed: token => plugins.executionFailed(token),
+    })
+  }
+
   private pluginProject(projectId: string, lock: string, nodeId: string) {
+    if (this.ctx.nodes.self().id !== nodeId) throw new Error('The execution computer changed. Review the plugins again.')
     const project = this.ctx.projects.project(projectId)
     if (!project || project.desk?.descriptor?.pluginsLock !== lock) {
       throw new Error('This computer does not have this project’s pinned desk lock.')
