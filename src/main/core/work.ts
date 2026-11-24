@@ -806,6 +806,7 @@ export class Work extends Service {
       if (!task || !this.ctx.projects.owns(task)) continue
       run.pausedForUpdate = true
       if (run.preflightInBacklog && task.status === 'Backlog') {
+        this.deferBuild(task, run.by)
         run.controller.abort()
         continue
       }
@@ -1843,9 +1844,10 @@ export class Work extends Service {
     })
   }
 
-  private deferBuild(task: Task): void {
+  private deferBuild(task: Task, by?: Initiator): void {
     this.deferred.add(task.id)
-    this.ctx.projects.record(task.id, { dispatchState: 'after_update', waitNotice: null })
+    if (task.status === 'Backlog') this.recordQueuedBuild(task, by, false, true)
+    else this.ctx.projects.record(task.id, { dispatchState: 'after_update', waitNotice: null })
     this.noteReady(task, 'updating')
     this.ctx.get('log')?.write('info', 'task.start_deferred', {
       taskId: task.id, taskCode: task.code, projectId: task.projectId, agentId: task.agentId, msg: 'Starts after the update',
@@ -1860,7 +1862,8 @@ export class Work extends Service {
       const task = this.ctx.projects.task(id)
       if (!task || !this.ctx.projects.owns(task)) continue
       this.removeRun(id)
-      if (!run.preflightInBacklog) this.deferBuild(task)
+      if (run.preflightInBacklog && (task.status !== 'Backlog' || task.dispatchState !== 'prerequisite_wait')) continue
+      this.deferBuild(task, run.by)
     }
     this.push(true)
   }
@@ -1868,12 +1871,14 @@ export class Work extends Service {
   private resumeDeferred(): void {
     if (this.deferred.size === 0 || this.ctx.nodes.updater?.holdingStarts || this.braked()) return
     for (const taskId of this.deferred) {
+      if (this.runs.has(taskId)) continue
       this.deferred.delete(taskId)
       const task = this.ctx.projects.task(taskId)
       if (task?.status !== 'In progress' || task.dispatchState !== 'after_update' || !this.ctx.projects.owns(task)) continue
       try { this.startTask(taskId, undefined, true) } catch (error) {
-        this.logStartRefused(taskId, error)
-        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: error instanceof Error ? error.message : String(error) })
+        const notice = error instanceof Error ? error.message : String(error)
+        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'failed', waitNotice: null, error: notice })
+        this.logStartRefused(taskId, notice)
       }
     }
     this.note()
@@ -1955,7 +1960,6 @@ export class Work extends Service {
     const projectFolder = this.ctx.projects.project(task.projectId)?.folder
     const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && projectFolder !== undefined
       && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
-    if (task.dispatchState === 'prerequisite_wait' && defer) return
     if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
       this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.' }, by)
     }
@@ -5391,6 +5395,7 @@ export class Work extends Service {
       }
       if (review === undefined && began) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
+      if (run.pausedForUpdate) this.resumeDeferred()
       if (run.connectionFailure !== undefined && !run.controller.signal.aborted) {
         const retry = this.ctx.projects.task(run.state.taskId)
         if (retry?.status === 'In progress' && retry.dispatchState === 'queued' && retry.connectionRetry !== undefined && this.ctx.projects.owns(retry)) {
@@ -5429,6 +5434,12 @@ export class Work extends Service {
         && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
         && latest.status === task.status && latest.dispatchState === task.dispatchState
         && this.ctx.projects.project(projectId)?.folder === folder) return latest
+    }
+    const refuse = (reason: string): undefined => {
+      if (!current() || signal.aborted) return
+      const error = reason.replace(/\s+/g, ' ').trim() + ' Then press Start.'
+      this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'failed', waitNotice: null, error })
+      this.logStartRefused(id, error, run.by)
     }
     const wait = (reason: string, missing: ReturnType<typeof buildReferences> = []): undefined => {
       const latest = current()
@@ -5474,8 +5485,9 @@ export class Work extends Service {
       const repo = await gitStatus(folder)
       if (!current() || signal.aborted) return
       if (!repo.repo) return {}
-      const base = await gitBuildBase(folder, signal)
+      const base = await gitBuildBase(folder, signal).catch(() => null)
       if (!current() || signal.aborted) return
+      if (base === null) return refuse('Could not read the latest main. Check access to the project’s Git remote.')
       const refs = buildReferences(task.prompt)
       if (refs.length > 0) {
         const missing = base === undefined ? refs : await missingBuildReferences(folder, refs, base.commit, signal)
@@ -5502,7 +5514,7 @@ export class Work extends Service {
       if (signal.aborted) return
       const checkout = await gitStatus(worktree)
       if (!branch || checkout.branch !== branch || checkout.branch === checkout.base || worktree === folder) {
-        return wait('Waits for its own task branch to become available.')
+        return refuse('The task folder is off its own branch. Switch to the task branch in that folder.')
       }
       await gitExclude(worktree, '.perkos/')
       await gitExclude(worktree, '/.perkos/.perkos-*-tmp-*/')
@@ -5516,14 +5528,16 @@ export class Work extends Service {
         if (merged.code !== 0 || sentBack) {
           const open = await git(worktree, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], undefined, signal)
           if (!current() || signal.aborted) return
-          if (open.code === 0 && open.stdout.trim() !== base.commit) return wait('Waits for the current merge to be finished before updating from main.')
+          if (open.code === 0 && open.stdout.trim() !== base.commit) return refuse('The task folder has an unfinished merge. Finish it in the task folder.')
           if (open.code !== 0) {
-            if (sentBack) await gitRecordTaskWork(worktree, branch)
+            // Retry metadata can hide the send-back reason, but the saved task branch still owns this work.
+            if (worktree === latest.worktree) await gitRecordTaskWork(worktree, branch)
             if (!current() || signal.aborted) return
             const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit)
             if (!current() || signal.aborted) return
+            if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
+            if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
             this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
-            if (result.kind === 'dirty' || (result.kind === 'conflicts' && !result.kept)) return wait('Waits for its task branch to be updated from main. ' + mergeBaseMessage(result))
             if (result.kind === 'conflicts') {
               const note = resolveConflictsNote(result.files)
               this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
@@ -5538,7 +5552,12 @@ export class Work extends Service {
       if (newWait !== undefined) return wait(newWait)
       return { worktree }
     } catch (error) {
-      return wait('Waits for its task branch to be updated from main. ' + (error instanceof Error ? error.message : String(error)))
+      if (error instanceof CommitSecretError) {
+        const file = error.matches[0]!.path
+        const location = file.length <= 40 ? ` in ${file}` : ' in the task folder'
+        return refuse(`Possible secret${location}. Move it to Settings or an ignored .env file.`)
+      }
+      return refuse('Could not prepare the task branch. Check Git in the task folder.')
     } finally {
       const latest = current()
       if (signal.aborted && latest && !run.pausedForUpdate) {
