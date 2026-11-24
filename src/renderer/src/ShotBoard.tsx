@@ -42,6 +42,7 @@ if (shotOptions.has('cycles')) {
   for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
 }
 const notificationsShot = shotOptions.has('notifications')
+const questionShot = shotOptions.has('question')
 const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
@@ -180,6 +181,27 @@ const messages: CoordinationMessage[] = (activeBoard ? [2, 5] : [2, 4, 5]).map(i
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
+if (questionShot) messages.push({
+  id: 'computer-health', to: 'person', kind: 'question', from: 'linked-builder', fromName: 'Sparky', ts: now,
+  text: 'The linked Mac Studio has fallen behind on Runtime updates and cannot resume its queued work until it reconnects. Its last update was interrupted while the computer was offline.',
+  detail: [
+    'The computer last checked in before its scheduled Runtime update. Several tasks are waiting for it to reconnect and report a healthy runtime.',
+    'Once it reconnects, the project can check the installed version again. You can keep this computer on the latest Runtime so it can take future work without waiting for a manual update.',
+    'Last installation attempt: the update download finished, but the runtime restarted before it could report the installed build. The next check-in will report whether installation completed.',
+    'The project can still use its other connected computers. Work already running on the Mac Studio will be reconciled after it comes back online.',
+    'If the computer is asleep, wake it and check its network connection. Return to the project after the next health check to see whether the update is still waiting.',
+    'The current queue includes work that needs this computer’s configured build tools. Those tasks will be available again when the computer reports ready.',
+    'Check-in history',
+    '08:12 — Runtime update requested.',
+    '08:15 — Download completed.',
+    '08:17 — Computer became unreachable.',
+    '08:30 — Health check still waiting for a connection.',
+    '09:00 — No version report received.',
+    '09:30 — Tasks remain queued for this computer.',
+    '10:00 — Latest health check still waiting.',
+  ].join('\n\n'),
+  action: { kind: 'keep-latest', label: 'Keep this computer on the latest Runtime', nodeId: 'linked-builder' },
+})
 if (notificationsShot) {
   Object.assign(messages[0]!, {
     text: 'Stopped after 3 reviewer rounds',
@@ -396,6 +418,7 @@ export function ShotBoard() {
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
       <ProjectBoard mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
+        {...(questionShot ? { open: { version: 1, taskIds: [], questionId: 'computer-health' } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} mergeStall={mergeStall} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
           updateNotice={updateShot && <SparkyUpdate computer={{ version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }} />}

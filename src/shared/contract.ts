@@ -1884,6 +1884,7 @@ export type InboxProposal = {
 export interface PerkosApi {
   inbox: {
     proposals(): Promise<InboxProposal[]>
+    pullRequestState(url: string): Promise<GitPullRequest['state'] | undefined>
   }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }

@@ -39,7 +39,7 @@ import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
-import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
+import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
@@ -923,6 +923,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const atWindow = host.local && host.peer === undefined
       if (!atWindow && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.sparkyDesk.pendingProposals(atWindow)
+    },
+    'inbox.pullRequestState': url => {
+      if (!host.local || host.peer !== undefined || agent || coordinate) throw new Error(NOT_FROM_A_DEVICE)
+      return gitHubPullRequestState(text(url, 'pull request'))
     },
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
     'projects.sparky.send': (id, message, spokenProposalId) => {

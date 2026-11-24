@@ -2,7 +2,7 @@
 import { act, Profiler, useState } from 'react'
 import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
 import { WorkNotice } from '../src/renderer/src/work/WorkNotice'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
@@ -27,6 +27,24 @@ vi.mock('../src/renderer/src/work/Dialogs', () => ({
 const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
+
+it('offers bulk merge review in the actual Review column without approving on open', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const mergeDecision = vi.fn()
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {}, tasks: { mergeDecision } }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const pr = 'https://github.com/a/b/pull/81'
+  const ready = { ...task, status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr, approvedHead: 'abc',
+    mergeRequest: { id: 'request', head: 'abc', pr, state: 'ready', summary: 'Reviewed change', reason: '' } }
+  const settings = { ...project, review: 'person', merger: { nodeId: 'local', agentId: 'a', name: 'Studio' } }
+  await act(async () => root.render(<ProjectBoard project={settings} tasks={[ready]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const entry = [...host.querySelectorAll('.board-col[data-status="Review"] button')].find(button => button.textContent === 'Review ready merges (1)')
+  expect(entry).toBeTruthy()
+  await act(async () => entry.click())
+  expect(host.querySelector('.bulk-merge-dialog').open).toBe(true)
+  expect(host.querySelector('.bulk-merge-dialog').textContent).toContain(pr)
+  expect(mergeDecision).not.toHaveBeenCalled()
+})
 
 it('shows the person-approved conflict and builder handoff on full and compact cards', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -103,12 +121,25 @@ it('uses short labels for waiting, working, queued, reviewing, merging, attentio
 })
 
 let root, host
+const dialogOpeners = new WeakMap()
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = vi.fn(function () {
+    dialogOpeners.set(this, document.activeElement)
+    this.open = true
+  })
+  HTMLDialogElement.prototype.close = vi.fn(function () {
+    this.open = false
+    dialogOpeners.get(this)?.focus()
+  })
+})
 afterEach(async () => {
   if (root) await act(async () => root.unmount())
   host?.remove()
   root = undefined
   localStorage.clear()
   vi.unstubAllGlobals()
+  delete HTMLDialogElement.prototype.showModal
+  delete HTMLDialogElement.prototype.close
 })
 
 it('keeps the status line above the board as builders go from busy to idle and filters cards', async () => {
@@ -730,21 +761,54 @@ it('briefly highlights the bell only when the count grows with the panel closed'
   } finally { vi.useRealTimers() }
 })
 
-it('opens the question requested from Home after coordination loads', async () => {
+it('opens the exact Home question and dismisses it without settling or changing work', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   let load
-  window.perkos = { coordination: { get: () => new Promise(resolve => { load = resolve }) }, onEvent: () => () => {} }
+  const done = vi.fn(), approve = vi.fn(), update = vi.fn(), action = vi.fn()
+  window.perkos = {
+    coordination: { get: () => new Promise(resolve => { load = resolve }), done, act: action },
+    tasks: { approve, update }, onEvent: () => () => {},
+  }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   const onOpened = vi.fn()
-  const open = { taskIds: [], questionId: 'chosen', version: 1 }
-  await act(async () => root.render(<ProjectBoard project={project} tasks={[]} crews={crews} agents={[]} work={[]} open={open} onOpened={onOpened} onEdit={() => {}} />))
-  const message = { from: 'local', to: 'person', kind: 'question', ts: Date.now() }
+  const show = version => act(async () => root.render(<ProjectBoard project={project} tasks={[task]} crews={crews} agents={[]} work={[]}
+    open={{ taskIds: [], questionId: 'chosen', version }} onOpened={onOpened} onEdit={() => {}} />))
+  await show(1)
+  const modal = () => host.querySelector('dialog[aria-label="Coordinator question"]')
+  const close = () => modal().querySelector('.dialog-actions button')
+  const bell = host.querySelector('.project-notifications-button')
+  const message = { from: 'linked-computer', to: 'person', kind: 'question', ts: Date.now(), taskId: task.id }
+  expect(modal()).toBeNull()
   await act(async () => load({ messages: [
     { ...message, id: 'other', text: 'Which draft?' },
     { ...message, id: 'chosen', text: 'Which release?' },
   ] }))
-  expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release?')
+  expect(modal().textContent).toContain('Which release?')
+  expect(modal().textContent).not.toContain('Which draft?')
+  expect(modal().open).toBe(true)
+  expect(HTMLDialogElement.prototype.showModal).toHaveBeenCalledTimes(1)
+  expect(document.activeElement).toBe(close())
   expect(onOpened).toHaveBeenCalledExactlyOnceWith(1)
+  await act(async () => close().click())
+  expect(modal()).toBeNull()
+  expect(document.activeElement).toBe(bell)
+
+  const opener = host.querySelector('.board-view-toggle')
+  opener.focus()
+  await show(2)
+  const escape = new Event('cancel', { cancelable: true })
+  await act(async () => modal().dispatchEvent(escape))
+  expect(escape.defaultPrevented).toBe(true)
+  expect(modal()).toBeNull()
+  expect(document.activeElement).toBe(opener)
+
+  await show(3)
+  const question = modal()
+  await act(async () => [...question.querySelectorAll('button')].find(button => button.textContent === 'Open').click())
+  expect(question.open).toBe(false)
+  expect(modal()).toBeNull()
+  expect(host.querySelector('[role="dialog"]').textContent).toBe(task.name)
+  for (const mutation of [done, approve, update, action]) expect(mutation).not.toHaveBeenCalled()
 })
 
 it('shows column pace only with enough samples and refreshes when a task reaches Done', async () => {
