@@ -5485,6 +5485,7 @@ export class Work extends Service {
       const repo = await gitStatus(folder)
       if (!current() || signal.aborted) return
       if (!repo.repo) return {}
+      // Silent: the refusal below puts Git remote guidance on the card and in the journal.
       const base = await gitBuildBase(folder, signal).catch(() => null)
       if (!current() || signal.aborted) return
       if (base === null) return refuse('Could not read the latest main. Check access to the project’s Git remote.')
