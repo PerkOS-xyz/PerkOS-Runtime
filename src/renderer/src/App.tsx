@@ -1333,6 +1333,7 @@ function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {
   }
   return <InboxView
     snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
+    checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
     onAction={createInboxActionHandler({ api: window.perkos, refresh: inbox.refresh, atWindow: () => !onDevice })}
     onNavigate={(item, destination) => {
       const row = inbox.rows.find(row => row.id === item.id)

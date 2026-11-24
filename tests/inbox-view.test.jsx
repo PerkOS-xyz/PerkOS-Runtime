@@ -63,6 +63,23 @@ it('lists unique manual merge links together and removes the section on reconcil
   expect(host.querySelector('.inbox-manual-merges')).toBeNull()
 })
 
+it('hides merged and closed pull requests even when a board still requests a manual merge', async () => {
+  const pr = (number) => 'https://github.com/o/r/pull/' + number
+  const checkPullRequest = vi.fn(async url => {
+    if (url === pr(1)) return 'MERGED'
+    if (url === pr(2)) return 'CLOSED'
+    if (url === pr(3)) return 'OPEN'
+    return undefined
+  })
+  const rows = [1, 2, 3, 4].map(id => ({ ...review, id: String(id), project: 'Plugins', manualMergePr: pr(id) }))
+  await act(async () => root.render(<InboxView snapshot={{ rows }} {...callbacks} checkPullRequest={checkPullRequest} />))
+  expect(checkPullRequest).toHaveBeenCalledTimes(4)
+  expect(button('Plugins · PR #1')).toBeUndefined()
+  expect(button('Plugins · PR #2')).toBeUndefined()
+  expect(button('Plugins · PR #3')).toBeTruthy()
+  expect(button('Plugins · PR #4').parentElement.textContent).toContain('Status unavailable')
+})
+
 it('renders a single ordered list with business, task and computer context, expandable evidence and proposals', async () => {
   await render([review, question, proposal])
   const rows = [...host.querySelector('ol').children]
