@@ -180,6 +180,16 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('selects the published Social Video tag the person picks', async () => {
+    window.perkos.desks.socialVideoReleases = vi.fn(async () => ['v0.2.0', 'v0.1.0'])
+    const picked = vi.fn()
+    await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />) })
+    await click('Browse Social Video releases')
+    await click('Social Video v0.1.0')
+    expect(window.perkos.desks.socialVideoReleases).toHaveBeenCalledOnce()
+    expect(picked).toHaveBeenCalledExactlyOnceWith('social-video@v0.1.0')
+  })
+
   const catalogueNames = ['Analytics', 'Design', 'Engineering', 'Finance', 'Operations', 'Research', 'Support']
   const openPicker = async (count) => {
     const desks = catalogueNames.slice(0, count).reverse().map(name => ({

@@ -1,3 +1,5 @@
+import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
+import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { missingAllowedFile, taskScope } from './task-scope'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -2004,6 +2006,10 @@ export class Work extends Service {
       const agent = this.stageAgent(task, stage)
       if (!resumed || stage.kind === 'plan') this.checkDependencies(task, by, stage.kind === 'build')
       if (stage.kind === 'plan') {
+        const desk = this.ctx.projects.project(task.projectId)?.desk?.descriptor
+        if (desk?.seats.some(seat => seat.id === stage.seat?.seat && seat.uses?.length)) {
+          throw new Error('Planning runs without tools. Select a planner seat that requires no plugin capabilities.')
+        }
         if (builderSlot && this.busy(agent.id)) throw new Error('The assigned planner is already working on another task.')
         this.startPlanning(task, agent)
         return 'plan'
@@ -3881,6 +3887,7 @@ export class Work extends Service {
     const signal = AbortSignal.any([stop, deadline.signal])
     if (signal.aborted) { clearTimeout(timer); journalRun.finish(stop); throw new Error('Review stopped.') }
     let answer = ''
+    let seatTools: SeatTools | undefined
     const collect = async (): Promise<string> => {
       let picked = await this.ctx.chats.pick(agent)
       // Right after the app starts a runtime may not be ready yet: look again for a while before giving up on it.
@@ -3927,9 +3934,26 @@ export class Work extends Service {
           ? 'Waiting for you: diff too large for the runtime’s default model'
           : `Waiting for you: diff too large for this reviewer's model (${diff?.length ?? 0} characters; it reads ${diffBudget(window)} characters)`)
       }
+      const task = typeof subject?.taskId === 'string' ? this.ctx.projects.task(subject.taskId) : undefined
+      const pluginFolder = folder ?? (task?.ownerNode === this.ctx.nodes.self().id ? task?.worktree : undefined) ?? project?.folder
+      if (project) {
+        seatTools = await this.ctx.get('desks')?.seatTools(project.id,
+          task ? this.ctx.projects.taskStage(task).seat?.seat : undefined, agent.id, picked.runtime,
+          pluginFolder ? { folder: pluginFolder, access: 'read-only', allow: project.allow } : undefined, signal)
+      }
+      const reviewSignal = seatTools?.signal ?? signal
+      const namedServers = [...Object.keys(seatTools?.servers ?? {}), ...(Object.keys(seatTools?.commands ?? {}).length ? [COMMAND_SERVER] : [])]
       const readsFolder = folder !== undefined && agent.runtime === 'claude-code'
-      const instructions = readsFolder ? REVIEW_INSTRUCTIONS.replace('Use no tools.', 'You may use read-only tools to read any file in the task folder to check context, including definitions in other review parts. Do not write files.') : REVIEW_INSTRUCTIONS
-      if (readsFolder) prompt = prompt.replace('Read only. No tools.', 'You may read any file in the task folder to check context across parts. Use only the Read tool. Do not write files.')
+      const instructions = [
+        readsFolder ? REVIEW_INSTRUCTIONS.replace('Use no tools.', 'You may use read-only tools to read any file in the task folder to check context, including definitions in other review parts. Do not write files.')
+          : seatTools ? REVIEW_INSTRUCTIONS.replace('Use no tools.', 'Use only the configured read-only desk plugin tools.') : REVIEW_INSTRUCTIONS,
+        readsFolder && namedServers.length ? 'You may also use the configured read-only desk plugin tools.' : '',
+        await seatSkillGuidance(seatTools),
+      ].filter(Boolean).join('\n\n')
+      if (readsFolder) prompt = prompt.replace('Read only. No tools.', namedServers.length
+        ? 'Use only Read and the configured read-only desk plugin tools. Do not write files.'
+        : 'You may read any file in the task folder to check context across parts. Use only the Read tool. Do not write files.')
+      else if (namedServers.length) prompt = prompt.replace('Read only. No tools.', 'Read only. Use only the configured desk plugin tools.')
       const reviewParts = buildContext([
         { name: 'Instructions', priority: 0, required: true, text: instructions },
         { name: 'Review evidence', priority: 1, required: true, text: prompt },
@@ -3947,15 +3971,16 @@ export class Work extends Service {
       signal.throwIfAborted()
       onStart?.(picked.runtime.id, identity)
       journal?.()
-      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, reviewOnly: true, ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
-        if (this.gone() || signal.aborted) throw new Error('Review stopped or timed out.')
+      for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions: reviewParts[0]! }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
+        if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
         if (chunk.type === 'identity') observe(chunk.identity)
         if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
-        if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read')) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
+        if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read') && !namedServers.some(name => chunk.tool.name.startsWith(`mcp__${name}__`))) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
       }
+      reviewSignal.throwIfAborted()
       return answer
     }
     let abort: () => void = () => undefined
@@ -3972,6 +3997,7 @@ export class Work extends Service {
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
       journalRun.finish(stop, failed, deadline.signal.aborted && !stop.aborted)
+      await seatTools?.dispose()
     }
   }
 
@@ -5716,25 +5742,43 @@ export class Work extends Service {
     }
     const checkFields = taskJournal(task)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
+    let seatTools: SeatTools | undefined
     try {
       const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id) ?? ''
       const folder = worktree ?? project.folder
       if (folder !== undefined && statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) {
         throw new Error(`The project's folder ${basename(folder)} is gone (it was moved or deleted). Choose it again on the project.`)
       }
-      if (worktree !== undefined && folder !== undefined) {
-        // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
-        // It comes from the repository, so in Ask first only a plain install runs on its own.
-        const repoRoot = project.folder ?? folder
-        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
-      }
-      if (this.gone()) return
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = folder !== undefined ? await readChecks(folder, project.folder).catch(() => []) : []
       const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
       const extraAllow = [...(project.allow ?? []), ...checkCmds]
       const workspace = folder === undefined ? undefined : { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
+      try {
+        const current = this.ctx.projects.project(project.id)
+        if (!('error' in picked) && current?.desk?.descriptor?.seats.some(seat => seat.uses?.length)) {
+          if (current.folder !== project.folder || current.access !== project.access ||
+            JSON.stringify(current.allow) !== JSON.stringify(project.allow)) throw new Error('Project permissions changed. Start the task again.')
+          seatTools = await this.ctx.get('desks')?.seatTools(project.id, this.ctx.projects.taskStage(task).seat?.seat,
+            agent.id, picked.runtime, workspace, run.controller.signal)
+        }
+      } catch (error) {
+        const current = this.ctx.projects.task(taskId)
+        if (!this.gone() && !run.controller.signal.aborted && current?.attempt?.runId === attempt.runId &&
+          current.status === 'In progress' && this.ctx.projects.owns(current)) {
+          this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'prerequisite_wait',
+            error: null, waitNotice: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
+      if (worktree !== undefined && folder !== undefined) {
+        // A fresh worktree has no dependencies: the repository's setup (perkos.json) runs first.
+        // It comes from the repository, so in Ask first only a plain install runs on its own.
+        const repoRoot = project.folder ?? folder
+        await runWorktreeSetup({ projectRoot: repoRoot, worktreePath: folder, signal: seatTools?.signal ?? run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
+      }
+      if (this.gone()) return
       const shots = folder !== undefined && await hasShotScript(folder)
       if (this.gone()) return
       const promptTask = this.ctx.projects.task(taskId) ?? task
@@ -5754,7 +5798,7 @@ export class Work extends Service {
       let refusedEdit = false
       let answer: string
       try {
-        answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), run.controller.signal, delta => {
+        answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), seatTools?.signal ?? run.controller.signal, delta => {
           if (!refusedEdit) run.state.text += delta
           this.movement(run, run.state.activity ?? THINKING)
           this.push(false)
@@ -5780,7 +5824,7 @@ export class Work extends Service {
           }
           else proofIssues.set(command, { command, reason })
           return false
-        })
+        }, seatTools)
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error)
         const drop = denied || run.controller.signal.aborted ? undefined : connectionDrop(reason)
@@ -5801,6 +5845,8 @@ export class Work extends Service {
           }
         }
       }
+      await seatTools?.dispose()
+      seatTools = undefined
       if (this.gone()) return
       if (refusedEdit) {
         run.controller.signal.throwIfAborted()
@@ -5972,13 +6018,18 @@ export class Work extends Service {
         else postReviewEscalation(this.ctx, reviewed, sizeNotice, 'Review the change size')
       }
     } catch (error) {
-      if (!/returned an empty answer/.test(String(error))) onFailure()
+      if ((!seatTools?.signal.aborted || run.controller.signal.aborted) && !/returned an empty answer/.test(String(error))) onFailure()
       if (this.gone()) return
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
       if (this.disposed) return
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
+      if (!stopped && seatTools?.signal.aborted && now.status === 'In progress' && now.attempt?.runId === attempt.runId) {
+        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'prerequisite_wait', error: null,
+          waitNotice: 'Seat plugin setup changed or was revoked. Review the plugins before restarting.' })
+        return
+      }
       if (run.connectionFailure !== undefined && !stopped) return
       if (stopped) {
         if (run.pausedForUpdate) return
@@ -5988,6 +6039,8 @@ export class Work extends Service {
       // Two failed runs in a row: a board that runs on its own stops trying until the person looks.
       const failures = (now.failures ?? 0) + 1
       this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: failures >= RETRIES ? 'failed' : null, failures, error: error instanceof Error ? error.message : String(error) })
+    } finally {
+      await seatTools?.dispose()
     }
   }
 
@@ -6257,14 +6310,14 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, seatTools?: SeatTools): Promise<string> {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
     if (buildRun === undefined) journalRun.watch(signal)
     let failed = true
     try {
-      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning')
+      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools)
       failed = false
       return answer
     } finally {
@@ -6272,7 +6325,7 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
@@ -6343,7 +6396,9 @@ export class Work extends Service {
     const window = await modelWindow(picked.runtime, picked.model)
     if (this.gone() || signal.aborted) throw new Error('Stopped.')
     const trims: ContextTrim[] = []
-    const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: persona }, ...(context ?? promptContext(prompt))], window, texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), trim => trims.push(trim))
+    const guidance = await seatSkillGuidance(seatTools)
+    const instructions = [persona, guidance].filter(Boolean).join('\n\n')
+    const fitted = buildContext([{ name: 'Instructions', priority: 0, required: true, text: instructions }, ...(context ?? promptContext(prompt))], window, texts => [texts[0], texts.slice(1).join(separator)].join('\n\n'), trim => trims.push(trim))
     const journal = trims.length ? await this.promptTrimJournal(journalFields, trims) : undefined
     signal.throwIfAborted()
     journal?.()
@@ -6362,6 +6417,7 @@ export class Work extends Service {
         text: prompt,
         earlier: '',
         signal,
+        seatTools,
         retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, effort) => observe({ model, modelSource: 'flag', effort, ...(agent.effort && !effort ? { effortUnavailable: true } : {}) }),
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
@@ -6378,7 +6434,7 @@ export class Work extends Service {
       return answer
     }
     const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
-    const chunks = picked.runtime.chat({ bot: agent, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, ...(working === undefined ? {} : { workspace: working }) })
+    const chunks = picked.runtime.chat({ bot: guidance ? { ...agent, instructions: fitted[0]! } : agent, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       if (planning) {

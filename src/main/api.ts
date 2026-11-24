@@ -119,7 +119,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
+  'desks.create', 'desks.socialVideoReleases', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -734,6 +734,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
+    'desks.socialVideoReleases': () => ctx.desks.socialVideoReleases(),
     'desks.picker': () => ctx.desks.picker(),
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
@@ -750,7 +751,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         : { kind, id: plugin, token: text(token, 'plugin review') })
     },
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': (id, version) => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
+    'desks.get': async (id, version) => JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)

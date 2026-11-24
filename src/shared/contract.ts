@@ -1912,6 +1912,7 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    socialVideoReleases(): Promise<string[]>
     pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */

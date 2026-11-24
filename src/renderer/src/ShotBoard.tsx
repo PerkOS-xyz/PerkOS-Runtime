@@ -34,6 +34,10 @@ const pluginShot = shotOptions.get('plugins')
 const pluginSha = 'a'.repeat(64)
 const pluginReviews: PluginReviews = {
   node: { id: 'demo', name: 'Mac Studio' },
+  seats: [{ seat: 'editor', agentName: 'Editor', capability: 'video.trim',
+    reason: pluginShot === 'missing' ? 'Approval and a successful tool check are required.' : 'Approval is required.' },
+  { seat: 'recorder', agentName: 'Recorder', capability: 'video.record-window',
+    reason: 'No verified release in the desk lock provides this capability.' }],
   plugins: [{
     id: 'ffmpeg', version: '0.2.0', sha256: pluginSha, token: 'capture', status: pluginShot === 'missing' ? 'approved' : 'review',
     license: { name: 'LGPL or GPL depending on the build', policy: 'installed-by-person' },

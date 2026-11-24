@@ -13,6 +13,7 @@ import {
 import { agentEnvironment } from '../../core/agent-env'
 import { binaryDirs } from '../../core/cli'
 import { readJson, writeJson } from '../../core/store'
+import { commandAllowed } from './seat'
 import { resolveDeskPlugins } from './resolver'
 
 const exec = promisify(execFile)
@@ -86,7 +87,13 @@ function requirements(manifest: PluginManifest, platform: string): PluginRequire
 interface ProjectRequirements {
   lock: string
   folder?: string
-  seats: readonly Omit<PluginSeatGrant, 'capabilities'>[]
+  access?: 'ask' | 'full'
+  allow?: string[]
+  seats: readonly (Omit<PluginSeatGrant, 'capabilities'> & {
+    uses?: readonly string[]
+    commands?: boolean
+    native?: boolean
+  })[]
 }
 
 interface Decision {
@@ -102,6 +109,37 @@ function hash(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+export function supportsUse(use: PluginManifest['use'][number], runtime: string, commands = true, native = ['claude-code', 'codex'].includes(runtime)): boolean {
+  if (use.kind === 'shell') return commands
+  if (!native) return false
+  if (use.kind === 'mcp') return use.seats.some(seat => seat === runtime)
+  return true
+}
+
+function provider(releases: Resolution[], capability: string): Release | string {
+  const providers = releases.filter((release): release is Release =>
+    release.status === 'available' && release.manifest.capabilities.includes(capability))
+  if (providers.length === 0) return 'No verified release in the desk lock provides this capability.'
+  if (providers.length > 1) return 'More than one pinned release provides this capability.'
+  return providers[0]!
+}
+
+function seatSetup(project: ProjectRequirements, releases: Resolution[], plugins: PluginReview[]): PluginReviews['seats'] {
+  return project.seats.flatMap(seat => (seat.uses ?? []).map(capability => {
+    const source = provider(releases, capability)
+    const review = typeof source === 'string' ? undefined : plugins.find(each => each.id === source.id)
+    const supported = typeof source === 'string' ? [] : source.manifest.use.filter(use => supportsUse(use, seat.runtime, seat.commands, seat.native))
+    const reason = typeof source === 'string' ? source
+      : !project.folder ? 'Choose a working folder for this seat.'
+        : !supported.length ? 'This runtime has no supported integration.'
+          : !supported.some(use => use.kind === 'skills' || commandAllowed(seat.runtime, project.folder!, project.access ?? 'ask', project.allow ?? [], use.command))
+            ? 'The project’s command permissions block this integration.'
+            : review?.status === 'declined' ? 'Approval was declined or revoked.'
+              : review?.status !== 'ready' ? review?.reason ?? 'Approval and a successful tool check are required.' : undefined
+    return { seat: seat.seat, agentName: seat.agentName, capability, reason }
+  }))
+}
+
 export class PluginReadiness {
   private readonly failedCalls = new Set<string>()
   private readonly results = new Map<string, PrerequisiteReadiness[]>()
@@ -114,12 +152,29 @@ export class PluginReadiness {
     private readonly platform: string = process.platform,
   ) {}
 
+  resolveLock(lock: string) { return this.resolve(this.dataDir, lock) }
+
   /** Reads never launch a subprocess. An action is bound to the exact review shown. */
   async reviews(projectId: string, node: PluginReviews['node'], current: () => ProjectRequirements,
     action?: PluginReviewAction): Promise<PluginReviews> {
     const project = current()
     const releases = await this.resolve(this.dataDir, project.lock)
-    return this.reviewReleases(projectId, node, current, project, releases, action, true)
+    const result = await this.reviewReleases(projectId, node, current, project, releases, action, true)
+    const seats = seatSetup(project, releases, result.plugins)
+    return seats?.length ? { ...result, seats } : result
+  }
+
+  async seatProviders(project: ProjectRequirements, seat: string, runtime: string, commands: boolean, native: boolean) {
+    const requests = project.seats.find(each => each.seat === seat)?.uses ?? []
+    if (!requests.length) return []
+    const releases = await this.resolve(this.dataDir, project.lock)
+    return requests.map(capability => {
+      const release = provider(releases, capability)
+      const reason = typeof release === 'string' ? release
+        : !release.manifest.use.some(use => supportsUse(use, runtime, commands, native)) ? 'This runtime has no supported integration.' : undefined
+      if (typeof release === 'string' || reason) throw new Error(`${seat} · ${capability}. ${reason}`)
+      return { capability, release }
+    })
   }
 
   private async reviewReleases(projectId: string, node: PluginReviews['node'], current: () => ProjectRequirements,
@@ -237,11 +292,16 @@ export class PluginReadiness {
 
   private review(projectId: string, node: string, project: ProjectRequirements, release: Release): Review {
     const { manifest, id, version, sha256 } = release
-    const grants = project.seats.filter(seat => manifest.use.some(use => use.kind !== 'mcp' ||
-      use.seats.some(runtime => runtime === seat.runtime)))
-      .map(seat => ({ ...seat, capabilities: manifest.capabilities }))
+    const grants = project.seats.flatMap(({ uses, commands, native, ...seat }) => {
+      const capabilities = uses === undefined ? manifest.capabilities : manifest.capabilities.filter(capability => uses.includes(capability))
+      const supported = manifest.use.some(use => uses === undefined
+        ? use.kind !== 'mcp' || use.seats.some(runtime => runtime === seat.runtime)
+        : supportsUse(use, seat.runtime, commands, native))
+      return supported && capabilities.length ? [{ ...seat, capabilities }] : []
+    })
+    const policy = project.seats.some(seat => seat.uses !== undefined) ? [project.access, project.allow] : []
     const token = hash([projectId, node, id, version, sha256, project.folder, manifest.settings, grants.map(({ seat, agentId, runtime, capabilities }) =>
-      [seat, agentId, runtime, capabilities])])
+      [seat, agentId, runtime, capabilities]), ...policy])
     const checks = requirements(manifest, this.platform)
     const review: Review = { id, version, sha256, token, status: 'review', requirements: checks,
       license: manifest.license, capabilities: manifest.capabilities, settings: manifest.settings, grants,

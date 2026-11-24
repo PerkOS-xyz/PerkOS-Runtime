@@ -56,6 +56,7 @@ const PRESET: Record<Access, string> = { ask: 'workspace-write', confined: 'work
 export type ApprovalAsker = (request: { tool: string; reason: string; signal: AbortSignal | undefined }) => Promise<boolean>
 
 export interface TurnRequest {
+  commands?: import('../plugins/tool-plugins/seat').SeatTools['commands']
   route: EngineRoute
   access: Access
   /** The agent's identity and instructions, as the opening of its system prompt. */
@@ -299,11 +300,21 @@ export class DshKernel {
     })
     const stop = (): void => agent.cancel({ kind: 'user' })
     request.signal.addEventListener('abort', stop, { once: true })
+    const unregister: (() => void)[] = []
     try {
+      for (const [name, execute] of Object.entries(request.commands ?? {})) {
+        unregister.push(agent.ctx.tools.register({
+          name, description: `Run desk plugin command ${name}.`, parameters: {},
+          output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
+          execute: (_args, call) => execute(call.signal),
+        }))
+      }
+      if (request.signal.aborted) return { kind: 'stopped' }
       agent.followup(createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } }))
       await agent.whenIdle()
       await this.ctx.get('sessions')?.flush(agent.session)
     } finally {
+      unregister.forEach(dispose => dispose())
       request.signal.removeEventListener('abort', stop)
       offStream()
       offEvents()
