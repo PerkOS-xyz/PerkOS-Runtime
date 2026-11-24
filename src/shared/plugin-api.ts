@@ -367,6 +367,7 @@ export type PluginReview =
 export interface PluginReviews {
   node: { id: string; name: string }
   plugins: PluginReview[]
+  seats?: { seat: string; agentName: string; capability: string; reason?: string }[]
 }
 
 export type PluginReviewAction =

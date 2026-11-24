@@ -29,6 +29,7 @@ export interface EngineConfig {
 
 /** One turn on the engine. */
 export interface EngineTurn {
+  seatTools?: import('../plugins/tool-plugins/seat').SeatTools
   chatId: string
   /** The folder the agent works in. */
   folder: string
@@ -91,6 +92,10 @@ export class Engine extends Service {
     return runtime.route !== undefined && runtime.chatOnly !== true
   }
 
+  async sandbox() {
+    return (await this.start(() => undefined)).ctx.get('sandbox')
+  }
+
   private stored(): Record<string, Stored> {
     const value = readJson(this.file, {})
     return typeof value === 'object' && value !== null ? value as Record<string, Stored> : {}
@@ -149,6 +154,7 @@ export class Engine extends Service {
       turn.onIdentity?.(answering.model, answering.effort)
       outcome = await kernel.turn(agent, {
         route: answering,
+        commands: turn.seatTools?.commands,
         access: turn.access,
         persona: turn.persona,
         text,

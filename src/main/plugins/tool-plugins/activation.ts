@@ -30,6 +30,10 @@ export class PluginActivations {
     executionFailed(token: string): void
     execute: PluginExecutor
     signal?: AbortSignal
+    shell?: (id: string, command: Command) => boolean
+    stage?: (approved: Ready, signal: AbortSignal) => Promise<void>
+    onStop?: () => void
+    cleanup?: () => Promise<void>
   }) {
     const { key, projectId, pluginId, current, ready, invalidate, executionFailed, execute, signal } = options
     const previous = this.active.get(key)
@@ -39,15 +43,18 @@ export class PluginActivations {
     let fiber: Fiber | undefined
     let approved: Ready | undefined
     let stopped: Promise<void> | undefined
+    let staging: Promise<void> | undefined
 
     const stop = () => {
       if (stopped) return stopped
       if (this.active.get(key) === activation) this.active.delete(key)
       stopped = Promise.resolve().then(async () => {
-        await Promise.all([fiber?.dispose(), previous?.stop()])
+        await Promise.allSettled([fiber?.dispose(), previous?.stop(), staging])
+        await options.cleanup?.()
       })
       signal?.removeEventListener('abort', cancel)
       controller.abort()
+      options.onStop?.()
       return stopped
     }
     const cancel = () => { void stop() }
@@ -91,14 +98,14 @@ export class PluginActivations {
         })
         try {
           for (const use of manifest.use) {
-            if (use.kind !== 'shell') continue
+            if (use.kind !== 'shell' || options.shell?.(use.id, use.command) === false) continue
             if (commands.has(use.id)) throw new Error(`Duplicate plugin command ${use.id}.`)
             ctx.effect(() => {
               commands.set(use.id, use.command)
               return () => { commands.delete(use.id) }
             })
           }
-          if (!commands.size) throw new Error('This plugin has no Runtime shell commands.')
+          if (!commands.size && !options.stage) throw new Error('This plugin has no Runtime shell commands.')
         } catch (error) {
           registrationError = error
         }
@@ -107,17 +114,24 @@ export class PluginActivations {
       await scope
       assertCurrent()
       if (registrationError) throw registrationError
+      staging = options.stage?.(approved, controller.signal)
+      await staging
+      assertCurrent()
 
       const { token } = approved
       const env = Object.freeze({ ...manifest.settings.env })
       return {
         commands: [...commands.keys()],
         dispose: stop,
-        invoke: async (id: string) => {
+        invoke: async (id: string, callSignal?: AbortSignal) => {
+          callSignal?.throwIfAborted()
           assertCurrent()
           const command = commands.get(id)
           if (!command) throw new Error(`Unknown plugin command ${id}.`)
-          const checked = await checkReady()
+          const checked = await checkReady().catch(async error => {
+            if (options.stage) await stop()
+            throw error
+          })
           assertCurrent()
           if (checked.token !== token) {
             invalidate(token)
@@ -126,7 +140,7 @@ export class PluginActivations {
           }
           const call = Promise.resolve().then(() => {
             assertCurrent()
-            return execute(structuredClone(command), env, controller.signal)
+            return execute(structuredClone(command), env, callSignal ? AbortSignal.any([callSignal, controller.signal]) : controller.signal)
           })
           running.add(call)
           try {
@@ -136,6 +150,7 @@ export class PluginActivations {
           } catch (error) {
             if (!controller.signal.aborted) {
               executionFailed(token)
+              if (options.stage) await stop()
               throw new Error(`${pluginId} command ${id} failed. Recheck its tool requirements on the project board.`, { cause: error })
             }
             throw error

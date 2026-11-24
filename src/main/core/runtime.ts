@@ -38,6 +38,7 @@ export interface RuntimeChatRequest {
   /** Earlier turns plus the new user message, oldest first. */
   messages: ChatMessage[]
   signal: AbortSignal
+  seatTools?: import('../plugins/tool-plugins/seat').SeatTools
   /**
    * Work in this folder with the agent's own tools, as far as `access` lets it.
    * Only runtimes with `worksInFolders` read it; others only talk.
@@ -90,6 +91,7 @@ export interface BotRuntime {
   chat(request: RuntimeChatRequest): AsyncIterable<RuntimeChunk>
   /** True when `chat` can work in a folder with the runtime's own agent (Claude Code, Codex), reading `workspace`. */
   readonly worksInFolders?: boolean
+  readonly seatPluginCommands?: boolean
   /** The native runtime reports both command execution and permission denial. */
   readonly reportsCommandDenials?: boolean
   /** Use native chat even when route metadata is available. */

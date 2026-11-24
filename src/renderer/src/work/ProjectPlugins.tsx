@@ -55,7 +55,7 @@ export function ProjectPlugins({ projectId, lock, nodeId, localId, nodeName }: {
   }
 
   const plugins = state?.plugins
-  if (plugins?.length === 0) return null
+  if (plugins?.length === 0 && !state?.seats?.length) return null
   const computer = state?.node.name ?? nodeName ?? nodeId
 
   return <section className="board-error" aria-label={`Desk plugins on ${computer}`}>
@@ -65,6 +65,9 @@ export function ProjectPlugins({ projectId, lock, nodeId, localId, nodeName }: {
       <button type="button" className="ghost" disabled={busy} onClick={() => void update()}>Recheck</button>
     </div>}
     {busy && <p className="source" role="status">Checking desk plugins on {computer}…</p>}
+    {state?.seats?.map(({ seat, agentName, capability, reason }) => <p className="source" key={`${seat}/${capability}`}>
+      <strong>{agentName} ({seat})</strong> · {capability} · {reason ?? 'Ready'}
+    </p>)}
     {plugins?.map(plugin => <div key={plugin.id}>
       <p className="source">
         <strong>{plugin.id}@{plugin.version}</strong> on {computer} · {pluginStatus(plugin)}
@@ -95,7 +98,7 @@ export function ProjectPlugins({ projectId, lock, nodeId, localId, nodeName }: {
       <p>{selected.license.name} · {policyText[selected.license.policy]}</p>
       <p>Capabilities · {selected.capabilities.join(', ')}</p>
       <p>Seat grants · {selected.grants.length ? selected.grants.map(grant =>
-        `${grant.seat} (${grant.agentName}, ${grant.runtime})`).join(', ') : 'None on this computer'}</p>
+        `${grant.seat} (${grant.agentName}, ${grant.runtime}): ${grant.capabilities.join(', ')}`).join(', ') : 'None on this computer'}</p>
       <p>Mandatory environment settings</p>
       <pre className="work-text">{Object.keys(selected.settings.env).length ? JSON.stringify(selected.settings.env, null, 2) : 'None'}</pre>
       <p>Version probes{selected.probeFolder && <> in <code>{selected.probeFolder}</code></>}</p>
