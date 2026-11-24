@@ -477,7 +477,7 @@ it.each([
   { result: 'Updated plan-a.md and plan-b.md. `npm run shot` crashed.', notes: [], failedCapture: true },
 ])('checks the builder result before assigning a reviewer ($result)', async ({ result, notes, repeat, failedCapture }) => {
   const ctx = await machine()
-  const { task: t, project } = task(ctx)
+  const { task: t, project } = task(ctx, 'builder', false)
   reviewer(ctx)
   ctx.projects.setReview(project.id, 'reviewer')
   const folder = join(machines.at(-1)!.dir, 'project')
@@ -487,8 +487,7 @@ it.each([
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
   execFileSync('git', ['add', ...paths], { cwd: folder })
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Result fixture'], { cwd: folder })
-  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: folder })
-  ctx.projects.setFolder(project.id, folder)
+  ctx.projects.setFolder(project.id, testCheckout(machines.at(-1)!.dir, folder))
   buildResult = result
   const corrected = 'Updated plan-a.md and plan-b.md. The app proof passed.'
   let builds = 0

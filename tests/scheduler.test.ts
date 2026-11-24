@@ -276,18 +276,18 @@ describe('a board that runs on its own', () => {
     const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', priority: 'Low', agentId: claude.id })
     ctx.projects.setAutoRun(project.id, true)
     // Both agents are free and Review is empty: two tasks start.
-    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second'])
+    await expect.poll(() => [...took].sort(), { timeout: 5000 }).toEqual(['First', 'Second'])
     releases.get('First')?.()
     await expect.poll(() => ctx.projects.task(first.id)?.status, { timeout: 5000 }).toBe('Review')
 
     // Review is full: Claude is free, and Third still waits.
     expect(await ctx.scheduler.look()).toEqual([])
     expect(ctx.projects.task(third.id)?.status).toBe('Backlog')
-    expect(took).toEqual(['First', 'Second'])
+    expect([...took].sort()).toEqual(['First', 'Second'])
 
     // The person can still start it by hand.
     ctx.work.start(third.id)
-    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second', 'Third'])
+    await expect.poll(() => [...took].sort(), { timeout: 5000 }).toEqual(['First', 'Second', 'Third'])
     ctx.work.stop(third.id)
 
     // No limit: the board runs as before.

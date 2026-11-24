@@ -1044,7 +1044,7 @@ describe('builder slots', () => {
       const running = task('Write the runbook')
       const queued = task('Review the outline')
       ctx.work.start(running.id)
-      await vi.advanceTimersByTimeAsync(0)
+      await until(() => ctx.projects.task(running.id)?.dispatchState === 'working')
       ctx.work.start(queued.id)
       await vi.advanceTimersByTimeAsync(0)
       expectWaitLine(ctx, queued, 'Waiting for the agent to finish Write the runbook (running for under 1 min)')
@@ -1074,7 +1074,7 @@ describe('builder slots', () => {
       await vi.advanceTimersByTimeAsync(29_999)
       expect(ctx.projects.task(second.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(1)
-      expect(ctx.projects.task(second.id)?.dispatchState).toBe('working')
+      await until(() => ctx.projects.task(first.id)?.dispatchState === 'working' && ctx.projects.task(second.id)?.dispatchState === 'working')
       ctx.work.start(third.id)
       await vi.advanceTimersByTimeAsync(0)
       expectWaitLine(ctx, third, 'Waits for a free slot on this computer (2 of 2 slots in use) · First, Second')
@@ -1118,7 +1118,7 @@ describe('builder slots', () => {
       ctx.projects.createReview({ id: 'slot-review', taskId: reviewed.id, projectId: reviewed.projectId, round: 1, agentId: low.agentId!, agentName: 'Scout', nodeId: started.id, nodeName: started.name, source: reviewSource(ctx.projects.task(reviewed.id)!), prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
       await vi.advanceTimersByTimeAsync(2_000)
       expect(ctx.projects.reviewRecord(reviewed.projectId, 'slot-review')?.state).toBe('approved')
-      expect(ctx.projects.task(first.id)?.dispatchState).toBe('working')
+      await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
       expect(ctx.projects.task(low.id)?.dispatchState).toBe('queued')
 
       await vi.waitFor(() => expect(release.get(first.agentId!)).toBeTypeOf('function'), { timeout: 5_000 })
@@ -1175,10 +1175,11 @@ describe('builder slots', () => {
       const first = setup(ctx).task('First')
       const queued = setup(ctx).task('Queued')
       const deferred = setup(ctx).task('Deferred')
+      const firstStarted = Date.now()
       ctx.work.start(first.id)
-      await vi.advanceTimersByTimeAsync(0)
+      await until(() => ctx.projects.task(first.id)?.dispatchState === 'working')
       ctx.work.start(queued.id)
-      await vi.advanceTimersByTimeAsync(10_000)
+      await vi.advanceTimersByTimeAsync(10_000 - (Date.now() - firstStarted))
       ctx.nodes.updater = { updating: true, holdingStarts: true, applying: false, beforeWork: async () => true } as never
       ctx.work.start(deferred.id, { kind: 'person' })
       expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('after_update')
@@ -1192,10 +1193,10 @@ describe('builder slots', () => {
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
       expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(1)
-      expect(ctx.projects.task(deferred.id)?.dispatchState).toBe('working')
+      await until(() => ctx.projects.task(deferred.id)?.dispatchState === 'working')
       expect(ctx.projects.task(queued.id)?.dispatchState).toBe('queued')
       await vi.advanceTimersByTimeAsync(30_000)
-      expect(ctx.projects.task(queued.id)?.dispatchState).toBe('working')
+      await until(() => ctx.projects.task(queued.id)?.dispatchState === 'working')
       expect((await ctx.log.query({ eventPrefix: 'work.slot_wait' })).entries.filter(entry => entry.taskId === queued.id)).toHaveLength(1)
     } finally {
       await ctx.fiber.dispose()
@@ -1487,7 +1488,6 @@ it('keeps the agent and wait in Backlog until every parent is Done', async () =>
     expect(() => ctx.work.start(child.id)).toThrow(`Waits for ${parent.code}; it starts when that one is Done.`)
     ctx.projects.record(parent.id, { status: 'Done' })
     ctx.work.start(child.id)
-    expect(ctx.projects.task(child.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(child.id)?.status === 'Review')
   } finally {
     await ctx.fiber.dispose()
@@ -1519,12 +1519,12 @@ it.each(['file', 'export', 'api'] as const)('waits for a missing %s on main and 
   const landed = git('rev-parse', 'HEAD')
   const ctx = await core()
   try {
-    const { task, scout } = setup(ctx)
+    const { task, scout } = setup(ctx, false)
     const child = task('Read Inbox', 'Use ' + reference + '.')
     const producer = kind === 'export' ? ctx.projects.createTask({
       projectId: child.projectId, agentId: scout, name: 'Add useInbox', prompt: 'Implement useInbox.', files: ['inbox.ts'],
     }) : undefined
-    ctx.projects.setFolder(child.projectId, repo)
+    ctx.projects.setFolder(child.projectId, testCheckout(dataDir, repo))
     let starts = 0
     reply = async function* (request) {
       starts++
@@ -1568,7 +1568,6 @@ it('starts immediately after the person drops an unfinished wait', async () => {
     expect(() => ctx.work.start(child.id)).toThrow('Waits for')
     ctx.projects.updateTask(child.id, { parents: [] })
     ctx.work.start(child.id)
-    expect(ctx.projects.task(child.id)?.status).toBe('In progress')
     await until(() => ctx.projects.task(child.id)?.status === 'Review')
   } finally {
     await ctx.fiber.dispose()

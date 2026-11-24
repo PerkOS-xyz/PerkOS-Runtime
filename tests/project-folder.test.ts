@@ -2,7 +2,7 @@ import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -13,7 +13,6 @@ import { sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import * as gitOperations from '../src/main/core/git'
 import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dataDir: string
@@ -58,7 +57,6 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  vi.restoreAllMocks()
   await ctx.fiber.dispose()
   rmSync(dataDir, { recursive: true, force: true })
 })
@@ -167,11 +165,8 @@ describe('a project in a folder', () => {
   })
 
   it('has a board task worked in the folder, showing what the agent runs', async () => {
-    // A temporary folder inside the checkout can inherit its Git repository.
-    vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     const coderBot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
-    ctx.projects.setFolder(project.id, repo)
     ctx.projects.setFolder(project.id, testCheckout(dataDir, repo))
     ctx.projects.setAccess(project.id, 'full')
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu page', prompt: 'Add /menu with five dishes.', agentId: coderBot.id })
