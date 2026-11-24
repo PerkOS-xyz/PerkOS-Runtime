@@ -163,7 +163,7 @@ export class RouterHand extends Service {
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
-    const { limit, running, setting, hold } = work.builderStatus()
+    const { limit, running, setting, hold, load, cores } = work.builderStatus()
     const latest = this.ctx.get('nodeLoad')?.read().latest
     const bots = this.ctx.bots.list()
     const byBusiness = new Map(this.ctx.orgs.list().map(org => [org.id, buildersFor(bots, org.id).candidates.map(bot => bot.id)]))
@@ -180,6 +180,7 @@ export class RouterHand extends Service {
       takes: this.takes,
       limit,
       builderSetting: setting,
+      ...(load === undefined ? {} : { builderLoad: { load, cores } }),
       ...(hold === undefined ? {} : { hold }),
       working: running,
       queued: work.load().queued,

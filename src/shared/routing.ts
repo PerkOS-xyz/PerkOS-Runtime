@@ -16,6 +16,7 @@ export interface RouterStatus {
   takes: boolean
   limit: number
   builderSetting?: BuilderLimit
+  builderLoad?: { load: number; cores: number }
   hold?: BuilderHold
   working: number
   queued: number

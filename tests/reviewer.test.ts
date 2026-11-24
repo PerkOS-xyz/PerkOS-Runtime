@@ -41,6 +41,16 @@ import { freePort } from './free-port'
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('shows the app suite timeout to reviewers as a limit of the check runner', () => {
+  const task = { name: 'Task', prompt: 'Change the menu' } as import('../src/shared/contract').Task
+  const prompt = reviewPrompt({ ...task, proof: [{
+    label: 'Tests', command: 'npm test', at: 1, status: 'skipped', timedOut: true, computer: 'Omarchy',
+  }] }, 'diff', 4096)
+  expect(prompt).toContain('do not send the builder back for the app’s suite limit')
+  expect(prompt).toContain('"timedOut":true,"computer":"Omarchy"')
+  expect(prompt).not.toContain('Missing evidence means send back')
+})
+
 it('waits when local and remote reviewers both require Full access', async () => {
   const ctx = await machine()
   const { task: change, project } = task(ctx)
@@ -364,7 +374,7 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
   expect(asked[0]?.bot.id).toBe(remote.id)
-  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other')
+  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other')
   a.oplog.apply(scope, b.oplog.since(scope, {}))
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
@@ -792,7 +802,7 @@ it('bad verdict leaves the task for the person', async () => {
   await settled(ctx, t.id)
   expect(ctx.projects.task(t.id)?.reviewNotice).toContain('invalid verdict')
   const prompts = asked.map(request => request.messages[0]?.content)
-  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other'
+  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other'
   expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
   expect(prompts.find(prompt => prompt?.includes('Restate your review'))).toContain(reasonRule)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()

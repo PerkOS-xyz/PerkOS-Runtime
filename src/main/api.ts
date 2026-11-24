@@ -1,5 +1,6 @@
 import { parseSetting, personOnlySettings } from '../shared/sparky-settings'
 import { REVIEW_LIMIT } from '../shared/review-limit'
+import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../shared/review'
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
@@ -1017,8 +1018,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
-    'tasks.mergeCheckComputer': projectId => {
+    'tasks.mergeCheckComputer': (projectId, suiteCommand) => {
       if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        if (typeof suiteCommand === 'string') return ctx.work.buildSuiteComputer(text(projectId, 'project'), suiteCommand)
         return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
       }
     },
@@ -1030,6 +1032,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
       const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
       const heads = field(request, 'heads')
+      const suite = field(request, 'buildSuite')
+      const patch = field(suite, 'patch'), command = field(suite, 'command'), runId = field(suite, 'runId')
+      const buildSuite = typeof patch === 'string' && Buffer.byteLength(patch) <= MAX_PROOF_PATCH_BYTES
+        && typeof command === 'string' && command.length <= 1024 && typeof runId === 'string' && runId.length <= 128
+        ? { patch, command, runId } : undefined
+      if (suite !== undefined && (!buildSuite || heads !== undefined)) return
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
@@ -1037,7 +1045,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const mergeAttemptId = field(request, 'mergeAttemptId')
         return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
           ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
-          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}) })
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
     'tasks.create': async value => {

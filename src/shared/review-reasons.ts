@@ -5,6 +5,7 @@ export const REVIEW_REASON_LABELS = {
   'own-tests': 'own tests',
   evidence: 'evidence',
   'untouched-tests': 'untouched tests',
+  'suite-limit': 'app suite time limit',
   'commit-pr': 'commit or PR',
   'no-work': 'no work',
   other: 'other',

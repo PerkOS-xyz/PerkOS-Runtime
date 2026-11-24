@@ -164,7 +164,7 @@ it('shows Routines after Knowledge and opens the last run on the board', async (
   mockRoutines([routine])
   await render({ tasks: [lastTask] })
   const tabs = host.querySelectorAll('.desk-center-tabs [role="tab"]')
-  expect([...tabs].map(node => node.textContent)).toEqual(['Board', 'Editor', 'Knowledge', 'Routines'])
+  expect([...tabs].map(node => node.textContent)).toEqual(['Board', 'Editor', 'Knowledge', 'Routines', 'Listeners'])
   await click(tab('Knowledge'))
   await click(tab('Routines'))
   const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
