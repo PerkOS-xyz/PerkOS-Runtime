@@ -111,6 +111,7 @@ it('sends a stopped task back to wait for its new prerequisite', async () => {
     expect(answer.card).toBeUndefined()
     expect(answer.content).toContain('Done: Send back')
     expect(read()).toMatchObject({ status: 'Backlog', parents: [prerequisite.id], feedback: 'Added waits for ' + prerequisite.code + '.' })
+    expect(read().waitNotice).toContain('has no folder for this project yet')
     expect(ctx.work.states()).toEqual([])
   })
 })

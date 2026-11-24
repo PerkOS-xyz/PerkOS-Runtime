@@ -11,7 +11,7 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 import { ActivityStore } from '../src/renderer/src/work/activity-store'
 import { ActivityThrottle, cardActivity } from '../src/shared/activity'
 import type { CoreEvent } from '../src/shared/contract'
@@ -67,7 +67,7 @@ for (const reverse of [false, true]) it(`runs a real task across the real link $
   expect(Math.abs(store.get('clock-skew')!.at - (Date.now() - 1000))).toBeLessThan(250)
   ages.length = 0; arrivals.length = 0
   const agent = source.ctx.bots.create({ name: 'Builder', role: '', runtime: 'activity-test', model: '', instructions: '' })
-  const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Activity' })
+  const project = projectWithCheckout(source.ctx, source.dir, { orgId: source.ctx.orgs.active(), name: 'Activity' })
   const task = source.ctx.projects.createTask({ projectId: project.id, name: 'Run', agentId: agent.id })
   source.ctx.work.start(task.id)
   try {

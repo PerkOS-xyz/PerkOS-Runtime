@@ -5,7 +5,7 @@
  * holds a token. Work goes on a branch: pushing straight to the base branch
  * (main) is refused, and so is a commit that looks like it carries a key.
  */
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
@@ -709,6 +709,29 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
   const parsed = parseStatus(status.stdout)
   const github = origin.code === 0 ? githubRepo(origin.stdout) : undefined
   return { repo: true, ...parsed, ...(base === undefined ? {} : { base }), ...(github === undefined ? {} : { github }) }
+}
+
+/** Identify the configured repository without contacting its origin or running repository programs. */
+export function folderRepository(folder: string): { origin: string; common: string } | undefined {
+  try {
+    const top = realpathSync(folder)
+    if (!statSync(top).isDirectory() || topOf(top) !== top || tieOf(top) === 'elsewhere') return
+    const layout = gitLayout(top)
+    if (layout === undefined) return
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+    const read = (...args: string[]) => execFileSync(gitBinary(), args, {
+      cwd: top, env, encoding: 'utf8', timeout: 2_000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    if (realpathSync(read('rev-parse', '--show-toplevel')) !== top) return
+    const url = read('config', '--local', '--includes', '--get', 'remote.origin.url')
+    if (!url) return
+    const address = originAddress(url, top)
+    if (address === undefined) return
+    const origin = address.repo === undefined ? address.url : 'github.com/' + address.repo.toLowerCase()
+    return { origin: createHash('sha256').update(origin).digest('hex'), common: layout.common }
+  } catch { // Silent: inaccessible folders and unreadable Git metadata are treated as unready.
+    return undefined
+  }
 }
 
 /** The branch work starts from: what origin calls its default, or main, or master. */
