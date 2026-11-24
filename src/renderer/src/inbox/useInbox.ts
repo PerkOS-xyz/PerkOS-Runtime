@@ -53,9 +53,12 @@ export function useInbox(api: InboxReadApi = window.perkos) {
     const schedule = (clear = false) => {
       if (disposed) return
       queued = true
-      active?.abort()
       // A previous reconciliation may incorporate records from a revoked peer.
-      if (clear) setSnapshot({ ...EMPTY, loading: true })
+      if (clear) {
+        active?.abort()
+        setSnapshot({ ...EMPTY, loading: true })
+      }
+      // Routine events queue a follow-up instead of discarding every read while agents are active.
       if (!active && timer === undefined) timer = setTimeout(start, REFRESH_DELAY_MS)
     }
     requestRefresh.current = () => new Promise(resolve => {
