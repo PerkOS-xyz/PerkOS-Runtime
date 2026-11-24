@@ -238,9 +238,18 @@ it('forwards valid combined peer checks and drops malformed heads', async () => 
     await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, request)).resolves.toBe('running')
     expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, request)
   }
+  const reuse = { ...input, reuseLocalProof: true, mergeAttemptId: token }
+  await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, reuse)).resolves.toBe('running')
+  expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, reuse)
+  const buildSuite = { patch: 'diff --git a/menu b/menu\n', command: 'npm test', runId: 'run' }
+  await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, buildSuite })).resolves.toBe('running')
+  expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, { ...input, buildSuite })
   peerMergeCheck.mockClear()
   for (const heads of [null, head, [], [head], [...Array(10).fill(first), head], [first, 'g'.repeat(40), head], [head, first], [1, head]]) {
     await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, heads })).resolves.toBeUndefined()
+  }
+  for (const buildSuite of [null, {}, { patch: 'x'.repeat(220_001), command: 'npm test', runId: 'run' }]) {
+    await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, { ...input, buildSuite })).resolves.toBeUndefined()
   }
   expect(peerMergeCheck).not.toHaveBeenCalled()
 })

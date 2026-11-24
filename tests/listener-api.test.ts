@@ -5,6 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { createApi, type ApiHost } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
+import { ListenerWebhook } from '../src/main/core/listener-webhook'
 import { Listeners } from '../src/main/core/listeners'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -28,6 +29,8 @@ beforeEach(async () => {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Listeners)
+  await ctx.plugin(ListenerWebhook, { dataDir })
+  await ctx.listenerWebhook.ready
   projectId = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Operations' }).id
   const { id: agentId } = ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'free', model: '', instructions: '' })
   draft = {
@@ -82,6 +85,20 @@ it('rejects unsupported sources and agents outside the project business', async 
   expect(await api.list(projectId)).toEqual([])
 })
 
+it('shows the local endpoint and reveals its signing key only at issue or rotation', async () => {
+  const api = client(desktop)
+  const { id } = await api.save(projectId, draft)
+  const endpoint = await api.endpoint(projectId, id)
+  expect(endpoint).toEqual({ url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/), keyIssued: false })
+  const issued = await api.rotateKey(projectId, id)
+  expect(issued).toEqual({ url: endpoint.url, keyIssued: true, key: expect.stringMatching(/^[a-f0-9]{64}$/) })
+  expect(await api.endpoint(projectId, id)).toEqual({ url: endpoint.url, keyIssued: true })
+  expect(JSON.stringify(await api.list(projectId))).not.toContain(issued.key)
+  const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other' }).id
+  await expect(api.endpoint(other, id)).rejects.toThrow('Listener not found')
+  await expect(api.rotateKey(other, id)).rejects.toThrow('Listener not found')
+})
+
 it('refuses all listener calls from paired devices and linked computers', async () => {
   const { id } = await client(desktop).save(projectId, draft)
   for (const host of [
@@ -93,6 +110,7 @@ it('refuses all listener calls from paired devices and linked computers', async 
     const calls = [
       api.list(projectId), api.save(projectId, draft), api.pause(projectId, id, false),
       api.test(projectId, id, { event: 'ready' }), api.log(projectId, id), api.remove(projectId, id),
+      api.endpoint(projectId, id), api.rotateKey(projectId, id),
     ]
     await Promise.all(calls.map(call => expect(call).rejects.toThrow('computer itself')))
   }
@@ -103,7 +121,7 @@ it('refuses all listener calls from paired devices and linked computers', async 
 it('blocks desktops and paired devices from forwarding listener calls to another computer', () => {
   for (const host of [desktop, { ...desktop, local: false, scope: 'act' as const }]) {
     const { handlers } = createApi(ctx, host)
-    for (const method of ['list', 'save', 'pause', 'test', 'log', 'remove']) {
+    for (const method of ['list', 'save', 'pause', 'test', 'log', 'remove', 'endpoint', 'rotateKey']) {
       expect(() => handlers['nodes.call']!('linked-node', 'listeners.' + method, [projectId]))
         .toThrow('computer itself')
     }

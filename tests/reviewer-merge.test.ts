@@ -15,7 +15,7 @@ import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/mai
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -200,6 +200,48 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
   },
 )
+
+it('runs build proof on the peer only after reconstructing the unpublished task tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const command = 'npm test'
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command }] }))
+  write('unpublished', 'only on the builder\n')
+  const tree = await reviewedTree(repo)
+  const patch = execFileSync('git', ['diff', '--binary', base, tree], { cwd: repo, encoding: 'utf8' })
+  const runner = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    expect(cwd).not.toBe(repo)
+    expect(await reviewedTree(cwd)).toBe(tree)
+    expect(existsSync(join(cwd, 'unpublished'))).toBe(true)
+    return { code: 0, signal: null, timedOut: false, output: 'Finished the suite' }
+  })
+  const input = { base, head: base, tree, full: true, buildSuite: { patch, command, runId: 'build' } }
+  const turn = { code: 'peer-build', kind: 'build' as const, signal: AbortSignal.timeout(20_000) }
+  const linkedProject = { ...project, folder: repo }
+  expect(await checkPeerBuildSuite(linkedProject, task, { ...input, tree: '0'.repeat(40) }, turn, 20)).toBeUndefined()
+  expect(runner).not.toHaveBeenCalled()
+  expect(await checkPeerBuildSuite(linkedProject, task, input, turn, 20)).toMatchObject({
+    label: 'Tests', command, tree, status: 'passed', note: expect.stringContaining('Finished the suite'),
+  })
+  expect(runner).toHaveBeenCalledOnce()
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-peer-')
+})
+
+it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const cache = new CheckCache(dir, 'reviewer')
+  const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual', expectedTree: tree })
+  const check = vi.spyOn(shell, 'runShell')
+  const prepare = vi.spyOn(setup, 'runWorktreeSetup')
+  const turn = { code: 'peer-check', signal: AbortSignal.timeout(20_000) }
+  const input = { base, head, tree, full: true, reuseLocalProof: true }
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toBe(true)
+  expect(prepare).not.toHaveBeenCalled()
+  expect(check).not.toHaveBeenCalled()
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toBe(true)
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(check).toHaveBeenCalledOnce()
+})
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
   const origin = join(dir, 'origin')
@@ -745,7 +787,7 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
   const cache = new CheckCache(dir, 'owner')
-  const [built] = await runChecks({ folder: repo, full: true, cache })
+  const [built] = await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual' })
   task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
   if (moved === 'same content') advance('feature', 'new\n')
   if (moved === 'different content') advance('base-change', 'new on main')
@@ -764,14 +806,17 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
   const data = finished[0]![2].data
+  const setupEvents = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')
   expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
   if (moved === 'different content') {
+    expect(setupEvents).toHaveLength(1)
     expect(shellRun).toHaveBeenCalledOnce()
     expect(data.tree).not.toBe(tree)
     expect(data.reused).toBeUndefined()
   } else {
+    expect(setupEvents).toHaveLength(0)
     expect(shellRun).not.toHaveBeenCalled()
-    expect(data).toMatchObject({ tree, reused: true, proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
+    expect(data).toMatchObject({ tree, reused: true, proofProducer: 'manual', proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
       note: expect.stringMatching(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/) })
     expect(reusedChecks).toHaveBeenLastCalledWith(`${command} · ${data.note}`)
   }

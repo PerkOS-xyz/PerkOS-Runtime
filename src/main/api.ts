@@ -1,5 +1,6 @@
 import { parseSetting, personOnlySettings } from '../shared/sparky-settings'
 import { REVIEW_LIMIT } from '../shared/review-limit'
+import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../shared/review'
 import { workload } from '../coordinator/workload'
 import { journalComputers, journalFilter, localJournal, queryAll } from './core/logs-query'
@@ -41,6 +42,7 @@ import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, Ta
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
+import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -779,6 +781,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'listeners.test': (projectId, id, sample) => ctx.listeners.test(text(projectId, 'project'), text(id, 'listener'), sample),
     'listeners.log': (projectId, id) => ctx.listeners.log(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.endpoint': (projectId, id) => ctx.listenerWebhook.endpoint(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.rotateKey': (projectId, id) => ctx.listenerWebhook.rotateKey(text(projectId, 'project'), text(id, 'listener')),
     'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
@@ -1014,8 +1018,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
-    'tasks.mergeCheckComputer': projectId => {
+    'tasks.mergeCheckComputer': (projectId, suiteCommand) => {
       if (host.peer !== undefined && behind?.for.kind === 'sparky') {
+        if (typeof suiteCommand === 'string') return ctx.work.buildSuiteComputer(text(projectId, 'project'), suiteCommand)
         return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
       }
     },
@@ -1027,10 +1032,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
       const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
       const heads = field(request, 'heads')
+      const suite = field(request, 'buildSuite')
+      const patch = field(suite, 'patch'), command = field(suite, 'command'), runId = field(suite, 'runId')
+      const buildSuite = typeof patch === 'string' && Buffer.byteLength(patch) <= MAX_PROOF_PATCH_BYTES
+        && typeof command === 'string' && command.length <= 1024 && typeof runId === 'string' && runId.length <= 128
+        ? { patch, command, runId } : undefined
+      if (suite !== undefined && (!buildSuite || heads !== undefined)) return
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
-        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
+        const reuseLocalProof = field(request, 'reuseLocalProof') === true
+        const mergeAttemptId = field(request, 'mergeAttemptId')
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
+          ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
