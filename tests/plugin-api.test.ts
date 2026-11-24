@@ -19,6 +19,17 @@ test('rejects repeated pins, including escaped spellings of the same ID', () => 
   expect(() => parsePluginsLock(fixture('repeated.plugins.lock'))).toThrow(/repeated key "ffmpeg"/)
 })
 
+test('reads digest pins and requires a full lowercase SHA-256', () => {
+  const source = parsePluginsLock(fixture('plugins.lock')).source
+  const version = '0.1.0'
+  const parse = (sha256: string | undefined) =>
+    parsePluginsLock(JSON.stringify({ source, plugins: { ffmpeg: { version, sha256 } } }))
+  expect(parse('a'.repeat(64)).plugins.ffmpeg).toEqual({ version, sha256: 'a'.repeat(64) })
+  for (const invalid of [undefined, 'a'.repeat(63), 'G'.repeat(64), 'A'.repeat(64)]) {
+    expect(() => parse(invalid)).toThrow(/lock\.plugins\.ffmpeg\.sha256/)
+  }
+})
+
 test.each(cases.invalidSkillPaths)('rejects an invalid archive path %s', (file) => {
   expect(() => readPluginManifest({ ...manifest, use: [{ kind: 'skills', files: [file] }] }))
     .toThrow(/use\[0\]\.files\[0\]/)

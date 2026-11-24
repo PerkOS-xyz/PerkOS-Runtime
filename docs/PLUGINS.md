@@ -19,20 +19,27 @@ Runtime reads the declaration as data before consent. The reader checks the shap
 
 ## Desk lock file
 
-The [Social Video desk](https://github.com/PerkOS-xyz/PerkOS-Desk-Social-Video/blob/main/plugins.lock) ships a `plugins.lock` alongside its desk descriptor. The lock has a fixed catalogue `source` and a `plugins` map from IDs to exact SemVer versions.
+The [Social Video desk](https://github.com/PerkOS-xyz/PerkOS-Desk-Social-Video/blob/main/plugins.lock) ships a `plugins.lock` alongside its desk descriptor. The lock has a fixed catalogue `source` and a `plugins` map from IDs to pins. Each downloadable pin names an exact SemVer version and the SHA-256 of its `plugin.zip` as 64 lowercase hexadecimal characters.
 
 ```json
 {
   "source": "https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins",
-  "plugins": { "ffmpeg": "0.1.0", "impeccable": "0.1.0" }
+  "plugins": {
+    "ffmpeg": {
+      "version": "0.1.0",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  }
 }
 ```
 
-Runtime rejects duplicate keys, including repeated IDs written with JSON escapes. An empty or absent lock adds no plugins. The project will store the selected desk release and its resolved lock together. Another desk release can propose a new lock, with fresh consent for changed pins.
+Runtime rejects duplicate keys, including repeated IDs written with JSON escapes. Legacy version strings remain readable and resolve as unavailable until the desk supplies digests. An empty or absent lock adds no plugins. The project will store the selected desk release and its resolved lock together. Another desk release can propose a new lock, with fresh consent for changed pins.
+
+Runtime downloads `plugin.zip` from the catalogue's exact `id@version` release. Verified files are published atomically under `plugin-cache/<id>/<version>/<sha256>` in the Runtime data directory. The resolver allows up to 64 MiB of archive data, 256 MiB of extracted data, 4,096 entries and a 256 KiB root manifest. Archive names must use portable relative paths.
 
 ## Catalogue follow-ups
 
-- Agree on publishing the serialized manifest and any skill files as release assets, and on a trusted archive digest for verification and consent. The current lock pins versions only.
+- Publish the serialized manifest and any skill files in each release's `plugin.zip` and add the archive's trusted digest to the desk lock.
 - Define portable executable references and how to identify bundled executables by platform. Some declarations use `process.execPath` for probes, which needs a node-specific reference before release serialization.
 - Define structured license terms and a denial reason if required by the consent UI. The catalogue currently provides a license name, policy, and prose installation instructions.
 - Define per-capability integration mappings and skill seat targeting if a seat must receive only a subset of a plugin's integrations. Structured config overlays would also need a contract beyond `settings.env`.
