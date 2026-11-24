@@ -23,8 +23,8 @@ import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
-import { checkJournal, readChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
-import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
+import { checkJournal, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
 
@@ -122,7 +122,7 @@ function prepareMergeChecks(options: Parameters<typeof runWorktreeSetup>[0]): Re
 }
 
 /** Recreate the coordinator's checked tree from this project's own origin and configuration. */
-export async function checkPeerMerge(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn): Promise<boolean> {
+export async function checkPeerMerge(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn, cache?: CheckCache): Promise<boolean> {
   const folder = project.folder!
   const signal = turn.signal!
   const { base, head, heads, tree, full } = input
@@ -152,12 +152,16 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       }
       if (!await matches()) return false
       const journal = (phase: 'setup' | 'merge') => checkJournal(turn.log, turn.fields ?? {}, { kind: 'merge', phase, tree })
+      if (cache && input.reuseLocalProof === true && !heads &&
+        await canReuseSetup(temporary, folder, full) &&
+        await reuseChecks(temporary, tree, checks, full, cache, signal, journal('merge'))) return await matches()
       const setup = await prepareMergeChecks({
         projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
       if (setup === 'skipped') return false
       const results = await runChecks({
         folder: temporary, base, checks, full, workers, measureWorkers: true, signal, expectedTree: tree, retryUntouchedInPlace: false,
+        cache: heads === undefined ? cache : undefined, fresh: true, proofProducer: 'merge',
         checkMinutes: project.checkMinutes, onFinished: journal('merge'),
       })
       signal.throwIfAborted()
@@ -166,6 +170,17 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       await removeCheckWorktree(folder, temporary, turn, candidate)
     }
   })
+}
+
+async function canReuseSetup(worktree: string, projectRoot: string, full: boolean): Promise<boolean> {
+  try {
+    const setup = await readSetupCommand(worktree, projectRoot)
+    if (setup === undefined) return true
+    // The root checkout's fallback setup is outside the candidate's tree.
+    return (full || isSafeSetup(setup)) && await readSetup(worktree) === setup.trim()
+  } catch {
+    return false
+  }
 }
 
 export interface MergeAttempt {
@@ -723,9 +738,17 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         reportChecks(`Merge checks ran once for this task and ${others} more approved tasks.`)
       }
     }
-    const peerPassed = !groupPassed && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
+    const cached = !groupPassed && !settingsRerun && options.checkCache &&
+      await canReuseSetup(temporary!, project.folder ?? folder, full) &&
+      await reuseChecks(temporary!, tree, checksToRun, full, options.checkCache, signal, onFinished)
+    if (cached) {
+      await validateChecks()
+      reportChecks(cached.map(check => `${check.label} · ${check.note}`).join('\n'))
+    }
+    const peerPassed = !groupPassed && !cached && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full,
+      ...(!settingsRerun ? { reuseLocalProof: true } : {}), ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
     if (peerPassed) mergePhase(options.checkTurn, 'proof', { ...candidate, proofSource: 'peer' })()
-    const blocked = groupPassed || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
+    const blocked = groupPassed || cached || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
       progress?.()
       const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
@@ -734,6 +757,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (setup === 'skipped') wait('checks: dependency setup needs permission')
       const checks = await runChecks({
         folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
+        diagnoseUntouched: whenIdle,
         ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
         onLine: progress,
         onFinished: (check, duration, output, files, startLoad, outsideTest, metrics) => {

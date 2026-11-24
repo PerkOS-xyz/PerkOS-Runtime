@@ -252,12 +252,17 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   expect(runShell).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(599_999)
   expect(runShell).toHaveBeenCalledTimes(1)
+  vi.mocked(runShell).mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'FAIL tests/quiet.test.ts\nTest Files 1 failed' })
+    .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
   await vi.advanceTimersByTimeAsync(1)
   expect(await merge).toBe(notice)
   expect(reviewExit(notice).kind).toBe('none')
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(2)
-  expect(filesRetried).not.toHaveBeenCalled()
+  expect(runShell).toHaveBeenCalledTimes(3)
+  expect(filesRetried).toHaveBeenCalledWith(['tests/quiet.test.ts'], true)
+  expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
+    data: expect.objectContaining({ status: 'failed', diagnosticMs: expect.any(Number), diagnosticStatus: 'passed' }),
+  }))
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
     taskId: task.id,
     data: expect.objectContaining({ kind: 'merge', tree: 'merged-tree', durationMs: expect.any(Number), untouchedFailedFiles: ['tests/quiet.test.ts'] }),
@@ -466,8 +471,9 @@ it('keeps many untouched timeouts away from the builder when their headings scro
   expect(reviewExit(notice).kind).toBe('none')
   expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(2)
+  expect(runShell).toHaveBeenCalledTimes(3)
   expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+)?$/) }))
+  expect(runShell).toHaveBeenNthCalledWith(3, expect.objectContaining({ timeoutMs: 60_000, command: expect.stringContaining(slow.map(file => `'./${file}'`).join(' ')) }))
 })
 
 /** Vitest's output for one failure thrown from a source file, with a stack frame there and in node_modules. */
