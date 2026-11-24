@@ -897,16 +897,17 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   project.folder = join(dir, 'main')
   sh(repo, 'worktree', 'add', '--detach', project.folder, base)
   const runShell = shell.runShell
-  const installed: string[] = []
+  const installed = new Set<string>()
   const checked: string[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async args => {
     if (args.command === 'npm ci --include=dev --ignore-scripts --no-audit --no-fund') {
-      const result = await runShell({ ...args, env: { npm_config_cache: join(dir, 'npm-cache') } })
+      const result = await runShell({ ...args, env: { ...args.env, npm_config_cache: join(dir, 'npm-cache') } })
       expect(result.output, 'npm ci output').not.toMatch(/npm error/i)
       expect(result.code).toBe(0)
-      installed.push(args.cwd)
+      installed.add(args.cwd)
       return result
     }
+    if (process.platform !== 'darwin') expect(installed.has(args.cwd)).toBe(true)
     expect(existsSync(join(args.cwd, 'node_modules', 'fixture-dependency', 'index.js'))).toBe(true)
     checked.push(args.cwd)
     return runShell(args)
@@ -915,7 +916,8 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   expect(await run()).toContain('Waiting for you: checks: Tests')
   expect(checked.some(path => path.includes('perkos-merge-base-'))).toBe(true)
   expect(checked.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
-  expect(installed).toHaveLength(process.platform === 'darwin' ? 1 : 2)
+  // Retrying the candidate creates another copy. On macOS copies can reuse the first install.
+  expect(installed.size).toBeGreaterThan(0)
   expect(existsSync(join(repo, 'node_modules'))).toBe(false)
   expect(merged).toBe(false)
 })
