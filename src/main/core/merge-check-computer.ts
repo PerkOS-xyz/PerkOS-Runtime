@@ -21,6 +21,7 @@ export interface MergeCheckInput {
   heads?: string[]
   tree: string
   full: boolean
+  reuseLocalProof?: boolean
   mergeAttemptId?: string | undefined
 }
 

@@ -35,6 +35,8 @@ interface CheckMetrics {
   proofProducer?: CheckProofProducer | 'unknown'
   workerCap?: number
   effectiveWorkers?: number | null
+  diagnosticMs?: number
+  diagnosticStatus?: 'passed' | 'failed' | 'timed-out'
 }
 
 export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError, metrics?: CheckMetrics) => void
@@ -350,6 +352,28 @@ function ownFileResult(file: string, output: string, isolated = false): string {
   return 'result unavailable'
 }
 
+function cachedCheck(check: Check, tree: string, run: { at: number; durationMs: number }): TaskProof {
+  const time = new Date(run.at).toTimeString().slice(0, 5)
+  return { ...check, status: 'passed', tree, at: Date.now(),
+    note: `Reused the passing run from ${time} (same code)`, reusedFrom: run.at, savedMs: run.durationMs }
+}
+
+/** Only a complete set of local passes can replace setup and execution. */
+export async function reuseChecks(folder: string, expectedTree: string, checks: Check[], full: boolean, cache: CheckCache, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[] | undefined> {
+  if (!checks.length || (!full && checks.some(check => !isSafeCheck(check.command)))) return undefined
+  const identity = await checkIdentity(folder, signal)
+  signal?.throwIfAborted()
+  if (identity?.tree !== expectedTree) return undefined
+  const runs = await Promise.all(checks.map(check => cache.find(identity, check.command)))
+  signal?.throwIfAborted()
+  if (!runs.every(run => run !== undefined)) return undefined
+  return runs.map((run, index) => {
+    const check = cachedCheck(checks[index]!, identity.tree, run)
+    onFinished?.(check, 0, undefined, undefined, loadavg(), undefined, { proofProducer: run.producer ?? 'unknown' })
+    return check
+  })
+}
+
 /**
  * Run a task's checks in its worktree, one after another.
  * @param options.folder - the task's worktree.
@@ -360,7 +384,7 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
   const checkMinutes = options.checkMinutes ?? DEFAULT_CHECK_MINUTES
   const timeoutMs = checkMinutes * 60_000
@@ -386,9 +410,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const reused = before && !options.fresh ? await cache?.find(before, check.command) : undefined
     signal?.throwIfAborted()
     if (reused && before) {
-      const time = new Date(reused.at).toTimeString().slice(0, 5)
-      const reusedCheck: TaskProof = { ...check, status: 'passed', tree: before.tree, at: Date.now(),
-        note: `Reused the passing run from ${time} (same code)`, reusedFrom: reused.at, savedMs: reused.durationMs }
+      const reusedCheck = cachedCheck(check, before.tree, reused)
       proof.push(reusedCheck)
       options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad, undefined, { proofProducer: reused.producer ?? 'unknown' })
       continue
@@ -439,15 +461,28 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (base !== undefined && !failedFiles?.own.length && !complete) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
-        const command = options.retryUntouchedInPlace === false ? undefined : await fileCommand(folder, check.command)
+        const diagnostic = options.diagnoseUntouched && metrics && !found.unhandled
+          && failedFiles.untouched.every(file => !file.split('/').includes('..'))
+        const command = options.retryUntouchedInPlace === false && !diagnostic ? undefined : await fileCommand(folder, check.command)
         if (!failedFiles.own.length && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
-          result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs, env, ...(signal === undefined ? {} : { signal }) })
-          const passed = result.code === 0 && !result.timedOut
+          const diagnosticStarted = performance.now()
+          const retry = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: diagnostic ? Math.min(timeoutMs, 60_000) : timeoutMs, env, ...(signal === undefined ? {} : { signal }) }).catch(error => {
+            signal?.throwIfAborted()
+            if (!diagnostic) throw error
+            return undefined
+          })
+          const passed = retry?.code === 0 && !retry.timedOut
           options.onRetried?.(failedFiles.untouched, passed)
-          prefix += passed
-            ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
-            : 'Untouched files still failed when run alone.\n'
+          if (diagnostic) {
+            metrics.diagnosticMs = Math.round(performance.now() - diagnosticStarted)
+            metrics.diagnosticStatus = retry?.timedOut ? 'timed-out' : passed ? 'passed' : 'failed'
+          } else {
+            result = retry!
+            prefix += passed
+              ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
+              : 'Untouched files still failed when run alone.\n'
+          }
         }
       }
     }
