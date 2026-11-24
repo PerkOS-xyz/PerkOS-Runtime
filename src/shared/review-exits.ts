@@ -253,6 +253,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Waiting for you: multipart review approval incomplete$/, kind: 'retry', reason: 'the review must run again before merging', waitMs: 0 },
   { match: /diff too large for the reviewer/, kind: 'retry', reason: 'the review must run again to record what the reviewer read', waitMs: 0 },
   { match: /GitHub is still checking whether the pull request can merge/, kind: 'retry', reason: 'GitHub was still checking the pull request' },
+  { match: /^(Waiting for you: )?GitHub has not cleared this pull request for a merge train$/, kind: 'person', reason: 'the pull request needs GitHub merge clearance' },
   { match: /GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /, kind: 'retry', reason: 'GitHub or git failed for a moment' },
   { match: /GitHub could not .*(HTTP (5\d\d|429)|timed? ?out|ECONN|ETIMEDOUT|EAI_AGAIN|network|socket)/i, kind: 'retry', reason: 'GitHub failed for a moment' },
   { match: /GitHub could not /, kind: 'person', reason: 'GitHub refused the request' },
