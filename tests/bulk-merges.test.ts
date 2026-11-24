@@ -30,6 +30,7 @@ it('offers only current reviewed ready heads, excluding manual, active, foreign 
     task('backlog', { status: 'Backlog' }), task('other', { projectId: 'other' }),
     task('reviewing', { reviewAttempt: 'review' }), task('manual', { reviewNotice: 'Needs a manual merge on GitHub: changes package-lock.json (a sensitive path)' }),
     task('changed', { approvedHead: 'old' }), task('pr', { pr: 'https://github.com/a/b/pull/other' }),
+    task('archived', { cycleId: 'p:cycle:0' }),
     ...['blocked', 'merging', 'merged', 'retry'].map(state => task(state, { mergeRequest: { ...base.mergeRequest!, state } })),
   ]
   expect(readyMerges(project, [base, ...ineligible]).map(target => target.taskId)).toEqual(['t'])
@@ -46,13 +47,14 @@ it('submits only explicitly selected requests once, using the existing desktop m
 })
 
 it('rejects stale heads, requests and merger settings before issuing any decision', async () => {
-  for (const change of ['head', 'request', 'merger']) {
+  for (const change of ['head', 'request', 'merger', 'cycle']) {
     const tasks = [task()]
     const targets = readyMerges(project, tasks)
     const { api, outcomes, run } = setup(tasks)
     if (change === 'head') { tasks[0]!.approvedHead = 'new'; tasks[0]!.mergeRequest!.head = 'new' }
     if (change === 'request') tasks[0]!.mergeRequest!.id = 'new'
     if (change === 'merger') api.projects.list.mockResolvedValue([{ ...project, merger: { ...project.merger!, nodeId: 'mini' } }])
+    if (change === 'cycle') api.projects.list.mockResolvedValue([{ ...project, currentCycleId: 'p:cycle:2' }])
     await run(targets)
     expect(api.tasks.mergeDecision).not.toHaveBeenCalled()
     expect(outcomes[0]).toMatchObject({ state: 'failed', message: expect.stringContaining('changed') })

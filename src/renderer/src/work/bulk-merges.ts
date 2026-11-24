@@ -1,4 +1,5 @@
 import type { PerkosApi, Project, Task } from '../../../shared/contract'
+import { cycleTasks } from '../../../shared/cycles'
 import { mergeCardState } from '../../../shared/merges'
 import { manualMergeLine } from '../../../shared/review'
 
@@ -15,7 +16,7 @@ export interface ReadyMerge {
 
 /** Only the same requests the individual Merge control offers, with their reviewed heads intact. */
 export function readyMerges(project: Project, tasks: readonly Task[]): ReadyMerge[] {
-  return tasks.flatMap(task => {
+  return cycleTasks(project, tasks).flatMap(task => {
     const request = task.mergeRequest
     if (task.projectId !== project.id || task.status !== 'Review' || task.reviewAttempt || task.conflicts?.length
       || manualMergeLine(task) || mergeCardState(project, task) !== 'ready' || !request
@@ -23,7 +24,7 @@ export function readyMerges(project: Project, tasks: readonly Task[]): ReadyMerg
     return [{ taskId: task.id, code: task.code ?? '', name: task.name, requestId: request.id,
       head: request.head, pr: request.pr, summary: request.summary,
       identity: JSON.stringify([task.id, request.id, request.head, request.pr, task.approvalBy, task.mergeApproval?.at,
-        project.merger?.nodeId, project.merger?.agentId]),
+        project.merger?.nodeId, project.merger?.agentId, project.currentCycleId, task.cycleId]),
     }]
   })
 }

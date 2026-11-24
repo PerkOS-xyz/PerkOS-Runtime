@@ -2076,8 +2076,9 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .sparky-notes > header { flex-wrap: wrap; }
 .sparky-notes-bulk { padding: 8px 4px; font-size: 12px; }
 .bulk-merge-control { padding: 8px 12px; }
-.bulk-merge-dialog { width: min(760px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); box-sizing: border-box; overflow: hidden; }
+.bulk-merge-dialog { margin: auto; color: var(--text); width: min(760px, calc(100vw - 32px)); max-width: none; max-height: calc(100dvh - 32px); box-sizing: border-box; overflow: hidden; }
 .bulk-merge-dialog[open] { display: flex; flex-direction: column; }
+.bulk-merge-dialog::backdrop { background: var(--scrim); backdrop-filter: blur(6px); }
 .bulk-merge-dialog > h2, .bulk-merge-dialog > p, .bulk-merge-dialog > .dialog-actions { flex-shrink: 0; }
 .bulk-merge-body { min-height: 0; overflow-y: auto; overflow-wrap: anywhere; }
 .bulk-merge-list, .bulk-merge-results { list-style: none; padding: 0; }
