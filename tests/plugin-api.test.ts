@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
-import { parsePluginManifest, parsePluginsLock, readPluginManifest } from '../src/shared/plugin-api'
+import { classifyToolVersion, parsePluginManifest, parsePluginsLock, readPluginManifest } from '../src/shared/plugin-api'
+import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 
 function fixture(name: string): string {
   return readFileSync(new URL('./fixtures/tool-plugins/' + name, import.meta.url), 'utf8')
@@ -45,7 +46,7 @@ test('validates use kinds, license policies, and MCP seats', () => {
   expect(() => readPluginManifest({ ...manifest, license: { policy: 'unknown', name: 'Unknown' } }))
     .toThrow(/license\.policy/)
 
-  const server = { kind: 'mcp', id: 'server', command: manifest.detect.probe, seats: ['codex'] }
+  const server = { kind: 'mcp', id: 'server', command: manifest.detect!.probe, seats: ['codex'] }
   expect(readPluginManifest({ ...manifest, use: [server] }).use).toEqual([server])
   expect(() => readPluginManifest({ ...manifest, use: [{ ...server, seats: ['unknown'] }] }))
     .toThrow(/seats\[0\]/)
@@ -73,4 +74,32 @@ test('validates lock source, IDs, and exact release versions', () => {
   expect(() => parsePluginsLock(JSON.stringify({ ...lock, source: 'https://example.org/plugins' })))
     .toThrow(/lock\.source/)
   expect(() => parsePluginsLock(JSON.stringify({ ...lock, plugins: [] }))).toThrow(/lock\.plugins/)
+})
+
+test.each(sdk.cases)('matches the prerequisite SDK manifest fixture $name', ({ manifest: input, expected }) => {
+  expect(expected.catalogue).toBe('accept')
+  expect(parsePluginManifest(JSON.stringify(input))).toEqual(input)
+})
+
+test.each(sdk.observedVersions)('matches the prerequisite SDK version outcome for $version', ({ version, status }) => {
+  const plugin = readPluginManifest(sdk.cases[0]!.manifest)
+  expect(classifyToolVersion(plugin.prerequisites![0]!, version)).toMatchObject({ status })
+})
+
+test('rejects invalid and unsupported SDK prerequisite declarations before probing', () => {
+  const plugin = sdk.cases[0]!.manifest
+  const tool = plugin.prerequisites[0]!
+  for (const [patch, field] of [
+    [{ kind: 'service' }, 'kind'],
+    [{ versions: { minimum: '2.0.0', before: '2.0.0' } }, 'versions.before'],
+    [{ detect: { ...tool.detect, executable: './example-tool' } }, 'detect.executable'],
+    [{ detect: { ...tool.detect, versionFlag: 'install' } }, 'detect.versionFlag'],
+    [{ installInstructions: { android: 'Install' } }, 'installInstructions.android'],
+  ] as const) {
+    expect(() => readPluginManifest({ ...plugin, prerequisites: [{ ...tool, ...patch }] }))
+      .toThrow('prerequisites[0].' + field)
+  }
+  expect(() => readPluginManifest({ ...plugin, prerequisites: [tool, tool] })).toThrow('prerequisites[1].id')
+  expect(() => readPluginManifest({ ...plugin, runtimeApi: '^2.0.0' })).toThrow('runtimeApi')
+  expect(() => readPluginManifest({ ...plugin, detect: manifest.detect })).toThrow('detect')
 })

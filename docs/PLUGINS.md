@@ -17,6 +17,8 @@ The catalogue's [plugin-api](https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugin
 
 Runtime reads the declaration as data before consent. The reader checks the shape, kinds, versions, and relative skill paths. A `not-allowed` declaration retains the same shape as other policies. The consent flow must stop at that policy before probing or offering integrations.
 
+SDK manifest version `0.2` requires Runtime API `2.0.0` and replaces top-level `detect` with `prerequisites`. Each executable requirement names a bare command, a supported version flag, an optional literal stdout prefix, an inclusive minimum, an exclusive upper bound, and platform-specific installation instructions. Runtime checks the first stdout line in a host-controlled environment. The SDK’s version interval excludes prereleases and ignores build metadata.
+
 ## Desk lock file
 
 The [Social Video desk](https://github.com/PerkOS-xyz/PerkOS-Desk-Social-Video/blob/main/plugins.lock) ships a `plugins.lock` alongside its desk descriptor. The lock has a fixed catalogue `source` and a `plugins` map from IDs to pins. Each downloadable pin names an exact SemVer version and the SHA-256 of its `plugin.zip` as 64 lowercase hexadecimal characters.
@@ -33,7 +35,7 @@ The [Social Video desk](https://github.com/PerkOS-xyz/PerkOS-Desk-Social-Video/b
 }
 ```
 
-Runtime rejects duplicate keys, including repeated IDs written with JSON escapes. Legacy version strings remain readable and resolve as unavailable until the desk supplies digests. An empty or absent lock adds no plugins. The project will store the selected desk release and its resolved lock together. Another desk release can propose a new lock, with fresh consent for changed pins.
+Runtime rejects duplicate keys, including repeated IDs written with JSON escapes. Legacy version strings remain readable and resolve as unavailable until the desk supplies digests. An empty or absent lock adds no plugins. The catalogue can include the exact contents of `plugins.lock` as a JSON string in `pluginsLock` on the desk descriptor or catalogue detail response. Runtime validates the lock before saving it with the project's desk descriptor. Another desk release can propose a new lock, with fresh consent for changed pins.
 
 Runtime downloads `plugin.zip` from the catalogue's exact `id@version` release. Verified files are published atomically under `plugin-cache/<id>/<version>/<sha256>` in the Runtime data directory. The resolver allows up to 64 MiB of archive data, 256 MiB of extracted data, 4,096 entries and a 256 KiB root manifest. Archive names must use portable relative paths.
 
@@ -48,8 +50,8 @@ Runtime downloads `plugin.zip` from the catalogue's exact `id@version` release. 
 
 1. Resolve the pinned release and verify its archive against the agreed trusted digest in temporary staging, then read and validate the manifest as data. Verify identity against the pin and require bounded extraction with no traversal, links or special files. The digest identifies the approved bytes, while the fixed catalogue and its release review establish publisher trust.
 2. Show the person the publisher, release, license and install options, executable and probe arguments, capabilities and seats, affected node, and mandatory settings. Show detection as pending until consent. Declining leaves the tool unavailable for those seats. A disallowed license ends the flow and shows the license name and policy.
-3. Record consent against the project, node, pin (including digest) and approved seat grants before invoking the probe or installing anything. For a bundled tool, promote the verified files into Runtime-managed storage. For a tool installed by the person, show the vendor installation instructions if the executable is missing and let the person install it. Resume by probing on the execution node. Enable the integrations only after detection succeeds.
-4. Activate the verified release through a Runtime-owned Cordis plugin adapter. Give each activation its own disposable scope and register cleanup with Cordis effects. If activation fails midway, dispose the partial scope. On revocation, project removal or version replacement, remove registrations and staged seat config and stop owned processes. Keep shared cached files while another activation references them. Tools installed by the person stay under the person's control.
+3. Record consent against the project, execution node, digest pin and approved seat grants before probing. Runtime checks installed tools and shows per-node results and installation guidance on the project board. Recheck repeats detection on the same node. The host never installs tools or starts services during detection.
+4. Activate the verified release through a Runtime-owned Cordis plugin adapter. The adapter must call `desks.requirePluginReady` for the exact pin, seat, agent, and capability before activation and before each call. Give each activation its own disposable scope and register cleanup with Cordis effects. If activation fails midway, dispose the partial scope. On revocation, project removal or version replacement, remove registrations and staged seat config and stop owned processes. Keep shared cached files while another activation references them. Tools installed by the person stay under the person's control.
 
 ## How capabilities reach desk seats
 
@@ -61,6 +63,6 @@ The shell adapter exposes named commands under the seat's existing execution and
 
 1. **Publish and validate the contract.** Mirror the catalogue API and validate manifest and lock data in Runtime. Cover versions, repeated pins, invalid paths and blocked licenses with fixtures.
 2. **Resolve and stage exact releases.** Add a Runtime resolver and cache with digest verification and bounded extraction. Test moved tags, missing assets, corrupt archives and simultaneous resolution.
-3. **Add consent, detection and managed installation.** Add node-scoped install state and the person's review flow. Test decline, bundled and manual installation, detection failures and consent invalidation on pin changes.
+3. **Add consent and detection.** Add project- and node-scoped consent and the person's review and recheck flow. Test decline, manual installation, detection failures and consent invalidation on pin or node changes.
 4. **Activate and dispose Cordis scopes.** Register commands and mandatory settings through the adapter. Test partial activation rollback, teardown and coexistence of versions.
 5. **Bind desk seats for the first desk lock.** Add seat capability requests and Claude Code and Codex MCP and skill registration. Use the Social Video desk lock to resolve the pinned versions. Test seat isolation, unavailable capabilities, revocation and end-to-end setup with a fixture plugin.
