@@ -135,6 +135,17 @@ export interface ProjectRepository {
   revision: number
 }
 
+export type ProjectFolderStatus = 'ready' | 'missing' | 'moved' | 'mismatched' | 'unusable' | 'stale'
+
+/** A live check by the computer that owns the folder. Paths stay on that computer. */
+export interface ProjectFolderReadiness {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  status: ProjectFolderStatus
+}
+
 export interface Project {
   repository?: ProjectRepository
   /** The palette shared with other computers that work on this project. */
@@ -1939,6 +1950,7 @@ export interface PerkosApi {
     adopt(shared: { id: string; name: string; goal?: string; business?: string; repository?: ProjectRepository }): Promise<Project>
     /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
+    folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
