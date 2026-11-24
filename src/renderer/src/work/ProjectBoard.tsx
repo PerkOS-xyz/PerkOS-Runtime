@@ -497,6 +497,15 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   }, [project.id, doneRevision])
   const typical = pace?.projectId === project.id ? pace.typical : undefined
   const now = Date.now()
+  const holder = tasks.reduce<Task | undefined>((current, task) => {
+    const turn = task.mergeTurn
+    if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge' || !turn || turn.expiresAt <= now) return current
+    return !current?.mergeTurn || turn.startedAt > current.mergeTurn.startedAt ? task : current
+  }, undefined)
+  const held = holder?.mergeTurn
+  const turnStatus = held && holder
+    ? `Merge turn held by ${holder.code ?? holder.name} for ${now - held.startedAt < 60_000 ? 'less than a minute' : took(now - held.startedAt)}`
+    : undefined
   const current = project.currentCycleId ?? cycleId(project.id, 1)
   const shown = selected ?? current
   const readOnly = shown !== current
@@ -659,6 +668,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
         <div className="project-head-row project-head-secondary">{renderControls(secondaryControls)}
           <div className="project-control project-control-more"><button ref={moreButton} type="button" className="ghost" style={{ anchorName: moreAnchor }} popoverTarget={moreId} aria-label={maximized ? 'More project actions' : undefined}>More</button></div>
         </div>
+        {held && turnStatus && <p className="source" role="status" title={`Since ${new Date(held.startedAt).toLocaleString()} on ${held.computer}`}>{turnStatus}</p>}
         <section ref={moreRef} id={moreId} popover="auto" className="project-more" style={{ positionAnchor: moreAnchor }} aria-label="More project actions">
           {maximized ? renderControls(panelControls) :
             !columns && <button type="button" className="ghost icon-label" disabled={readOnly} onClick={() => { moreRef.current?.hidePopover(); setPlanning(true) }}><Sparkles aria-hidden="true" />Plan with Sparky</button>
@@ -765,6 +775,9 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                       const { kind, label } = states.get(task.id)!
                       return <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
                         compact={compact} stage={cardStage(task)} readOnly={readOnly || (task.cycleId ?? cycleId(project.id, 1)) !== current} liveWork={liveWork} today={today}
+                        mergeHolder={task.id !== holder?.id && task.status === 'Review' && task.dispatchState === 'awaiting_merge'
+                          && (mergeTurnLine(task) !== undefined || task.mergeRequest?.state === 'ready'
+                            || task.reviewNotice?.startsWith('Waiting for checks on ')) ? turnStatus : undefined}
                         buildWait={buildWaits?.projectId === project.id ? buildWaits.waits[task.id] : undefined}
                         run={suppliedRun(task.id)} stateKind={kind} stateLabel={label}
                         slowLine={compact ? slowCardLine(task, status === 'Backlog' ? undefined : typicalMs, now) : stillCardLine(task, typicalMs, now)}
@@ -938,7 +951,7 @@ function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: Build
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
-  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, stage,
+  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, stage, mergeHolder,
 }: {
   task: Task
   index: number
@@ -958,6 +971,7 @@ const TaskCard = memo(function TaskCard({
   approvalBusy: boolean
   approvalError?: string
   slowLine?: string
+  mergeHolder?: string | undefined
   buildWait?: BuildWait | undefined
   today: number
   lit: boolean
@@ -1055,7 +1069,9 @@ const TaskCard = memo(function TaskCard({
     </span>
   )
   const mergeOutput = mergeFailureOutput(task)
-  const turnNotice = mergeTurnLine(task)
+  const withoutOldHolder = (notice: string | undefined) => mergeHolder ? notice?.replace(/ \(held by .+\)\.$/, '.') : notice
+  const turnNotice = withoutOldHolder(mergeTurnLine(task))
+  const holderStatus = mergeHolder && <span className="board-card-live" role="status">{mergeHolder}</span>
   const approveAction = !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
     && !['awaiting_merge', 'working', 'queued'].includes(task.dispatchState ?? '') && run === undefined && away === undefined && !wasMerged(task)
     && <button type="button" className="ghost board-card-approve"
@@ -1078,7 +1094,7 @@ const TaskCard = memo(function TaskCard({
     const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
       : !connectionWait && queuedNotice ? <span className="board-card-live" role="status">{queuedNotice}</span>
       : !connectionWait && boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
-      : quiet && (turnNotice ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnNotice ?? ownerMerge}</span>
+      : quiet && (turnNotice ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnNotice ?? withoutOldHolder(ownerMerge)}</span>
       : (task.reviewNotice === REVIEW_AGAIN || isReviewAfterMain(task.reviewNotice)) ? <span className="board-card-review" data-sentence={reviewSentence}>{reviewText}</span>
       : attention && repairNote !== undefined ? <span className="board-card-repair" title={repairNote}>{repairNote}</span>
       : attention && task.conflicts !== undefined ? <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>
@@ -1091,7 +1107,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{status}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{status}{holderStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1132,7 +1148,8 @@ const TaskCard = memo(function TaskCard({
             {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}
           </span>
         )}
-        {ownerMerge !== undefined && <span className="board-card-live" role="status">{ownerMerge}</span>}
+        {holderStatus}
+        {ownerMerge !== undefined && <span className="board-card-live" role="status">{withoutOldHolder(ownerMerge)}</span>}
         {ownerMerge === undefined && turnNotice !== undefined && mergeCardState(project, task) === undefined && <span className="board-card-live" role="status">{turnNotice}</span>}
         {ownerMerge === undefined && turnNotice === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || isReviewAfterMain(task.reviewNotice))) && task.status !== 'Done' && <span className="board-card-review" data-sentence={reviewSentence} data-long={reviewText.length > 40} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
@@ -1143,7 +1160,7 @@ const TaskCard = memo(function TaskCard({
         {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
         {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
         {!readOnly && ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
-        {!readOnly && task.status !== 'Done' && (!custom || stage.kind === 'approve') && <MergeApproval project={project} task={task} />}
+        {!readOnly && task.status !== 'Done' && (!custom || stage.kind === 'approve') && <MergeApproval project={project} task={task} turnNotice={turnNotice} />}
         {run === undefined && away === undefined && (checks.length > 0 || mergePassed !== undefined) && (task.status === 'Review' || task.status === 'Done') && (
           <span className="board-card-checks" data-failed={!merged && failed > 0} data-earlier={earlierChecks || undefined}>{doneCheckSummary}</span>
         )}

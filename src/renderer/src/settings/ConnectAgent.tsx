@@ -1,6 +1,10 @@
 import { SettingRow, SettingSelect } from './SettingControls'
 import { useEffect, useState } from 'react'
-import { agentClients, agentSetup, type AgentClient, type AgentConnection, type AgentLaunch, type AgentPairing } from '../../../shared/agent-setup'
+import {
+  agentClients, agentInvitationPrompt, agentPermissions,
+  type AgentClient, type AgentConnection, type AgentPermission, type ConnectedAgent,
+} from '../../../shared/agent-setup'
+import type { Project } from '../../../shared/contract'
 
 declare global {
   interface Window {
@@ -9,22 +13,34 @@ declare global {
 }
 
 export function ConnectAgent({ connection, enabled }: { connection: AgentConnection; enabled: boolean }) {
-  const [launch, setLaunch] = useState<AgentLaunch>()
-  const [pairing, setPairing] = useState<AgentPairing>()
   const [client, setClient] = useState<AgentClient>('claude')
-  const [now, setNow] = useState(Date.now)
+  const [permission, setPermission] = useState<AgentPermission>('view')
+  const [projects, setProjects] = useState<Project[]>([])
+  const [projectId, setProjectId] = useState('')
+  const [agents, setAgents] = useState<ConnectedAgent[]>([])
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
-  const [connected, setConnected] = useState(false)
 
   useEffect(() => {
-    if (!pairing || connected) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [pairing, connected])
+    let active = true
+    const refresh = () => void connection.list?.().then(value => {
+      if (active) setAgents(value)
+    }, failure => { if (active) setFeedback(String(failure)) })
+    const off = window.perkos.onEvent(event => { if (event.type === 'remote') refresh() })
+    refresh()
+    const timer = setInterval(refresh, 5000)
+    return () => { active = false; off(); clearInterval(timer) }
+  }, [connection])
 
-  const setup = launch && agentSetup(launch, client)
-  const code = enabled && !connected && pairing && pairing.expiresAt > now ? pairing.code : undefined
+  const needsProjects = permission === 'work' || agents.some(agent => agent.projectId !== undefined)
+  useEffect(() => {
+    if (!needsProjects) return
+    let active = true
+    void window.perkos.projects.list().then(value => { if (active) setProjects(value) },
+      failure => { if (active) setFeedback(String(failure)) })
+    return () => { active = false }
+  }, [needsProjects])
+
   const run = async (action: () => Promise<void>): Promise<void> => {
     setBusy(true)
     setFeedback('')
@@ -41,44 +57,49 @@ export function ConnectAgent({ connection, enabled }: { connection: AgentConnect
     <section className="devices-mcp" aria-labelledby="devices-mcp-title">
       <div className="devices-switch">
         <div>
-          <b id="devices-mcp-title">Connect your agent</b>
-          <span>{enabled ? 'Use an MCP client on this computer to coordinate the board.' : 'Turn on access above to pair an MCP client on this computer.'}</span>
+          <b id="devices-mcp-title">Connect local agents</b>
+          <span>{enabled ? 'Paste the invitation prompt into your agent session within 15 minutes.' : 'Turn on remote access above to issue invitations.'}</span>
         </div>
-        <button type="button" className="ghost" disabled={!enabled || busy} onClick={() => void run(async () => {
-          const command = launch ?? await connection.launch()
-          const opened = command && await connection.pair()
-          if (!opened) throw new Error('The desktop app could not open an agent pairing code.')
-          setLaunch(command)
-          setPairing(opened)
-          setNow(Date.now())
-          setConnected(false)
-        })}>{pairing ? 'Open a new code' : 'Open pairing code'}</button>
+        <button type="button" className="primary" disabled={!enabled || busy || (permission === 'work' && !projects.some(project => project.id === projectId))}
+          onClick={() => void run(async () => {
+            const launch = await connection.launch()
+            const invitation = launch && await connection.pair(permission, permission === 'work' ? projectId : undefined)
+            if (!launch || !invitation) throw new Error('The desktop app could not create an invitation.')
+            await navigator.clipboard.writeText(agentInvitationPrompt(launch, client, invitation, permission))
+            setFeedback('Invitation copied. Paste it into your agent session.')
+          })}>Copy invitation prompt</button>
       </div>
-      {setup && <>
-        <SettingRow label="MCP client" help="Choose the client to configure.">
-          <SettingSelect label="MCP client" value={client} disabled={busy}
-            onChange={value => { setClient(value as AgentClient); setFeedback('') }}
-            options={Object.entries(agentClients).map(([value, label]) => ({ value, label }))} />
-        </SettingRow>
-        <p>{setup.file ? <>Add this entry to <code>{setup.file}</code>, keeping existing settings, then reload the client.</> : 'Use these values for a local stdio server named perkos.'}</p>
-        <pre aria-label={agentClients[client] + ' configuration'}>{setup.config}</pre>
-        <div className="devices-mcp-actions">
-          <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
-            await navigator.clipboard.writeText(setup.config)
-            setFeedback('Configuration copied.')
-          })}>Copy configuration</button>
-          <button type="button" className="ghost" disabled={busy || !enabled} onClick={() => void run(async () => {
-            if (pairing && await connection.test(pairing.id)) {
-              setConnected(true)
-              setFeedback('Connected. PerkOS received your agent’s pairing call.')
-            } else {
-              setFeedback('No pairing call received yet. Ask your agent to call pair with the current code.')
-            }
-          })}>Test</button>
-        </div>
-        {code && <p>Ask your agent to call the <code>pair</code> tool on <code>perkos</code> with code <strong>{code}</strong>, then click Test.</p>}
-        {enabled && !connected && !code && <p>Open a new pairing code if your agent has not paired yet.</p>}
-      </>}
+      <SettingRow label="MCP client" help={null}>
+        <SettingSelect label="MCP client" value={client} disabled={busy}
+          onChange={value => setClient(value as AgentClient)}
+          options={Object.entries(agentClients).map(([value, label]) => ({ value, label }))} />
+      </SettingRow>
+      <SettingRow label="Agent permission" help={null}>
+        <SettingSelect label="Agent permission" value={permission} disabled={busy}
+          onChange={value => setPermission(value as AgentPermission)}
+          options={Object.entries(agentPermissions).map(([value, label]) => ({ value, label }))} />
+      </SettingRow>
+      {permission === 'work' && <SettingRow label="Project or board" help={null}>
+        <SettingSelect label="Project or board" value={projectId} disabled={busy}
+          onChange={setProjectId} options={[{ value: '', label: 'Choose a project or board' },
+            ...projects.map(project => ({ value: project.id, label: project.name }))]} />
+      </SettingRow>}
+      {agents.length > 0 && <ul className="devices-list" aria-label="Connected local agents">
+        {agents.map(agent => <li key={agent.id}>
+          <div>
+            <b>{agent.name}</b>
+            <span>{agentPermissions[agent.permission]}{agent.projectId && ' · ' + (projects.find(project => project.id === agent.projectId)?.name ?? agent.projectId)}</span>
+            {agent.manageAgents && <span>May create and edit agents</span>}
+            {agent.removeProjects && <span>May delete projects</span>}
+            <span>{agent.lastCallAt === undefined ? 'No call recorded' : 'Last call ' + new Date(agent.lastCallAt).toLocaleString()}</span>
+          </div>
+          <button type="button" className="ghost" disabled={busy} aria-label={'Revoke ' + agent.name}
+            onClick={() => void run(async () => {
+              await window.perkos.remote.revoke(agent.id)
+              setAgents(current => current.filter(each => each.id !== agent.id))
+            })}>Revoke</button>
+        </li>)}
+      </ul>}
       {feedback && <p role="status">{feedback}</p>}
     </section>
   )

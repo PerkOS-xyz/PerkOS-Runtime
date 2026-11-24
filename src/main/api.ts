@@ -41,6 +41,7 @@ import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, Ta
 import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
+import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -92,6 +93,7 @@ export interface ApiHost {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  workProjectId?: string
   deviceId?: string
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
   device?: string
@@ -125,6 +127,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'projects.shareRepository',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -332,7 +335,18 @@ function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
   const available = () => {
     const deviceId = workDevice(host)
     const orders = ctx.get('workOrders')
-    const bots = ctx.bots.list().filter(bot => bot.runtime === 'session' && bot.model === deviceId)
+    const { workProjectId } = host
+    const runs = workProjectId === undefined ? undefined : ctx.work.states()
+    const bots = ctx.bots.list().filter(bot => {
+      if (bot.runtime !== 'session' || bot.model !== deviceId) return false
+      if (runs === undefined) return true
+      const order = orders?.open(bot.id)
+      return order !== undefined && runs.some(run => {
+        if (run.agentId !== bot.id || run.projectId !== workProjectId || run.state !== 'working' || run.phase !== undefined) return false
+        const task = ctx.projects.task(run.taskId)
+        return task !== undefined && task.projectId === workProjectId && (task.worktree ?? ctx.projects.project(run.projectId)?.folder) === order.folder
+      })
+    })
     const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
     if (orders !== undefined) workClaims.set(orders, claims)
     const taken = bots.find(bot => claims.get(bot.id) === deviceId && orders?.open(bot.id)?.takenAt !== undefined)
@@ -766,6 +780,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'listeners.test': (projectId, id, sample) => ctx.listeners.test(text(projectId, 'project'), text(id, 'listener'), sample),
     'listeners.log': (projectId, id) => ctx.listeners.log(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.endpoint': (projectId, id) => ctx.listenerWebhook.endpoint(text(projectId, 'project'), text(id, 'listener')),
+    'listeners.rotateKey': (projectId, id) => ctx.listenerWebhook.rotateKey(text(projectId, 'project'), text(id, 'listener')),
     'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
     'routines.save': async (id, value) => {
@@ -808,15 +824,26 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     })),
     'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
       origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
-    'projects.adopt': value => ctx.projects.adopt({
-      id: text(field(value, 'id'), 'project'),
-      ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
-        || Array.isArray(field(value, 'boardColumns')) || Array.isArray(field(field(field(value, 'desk'), 'descriptor'), 'columns'))
-        ? { localWorkflow: true } : {}),
-      name: text(field(value, 'name'), 'name'),
-      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
-      ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
-    }),
+    'projects.adopt': value => {
+      const { folder: _folder, ...adopted } = ctx.projects.adopt({
+        id: text(field(value, 'id'), 'project'),
+        ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
+          || Array.isArray(field(value, 'boardColumns')) || Array.isArray(field(field(field(value, 'desk'), 'descriptor'), 'columns'))
+          ? { localWorkflow: true } : {}),
+        name: text(field(value, 'name'), 'name'),
+        ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+        ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
+        repository: field(value, 'repository'),
+      })
+      return adopted
+    },
+    'projects.shareRepository': async (id, revision) => {
+      const projectId = text(id, 'project')
+      if (!await ctx.projects.resolveRepository(projectId, { replaceRevision: typeof revision === 'number' ? revision : undefined })) {
+        throw new Error('Choose a shared project with a local checkout.')
+      }
+      return ctx.projects.project(projectId)
+    },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
@@ -902,6 +929,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'sparky.chat': (id, value, seconds = 120) => {
       workDevice(host)
       const projectId = optionalText(id, 'project')
+      if (host.workProjectId !== undefined && host.workProjectId !== projectId) throw new Error('This agent may only work on its invited project.')
       const message = text(value, 'message').trim()
       if (!message) throw new Error('Write a message first.')
       if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 600) {
@@ -913,6 +941,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'sparky.confirm': async (id, proposalId, choice) => {
       workDevice(host)
       const projectId = optionalText(id, 'project')
+      if (host.workProjectId !== undefined && host.workProjectId !== projectId) throw new Error('This agent may only work on its invited project.')
       const proposal = text(proposalId, 'proposal')
       if (choice !== 'do' && choice !== 'cancel') throw new Error('Choose Do it or Cancel.')
       await (projectId === undefined
@@ -1004,7 +1033,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
-        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
+        const reuseLocalProof = field(request, 'reuseLocalProof') === true
+        const mergeAttemptId = field(request, 'mergeAttemptId')
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
+          ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}) })
       }
     },
     'tasks.create': async value => {
@@ -1634,6 +1667,24 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
+      if (method === 'projects.adopt' && Array.isArray(args)) {
+        const value = args[0]
+        const id = text(field(value, 'id'), 'project')
+        const name = text(field(value, 'name'), 'name')
+        const goal = optionalText(field(value, 'goal'), 'goal')
+        const business = optionalText(field(value, 'business'), 'business')
+        const initiator = through()
+        return (async () => {
+          const repository = await ctx.projects.resolveRepository(id)
+          if (ctx.projects.isLocalOnly(id)) throw new Error('Custom boards stay on this computer.')
+          return ctx.nodes.call(computer, method, [{
+            id, name,
+            ...(goal === undefined ? {} : { goal }),
+            ...(business === undefined ? {} : { business }),
+            ...(repository === undefined ? {} : { repository }),
+          }], initiator)
+        })()
+      }
       const sent = Array.isArray(args) ? args : []
       const call = () => ctx.nodes.call(computer, text(method, 'call'), sent, through())
       const sync = ctx.get('oplogSync')

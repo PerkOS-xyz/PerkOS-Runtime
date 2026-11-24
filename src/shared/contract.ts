@@ -1,4 +1,25 @@
-import type { ProjectTheme } from './themes'
+import type { ProjectTheme, ThemeTemplate } from './themes'
+
+export interface PublishedThemeTemplate {
+  id: string
+  version: number
+  theme: ThemeTemplate
+}
+
+export interface ThemeCatalogueResult {
+  themes: PublishedThemeTemplate[]
+  offlineSince?: number
+}
+
+export interface RuntimeThemeCatalogue {
+  list(): Promise<ThemeCatalogueResult>
+}
+
+declare global {
+  interface Window {
+    runtimeThemeCatalogue?: RuntimeThemeCatalogue
+  }
+}
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
@@ -104,7 +125,15 @@ export interface ProjectDecisions {
   }>
 }
 
+/** The canonical GitHub repository approved for this project. */
+export interface ProjectRepository {
+  owner: string
+  name: string
+  revision: number
+}
+
 export interface Project {
+  repository?: ProjectRepository
   /** The palette shared with other computers that work on this project. */
   theme?: ProjectTheme
   /** Business name retained in the shared project log. */
@@ -328,7 +357,7 @@ export interface TaskConflict {
 /** Who sent a task's work back to its builder. */
 export type FeedbackBy = 'person' | 'reviewer' | 'sparky'
 
-export type DispatchState = 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
+export type DispatchState = 'prerequisite_wait' | 'command_retry' | 'after_update' | 'queued' | 'working' | 'awaiting_merge' | 'held' | 'failed'
 
 export interface TaskDiffFile {
   path: string
@@ -460,6 +489,23 @@ export interface Listener {
   createdAt: number
 }
 
+/** The address on the owning computer and whether a signing key has been issued. */
+export interface ListenerWebhookEndpoint {
+  url: string
+  keyIssued: boolean
+}
+
+/**
+ * The key is returned only when issued or rotated. Use it as a UTF-8 string
+ * for HMAC-SHA256 over the exact bytes of timestamp + LF + delivery ID + LF + body.
+ * Send the Unix timestamp in seconds in X-PerkOS-Timestamp, the stable delivery ID
+ * in X-PerkOS-Delivery, and sha256=<lowercase hex digest> in X-PerkOS-Signature.
+ */
+export interface ListenerWebhookKey extends ListenerWebhookEndpoint {
+  keyIssued: true
+  key: string
+}
+
 export type ListenerDraft = Pick<Listener, 'name' | 'source' | 'rule' | 'action'> & { id?: string }
 
 export interface ListenerEvent {
@@ -582,6 +628,7 @@ export interface Task {
   /** Runs in a row that failed. */
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
+  mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
@@ -1502,6 +1549,7 @@ export interface ComputerVersion {
   updatePending?: boolean
   updateForcedUntil?: number
   updatePendingSince?: number
+  updatePlannedAt?: number
   mergeUpdateWaitSince?: number
   updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
   updatingTo?: string
@@ -1859,6 +1907,8 @@ export interface PerkosApi {
     test(projectId: string, id: string, sample: unknown): Promise<ListenerTestResult>
     log(projectId: string, id: string): Promise<ListenerRun[]>
     remove(projectId: string, id: string): Promise<void>
+    endpoint(projectId: string, id: string): Promise<ListenerWebhookEndpoint>
+    rotateKey(projectId: string, id: string): Promise<ListenerWebhookKey>
   }
   routines: {
     list(projectId: string): Promise<Routine[]>
@@ -1881,7 +1931,9 @@ export interface PerkosApi {
      * Take on a project another computer works on, under the same id, so both computers' work
      * shows as one project. Called on this computer by a linked one; its folder here is chosen here.
      */
-    adopt(shared: { id: string; name: string; goal?: string; business?: string }): Promise<Project>
+    adopt(shared: { id: string; name: string; goal?: string; business?: string; repository?: ProjectRepository }): Promise<Project>
+    /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
+    shareRepository(id: string, replaceRevision?: number): Promise<Project>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

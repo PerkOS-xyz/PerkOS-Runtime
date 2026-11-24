@@ -198,6 +198,18 @@ it('shows the forced builder hold and its remaining time', async () => {
   expect(container.textContent).toContain('Starts after this computer updates (forced, about 6 min)')
 })
 
+it.each([true, false])('shows the planned update or active builder hold on the computer card (draining: %s)', async draining => {
+  const planned = Date.now() + 12 * 60_000
+  window.perkos.nodes.self.mockResolvedValue({
+    name: 'Here', keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: Date.now(),
+    ...(draining ? { updateDraining: true, updateWaitReason: 'current work' } : { updatePlannedAt: planned }),
+  })
+  await render()
+  const card = container.querySelector('[aria-label="This computer"]')
+  expect(card.textContent).toContain(draining ? 'Builders held for update · Waiting for current work to finish'
+    : 'Next update planned for ' + new Date(planned).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))
+})
+
 function routerOverview() {
   const statuses = Object.fromEntries([['here', 'Here'], ...nodes.map(node => [node.id, node.name])].map(([id, name]) => [
     id, { name, limit: 3, builderSetting: 3, working: 2, builders: [{ free: true }, { free: true }, { free: true }, { free: true }, { free: false }] },

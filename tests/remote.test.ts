@@ -2,6 +2,8 @@ import { legacyComputer } from './link-fixture'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
+import { projectBuilders } from '../src/main/core/runtime'
+import { WorkOrders } from '../src/main/core/work-orders'
 import { sharedData } from './shared-data'
 import { execFile } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -210,37 +212,110 @@ describe('remote access', () => {
     socket.close()
   })
 
-  it('confirms the exact agent pairing and keeps its scope below approval', async () => {
-    expect(() => remote.pairAgent()).toThrow('Turn on access')
-    await remote.enable()
-    const pairing = remote.pairAgent()
-    expect(pairing.code).toMatch(/^\d{6}$/)
-    expect(remote.status().pairing).toBeUndefined()
-    expect(remote.testAgent(pairing.id)).toBe(false)
-    expect((await pairWith(pairing.code)).status).toBe(403)
+  const redeem = (code: string) => fetch(`${base}/pair`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', connection: 'close' },
+    body: JSON.stringify({ code, name: 'Codex agent', scope: 'coordinate', mcp: true, buildTasks: true }),
+  })
 
-    const pair = () => fetch(`${base}/pair`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', connection: 'close' },
-      body: JSON.stringify({ code: pairing.code, name: 'Codex coordinator', scope: 'coordinate' }),
-    })
+  it('creates local-only invitations that expire after 15 minutes and can be redeemed once', async () => {
+    expect(() => remote.pairAgent('view')).toThrow('Turn on access')
+    await remote.enable()
+    expect(() => remote.pairAgent('act')).toThrow('Choose what')
+    expect(() => remote.pairAgent('work', 'missing')).toThrow('Choose the project')
+    const before = Date.now()
+    const invitation = remote.pairAgent('view')
+    expect(invitation.code).toMatch(/^agent-[A-Za-z0-9_-]{43}$/)
+    expect(invitation.expiresAt).toBeGreaterThanOrEqual(before + 900_000)
+    expect(invitation.expiresAt).toBeLessThanOrEqual(Date.now() + 900_000)
+    expect(remote.status().pairing).toBeUndefined()
+    expect((await pairWith(invitation.code)).status).toBe(403)
     const listening = (remote as unknown as { server: Server }).server
     listening.prependOnceListener('request', request => {
       Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
     })
-    expect((await pair()).status).toBe(403)
-    const paired = await pair()
+    expect((await redeem(invitation.code)).status).toBe(403)
+
+    const expired = remote.pairAgent('coordinate')
+    const results = await Promise.all([redeem(invitation.code), redeem(invitation.code)])
+    expect(results.map(result => result.status).sort()).toEqual([200, 410])
+    const reused = results.find(result => result.status === 410)!
+    expect(await reused.json()).toMatchObject({ error: expect.stringContaining('already used') })
+
+    const now = vi.spyOn(Date, 'now').mockReturnValue(expired.expiresAt)
+    try {
+      const refused = await redeem(expired.code)
+      expect(refused.status).toBe(410)
+      expect(await refused.json()).toMatchObject({ error: expect.stringContaining('expired') })
+    } finally {
+      now.mockRestore()
+    }
+  })
+
+  it('leaves an invitation usable when saving the device fails', async () => {
+    await remote.enable()
+    const invitation = remote.pairAgent('coordinate')
+    vi.mocked(writeJson).mockImplementationOnce(() => { throw new Error('write failed') })
+    expect((await redeem(invitation.code)).status).toBe(500)
+    expect(remote.connectedAgents()).toEqual([])
+    expect((await redeem(invitation.code)).status).toBe(200)
+  })
+
+  it.each(['view', 'coordinate', 'work'] as const)('grants only the %s invitation permissions and revokes the token', async permission => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Invited board' })
+    const otherBoard = ctx.projects.create({ orgId: project.orgId, name: 'Other board' })
+    const orders = new WorkOrders()
+    ctx.provide('workOrders', orders)
+    await remote.enable()
+    const invitation = remote.pairAgent(permission, project.id)
+    const paired = await redeem(invitation.code)
     expect(paired.status).toBe(200)
-    const { deviceId } = await paired.json() as { deviceId: string }
-    expect((await pair()).status).toBe(410)
-    expect(remote.testAgent(pairing.id)).toBe(true)
-    expect(remote.testAgent('another pairing')).toBe(false)
-    expect(remote.status().devices).toMatchObject([{ id: deviceId, scope: 'coordinate', mcp: true }])
-    expect(() => remote.setScope(deviceId, 'act')).toThrow('look or coordinate')
-    remote.setScope(deviceId, 'view')
-    remote.setScope(deviceId, 'coordinate')
+    const { deviceId, token } = await paired.json() as { deviceId: string; token: string }
+    expect(remote.status().devices).toEqual([expect.objectContaining({
+      id: deviceId, scope: permission === 'view' ? 'view' : 'coordinate', mcp: true,
+    })])
+    expect(remote.status().devices[0]?.buildTasks).toBe(permission === 'work' ? true : undefined)
+    expect(remote.connectedAgents()).toEqual([{
+      id: deviceId, name: 'Codex agent', permission, projectId: permission === 'work' ? project.id : undefined,
+      lastCallAt: undefined, manageAgents: undefined, removeProjects: undefined,
+    }])
+    const builder = ctx.bots.list().find(bot => bot.model === deviceId)
+    let taskId: string | undefined
+    let released: Promise<unknown> | undefined
+    if (permission === 'work') {
+      expect(builder).toMatchObject({ runtime: 'session', orgId: project.orgId })
+      const newBoard = ctx.projects.create({ orgId: project.orgId, name: 'Board created after pairing' })
+      expect(projectBuilders(ctx, ctx.projects.project(project.id)!).candidates).toContainEqual(builder)
+      for (const board of [otherBoard, newBoard]) {
+        expect(projectBuilders(ctx, ctx.projects.project(board.id)!).candidates).not.toContainEqual(builder)
+      }
+      taskId = ctx.projects.createTask({ projectId: project.id, name: 'Assigned work', agentId: builder!.id }).id
+      released = orders.offer({ agentId: builder!.id, folder: dataDir, prompt: 'Assigned work' }).catch(error => error)
+    } else expect(builder).toBeUndefined()
+    expect((await fetch(base + '/auth', bearer(token))).status).toBe(204)
+
+    expect(remote.connectedAgents()[0]?.lastCallAt).toBeUndefined()
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
+    await new Promise(resolve => socket.once('open', resolve))
+    const reply = new Promise<{ result: { scope: string } }>(resolve => socket.on('message', raw => {
+      const message = JSON.parse(String(raw))
+      if (message.id === 1) resolve(message)
+    }))
+    socket.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] }))
+    expect((await reply).result.scope).toBe(permission === 'view' ? 'view' : 'coordinate')
+    expect(remote.connectedAgents()[0]?.lastCallAt).toEqual(expect.any(Number))
+    const closed = new Promise(resolve => socket.once('close', resolve))
     remote.revoke(deviceId)
-    expect(remote.testAgent(pairing.id)).toBe(false)
+    expect(await closed).toBe(4401)
+    expect(remote.connectedAgents()).toEqual([])
+    expect((await fetch(base + '/auth', bearer(token))).status).toBe(401)
+    if (builder !== undefined) {
+      expect(ctx.bots.get(builder.id)).toBeUndefined()
+      expect(ctx.projects.task(taskId!)?.agentId).toBeUndefined()
+      expect(await released).toEqual(new Error('The local agent connection was revoked.'))
+    }
   })
 
   it('pairs a device once with the code, then serves the API over a WebSocket', async () => {

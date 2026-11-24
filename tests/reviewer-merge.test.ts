@@ -15,7 +15,7 @@ import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/mai
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -73,6 +73,96 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
 
+it('correlates candidate phases, both queues and the final outcome', async () => {
+  const write = vi.fn()
+  const attemptFinished = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options,
+    checkTurn: { code: 'T', log: { write } as never },
+    beforeTurn: () => {},
+    runAttempt: run => run(),
+    attemptFinished,
+  })).toContain('Merged by PerkOS Runtime')
+  const id = attemptFinished.mock.calls[0]?.[0]?.mergeAttemptId
+  expect(id).toEqual(expect.any(String))
+  const entries = write.mock.calls.filter(([, event]) => ['merge.phase', 'check.started', 'check.finished'].includes(event))
+  expect(entries.every(([, , entry]) => entry.mergeAttemptId === id)).toBe(true)
+  const phases = entries.filter(([, event]) => event === 'merge.phase').map(([, , entry]) => entry.data)
+  expect(phases.map(data => data.phase)).toEqual(['preflight', 'checkout', 'cleanup', 'project-queue', 'github-merge', 'finalization'])
+  expect(phases[1]).toMatchObject({ approvalAt: 2, head, base, tree: task.reviewTree, durationMs: expect.any(Number) })
+  expect(entries.find(([, event]) => event === 'check.started')?.[2].data)
+    .toMatchObject({ waitMs: expect.any(Number), workerCap: expect.any(Number), slots: expect.any(Number) })
+  expect(entries.find(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')?.[2].data)
+    .toMatchObject({ setupMode: 'none' })
+})
+
+it.each(['already equal', 'catches up while waiting', 'gets the same tree while waiting'])('skips the turn when main is %s', async scenario => {
+  if (scenario === 'already equal') {
+    sh(repo, 'reset', '--hard', base)
+    head = base
+  }
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const take = vi.fn()
+  const runAttempt: NonNullable<Parameters<typeof mergeReviewedTask>[8]>['runAttempt'] = async (run, _validate, _waiting, _fullTime, beforeTake) => {
+    if (scenario === 'gets the same tree while waiting') advance('feature', 'new\n')
+    response = (_route, value) => ({ ...value, base: { ...value.base, sha: scenario === 'catches up while waiting' ? head : base } })
+    await beforeTake?.(new AbortController().signal)
+    take()
+    return run()
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: () => {}, runAttempt,
+  })).toBe(NOTHING_TO_MERGE)
+  expect(take).not.toHaveBeenCalled()
+  expect(merged).toBe(false)
+})
+
+it('journals the turn taken by the local merge queue', async () => {
+  const journal = vi.fn()
+  const acquired = vi.fn()
+  const released = vi.fn()
+  const result = await withMergeTurn(undefined, new AbortController().signal, () => {}, () => {}, journal,
+    async turn => {
+      turn?.assertHeld()
+      return 'merged'
+    }, { prepare: async () => ({ computer: 'Workshop', limitMs: 60_000 }), acquired, released })
+  expect(result).toBe('merged')
+  expect(acquired).toHaveBeenCalledOnce()
+  expect(released).toHaveBeenCalledOnce()
+  expect(journal.mock.calls.map(([event]) => event)).toEqual(['merge.turn_taken', 'merge.turn_released'])
+})
+
+it('expires an idle turn, releases its shared lease and journals both transitions', async () => {
+  vi.useFakeTimers()
+  try {
+    const lease = { version: 'shared', expiresAt: Date.now() + 15 * 60_000 }
+    const store = { take: async () => ({ lease }), release: vi.fn(async () => {}) }
+    const journal = vi.fn()
+    const started = vi.fn()
+    let progress: (() => void) | undefined
+    const result = withMergeTurn(store, new AbortController().signal, () => {}, () => {}, journal, async turn => {
+      progress = turn?.progress
+      started()
+      return new Promise<void>(() => {})
+    }, { prepare: async () => ({ computer: 'Workshop', limitMs: 15 * 60_000 }) })
+    const rejected = expect(result).rejects.toThrow(/exceeded the project merge turn limit/)
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    expect(started).toHaveBeenCalledOnce()
+    progress?.()
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    expect(store.release).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(60_000)
+    await rejected
+    expect(store.release).toHaveBeenCalledWith(lease, expect.any(AbortSignal))
+    expect(journal.mock.calls).toEqual([
+      ['merge.turn_taken', lease], ['merge.turn_expired', lease], ['merge.turn_released', lease],
+    ])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])(
   'checks a peer request with %s',
   async scenario => {
@@ -110,6 +200,23 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
   },
 )
+
+it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const cache = new CheckCache(dir, 'reviewer')
+  const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual', expectedTree: tree })
+  const check = vi.spyOn(shell, 'runShell')
+  const prepare = vi.spyOn(setup, 'runWorktreeSetup')
+  const turn = { code: 'peer-check', signal: AbortSignal.timeout(20_000) }
+  const input = { base, head, tree, full: true, reuseLocalProof: true }
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toBe(true)
+  expect(prepare).not.toHaveBeenCalled()
+  expect(check).not.toHaveBeenCalled()
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toBe(true)
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(check).toHaveBeenCalledOnce()
+})
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
   const origin = join(dir, 'origin')
@@ -399,7 +506,7 @@ it.each([
   } else {
     expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
     const [{ tree }] = groupChecked.mock.calls[0]!
-    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower] }, undefined, undefined)
+    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower], mergeAttemptId: expect.any(String) }, undefined, undefined)
     expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
   }
   if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')
@@ -648,10 +755,14 @@ it.each([false, true])('keeps the merge pending through three TLS retries (recov
   expect(merged).toBe(recovers)
 })
 it.each(['unchanged', 'same content', 'different content'])('compares the actual merge tree when main is %s', async moved => {
+  if (moved === 'same content') {
+    writeFileSync(join(repo, 'extra'), 'still needs to merge')
+    commit()
+  }
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
   const cache = new CheckCache(dir, 'owner')
-  const [built] = await runChecks({ folder: repo, full: true, cache })
+  const [built] = await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual' })
   task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
   if (moved === 'same content') advance('feature', 'new\n')
   if (moved === 'different content') advance('base-change', 'new on main')
@@ -666,18 +777,21 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
     checkCache: new CheckCache(dir, 'owner'), reusedChecks, checksMerged, checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
   expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup')
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
   const data = finished[0]![2].data
+  const setupEvents = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')
   expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
   if (moved === 'different content') {
+    expect(setupEvents).toHaveLength(1)
     expect(shellRun).toHaveBeenCalledOnce()
     expect(data.tree).not.toBe(tree)
     expect(data.reused).toBeUndefined()
   } else {
+    expect(setupEvents).toHaveLength(0)
     expect(shellRun).not.toHaveBeenCalled()
-    expect(data).toMatchObject({ tree, reused: true, proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
+    expect(data).toMatchObject({ tree, reused: true, proofProducer: 'manual', proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
       note: expect.stringMatching(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/) })
     expect(reusedChecks).toHaveBeenLastCalledWith(`${command} · ${data.note}`)
   }
@@ -699,7 +813,7 @@ it('runs locally despite matching task proof and reuses that local pass after an
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
     .toContain('Merged by PerkOS Runtime')
   expect(shellRun).toHaveBeenCalledOnce()
-  expect(write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data.reused))
+  expect(write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data.reused))
     .toEqual([undefined, true])
 })
 
@@ -717,17 +831,17 @@ it('measures build to merge reuse across five tasks on this computer', async () 
     merged = false
     const current = { ...task, id: `fixture-${index}`, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
     const fields = { taskId: current.id }
-    const built = await runChecks({ folder: repo, full: true, cache, onFinished: checkJournal(log, fields) })
+    const built = await runChecks({ folder: repo, full: true, cache, proofProducer: 'build', onFinished: checkJournal(log, fields) })
     expect(built.every(check => check.status === 'passed' && check.reusedFrom === undefined)).toBe(true)
     expect(await mergeReviewedTask(repo, project, current, review, 'owner', github, approved, undefined, {
       checkCache: cache, checkTurn: { code: current.id, fields, log },
     })).toContain('Merged by PerkOS Runtime')
   }
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data)
   const reused = finished.filter(data => data.reused === true)
   expect(finished).toHaveLength(20)
   expect(reused).toHaveLength(10)
-  expect(reused.every(data => data.phase === 'merge' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
+  expect(reused.every(data => data.phase === 'merge' && data.proofProducer === 'build' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
   const savedMs = reused.reduce((total, data) => total + Number(data.savedMs), 0)
   expect(savedMs).toBeGreaterThan(0)
   console.info(`Five fixture tasks: ${reused.length} of ${finished.length} checks reused, ${(savedMs / 60_000).toFixed(3)} minutes of check time saved`)

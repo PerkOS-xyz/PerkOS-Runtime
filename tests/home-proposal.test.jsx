@@ -363,7 +363,7 @@ it('hides the idle-builder notice when refreshed workload has no idle reason', a
   expect(container.querySelector('.builder-idle-notice')).toBeNull()
 })
 
-it('shows global totals, project flow and computer gauges at the load thresholds', async () => {
+it('shows global totals, project focus and computer gauges at the load thresholds', async () => {
   const baseline = summary.projects[0]
   const projects = [
     { ...baseline, total: 8, done: 3, doneToday: 2, review: 2, working: 2, home: { mergedToday: 3, pullRequests: 1, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } },
@@ -385,9 +385,11 @@ it('shows global totals, project flow and computer gauges at the load thresholds
     ['Needs you', '0', 'Nothing waiting'], ['Building', '2', 'On 2 computers'],
     ['In review', '2', '1 pull request open'], ['Merged today', '3', undefined],
   ])
-  expect(rows('.home-flow-counts li').map(row => row.textContent)).toEqual(['Waiting 1', 'Building 2', 'Review 2', 'Done 3'])
-  expect(rows('.home-segments i').map(segment => segment.style.flexGrow)).toEqual(['1', '2', '2', '3'])
-  expect(query('.home-focus-meta').textContent).toBe('38%3/8 done2 done todayNo problems')
+  expect(rows('.home-project-focus p').map(line => line.textContent)).toEqual([
+    'No requests for you.', '2 tasks building · 2 tasks in review', '2 tasks finished today', '3 of 8 finished overall',
+  ])
+  expect(query('[aria-label="Needs attention"] h3').textContent).toBe('Needs attention')
+  expect(query('[aria-label="Project issues"]')).toBeNull()
   expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
   expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
   expect(query('.home-slots').textContent).toBe('1 of 3 builders busy · 3 allowed (Auto)')
@@ -414,7 +416,7 @@ it('shows global totals, project flow and computer gauges at the load thresholds
   expect(document.getElementById(chart.getAttribute('aria-labelledby')).textContent).toBe('38% done. Done 3, Review 2, Building 2, Waiting 1.')
   expect(query('[aria-label="Active projects"] p').textContent).toBe('2 projects with no tasks')
   await act(async () => { const select = query('[aria-label="Focus project"]'); select.value = 'p2'; select.dispatchEvent(new Event('change', { bubbles: true })) })
-  expect(query('.home-focus-meta .home-chip').textContent).toBe('2 failed · 1 merge blocked')
+  expect(rows('[aria-label="Project issues"] li').map(issue => issue.textContent)).toEqual(['2 failed', '1 merge blocked'])
   expect(query('.home-building')).toBeNull()
   expect(workload).toHaveBeenCalledTimes(1)
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')

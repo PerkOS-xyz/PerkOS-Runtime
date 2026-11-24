@@ -38,15 +38,17 @@ declare module '@deepseek-ai/cordis' {
 const SETTLE_MS = 300
 /** A look every so often, besides the changes that start one. */
 const EVERY_MS = 60_000
+const PREREQUISITE_RETRY_MS = 5_000
 const RANK: Record<TaskPriority, number> = { High: 0, Medium: 1, Low: 2 }
 
 export class Scheduler extends Service {
   static readonly inject = ['projects', 'work', 'nodes', 'bots', 'orgs']
 
   private timer: NodeJS.Timeout | undefined
-  private placementWake: { at: number; timer: NodeJS.Timeout } | undefined
+  private scheduledWake: { at: number; timer: NodeJS.Timeout } | undefined
   private looking: Promise<string[]> | undefined
   private again = false
+  private readonly prerequisiteRetries = new Map<string, number>()
   /** What agents are on, so streamed text does not start a look. */
   private runs = ''
 
@@ -72,8 +74,8 @@ export class Scheduler extends Service {
         if (this.timer !== undefined) clearTimeout(this.timer)
         this.timer = undefined
         this.disposed = true
-        clearTimeout(this.placementWake?.timer)
-        this.placementWake = undefined
+        clearTimeout(this.scheduledWake?.timer)
+        this.scheduledWake = undefined
         for (const projectId of this.holding.keys()) this.release(projectId, [])
       }
     })
@@ -123,15 +125,15 @@ export class Scheduler extends Service {
     if (this.disposed) log?.flush()
   }
 
-  private wakeForPlacement(at: number): void {
-    if (this.placementWake !== undefined && this.placementWake.at <= at) return
-    clearTimeout(this.placementWake?.timer)
+  private wakeAt(at: number): void {
+    if (this.scheduledWake !== undefined && this.scheduledWake.at <= at) return
+    clearTimeout(this.scheduledWake?.timer)
     const timer = setTimeout(() => {
-      this.placementWake = undefined
+      this.scheduledWake = undefined
       void this.look().catch((error: unknown) => this.ctx.get('log')?.error('scheduler.look', 'scheduler.ts look', error))
     }, at - Date.now())
     timer.unref()
-    this.placementWake = { at, timer }
+    this.scheduledWake = { at, timer }
   }
 
   /** Use the ready-task move for a build that could not run its commands here. */
@@ -249,6 +251,7 @@ export class Scheduler extends Service {
       return false
     }
     const reserved = new Map<string, Set<string>>()
+    const waitingForPrerequisites = new Set<string>()
     const projects = this.ctx.projects.list()
     for (const id of this.holding.keys()) if (!projects.some(project => project.id === id && project.autoRun)) this.release(id, [])
     for (const project of projects) {
@@ -283,6 +286,29 @@ export class Scheduler extends Service {
         if (task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX)) this.ctx.projects.record(task.id, { waitNotice: null })
       }
       const waiting = waitingFor(board)
+      for (const task of board) {
+        if (task.status !== 'Backlog' || task.dispatchState !== 'prerequisite_wait' || !this.ctx.projects.owns(task)) continue
+        waitingForPrerequisites.add(task.id)
+        if (updating || waiting.get(task.id)?.length) continue
+        const retryAt = this.prerequisiteRetries.get(task.id) ?? 0
+        if (retryAt > Date.now()) {
+          this.wakeAt(retryAt)
+          continue
+        }
+        const nextRetry = Date.now() + PREREQUISITE_RETRY_MS
+        this.wakeAt(nextRetry)
+        const agentId = bound ? this.ctx.projects.taskStage(task).seat?.agentId : task.agentId
+        if (free <= 0 || agentId === undefined || this.ctx.work.busy(agentId)
+          || this.ctx.work.states().some(run => run.taskId === task.id)) continue
+        this.prerequisiteRetries.set(task.id, nextRetry)
+        try {
+          this.ctx.work.start(task.id, { kind: 'sparky' })
+          free -= 1
+          started.push(task.id)
+        } catch {
+          // A seat or assignment may have changed. Keep the wait for the next look.
+        }
+      }
       if (!updating && !bound) for (const task of board) {
         const retry = task.dispatchState === 'command_retry'
         if (task.ownerNode !== self || task.status !== 'Backlog' || (!retry && task.dispatchState !== undefined)
@@ -320,7 +346,7 @@ export class Scheduler extends Service {
       }
       if (!updating && free > 0) {
         for (const task of board) {
-          if (local(task) && task.status === 'Backlog' && task.waitNotice !== undefined
+          if (local(task) && task.status === 'Backlog' && task.dispatchState !== 'prerequisite_wait' && task.waitNotice !== undefined
             && (hold.held || task.dispatchState !== undefined || (waiting.get(task.id)?.length ?? 0) > 0)) {
             this.ctx.projects.record(task.id, { waitNotice: null })
           }
@@ -345,7 +371,7 @@ export class Scheduler extends Service {
           const current = this.ctx.projects.task(task.id)
           if (current?.ownerNode !== self) continue
           if (current.placement !== undefined && Date.now() < current.placement.at + 45_000) {
-            this.wakeForPlacement(current.placement.at + 45_000)
+            this.wakeAt(current.placement.at + 45_000)
             continue
           }
           const currentProject = this.ctx.projects.project(project.id)
@@ -407,6 +433,7 @@ export class Scheduler extends Service {
       }
       this.release(project.id, started.slice(before).map(id => board.find(task => task.id === id)?.code ?? id), hold)
     }
+    for (const id of this.prerequisiteRetries.keys()) if (!waitingForPrerequisites.has(id)) this.prerequisiteRetries.delete(id)
     return started
   }
 }
