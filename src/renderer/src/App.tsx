@@ -1388,7 +1388,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
       }
     }
     const evidence = row.task.result === undefined ? [] : [{ label: 'Result', text: row.task.result }]
-    return { ...base, title: row.reason, evidence, actions, destinations }
+    return { ...base, title: row.reason, evidence, actions, destinations, manualMergePr: row.manualMergePr }
   }
   if (row.kind === 'question') {
     const { message } = row

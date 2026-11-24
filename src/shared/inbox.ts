@@ -1,4 +1,5 @@
 import type { ApprovalView, ChatMessage, CoordinationMessage, InboxProposal, LiveTurnView, Project, ProjectPlan, Task } from './contract'
+import { wasMerged } from './leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
 import { manualMergeLine } from './review'
@@ -42,7 +43,14 @@ interface InboxRowBase {
 }
 
 type ProjectRowBase = InboxRowBase & { project: InboxProject }
-type TaskRow = ProjectRowBase & { kind: 'task'; task: Task; reason: string; actions: InboxTaskAction[]; reminders: CoordinationMessage[] }
+type TaskRow = ProjectRowBase & {
+  kind: 'task'
+  task: Task
+  reason: string
+  actions: InboxTaskAction[]
+  reminders: CoordinationMessage[]
+  manualMergePr?: string
+}
 type QuestionRow = ProjectRowBase & { kind: 'question'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
 type ProjectRow = TaskRow | QuestionRow | (ProjectRowBase & { kind: 'plan'; plan: ProjectPlan })
 type ConversationRowBase = InboxRowBase & { chatId: string; project?: InboxProject }
@@ -142,10 +150,14 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
     if (task === undefined || task.status === 'Done' || activeIds?.has(task.id) || task.dispatchState === 'working'
       || task.dispatchState === 'queued' || task.dispatchState === 'after_update' || task.mergeRequest?.state === 'merging'
       || task.mergeRequest?.state === 'retry' || task.mergeRequest?.state === 'merged') continue
+    const manualMergePr = item.action === 'open-pull-request' && !wasMerged(task)
+      && manualMergeLine(task, project.selfRepair !== false, today)?.startsWith('Needs a manual merge on GitHub:')
+      ? item.pr : undefined
     taskRows.set(task.id, {
       ...base, id: id('task', task.id), kind: 'task', task, reason: item.reason, since: item.since,
       sourceNode: item.ownerNode ?? sourceNode, sourceName: task.ownerName,
       actions: taskActions(project, task, item, today), reminders: [],
+      ...(manualMergePr === undefined ? {} : { manualMergePr }),
     })
   }
 
