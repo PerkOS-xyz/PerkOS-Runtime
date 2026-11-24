@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { NodeLoad, Task } from '../../shared/contract'
-import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
+import type { NodeLoad, Task, TaskProof } from '../../shared/contract'
+import { DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES } from '../../shared/review'
 import { field } from './json'
 import type { Log } from './log'
 
@@ -23,6 +23,41 @@ export interface MergeCheckInput {
   full: boolean
   reuseLocalProof?: boolean
   mergeAttemptId?: string | undefined
+  buildSuite?: { patch: string; command: string; runId: string }
+}
+
+export const MAX_PROOF_PATCH_BYTES = 220_000
+export type PeerCheckResult = 'running' | 'passed' | 'failed' | TaskProof
+
+export function buildSuiteMinutes(measuredMs: number | undefined, baseline = DEFAULT_CHECK_MINUTES): number {
+  return Math.max(baseline, Math.min(MAX_CHECK_MINUTES, Math.ceil((measuredMs ?? 0) * 1.5 / 60_000)))
+}
+
+export async function recentSuiteTimes(log: Log | undefined, projectId: string, command?: string): Promise<{ typicalMs: number | undefined; stoppedMs: number | undefined }> {
+  const page = await log?.query({
+    projectId, eventPrefix: 'check.finished', limit: 200,
+    from: new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString(),
+  }).catch(() => undefined) // Silent: unavailable timing history falls back to the configured suite limit.
+  const passed: number[] = []
+  let stoppedMs: number | undefined
+  let latestBuild = true
+  for (const { data } of page?.entries ?? []) {
+    const kind = field(data, 'kind')
+    if ((kind !== 'build' && kind !== 'merge') || field(data, 'phase') === 'setup' ||
+      field(data, 'scope') === 'comparison' || field(data, 'label') !== 'Tests' ||
+      (command !== undefined && field(data, 'command') !== command) || field(data, 'reused') === true ||
+      field(data, 'ownFailedFiles') !== undefined) continue
+    const ms = field(data, 'durationMs')
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) continue
+    if (field(data, 'status') === 'passed') passed.push(ms)
+    if (kind === 'build') {
+      if (latestBuild && field(data, 'timedOut') === true) stoppedMs = ms
+      latestBuild = false
+    }
+    if (passed.length >= 9 && !latestBuild) break
+  }
+  const sorted = passed.slice(0, 9).sort((a, b) => a - b)
+  return { typicalMs: sorted[Math.floor(sorted.length / 2)], stoppedMs }
 }
 
 export function checkBudget(typicalMs: number | undefined, checkMinutes = DEFAULT_CHECK_MINUTES): number {
