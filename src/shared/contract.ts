@@ -43,6 +43,7 @@ export type BuilderHold =
 
 export interface BuilderStatus {
   cores: number
+  load?: number
   limit: number
   running: number
   queued: number

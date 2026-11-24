@@ -943,6 +943,20 @@ describe('builder slots', () => {
     expect(builderCapacity(8, 14, 38).limit).toBe(0)
   })
 
+  it('allows builders when recent load is low despite high older averages', async () => {
+    const ctx = await core()
+    const load = vi.mocked(os.loadavg)
+    const cores = os.cpus().length
+    load.mockReturnValue([cores * 0.52, cores * 2.5, cores * 3])
+    try {
+      expect(ctx.work.builderStatus()).toMatchObject({ limit: 8, load: expect.any(Number) })
+      expect(ctx.work.builderStatus().load).toBeLessThanOrEqual(cores * 0.52)
+    } finally {
+      load.mockReset()
+      await ctx.fiber.dispose()
+    }
+  })
+
   function holdBuilders(): Map<string, () => void> {
     const release = new Map<string, () => void>()
     reply = async function* ({ bot, signal }) {
@@ -970,7 +984,9 @@ describe('builder slots', () => {
       ctx.work.setBuilderLimit(8)
       const release = holdBuilders()
       const task = setup(ctx).task('Build when there is room')
+      const second = setup(ctx).task('Build once another slot opens')
       ctx.work.start(task.id)
+      ctx.work.start(second.id)
       await vi.advanceTimersByTimeAsync(0)
       expect(ctx.work.builderStatus()).toMatchObject({ limit: 0, hold: { kind } })
       expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('queued')
@@ -982,6 +998,9 @@ describe('builder slots', () => {
       await merge
       await vi.advanceTimersByTimeAsync(30_000)
       expect(ctx.work.states().find(run => run.taskId === task.id)?.state).toBe('working')
+      expect(ctx.work.states().find(run => run.taskId === second.id)?.state).toBe('queued')
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(ctx.work.states().find(run => run.taskId === second.id)?.state).toBe('working')
     } finally {
       finishMerge()
       await merge

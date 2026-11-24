@@ -62,6 +62,7 @@ export function ComputerRouting({ overview, id, computer }: {
   const allowance = builderAllowance(status?.limit, status?.builderSetting)
   if (status === undefined && projects.length === 0 && idleReason === undefined) return null
   const hold = status === undefined ? undefined : builderHoldLine(status.hold, status.limit)
+  const load = status?.builderLoad
   return <div style={{ flex: '1 0 100%' }}>
     {allowance !== undefined && <div className="hint">{allowance}</div>}
     <section className="computer-routing" aria-label="Moved tasks">
@@ -70,6 +71,7 @@ export function ComputerRouting({ overview, id, computer }: {
           : `${computer.builderSlots.used} of ${computer.builderSlots.allowed} builders working`}</div>
         : <div>{status.working} of {status.limit} builders working, {status.builders.filter(builder => builder.free).length} agents free</div>}
       {hold !== undefined && <div>{hold}</div>}
+      {load !== undefined && status?.hold?.kind !== 'load' && <div>Builder load · {Math.round(load.load / Math.max(1, load.cores) * 100)}% per core (smoothed 1-minute load)</div>}
       {idleReason !== undefined && <div>{idleReason}</div>}
       {projects.length === 0 && status !== undefined && <div>{takesLine(whyNotComputer(status, Date.now()))}</div>}
       {projects.map(project => <div key={project.id}>

@@ -44,6 +44,7 @@ import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
+import { BuilderRoom, RAMP_STEP_MS } from './builder-room'
 import { basename, isAbsolute, join, matchesGlob, relative } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
@@ -1680,6 +1681,9 @@ export class Work extends Service {
     if (this.ctx.nodes.updater?.applying) throw new Error('This computer is updating. Try again after it restarts.')
   }
 
+  private room?: BuilderRoom
+  private get builderRoom(): BuilderRoom { return this.room ??= new BuilderRoom() }
+
   private builderHold(cores: number, load: number): BuilderStatus['hold'] {
     const nodeLoad = this.ctx.get('nodeLoad')
     if (nodeLoad?.thermalPressure) return { kind: 'pressure', reason: 'temperature' }
@@ -1700,14 +1704,15 @@ export class Work extends Service {
   builderStatus(): BuilderStatus {
     const cores = cpus().length
     const { agents: running, queued } = this.load()
-    const load = loadavg()[0] ?? 0
+    const load = this.builderRoom.smooth(loadavg()[0] ?? 0, Date.now())
     const hold = this.ctx.nodes.updater?.applying ? { kind: 'installing' as const } : this.builderHold(cores, load)
-    const limit = builderCapacity(this.builderLimit, cores, load, hold !== undefined && hold.kind !== 'installing').limit
-    return { cores, limit, running, queued, setting: this.builderLimit, ...(hold === undefined ? {} : { hold }) }
+    const limit = this.builderRoom.allow(builderCapacity(this.builderLimit, cores, load).limit, running, hold !== undefined && hold.kind !== 'installing', Date.now())
+    return { cores, limit, running, queued, setting: this.builderLimit, load, ...(hold === undefined ? {} : { hold }) }
   }
 
   builderSlots(cores: number, load: number): number {
-    return builderCapacity(this.builderLimit, cores, load, this.builderHold(cores, load) !== undefined).limit
+    const smoothed = this.builderRoom.smooth(load, Date.now())
+    return this.builderRoom.allow(builderCapacity(this.builderLimit, cores, smoothed).limit, this.load().agents, this.builderHold(cores, smoothed) !== undefined, Date.now())
   }
 
   canRebalance(task: Task, commandRetry = false): boolean {
@@ -5152,9 +5157,11 @@ export class Work extends Service {
     }
 
     const cores = builders.length === 0 ? 0 : cpus().length
-    const load = builders.length === 0 ? 0 : loadavg()[0] ?? 0
+    const load = builders.length === 0 ? 0 : this.builderRoom.smooth(loadavg()[0] ?? 0, Date.now())
     const hold = builders.length === 0 ? undefined : this.builderHold(cores, load)
-    const { limit, loadPerCore } = builderCapacity(this.builderLimit, cores, load, hold !== undefined)
+    const capacity = builderCapacity(this.builderLimit, cores, load)
+    const loadPerCore = capacity.loadPerCore
+    const limit = builders.length === 0 ? 0 : this.builderRoom.allow(capacity.limit, working, hold !== undefined, Date.now())
     const delay = this.lastBuilderStart === undefined ? 0 : this.builderSpacingMs - (Date.now() - this.lastBuilderStart)
     builders.sort((a, b) => Number(b.run === nextHeld) - Number(a.run === nextHeld)
       || Number(b.run.manual === true) - Number(a.run.manual === true)
@@ -5240,7 +5247,8 @@ export class Work extends Service {
     let retry = Math.min(refreshWait ? 30_000 : Infinity, Math.max(0, nextConnectionTry - Date.now()))
     if (builders.some(entry => (!entry.run.resumedAfterUpdate || entry.run === nextHeld)
       && entry.run.state.state === 'queued' && !agentBusy(entry.run.state.agentId))) {
-      const roomRetry = hold !== undefined && hold.kind !== 'limit' ? BUILDER_SPACING_MS : Infinity
+      const roomRetry = hold === undefined ? this.builderRoom.retryIn(Date.now())
+        : hold.kind === 'limit' ? Infinity : RAMP_STEP_MS
       retry = Math.min(retry, spacing > 0 ? spacing : working < limit ? 0 : roomRetry)
     }
     if (Number.isFinite(retry)) {
