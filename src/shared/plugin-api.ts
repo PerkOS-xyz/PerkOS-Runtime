@@ -156,9 +156,14 @@ export function readPluginManifest(value: unknown): PluginManifest {
 
 export const PLUGIN_CATALOGUE_SOURCE = 'https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins'
 
+export interface VerifiedPluginPin {
+  version: string
+  sha256: string
+}
+
 export interface PluginsLock {
   source: typeof PLUGIN_CATALOGUE_SOURCE
-  plugins: Readonly<Record<string, string>>
+  plugins: Readonly<Record<string, string | VerifiedPluginPin>>
 }
 
 /** Read the root plugin.json text supplied by the release reader. */
@@ -186,9 +191,16 @@ export function parsePluginsLock(json: string): PluginsLock {
     }
   }
 
-  for (const [id, version] of Object.entries(plugins)) {
+  for (const [id, entry] of Object.entries(plugins)) {
     match(id, 'lock.plugins key', slug, 'a lowercase kebab-case identifier')
-    match(version, 'lock.plugins.' + id, exactVersion, 'a semantic version (major.minor.patch)')
+    const path = 'lock.plugins.' + id
+    if (typeof entry === 'string') {
+      match(entry, path, exactVersion, 'a semantic version (major.minor.patch)')
+    } else {
+      const pin = object(entry, path)
+      match(pin.version, path + '.version', exactVersion, 'a semantic version (major.minor.patch)')
+      match(pin.sha256, path + '.sha256', /^[a-f0-9]{64}$/, 'a lowercase hexadecimal SHA-256')
+    }
   }
-  return { source: lock.source, plugins: plugins as Record<string, string> }
+  return { source: lock.source, plugins: plugins as PluginsLock['plugins'] }
 }
