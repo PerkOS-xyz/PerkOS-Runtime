@@ -138,12 +138,28 @@ describe('Claude Code permission arguments', () => {
   })
 
   it('refuses outside the pre-allow list in ask mode without approvals (board tasks)', () => {
-    const args = claudePermissionArgs('ask', undefined)
+    const folder = '/tmp/task worktree'
+    const { args } = CLAUDE_CODE.agent!({ system: 'You are X', prompt: 'Hi', model: '', cwd: folder, access: 'ask' })
     expect(args).toEqual(expect.arrayContaining(['--permission-mode', 'dontAsk']))
     const settingsIndex = args.indexOf('--settings')
     expect(settingsIndex).toBeGreaterThan(-1)
     const settings = JSON.parse(args[settingsIndex + 1]!) as { permissions: { allow: string[] } }
-    expect(settings.permissions.allow).toEqual(CLAUDE_ASK_TOOLS)
+    const { allow } = settings.permissions
+    expect(allow).toContain('Edit(/**)')
+    for (const tool of ['Edit', 'Write']) {
+      expect(allow).not.toContain(tool)
+      expect(matchesAllow(tool, { file_path: `${folder}/src/file.ts` }, folder, allow)).toBe(true)
+      expect(matchesAllow(tool, { file_path: 'src/file.ts' }, folder, allow)).toBe(true)
+      expect(matchesAllow(tool, { file_path: '../other/file.ts' }, folder, allow)).toBe(false)
+      expect(matchesAllow(tool, { file_path: `${folder}-other/src/file.ts` }, folder, allow)).toBe(false)
+    }
+    for (const command of ['npm run typecheck', 'npm run build', 'npm run check']) {
+      expect(allow).toContain(`Bash(${command})`)
+      expect(matchesAllow('Bash', { command }, folder, allow)).toBe(true)
+    }
+    for (const command of ['npm run deploy', 'npm run build:other', 'npm run check --prefix ../other', 'npm run typecheck && date', 'date']) {
+      expect(matchesAllow('Bash', { command }, folder, allow)).toBe(false)
+    }
     expect(args).not.toContain('--mcp-config')
     expect(args).not.toContain('--permission-prompt-tool')
   })
@@ -211,7 +227,8 @@ describe('project check commands are allowed in Ask first', () => {
     const args = claudePermissionArgs('ask', undefined, checks)
     const settings = JSON.parse(args[args.indexOf('--settings') + 1]!) as { permissions: { allow: string[] } }
     expect(settings.permissions.allow).toContain('Bash(npx jest --testPathPattern=unit:*)')
-    expect(settings.permissions.allow).toContain('Bash(npm run typecheck:*)')
+    expect(settings.permissions.allow).toContain('Bash(npm run typecheck)')
+    expect(settings.permissions.allow).not.toContain('Bash(npm run typecheck:*)')
   })
 
   it('auto-allows perkos.json check commands passed via the allow list', () => {

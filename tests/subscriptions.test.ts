@@ -904,6 +904,7 @@ it.each([{ vendor: CODEX, live: false }, { vendor: CLAUDE_CODE, live: false }, {
   fakeCli('temp-vendor', `cat >/dev/null
 printf '%s\\n' "$TMPDIR" "$TMP" "$TEMP" >> "${dir}/temp-env"
 if [ "$1" != "--version" ]; then
+  test "$(pwd -P)" = "$(cd "${dir}" && pwd -P)" || { echo 'wrong task working directory' >&2; exit 4; }
   case "$TMPDIR" in
     "${dir}"/.perkos/.perkos-*) test -d "$TMPDIR" || exit 2 ;;
   esac
