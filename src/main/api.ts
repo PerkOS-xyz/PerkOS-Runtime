@@ -1029,7 +1029,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
-        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full, ...(heads === undefined ? {} : { heads }) })
+        const reuseLocalProof = field(request, 'reuseLocalProof') === true
+        const mergeAttemptId = field(request, 'mergeAttemptId')
+        return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
+          ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
+          ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}) })
       }
     },
     'tasks.create': value => taskWithWarning(ctx.projects.createTask({ projectId: text(field(value, 'projectId'), 'project'), name: text(field(value, 'name'), 'name'), ...taskPatch(value) }, by)),
