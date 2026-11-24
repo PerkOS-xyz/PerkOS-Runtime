@@ -60,7 +60,9 @@ beforeEach(() => {
         const matched = sample.event === 'invoice.paid'
         const run = { id: 'test-' + history.length, projectId, listenerId, receivedAt: 2, outcome: { status: matched ? 'test-match' : 'test-no-match' } }
         history = [run, ...history]
-        return { run, preview: matched ? { name: draft.name, ...draft.action } : undefined }
+        return { run, preview: matched ? { name: saved.name, ...saved.action,
+          ...(saved.action.kind === 'wake-sparky' ? { fields: { event: sample.event } } : {}),
+        } : undefined }
       }),
       log: vi.fn(async () => history),
       pause: vi.fn(async (_projectId, _id, paused) => saved = { ...saved, enabled: !paused }),
@@ -172,4 +174,25 @@ it('saves paused for a local agent, manages keys, previews tests, and opens a hi
   await click(button('SHOP-1'))
   expect(tab('Board').getAttribute('aria-selected')).toBe('true')
   expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
+})
+
+it('saves a Wake Sparky listener and shows its sample and note reference', async () => {
+  await render()
+  await click(tab('Listeners'))
+  await click(button('New listener'))
+  await enter('name', 'Invoices')
+  await enter('rule', rule)
+  await enter('action', 'wake-sparky')
+  expect(input('agent')).toBeNull()
+  await enter('prompt', 'Summarize the invoice event.')
+  await click(button('Save paused'))
+  expect(api.listeners.save).toHaveBeenCalledWith(project.id, {
+    name: 'Invoices', source: { kind: 'local-webhook' }, rule,
+    action: { kind: 'wake-sparky', prompt: 'Summarize the invoice event.' },
+  })
+  history = [{ id: 'run', receivedAt: 1, outcome: { status: 'sparky-woke', noteId: 'listener-wake-run' } }]
+  await click(button('Test without dispatch'))
+  expect(panel().querySelector('[role="status"]').textContent).toContain('Wake Sparky preview · Invoices')
+  expect(panel().querySelector('pre').textContent).toContain('"event": "invoice.paid"')
+  expect(panel().textContent).toContain('listener-wake-run')
 })
