@@ -45,6 +45,7 @@ function routerOverview(): RouterOverview {
   const status = (nodeId: string, name: string, held: boolean): RouterStatus => ({
     nodeId, name, at: now, version: ROUTING_VERSION, stopped: false, updating: false, updatePending: false,
     takes: true, limit: held ? 0 : 3, builderSetting: nodeId === 'here' ? 3 : 'auto', working: 0, queued: 0,
+    ...(shot.has('builderRoom') && nodeId === 'here' ? { builderLoad: { load: 7.3, cores: 14 } } : {}),
     ...(held ? { hold: nodeId === 'studio' && shot.has('builderRoom')
       ? { kind: 'load', load: 38, cores: 14 }
       : nodeId === 'studio'
