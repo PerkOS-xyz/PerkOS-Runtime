@@ -3,7 +3,9 @@ import type { ReviewRecord, Task, TaskProof, TaskReview } from './contract'
 export function countsAsRound(review: Pick<ReviewRecord, 'state' | 'reasons'>, proof: TaskProof[] = []): boolean {
   if (review.state !== 'sent back') return false
   const reasons = review.reasons ?? []
-  if (!reasons.length || reasons.some(reason => reason !== 'commit-pr' && reason !== 'untouched-tests')) return true
+  const appStoppedSuite = proof.some(check => check.label.toLowerCase() === 'tests' && check.status === 'skipped' && check.timedOut)
+  if (!reasons.length || reasons.some(reason => reason !== 'commit-pr' && reason !== 'untouched-tests' &&
+    (reason !== 'suite-limit' || !appStoppedSuite))) return true
   if (!reasons.includes('untouched-tests')) return false
   const failed = proof.filter(check => check.status === 'failed')
   const tests = failed[0]

@@ -6,9 +6,10 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { isSafeCheck, readChecks, runChecks } from '../src/main/core/proof'
+import { isSafeCheck, readChecks, runChecks, suiteOnComputer } from '../src/main/core/proof'
 import * as shell from '../src/main/core/shell'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -28,6 +29,27 @@ afterEach(() => {
 const write = (path: string, value: unknown): void => writeFileSync(join(dir, path), typeof value === 'string' ? value : JSON.stringify(value))
 
 describe('the checks a task goes through', () => {
+  it('replaces a stopped local suite with finished proof from the linked computer', async () => {
+    const runner = vi.spyOn(shell, 'runShell').mockResolvedValue({
+      code: 0, signal: null, timedOut: true, output: '',
+    })
+    const check = { label: 'Tests', command: 'npm test' }
+    const remote = suiteOnComputer({ ...check, status: 'passed', at: 42, tree: 'tree', note: 'Tests passed' }, 'Mac Studio')
+    const peerSuite = vi.fn(async (_check, stopped) => stopped ? remote : undefined)
+    const onFinished = vi.fn()
+    try {
+      const options = { folder: dir, checks: [check], full: true, suiteMinutes: 30, computer: 'Omarchy', onFinished }
+      expect(await runChecks({ ...options, peerSuite })).toEqual([remote])
+      expect(remote).toMatchObject({ computer: 'Mac Studio', note: 'Ran on Mac Studio\nTests passed' })
+      expect(runner).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 30 * 60_000 }))
+      expect(peerSuite).toHaveBeenNthCalledWith(2, check, expect.objectContaining({ status: 'skipped', timedOut: true }))
+      expect(onFinished).toHaveBeenCalledWith(expect.objectContaining({ status: 'skipped', timedOut: true }), expect.any(Number), 'Stopped after 30 minutes', undefined, expect.any(Array))
+      expect(await runChecks(options)).toEqual([expect.objectContaining({ status: 'skipped', timedOut: true, computer: 'Omarchy' })])
+    } finally {
+      runner.mockRestore()
+    }
+  })
+
   it.each([undefined, 20])('reports a timed-out test suite separately from test failures (%s minutes configured)', async checkMinutes => {
     const runShell = vi.spyOn(shell, 'runShell').mockResolvedValue({
       code: null, signal: 'SIGKILL', timedOut: true, output: 'FAIL tests/example.test.ts',
@@ -110,7 +132,10 @@ describe('the checks a task goes through', () => {
       status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
       async *chat(request) {
         // The agent writes the menu only when asked to fix it.
-        if (request.workspace !== undefined && request.messages.at(-1)?.content.includes('sent your last attempt back')) writeFileSync(join(request.workspace.folder, 'menu.txt'), 'Soup')
+        const prompt = request.messages.at(-1)?.content ?? ''
+        if (request.workspace !== undefined && prompt.includes('sent your last attempt back')) {
+          writeFileSync(join(request.workspace.folder, 'menu.txt'), prompt.includes('Serve salad') ? 'Salad' : 'Soup')
+        }
         yield { type: 'text', delta: 'Wrote the menu.' }
       },
     }
@@ -166,6 +191,31 @@ describe('the checks a task goes through', () => {
       expect(runShell).toHaveBeenCalledTimes(calls + 1)
       expect(ctx.projects.task(task.id)?.proof?.[0]).toMatchObject({ status: 'passed' })
       expect(ctx.projects.task(task.id)?.proof?.[0]?.note).not.toContain('Reused')
+
+      ctx.projects.record(task.id, { pushRepo: 'cafe/menu' })
+      const peers = vi.spyOn(ctx.nodes, 'list').mockReturnValue([
+        { id: 'studio', name: 'Mac Studio', state: 'online' },
+      ] as ReturnType<Context['nodes']['list']>)
+      const rpc = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method, args) => {
+        if (method === 'tasks.mergeCheckComputer') return { name: 'Mac Studio', typicalMs: 4 * 60_000, cpuBusy: 0, buildSuite: true }
+        const request = args[3] as MergeCheckInput | undefined
+        if (method !== 'tasks.peerMergeCheck' || request === undefined) return
+        expect(request.buildSuite?.patch).toContain('+Salad')
+        return { label: 'Tests', command: request.buildSuite?.command, tree: request.tree, status: 'passed', at: Date.now() }
+      })
+      try {
+        runShell.mockResolvedValueOnce({ code: null, signal: 'SIGKILL', timedOut: true, output: '' })
+        ctx.work.sendBack(task.id, 'Serve salad.')
+        await waitForReview()
+        expect(ctx.projects.task(task.id)?.proof).toEqual([expect.objectContaining({
+          status: 'passed', computer: 'Mac Studio', note: expect.stringContaining('Ran on Mac Studio'), tree: expect.any(String),
+        })])
+        expect(rpc).toHaveBeenCalledWith('studio', 'tasks.peerMergeCheck',
+          [task.id, expect.any(String), expect.any(Number), expect.objectContaining({ buildSuite: expect.any(Object) })], expect.anything())
+      } finally {
+        rpc.mockRestore()
+        peers.mockRestore()
+      }
     } finally {
       runShell.mockRestore()
       await ctx.fiber.dispose()

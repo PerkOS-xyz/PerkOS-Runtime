@@ -320,6 +320,8 @@ export interface ProofCaptureRun {
 }
 
 export interface TaskProof {
+  /** Computer that executed this suite. */
+  computer?: string
   timedOut?: true
   reusedFrom?: number
   savedMs?: number
