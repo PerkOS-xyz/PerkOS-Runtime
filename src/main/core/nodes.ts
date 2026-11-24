@@ -257,7 +257,7 @@ export class Nodes extends Service {
     this.saveUpdateSettings({ enabled })
     this.updater.setEnabled(enabled)
     this.publishVersion()
-    if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true, true)
+    if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true, true)
   }
 
   private readonly file: string

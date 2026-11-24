@@ -31,7 +31,7 @@ async function setup(retention?: { days: number; bytes: number }) {
 }
 it('writes valid structured JSON, filters queries and flushes on disposal', async () => {
   const { ctx, dir } = await setup()
-  ctx.log.write('info', 'task.started', { taskCode: 'TASK-4', runId: 'run-1' })
+  ctx.log.write('info', 'task.started', { taskCode: 'TASK-4', runId: 'run-1', mergeAttemptId: 'merge-1' })
   ctx.log.write('error', 'review.failed', { taskCode: 'TASK-5', msg: 'Unavailable' })
   expect((await ctx.log.query({ from: '2026-11-11', to: '2026-11-11', level: 'info', eventPrefix: 'task.', taskCode: 'TASK-4' })).entries).toHaveLength(1)
   expect((await ctx.log.query({ from: '2026-11-12' })).entries).toEqual([])
@@ -39,8 +39,9 @@ it('writes valid structured JSON, filters queries and flushes on disposal', asyn
   await ctx.fiber.dispose()
   const entries = readFileSync(join(dir, '2026-11-11.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(entry => entry.event !== 'log.sizes')
   expect(entries).toHaveLength(3)
-  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'attemptId', 'runId', 'reviewId', 'pr', 'agentId', 'by', 'msg', 'data'].sort())
-  expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1' })
+  expect(Object.keys(entries[0]).sort()).toEqual(['ts', 'level', 'event', 'nodeId', 'computer', 'projectId', 'taskId', 'taskCode', 'attemptId', 'runId', 'reviewId', 'pr', 'agentId', 'mergeAttemptId', 'by', 'msg', 'data'].sort())
+  expect(entries[0]).toMatchObject({ ts: '2026-11-11T12:00:00.000Z', runId: 'run-1', mergeAttemptId: 'merge-1' })
+  expect(entries[1].mergeAttemptId).toBeNull()
 })
 it('writes both task.finished lines for the same task', async () => {
   const { ctx } = await setup()

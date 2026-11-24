@@ -1,10 +1,11 @@
 import { lstat, opendir, realpath } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import type { Task } from '../../shared/contract'
 import type { ProposedAction } from '../../shared/sparky-proposal'
 import { git } from './git'
 import { protectedPath, readText } from './task-files'
 
-type Reference = { kind: 'file' | 'function' | 'flow'; name: string }
+type Reference = { kind: 'file' | 'function' | 'flow' | 'export' | 'api'; name: string }
 type TaskChange = Extract<ProposedAction, { kind: 'create' | 'update' }>
 
 const fileName = /(?<![\w./:\\-])(?:\.\/)?(?:[\w.@-]+\/)*[\w@-]+(?:\.[\w-]+)*\.[a-zA-Z][\w-]{0,11}\b(?![/\\-])/g
@@ -57,12 +58,65 @@ function references(action: TaskChange): Reference[] {
   return [...found.values()]
 }
 
+/** Read explicit reuse instructions; file scopes and instructions to create things are separate. */
+export function buildReferences(prompt: string): Reference[] {
+  const found = new Map<string, Reference>()
+  const pathName = /\/|\.(?:[cm]?[jt]sx?|json|mdx?|css|py|rs|go|sql|ya?ml|html)$/i
+  const add = (token: string, explicit = false): boolean => {
+    const name = token.replace(/^\.\//, '').replace(/\.$/, '')
+    const kind = pathName.test(name) ? 'file'
+      : /^[a-z_$][\w$]*(?:\.[\w$]+)+$/.test(name) ? 'api'
+      : /[_$]|[a-z][A-Z]/.test(name) || explicit ? 'export' : undefined
+    if (kind === undefined) return false
+    found.set(name, { kind, name })
+    return true
+  }
+  for (const clause of prompt.split(/\n|[;.!?](?=\s|$)/)) {
+    const reuse = /\b(?:use|reuse|call|import|requires?|depends on|build on|wire .{1,60}? to)\s+(?:(?:the|existing|current|exported|file|path|hook|function|helper|API|method|export)\s+)*/gi
+    for (const match of clause.matchAll(reuse)) {
+      const tail = clause.slice(match.index + match[0].length)
+      for (const item of tail.split(/\s*(?:,|\band\b|\bfrom\b)\s*/)) {
+        const token = /^[`"']?((?:\.\/)?[a-zA-Z_$][\w$./@-]*)/.exec(item)?.[1]
+        if (token === undefined || !add(token, /^[`"'][\w$]+[`"']/.test(item) || item.startsWith(token + '('))) break
+        if (!/^[`"']?[\w$./@-]+(?:\(\))?[`"']?\s*$/.test(item)) break
+      }
+      const from = /\bfrom\s+[`"']?((?:\.\/)?[\w@-]+[\w./@-]*)/gi
+      for (const source of tail.matchAll(from)) {
+        const name = source[1]!.replace(/\.$/, '')
+        if (pathName.test(name)) add(name)
+      }
+    }
+  }
+  return [...found.values()]
+}
+
+export function prerequisiteProducer(ref: Reference, task: Task, board: readonly Task[]): Task | undefined {
+  const candidates = board.filter(candidate => candidate.id !== task.id && candidate.status !== 'Done')
+  const named = candidates.filter(candidate => candidate.code !== undefined && task.prompt
+    .split(/\n|[;.!?](?=\s|$)/).some(clause => clause.includes(ref.name) && new RegExp(String.raw`\b` + escapeRegex(candidate.code!) + String.raw`\b`, 'i').test(clause)))
+  if (named.length === 1) return named[0]
+  const producers = candidates.filter(candidate => candidate.files?.some(path => ref.kind === 'file'
+    ? path === ref.name || (!ref.name.includes('/') && basename(path) === ref.name)
+    : basename(path).replace(/\.[^.]+$/, '') === ref.name)
+    || new RegExp(String.raw`\b(?:add|create|implement|introduce|export|expose|provide)\s+(?:(?:a|an|the|new|exported|hook|function|API|method)\s+)*[\x60"']?` + escapeRegex(ref.name) + String.raw`(?![\w$])`, 'i')
+      .test(candidate.name + '\n' + candidate.prompt))
+  return producers.length === 1 ? producers[0] : undefined
+}
+
 const escapeRegex = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const words = (value: string): string => value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[._/-]+/g, ' ').toLowerCase()
 const searchable = /\.(?:[cm]?[jt]sx?|json|mdx?|ya?ml|toml|html?|py|rs|go|rb|java|kt|swift|cs|cpp|c|h|sh|sql|vue|svelte)$/i
 const skipped = new Set(['node_modules', 'vendor', 'dist', 'build', 'coverage', 'target', 'out'])
 
 function evidence({ kind, name }: Reference): { source: RegExp; path?: RegExp } {
+  if (kind === 'api') {
+    const id = escapeRegex(name)
+    return { source: new RegExp(String.raw`['"]${id}['"]\s*:|\b(?:handle|register|route|method)\s*\(\s*['"]${id}['"]\s*,`) }
+  }
+  if (kind === 'export') {
+    const id = escapeRegex(name)
+    return { source: new RegExp(String.raw`\bexport\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:(?:function\s*\*?|const|let|var|class|type|interface|enum)\s+${id}\b|\{[^}]*\b${id}\b[^}]*\})`) }
+  }
   if (kind === 'function') {
     const id = escapeRegex(name)
     return { source: new RegExp(
@@ -176,6 +230,14 @@ async function absentFromMain(folder: string, wanted: readonly Reference[], sign
     if ((await git(folder, ['rev-parse', '--verify', '--quiet', ref + '^{commit}'], 5_000, signal)).code === 0) refs.push(ref)
   }
   if (refs.length === 0) return undefined
+  return absentFromRefs(folder, wanted, refs, signal)
+}
+
+export function missingBuildReferences(folder: string, wanted: readonly Reference[], commit: string, signal: AbortSignal): Promise<Reference[] | undefined> {
+  return absentFromRefs(folder, wanted, [commit], signal)
+}
+
+async function absentFromRefs(folder: string, wanted: readonly Reference[], refs: string[], signal: AbortSignal): Promise<Reference[] | undefined> {
   let remaining = [...wanted]
   for (const ref of refs) {
     if (remaining.length === 0) break
@@ -187,12 +249,15 @@ async function absentFromMain(folder: string, wanted: readonly Reference[], sign
     remaining = remaining.filter(item => item.kind !== 'file' || !(item.name.includes('/') ? inPaths.has(item.name) : names.has(item.name)))
     for (const item of remaining.filter(each => each.kind !== 'file')) {
       const check = evidence(item)
-      const needle = item.kind === 'function' ? item.name : words(item.name).trim().split(/\s+/)[0]!
+      const needle = item.kind === 'flow' ? words(item.name).trim().split(/\s+/)[0]! : item.name
       const found = await git(folder, ['grep', '-l', '-i', '-F', '-e', needle, ref, '--'], 20_000, signal)
       if (found.code !== 0 && found.code !== 1) return undefined
+      const buildReference = item.kind === 'export' || item.kind === 'api'
       const candidates = found.stdout.split('\n').map(line => line.slice(ref.length + 1))
         .filter(path => path !== '' && searchable.test(path) && !protectedPath(path)
-          && !path.split('/').some(part => skipped.has(part))).slice(0, MAIN_CANDIDATES)
+          && !path.split('/').some(part => skipped.has(part))
+          && (!buildReference || (!/\.(?:mdx?|json|ya?ml|toml)$/i.test(path) && !/(?:^|\/)(?:tests?|__tests__|docs)\/|\.(?:test|spec)\.[^.]+$/i.test(path))))
+        .slice(0, MAIN_CANDIDATES)
       let present = item.kind === 'flow' && paths.some(path => check.path?.test(words(path.replace(/\.[^.\/]+$/, ''))))
       for (const path of present ? [] : candidates) {
         const shown = await git(folder, ['show', ref + ':' + path], 10_000, signal)

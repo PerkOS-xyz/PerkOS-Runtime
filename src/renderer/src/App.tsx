@@ -1,3 +1,8 @@
+import { type InboxRow } from '../../shared/inbox'
+import { InboxView, type InboxViewRow } from './inbox/InboxView'
+import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
+import { type InboxReadApi } from './inbox/readInbox'
+import { useInbox } from './inbox/useInbox'
 import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { READ_CACHE_MS } from '../../shared/read-cache'
@@ -9,7 +14,7 @@ import { WorkNotice } from './work/WorkNotice'
 import { Toasts } from './Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
-import { type ComponentProps, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { type ComponentProps, type ReactNode, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
 import { projectChatId, sparkyChatId } from '../../shared/chats'
@@ -83,10 +88,13 @@ const WELCOME_MS = 10000
 
 export function App() {
   const [liveStore] = useState(() => new LiveStore())
-  return <LiveStoreContext.Provider value={liveStore}><WindowContent liveStore={liveStore} /></LiveStoreContext.Provider>
+  const inboxApi = useMemo(createAppInboxApi, [])
+  return <LiveStoreContext.Provider value={liveStore}>
+    <AppInbox inboxApi={inboxApi}><WindowContent liveStore={liveStore} inboxApi={inboxApi} /></AppInbox>
+  </LiveStoreContext.Provider>
 }
 
-function WindowContent({ liveStore }: { liveStore: LiveStore }) {
+function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi: InboxReadApi }) {
   const boardOnScreen = useSyncExternalStore(subscribeBoardOnScreen, readBoardOnScreen)
   const [bots, setBots] = useState<Bot[]>([])
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
@@ -298,7 +306,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
       window.perkos.tasks.work().then(runs => { if (acceptInitialWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
-      window.perkos.chats.live().then(turns => {
+      inboxApi.chats.live().then(turns => {
         if (!mounted) return
         const seeded = new Map<string, string>()
         for (const turn of turns) {
@@ -510,7 +518,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
     if (screen !== 'app') return
     const onKey = (event: KeyboardEvent): void => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
-      const tab = TABS.find(item => item.key === event.key)
+      const tab = TABS.find(item => 'key' in item && item.key === event.key)
       if (tab === undefined) return
       event.preventDefault()
       navigateRail(tab.id)
@@ -880,7 +888,7 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
   }
 
   return (
-    <AppShell
+    <InboxShell
       boardMaximized={maximizeProject}
       railExpanded={railExpanded} onRailExpanded={setRailExpanded} railMinimized={railMinimized} onRailMinimized={minimizeRail}
       tab={tab} onNavigate={navigateRail} activeOrg={activeOrg}
@@ -1082,6 +1090,8 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
             onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
           />
         )
+        : view === 'inbox'
+        ? <InboxPage projects={projects} orgs={orgs} nodes={nodes} />
         : view === 'my-tasks' || view === 'my-agents-work'
         ? <CrossProjectPage
             tasksPage={view === 'my-tasks'}
@@ -1257,8 +1267,128 @@ function WindowContent({ liveStore }: { liveStore: LiveStore }) {
           setView('home')
           setShowHomeWaiting(true)
         })} />
-    </AppShell>
+    </InboxShell>
   )
+}
+
+const InboxContext = createContext<ReturnType<typeof useInbox> | undefined>(undefined)
+
+function createAppInboxApi(): InboxReadApi {
+  const api = window.perkos
+  // The startup live-store seed and Inbox can share an in-flight read.
+  let liveRead: ReturnType<InboxReadApi['chats']['live']> | undefined
+  return {
+    ...api,
+    chats: {
+      ...api.chats,
+      live: () => liveRead ??= api.chats.live().finally(() => { liveRead = undefined }),
+    },
+  }
+}
+
+function AppInbox({ inboxApi, children }: { inboxApi: InboxReadApi; children: ReactNode }) {
+  const inbox = useInbox(inboxApi)
+  return <InboxContext.Provider value={inbox}>{children}</InboxContext.Provider>
+}
+
+function InboxShell(shell: ComponentProps<typeof AppShell>) {
+  // Subscribe here so Inbox refreshes don't rerender the active board.
+  const inbox = useContext(InboxContext)!
+  return <AppShell {...shell} inboxCount={inbox.rows.length} />
+}
+
+function InboxPage({ projects, orgs, nodes }: { projects: Project[]; orgs: Org[]; nodes: NodeView[] }) {
+  const inbox = useContext(InboxContext)!
+  const onDevice = useOnDevice()
+  return <InboxView
+    snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
+    onAction={createInboxActionHandler({ api: window.perkos, refresh: inbox.refresh, atWindow: () => !onDevice })}
+    onNavigate={(_row, pullRequest) => { void window.perkos.openExternal(pullRequest) }}
+    onRetry={inbox.refresh}
+  />
+}
+
+function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: boolean, projects: Project[], orgs: Org[], nodes: NodeView[]): InboxViewRow {
+  const local = projects.find(project => project.id === row.project?.id)
+  const orgId = local?.orgId ?? row.project?.orgId
+  const business = row.project?.sharedBusiness ?? orgs.find(org => org.id === orgId)?.name
+  const computer = row.sourceName ?? nodes.find(node => node.id === row.sourceNode)?.name ?? (row.sourceNode === localId ? 'This computer' : row.sourceNode)
+  const task = row.kind === 'task' || row.kind === 'question' ? row.task : undefined
+  const base = {
+    id: row.id, since: row.since, computer,
+    ...(business === undefined ? {} : { business }),
+    ...(row.project === undefined ? {} : { project: row.project.name }),
+    ...(task === undefined ? {} : { task: { code: task.code ?? 'Task', name: task.name } }),
+  }
+  const source = { nodeId: row.sourceNode }
+  if (row.kind === 'task') {
+    const target = { projectId: row.project.id, taskId: row.task.id, revision: taskDecisionRevision(row.task) }
+    const actions: InboxViewAction[] = []
+    const destinations = []
+    for (const action of row.actions) {
+      if (action.kind === 'open-pull-request') {
+        destinations.push({ id: action.pr, label: 'Open pull request' })
+      } else if (action.kind === 'approve' || action.kind === 'send-back') {
+        actions.push({
+          id: action.kind, label: action.kind === 'approve' ? action.label : 'Send back',
+          decision: { ...source, ...target, kind: 'task', choice: action.kind, reminders: row.reminders },
+        })
+      } else {
+        const labels = { merge: 'Merge', 'decline-merge': 'Decline merge', 'retry-merge': 'Retry merge', 'ask-again': 'Ask again' }
+        const nodeId = action.requestId === row.task.id ? row.sourceNode : row.project.merger?.nodeId ?? localId ?? row.sourceNode
+        actions.push({
+          id: action.kind, label: labels[action.kind],
+          decision: { ...target, nodeId, kind: 'merge', requestId: action.requestId, accept: action.kind !== 'decline-merge' },
+          ...(onDevice || local === undefined ? { disabledReason: 'Open this project in PerkOS Runtime to decide the merge.' } : {}),
+        })
+      }
+    }
+    const evidence = row.task.result === undefined ? [] : [{ label: 'Result', text: row.task.result }]
+    return { ...base, title: row.reason, evidence, actions, destinations }
+  }
+  if (row.kind === 'question') {
+    const { message } = row
+    const target = { nodeId: local && localId ? localId : row.sourceNode, projectId: row.project.id, messageId: message.id, revision: messageDecisionRevision(message) }
+    const actions: InboxViewAction[] = [{
+      id: 'done', label: 'Mark handled', decision: { ...target, kind: 'coordination', choice: 'done' },
+    }]
+    if (message.action) actions.unshift({
+      id: 'act', label: message.action.label, decision: { ...target, kind: 'coordination', choice: 'act' },
+    })
+    return { ...base, title: message.text, ...(message.detail === undefined ? {} : { detail: message.detail }), actions }
+  }
+  if (row.kind === 'plan') {
+    return {
+      ...base, title: 'Review proposed plan',
+      evidence: row.plan.tasks.map(item => ({ label: item.name, text: item.prompt })),
+      actions: [{
+        id: 'approve', label: 'Approve plan',
+        decision: { ...source, kind: 'plan', projectId: row.project.id, planId: row.plan.id, revision: planDecisionRevision(row.plan) },
+      }],
+    }
+  }
+  if (row.kind === 'approval') {
+    return {
+      ...base, title: 'Allow ' + row.approval.tool + '?', detail: row.approval.reason,
+      actions: [true, false].map(allow => ({
+        id: allow ? 'allow' : 'refuse', label: allow ? 'Allow' : 'Refuse',
+        decision: { ...source, kind: 'approval', chatId: row.chatId, turnId: row.turnId, approvalId: row.approval.id, allow },
+      })),
+    }
+  }
+  if (onDevice || row.sourceNode !== localId || row.proposal === undefined) {
+    return { ...base, title: row.label ?? 'Sparky proposal', guidance: 'Confirm this proposal in PerkOS Runtime on ' + computer + '.' }
+  }
+  return {
+    ...base, title: row.label ?? 'Sparky proposal', proposal: row.proposal,
+    actions: [true, false].map(accept => ({
+      id: accept ? 'confirm' : 'cancel', label: accept ? 'Do it' : 'Cancel',
+      decision: {
+        ...source, kind: 'proposal', chatId: row.chatId, proposalId: row.proposalId, accept,
+        ...(row.project === undefined ? {} : { projectId: row.project.id }),
+      },
+    })),
+  }
 }
 
 function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNavigate }: {
