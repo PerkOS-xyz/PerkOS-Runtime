@@ -245,3 +245,31 @@ it('accepts a sensitive path only with its current card action from a person', a
   }), { kind: 'person' })
   expect(prepare).toHaveBeenCalledOnce()
 })
+
+it('requires fresh scoped workflow approval when the reviewed head changes', async () => {
+  const { work, task, project, github, recordMerge } = fixture()
+  const path = '.github/workflows/check.yml'
+  const normal = github.getMockImplementation()!
+  let head = task.approvedHead
+  github.mockImplementation(async args => {
+    if (args[1]?.includes('/files?')) return JSON.stringify([{ filename: path, patch: '+on: pull_request\n+permissions: read-all' }])
+    const value = JSON.parse(await normal(args))
+    if (args[1]?.endsWith('/pulls/81')) value.head.sha = head
+    return JSON.stringify(value)
+  })
+  task.mergeRequest.state = 'retry'
+  await work.prepareMerge(project, task)
+  const reason = 'Needs a manual merge on GitHub: changes ' + path + ' (a sensitive path)'
+  expect(task.mergeRequest).toMatchObject({ state: 'blocked', reason })
+  const action = 'sensitive:' + task.mergeRequest.id + ':' + path
+  await work.mergeDecision('task', action, true, { kind: 'person' })
+  expect(recordMerge.mock.calls.some(([, value]) => value.state === 'ready' && value.head === head
+    && value.sensitiveApprovals?.includes(path))).toBe(true)
+
+  head = 'newly-reviewed-head'
+  task.approvedHead = head
+  await work.prepareMerge(project, task)
+  expect(task.mergeRequest).toMatchObject({ head, state: 'blocked', reason, sensitiveApprovals: [] })
+  await work.mergeDecision('task', action, true, { kind: 'person' })
+  expect(task.mergeRequest).toMatchObject({ head, state: 'blocked', reason, sensitiveApprovals: [] })
+})

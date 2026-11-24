@@ -1400,17 +1400,15 @@ it('person approval cannot bypass sensitive paths', async () => {
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('sensitive path')
   expect(merged).toBe(false)
 })
-it.each([
-  ['on: pull_request\npermissions: read-all\njobs: {}\n', true],
-  ['on: pull_request_target\npermissions: read-all\njobs: {}\n', false],
-])('checks the committed workflow before granting the sensitive path exception', async (contents, allowed) => {
-  write('.github/workflows/check.yml', contents)
+it('sends a read-only pull request workflow to the person even with custom sensitive paths', async () => {
+  project.mergeSensitivePaths = ['custom/**']
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
   commit()
-  expect(await run()).toContain(allowed ? 'Merged by' : 'sensitive path')
-  expect(merged).toBe(allowed)
+  expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/check.yml')
+  expect(merged).toBe(false)
 })
-it('allows an explicitly accepted sensitive path and still runs the merge gates', async () => {
-  write('.github/test', 'change')
+it('allows an explicitly accepted workflow path and still runs the merge gates', async () => {
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
   commit()
   task.approvedHead = head
   const personGithub = async (args: string[]) => {
@@ -1419,7 +1417,7 @@ it('allows an explicitly accepted sensitive path and still runs the merge gates'
     return JSON.stringify(value)
   }
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head, {
-    sensitivePaths: ['.github/test'],
+    sensitivePaths: ['.github/workflows/check.yml'],
   })).toContain('Merged by')
   expect(merged).toBe(true)
 })

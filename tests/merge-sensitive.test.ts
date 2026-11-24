@@ -6,6 +6,7 @@ const existing = { 'node_modules/example': { version: '1.2.0', integrity: 'sha51
 
 it('allows a lockfile that only drops previously accepted entries', () => {
   expect(safeSensitiveChange('package-lock.json', lock(existing), lock({}))).toBe(true)
+  expect(safeSensitiveChange('.github/workflows/package-lock.json', lock(existing), lock({}))).toBe(false)
   expect(safeSensitiveChange('package-lock.json', lock({}), lock(existing))).toBe(false)
   expect(safeSensitiveChange('package-lock.json', lock(existing), lock({
     'node_modules/example': { version: '1.2.0', integrity: 'sha512-modified' },
@@ -14,19 +15,13 @@ it('allows a lockfile that only drops previously accepted entries', () => {
 })
 
 it.each([
-  ['on: pull_request', 'permissions: read-all', '', true],
-  ['on: [pull_request]', 'permissions: { contents: read }', '    permissions: { issues: none }', true],
-  ['on: { pull_request: { branches: [main] } }', 'permissions: {}', '', true],
-  ['on: [pull_request, push]', 'permissions: read-all', '', false],
-  ['on: pull_request_target', 'permissions: read-all', '', false],
-  ['on: pull_request', 'permissions: write-all', '', false],
-  ['on: pull_request', '', '', false],
-  ['on: pull_request', 'permissions: read-all', '    permissions: { contents: write }', false],
-  ['on: pull_request', 'permissions: write-all\\npermissions: read-all', '', false],
-  ['on: pull_request', 'permissions: read-all', '    Permissions: write-all', false],
-  ['on: pull_request', 'permissions: read-all', '    <<: { permissions: write-all }', false],
-  ['on: pull_request', 'permissions: &permissions read-all', '    permissions: *permissions', false],
-])('checks workflow declarations %s / %s / %s', (trigger, permissions, job, allowed) => {
-  const workflow = [trigger, permissions, 'jobs:', '  test:', '    runs-on: ubuntu-latest', job].join('\\n').replaceAll('\\n', '\n')
-  expect(safeSensitiveChange('.github/workflows/check.yaml', undefined, workflow)).toBe(allowed)
+  ['read-only pull request', { 'runs-on': 'ubuntu-latest' }],
+  ['secret expression in env', { 'runs-on': 'ubuntu-latest', env: { TOKEN: '${{ secrets.BUILD_TOKEN }}' } }],
+  ['self-hosted runner', { 'runs-on': 'self-hosted' }],
+  ['reusable workflow', { uses: 'example/ci/.github/workflows/check.yml@v1' }],
+  ['inherited secrets', { uses: 'example/ci/.github/workflows/check.yml@v1', secrets: 'inherit' }],
+  ['explicit secrets', { uses: 'example/ci/.github/workflows/check.yml@v1', secrets: { token: '${{ secrets.BUILD_TOKEN }}' } }],
+])('requires review for a workflow with %s', (_description, job) => {
+  const workflow = JSON.stringify({ on: 'pull_request', permissions: { contents: 'read' }, jobs: { check: job } })
+  expect(safeSensitiveChange('.github/workflows/check.yaml', undefined, workflow)).toBe(false)
 })

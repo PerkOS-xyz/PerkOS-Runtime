@@ -1,14 +1,17 @@
 import { basename, matchesGlob } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { parseDocument } from 'yaml'
 import type { Project } from '../../shared/contract'
 import { git } from './git'
 
 export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
 
+function workflowPath(path: string): boolean {
+  return path.toLowerCase().startsWith('.github/workflows/')
+}
+
 export function sensitiveMergePath(project: Project, path: string): boolean {
   const lower = path.toLowerCase()
-  return ['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)]
+  return workflowPath(path) || ['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)]
     .some(glob => matchesGlob(lower, glob.toLowerCase()))
 }
 
@@ -16,17 +19,8 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function readOnlyPermissions(value: unknown): boolean {
-  return value === 'read-all' || (record(value) && Object.values(value).every(scope => scope === 'read' || scope === 'none'))
-}
-
-function hasAmbiguousKeys(value: Record<string, unknown>, keys: string[]): boolean {
-  return Object.keys(value).some(key => key === '<<' || (keys.includes(key.toLowerCase()) && key !== key.toLowerCase()))
-}
-
 export function inspectSensitivePath(path: string): boolean {
-  return /^\.github\/workflows\/[^/]+\.ya?ml$/.test(path)
-    || ['package-lock.json', 'npm-shrinkwrap.json'].includes(basename(path))
+  return !workflowPath(path) && ['package-lock.json', 'npm-shrinkwrap.json'].includes(basename(path))
 }
 
 export async function readSensitiveBlob(folder: string, ref: string, path: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -36,24 +30,10 @@ export async function readSensitiveBlob(folder: string, ref: string, path: strin
   return result.code === 0 ? result.stdout : undefined
 }
 
-/** Check the committed blobs before applying either exception. */
+/** Check the committed blobs before applying the lockfile exception. */
 export function safeSensitiveChange(path: string, before: string | undefined, after: string | undefined): boolean {
-  if (after === undefined || !inspectSensitivePath(path)) return false
+  if (before === undefined || after === undefined || !inspectSensitivePath(path)) return false
   try {
-    if (path.startsWith('.github/workflows/')) {
-      const document = parseDocument(after, { strict: true, uniqueKeys: true })
-      if (document.errors.length || document.warnings.length) return false
-      const workflow: unknown = document.toJS({ maxAliasCount: 0 })
-      if (!record(workflow) || hasAmbiguousKeys(workflow, ['on', 'permissions', 'jobs'])
-        || !readOnlyPermissions(workflow.permissions) || !record(workflow.jobs)) return false
-      const events = workflow.on
-      const pullRequestOnly = events === 'pull_request'
-        || (Array.isArray(events) && events.length === 1 && events[0] === 'pull_request')
-        || (record(events) && Object.keys(events).length === 1 && Object.hasOwn(events, 'pull_request'))
-      return pullRequestOnly && Object.values(workflow.jobs).every(job =>
-        record(job) && !hasAmbiguousKeys(job, ['permissions']) && (!Object.hasOwn(job, 'permissions') || readOnlyPermissions(job.permissions)))
-    }
-    if (before === undefined) return false
     const previous: unknown = JSON.parse(before)
     const next: unknown = JSON.parse(after)
     if (!record(previous) || !record(next) || (next.lockfileVersion !== 2 && next.lockfileVersion !== 3)
