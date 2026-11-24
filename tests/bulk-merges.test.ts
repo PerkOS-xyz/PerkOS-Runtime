@@ -96,3 +96,42 @@ it('does not issue a decision when the dialog closes during its state read', asy
   await run(undefined, () => active)
   expect(api.tasks.mergeDecision).not.toHaveBeenCalled()
 })
+
+it('acknowledges recorded requests without waiting for long-running remote merges or their late timeouts', async () => {
+  const tasks = [task('1'), task('2')]
+  const { api, outcomes, run } = setup(tasks)
+  const rejectLater: Array<(error: Error) => void> = []
+  api.tasks.mergeDecision.mockImplementation(id => {
+    tasks.find(task => task.id === id)!.mergeRequest!.state = 'merging'
+    return new Promise<void>((_resolve, reject) => rejectLater.push(reject))
+  })
+  await run()
+  expect(api.tasks.mergeDecision).toHaveBeenCalledTimes(2)
+  expect(outcomes.map(outcome => outcome.state)).toEqual(['accepted', 'accepted'])
+  for (const reject of rejectLater) reject(new Error('TimeoutError: the request may still be applied'))
+  await Promise.resolve()
+  expect(outcomes.map(outcome => outcome.state)).toEqual(['accepted', 'accepted'])
+})
+
+it('reports a transport timeout with no recorded acknowledgment as unconfirmed and stops unsent decisions', async () => {
+  const { api, outcomes, run } = setup([task('1'), task('2')])
+  api.tasks.mergeDecision.mockRejectedValue(new Error('TimeoutError: the request may still be applied'))
+  await run()
+  expect(api.tasks.mergeDecision).toHaveBeenCalledTimes(1)
+  expect(outcomes).toHaveLength(1)
+  expect(outcomes[0]).toMatchObject({ state: 'unconfirmed', message: expect.stringContaining('remaining decisions were not sent') })
+})
+
+it('bounds acknowledgment polling and never retries an ambiguous request', async () => {
+  vi.useFakeTimers()
+  try {
+    const { api, outcomes, run } = setup([task('1'), task('2')])
+    api.tasks.mergeDecision.mockImplementation(() => new Promise(() => {}))
+    const running = run()
+    await vi.runAllTimersAsync()
+    await running
+    expect(api.tasks.mergeDecision).toHaveBeenCalledTimes(1)
+    expect(outcomes[0]).toMatchObject({ state: 'unconfirmed', message: expect.stringContaining('Still waiting for acknowledgment') })
+    expect(api.tasks.list.mock.calls.length).toBeLessThanOrEqual(22)
+  } finally { vi.useRealTimers() }
+})
