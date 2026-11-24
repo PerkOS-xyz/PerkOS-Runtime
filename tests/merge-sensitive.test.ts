@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest'
 import { safeSensitiveChange } from '../src/main/core/merge-sensitive'
+import { blockedSensitivePath } from '../src/main/core/reviewer-merge'
+import type { Project } from '../src/shared/contract'
 
 const lock = (packages: Record<string, unknown>) => JSON.stringify({ lockfileVersion: 3, packages: { '': { name: 'app' }, ...packages } })
 const existing = { 'node_modules/example': { version: '1.2.0', integrity: 'sha512-example' } }
@@ -14,14 +16,22 @@ it('allows a lockfile that only drops previously accepted entries', () => {
   expect(safeSensitiveChange('package-lock.json', undefined, lock(existing))).toBe(false)
 })
 
+const hostedJob = { 'runs-on': 'ubuntu-latest', steps: [{ run: 'echo check' }] }
+
 it.each([
-  ['read-only pull request', { 'runs-on': 'ubuntu-latest' }],
-  ['secret expression in env', { 'runs-on': 'ubuntu-latest', env: { TOKEN: '${{ secrets.BUILD_TOKEN }}' } }],
-  ['self-hosted runner', { 'runs-on': 'self-hosted' }],
+  ['read-only pull request', hostedJob],
+  ['secret expression in env', { ...hostedJob, env: { TOKEN: '${{ secrets.BUILD_TOKEN }}' } }],
+  ['self-hosted runner', { ...hostedJob, 'runs-on': 'self-hosted' }],
   ['reusable workflow', { uses: 'example/ci/.github/workflows/check.yml@v1' }],
   ['inherited secrets', { uses: 'example/ci/.github/workflows/check.yml@v1', secrets: 'inherit' }],
   ['explicit secrets', { uses: 'example/ci/.github/workflows/check.yml@v1', secrets: { token: '${{ secrets.BUILD_TOKEN }}' } }],
-])('requires review for a workflow with %s', (_description, job) => {
+])('requires review for a workflow with %s', async (_description, job) => {
+  const project: Project = {
+    id: 'project', orgId: 'org', name: 'Project', goal: '', createdAt: 1, updatedAt: 1,
+    mergeSensitivePaths: ['docs/**'],
+  }
+  const path = '.github/workflows/check.yaml'
   const workflow = JSON.stringify({ on: 'pull_request', permissions: { contents: 'read' }, jobs: { check: job } })
-  expect(safeSensitiveChange('.github/workflows/check.yaml', undefined, workflow)).toBe(false)
+  const read = async (ref: string, file: string) => ref === 'head' && file === path ? workflow : undefined
+  await expect(blockedSensitivePath(project, [path], read, 'base', 'head')).resolves.toBe(path)
 })
