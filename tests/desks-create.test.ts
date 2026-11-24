@@ -158,9 +158,9 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
   const lock = readFileSync(fixture('plugins.lock'), 'utf8')
   const tag = 'v0.1.0'
   const commit = '7'.repeat(40)
-  const repository = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
-  const releaseApi = `https://api.github.com/repos/${repository}`
-  const releaseFiles = `https://raw.githubusercontent.com/${repository}/${commit}`
+  const releaseRepo = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
+  const releaseApi = `https://api.github.com/repos/${releaseRepo}`
+  const releaseFiles = `https://raw.githubusercontent.com/${releaseRepo}/${commit}`
   const assets = new Map(['ffmpeg', 'impeccable'].map(id => [
     `${PLUGIN_CATALOGUE_SOURCE}/releases/download/${id}@0.1.0/plugin.zip`, readFileSync(fixture(`${id}.zip`)),
   ]))
@@ -176,12 +176,18 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
   }
   const dataDir = catalogueFolder()
   const folder = plainFolder()
+  const origin = repository()
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+    'commit', '--allow-empty', '-qm', 'Initial'], { cwd: origin })
+  execFileSync('git', ['clone', '--quiet', origin, folder])
   const brief = 'The shipped dashboard lets a user highlight the active row. Our last post covered navigation.'
   const angle = 'Show how highlighting makes the active row easy to spot.'
   const captions = 'Highlight the active row.'
   // Social Video's desk limits X to 260 and uses the 2200-character limits for TikTok and Instagram.
   const limits = { X: 260, TikTok: 2200, Instagram: 2200 }
   const ctx = await core(dataDir, fetcher)
+  let recordingFile: string | undefined
+  let video: string | undefined
   // Script model replies so the integration test can run offline with no vendor login.
   const runtime: BotRuntime = {
     ...fake, id: 'social-video-fixture', worksInFolders: true, seatPluginCommands: true,
@@ -189,7 +195,8 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
     async *chat({ bot, messages, workspace, seatTools, signal }) {
       const prompt = messages.at(-1)?.content
       const directory = workspace?.folder
-      expect(directory).toBe(folder)
+      if (directory === undefined) throw new Error('The seat needs a task worktree.')
+      expect(directory).not.toBe(folder)
       let result: string
       switch (bot.name) {
         case 'Researcher':
@@ -213,15 +220,19 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
         case 'Recorder':
           expect(prompt).toContain('before and after highlighting')
           expect(seatTools).toBeUndefined()
-          writeFileSync(join(folder, 'take.mp4'), readFileSync(fixture('take.mp4')))
+          recordingFile = join(directory, 'take.mp4')
+          writeFileSync(recordingFile, readFileSync(fixture('take.mp4')))
           result = 'take.mp4'
           break
         case 'Editor':
           expect(prompt).toContain('take.mp4')
           expect(prompt).toContain(captions)
           expect(Object.keys(seatTools?.commands ?? {})).toEqual(['perkos_ffmpeg_export'])
-          writeFileSync(join(folder, 'captions.srt'), `1\n00:00:00,000 --> 00:00:30,000\n${captions}\n`)
+          if (recordingFile === undefined) throw new Error('The recording was not handed off.')
+          writeFileSync(join(directory, 'take.mp4'), readFileSync(recordingFile))
+          writeFileSync(join(directory, 'captions.srt'), `1\n00:00:00,000 --> 00:00:30,000\n${captions}\n`)
           await seatTools!.commands.perkos_ffmpeg_export!(signal)
+          video = join(directory, 'social.mp4')
           result = 'social.mp4'
           break
         default:
@@ -282,7 +293,7 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
     const recording = await run('recorder', draft.shot)
     const exportName = await run('editor', `Edit ${recording} into a silent 30-second 9:16 video. Caption: ${draft.captions}`)
     expect(exportName).toBe('social.mp4')
-    const video = join(folder, exportName)
+    if (video === undefined) throw new Error('The editor did not produce a video.')
     const bytes = statSync(video).size
     expect(bytes).toBeGreaterThan(1024)
     const subtitle = execFileSync(ffmpeg!, ['-v', 'error', '-i', video, '-map', '0:s:0', '-f', 'srt', '-'],
