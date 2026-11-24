@@ -2541,9 +2541,9 @@ describe('agents working their tasks', () => {
       return added
     })
     try {
-      const item = setup(ctx).task('Recover retained work')
+      const item = setup(ctx, false).task('Recover retained work')
       const { projectId, id } = item
-      ctx.projects.setFolder(projectId, repo)
+      ctx.projects.setFolder(projectId, testCheckout(dataDir, repo))
       ctx.work.start(id)
       await until(() => added !== undefined)
       const { worktreePath, branch, startCommit } = added!
@@ -2595,9 +2595,9 @@ describe('agents working their tasks', () => {
     git(repo, 'commit', '-qm', 'Initial')
     const ctx = await core()
     try {
-      const item = setup(ctx).task('Retain changes')
+      const item = setup(ctx, false).task('Retain changes')
       const { id, projectId } = item
-      ctx.projects.setFolder(projectId, repo)
+      ctx.projects.setFolder(projectId, testCheckout(dataDir, repo))
       const { worktreePath, branch, startCommit } = await gitOperations.worktreeAdd({
         repoPath: repo, dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: item.name,
       })
