@@ -24,9 +24,9 @@ describe('project reminders', () => {
 
   it('builds one startup notice for three waiting tasks and updates after settlement', () => {
     const tasks = ['a', 'b', 'c'].map(task)
-    expect(waitingNotice({ ...input, tasks }).notice?.title).toBe('3 tasks wait for you in Runtime changes')
+    expect(waitingNotice({ ...input, tasks }).notice?.title).toBe('3 tasks have alerts in Runtime changes')
     tasks[0] = { ...tasks[0]!, status: 'Done' }
-    expect(waitingNotice({ ...input, tasks }).notice?.title).toBe('2 tasks wait for you in Runtime changes')
+    expect(waitingNotice({ ...input, tasks }).notice?.title).toBe('2 tasks have alerts in Runtime changes')
     expect(waitingNotice({ ...input, tasks: tasks.map(task => ({ ...task, status: 'Done' })) }).notice).toBeUndefined()
   })
 

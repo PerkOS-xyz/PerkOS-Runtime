@@ -157,16 +157,16 @@ it('passes the auto-run choice, blocks duplicate submissions and announces error
 it('keeps available rows in incomplete results and distinguishes loading and empty states', async () => {
   await render([], { loading: true })
   expect(host.querySelector('[role=status]').textContent).toContain('Checking')
-  expect(host.textContent).not.toContain('No pending decisions')
+  expect(host.textContent).not.toContain('No Inbox items')
   await render([review], { unavailableComputers: ['Laptop', 'Desk'] })
   expect(host.querySelector('[role=status]').textContent).toBe('Could not check Laptop, Desk.')
   expect(host.querySelector('li h2').textContent).toBe(review.title)
   await click(button('Retry'))
   expect(callbacks.onRetry).toHaveBeenCalledOnce()
   await render([], { unavailableComputers: ['Laptop'] })
-  expect(host.textContent).toContain('No pending decisions from the computers checked.')
+  expect(host.textContent).toContain('No Inbox items from the computers checked.')
   await render([])
-  expect(host.textContent).toContain('No pending decisions.')
+  expect(host.textContent).toContain('No Inbox items.')
 })
 
 it('moves focus to the next row and then to the heading as focused rows resolve', async () => {

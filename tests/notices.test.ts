@@ -225,12 +225,12 @@ describe('waiting counts by task id', () => {
   it('counts a task changed on two computers and names its code and reason', () => {
     const tasks = board({ id: 't1', code: 'TASK-4', name: 'Menu', conflicts: [{ id: 'c', field: 'name', kept: 'a', other: 'b' }] })
     const waiting = waitingNotice({ ...input, tasks })
-    expect(waiting).toMatchObject({ count: 1, taskIds: ['t1'], items: [{ id: 't1', kind: 'conflicts' }], notice: { title: 'TASK-4 Menu needs you in Runtime', body: 'Changed on two computers' } })
+    expect(waiting).toMatchObject({ count: 1, taskIds: ['t1'], items: [{ id: 't1', kind: 'conflicts' }], notice: { title: 'TASK-4 Menu has an alert in Runtime', body: 'Changed on two computers' } })
   })
 
   it('counts a task that stopped trying only while the lead is not still deciding it', () => {
     const tasks = board({ id: 't1', code: 'TASK-9', name: 'Fix', dispatchState: 'failed', error: 'No model answered' })
-    expect(waitingNotice({ ...input, tasks })).toMatchObject({ count: 1, notice: { title: 'TASK-9 Fix needs you in Runtime', body: 'Stopped trying: No model answered' } })
+    expect(waitingNotice({ ...input, tasks })).toMatchObject({ count: 1, notice: { title: 'TASK-9 Fix has an alert in Runtime', body: 'Stopped trying: No model answered' } })
     expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1' })] }).count).toBe(0)
     expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1', ok: true })] }).count).toBe(1)
   })
@@ -246,7 +246,7 @@ describe('waiting counts by task id', () => {
     const waiting = waitingNotice({ ...input, tasks })
     expect(waiting.count).toBe(2)
     expect(waiting.taskIds.sort()).toEqual(['t1', 't2'])
-    expect(waiting.notice?.title).toBe('2 tasks wait for you in Runtime')
+    expect(waiting.notice?.title).toBe('2 tasks have alerts in Runtime')
   })
 
   it('leaves out the kinds the person turned off', () => {

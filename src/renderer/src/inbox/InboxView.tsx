@@ -1,10 +1,11 @@
-import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PerkosApi } from '../../../shared/contract'
 import { pullNumber } from '../../../shared/proof'
 import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import { ProposalCard } from '../chat/ProposalCard'
 import { InboxFollowUpError, type InboxDecisionInput, type InboxViewAction } from './inboxActions'
+import { usePullRequestStates } from './usePullRequestStates'
 
 export type { InboxViewAction } from './inboxActions'
 
@@ -188,34 +189,7 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
     if (row.manualMergePr && !manual.has(row.manualMergePr)) manual.set(row.manualMergePr, row)
   }
   const urlsKey = [...manual.keys()].sort().join('\n')
-  const [pullStates, setPullStates] = useState<ReadonlyMap<string, string>>(new Map())
-  useEffect(() => {
-    if (!checkPullRequest || !urlsKey) return
-    const urls = urlsKey.split('\n')
-    let generation = 0
-    const refresh = async () => {
-      const current = ++generation
-      for (let i = 0; i < urls.length && current === generation; i += 4) {
-        const results = await Promise.all(urls.slice(i, i + 4).map(async url => {
-          const state = await checkPullRequest(url).catch(() => undefined)
-          return [url, state ?? 'UNKNOWN'] as const
-        }))
-        if (current === generation) setPullStates(previous => {
-          const next = new Map(previous)
-          for (const [url, state] of results) {
-            if (previous.get(url) !== 'MERGED') next.set(url, state)
-          }
-          return next
-        })
-      }
-    }
-    void refresh()
-    window.addEventListener('focus', refresh)
-    return () => {
-      generation++
-      window.removeEventListener('focus', refresh)
-    }
-  }, [checkPullRequest, urlsKey])
+  const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
   const manualLinks = [...manual].filter(([pr]) => !checkPullRequest || ['OPEN', 'UNKNOWN'].includes(pullStates.get(pr) ?? ''))
   const checkingPullRequests = Boolean(checkPullRequest && [...manual.keys()].some(pr => !pullStates.has(pr)))
   const incomplete = Boolean(unavailableComputers?.length)
@@ -248,7 +222,7 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
 
   return <section className="inbox-view" aria-labelledby={headingId}>
     <h1 id={headingId} ref={heading} tabIndex={-1}>Inbox</h1>
-    {loading && <p role="status">Checking for pending decisions…</p>}
+    {loading && <p role="status">Checking Inbox…</p>}
     {incomplete && <div className="inbox-incomplete">
       <p role="status">Could not check {unavailableComputers?.join(', ')}.</p>
       <button type="button" className="ghost" disabled={loading} onClick={onRetry}>Retry</button>
@@ -269,7 +243,7 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
       })}</ul>
     </section>}
     {rows.length === 0 && manualLinks.length === 0 && !loading && !checkingPullRequests &&
-      <p>{incomplete ? 'No pending decisions from the computers checked.' : 'No pending decisions.'}</p>}
+      <p>{incomplete ? 'No Inbox items from the computers checked.' : 'No Inbox items.'}</p>}
     <ol ref={list} className="inbox-list" role="list"
       onFocus={event => { focusedRow.current = (event.target as HTMLElement).closest<HTMLElement>('[data-inbox-row]')?.dataset.inboxRow }}
       onBlur={event => {

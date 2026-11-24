@@ -50,7 +50,7 @@ type ShellProps = {
 
 /** Shared visual shell; callers own navigation, data and sidebar state. */
 export function AppShell({ boardMaximized = false, railExpanded, onRailExpanded, railMinimized = false, onRailMinimized, tab, onNavigate, activeOrg, agentCount, projectCount, nodeCount, onlineNodeCount, projectsWaiting = 0, inboxCount = 0, projects, userMenu, overlays, shotReady, children }: ShellProps) {
-  const inboxLabel = `Inbox, ${inboxCount} pending ${inboxCount === 1 ? 'decision' : 'decisions'}`
+  const inboxLabel = `Inbox, ${inboxCount} ${inboxCount === 1 ? 'item' : 'items'}`
   const railTab = (item: typeof TABS[number]) => {
     const { id, label, Icon } = item
     if (id === 'inbox') {
