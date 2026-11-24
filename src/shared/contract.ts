@@ -488,7 +488,9 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
-export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerAction =
+  | { kind: 'board-task'; agentId: string; prompt: string }
+  | { kind: 'wake-sparky'; prompt: string }
 export type ListenerField = 'event' | 'environment'
 
 export interface Listener {
@@ -529,7 +531,8 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
-  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
+  | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
 
 export interface ListenerRun {
@@ -542,7 +545,10 @@ export interface ListenerRun {
 
 export interface ListenerTestResult {
   run: ListenerRun
-  preview?: ListenerAction & { name: string }
+  preview?: { name: string } & (
+    | Extract<ListenerAction, { kind: 'board-task' }>
+    | (Extract<ListenerAction, { kind: 'wake-sparky' }> & { fields: ListenerEvent['fields'] })
+  )
 }
 
 export interface Task {

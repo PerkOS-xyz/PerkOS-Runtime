@@ -764,15 +764,18 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'listeners.save': (id, value) => {
       const listenerId = optionalText(field(value, 'id'), 'listener')
       const action = field(value, 'action')
-      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || field(action, 'kind') !== 'board-task') {
-        throw new Error('Choose a local webhook and board task action.')
+      const kind = field(action, 'kind')
+      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
+        throw new Error('Choose a local webhook and a supported listener action.')
       }
       return ctx.listeners.save(text(id, 'project'), {
         ...(listenerId === undefined ? {} : { id: listenerId }),
         name: text(field(value, 'name'), 'name'),
         source: { kind: 'local-webhook' },
         rule: text(field(value, 'rule'), 'rule'),
-        action: { kind: 'board-task', agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') },
+        action: kind === 'board-task'
+          ? { kind, agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') }
+          : { kind, prompt: text(field(action, 'prompt'), 'instructions') },
       })
     },
     'listeners.pause': (projectId, id, paused) => {

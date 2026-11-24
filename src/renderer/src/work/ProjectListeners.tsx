@@ -13,6 +13,9 @@ const outcomes: Record<ListenerRun['outcome']['status'], string> = {
   'no-match': 'Rule did not match',
   'destination-unavailable': 'Agent unavailable',
   'dispatch-failed': 'Could not create task',
+  'wake-reserved': 'Sparky is answering',
+  'wake-interrupted': 'Sparky wake interrupted',
+  'sparky-woke': 'Sparky posted a project note',
   'test-match': 'Test matched',
   'test-no-match': 'Test did not match',
   'handed-off': 'Task created',
@@ -39,6 +42,7 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
   const [listeners, setListeners] = useState<Listener[]>()
   const [selected, setSelected] = useState<string>()
   const [creating, setCreating] = useState(false)
+  const [action, setAction] = useState<Listener['action']['kind']>('board-task')
   const [rule, setRule] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -59,6 +63,7 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       setSelected(undefined)
       setError('')
       setRule('')
+      setAction('board-task')
       setCreating(true)
     }}>New listener</button></div>
     {error && <p className="error-line" role="alert">{error}</p>}
@@ -66,13 +71,14 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       event.preventDefault()
       const fields = new FormData(event.currentTarget)
       const agent = agents.find(bot => bot.id === fields.get('agent'))
-      if (saving || !agent || !interpreted.text) return
+      if (saving || !interpreted.text || (action === 'board-task' && !agent)) return
       setSaving(true)
       setError('')
       try {
+        const prompt = String(fields.get('prompt')).trim()
         const saved = await api.save(projectId, {
           name: String(fields.get('name')).trim(), source, rule: rule.trim(),
-          action: { kind: 'board-task', agentId: agent.id, prompt: String(fields.get('prompt')).trim() },
+          action: action === 'board-task' ? { kind: action, agentId: agent!.id, prompt } : { kind: action, prompt },
         })
         setListeners(rows => [...(rows ?? []), saved])
         setSelected(saved.id)
@@ -81,19 +87,23 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       finally { setSaving(false) }
     }}>
       <fieldset disabled={saving}>
-        <legend>Local webhook · Create a board task</legend>
+        <legend>Local webhook</legend>
         <label className="field">Name<input name="name" required maxLength={120} /></label>
         <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={LISTENER_RULE_EXAMPLE} /></label>
         {interpreted.text && <p>Interpreted rule · {interpreted.text}</p>}
         {interpreted.error && <p className="error-line" role="alert">{interpreted.error}</p>}
-        <label className="field">Local agent<select name="agent" required>
+        <label className="field">Action<select name="action" value={action} onChange={event => setAction(event.target.value === 'wake-sparky' ? 'wake-sparky' : 'board-task')}>
+          <option value="board-task">Create a board task</option>
+          <option value="wake-sparky">Wake Sparky</option>
+        </select></label>
+        {action === 'board-task' && <><label className="field">Local agent<select name="agent" required>
           <option value="">Choose an agent</option>
           {agents.map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
         </select></label>
-        {agents.length === 0 && <p>No agents are available on this computer for this project.</p>}
-        <label className="field">Task instructions<textarea name="prompt" required maxLength={8000} /></label>
+        {agents.length === 0 && <p>No agents are available on this computer for this project.</p>}</>}
+        <label className="field">{action === 'board-task' ? 'Task instructions' : 'Sparky instructions'}<textarea name="prompt" required maxLength={8000} /></label>
         <div className="project-settings-actions">
-          <button className="primary" type="submit" disabled={!interpreted.text || agents.length === 0}>Save paused</button>
+          <button className="primary" type="submit" disabled={!interpreted.text || (action === 'board-task' && agents.length === 0)}>Save paused</button>
           <button className="ghost" type="button" onClick={() => { setCreating(false); setError('') }}>Cancel</button>
         </div>
       </fieldset>
@@ -144,7 +154,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
 
   return <section aria-label={listener.name}>
     <p>Interpreted rule · {interpret(listener.rule).text}</p>
-    <p>Create a board task for {agentName(listener.action.agentId)}</p>
+    <p>{listener.action.kind === 'board-task' ? 'Create a board task for ' + agentName(listener.action.agentId) : 'Wake Sparky'}</p>
     {error && <p className="error-line" role="alert">{error}</p>}
     <button type="button" className="ghost" disabled={busy}
       onClick={() => void change(async () => onUpdate(await api.pause(projectId, id, listener.enabled)))}>
@@ -197,8 +207,9 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
     {result && <div role="status">
       <p>{outcomes[result.run.outcome.status]}</p>
       {result.preview && <>
-        <p>Task preview · {result.preview.name} · {agentName(result.preview.agentId)}</p>
+        <p>{result.preview.kind === 'board-task' ? 'Task preview · ' + result.preview.name + ' · ' + agentName(result.preview.agentId) : 'Wake Sparky preview · ' + result.preview.name}</p>
         <p>{result.preview.prompt}</p>
+        {result.preview.kind === 'wake-sparky' && <pre>{JSON.stringify(result.preview.fields, null, 2)}</pre>}
       </>}
     </div>}
     <h4>Delivery history</h4>
@@ -211,7 +222,9 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
       const task = tasks.find(task => task.id === taskId && task.projectId === projectId)
       return <li key={run.id}>
         <time dateTime={new Date(run.receivedAt).toISOString()}>{new Date(run.receivedAt).toLocaleString()}</time>
-        {' · '}{outcomes[run.outcome.status]}
+        {' · '}{run.outcome.status === 'dispatch-failed' && listener.action.kind === 'wake-sparky'
+          ? 'Sparky wake failed' : outcomes[run.outcome.status]}
+        {run.outcome.status === 'sparky-woke' && <> · <code>{run.outcome.noteId}</code></>}
         {task && <> · <button type="button" className="link-button" onClick={() => onOpenTask(task)}>{task.code ?? task.name}</button></>}
       </li>
     })}</ul>}
