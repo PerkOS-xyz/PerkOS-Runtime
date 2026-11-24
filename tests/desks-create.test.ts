@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -9,6 +9,7 @@ import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
@@ -146,6 +147,165 @@ describe('the desks this computer has', () => {
 const development = readDesk(snapshot.desks.find(desk => desk.id === 'development'))
 const failedFetch = () => Promise.reject(new Error('Offline'))
 const interval = 300_000
+
+it('runs the Social Video desk from a brief to network posts and a captioned export', async ({ skip }) => {
+  const ffmpeg = findCli('ffmpeg')
+  if (!ffmpeg) skip('Social Video export requires FFmpeg. Install ffmpeg to run this test.')
+  // The fixture omits the upstream empty Sparky group and Remotion requirement.
+  // Its FFmpeg release uses literal paths and its design review plugin is a probe stub.
+  const fixture = (name: string) => new URL(`./fixtures/social-video/${name}`, import.meta.url)
+  const deskJson = readFileSync(fixture('desk.json'), 'utf8')
+  const lock = readFileSync(fixture('plugins.lock'), 'utf8')
+  const tag = 'v0.1.0'
+  const commit = '7'.repeat(40)
+  const repository = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
+  const releaseApi = `https://api.github.com/repos/${repository}`
+  const releaseFiles = `https://raw.githubusercontent.com/${repository}/${commit}`
+  const assets = new Map(['ffmpeg', 'impeccable'].map(id => [
+    `${PLUGIN_CATALOGUE_SOURCE}/releases/download/${id}@0.1.0/plugin.zip`, readFileSync(fixture(`${id}.zip`)),
+  ]))
+  const fetcher: typeof fetch = async url => {
+    const address = String(url)
+    if (address === `${releaseApi}/releases/tags/${tag}`) return Response.json({ tag_name: tag, draft: false })
+    if (address === `${releaseApi}/commits/${tag}`) return Response.json({ sha: commit })
+    if (address === `${releaseFiles}/desk.json`) return new Response(deskJson)
+    if (address === `${releaseFiles}/plugins.lock`) return new Response(lock)
+    const asset = assets.get(address)
+    if (asset) return new Response(new Uint8Array(asset))
+    throw new Error(`Unexpected release request ${address}`)
+  }
+  const dataDir = catalogueFolder()
+  const folder = plainFolder()
+  const brief = 'The shipped dashboard lets a user highlight the active row. Our last post covered navigation.'
+  const angle = 'Show how highlighting makes the active row easy to spot.'
+  const captions = 'Highlight the active row.'
+  // Social Video's desk limits X to 260 and uses the 2200-character limits for TikTok and Instagram.
+  const limits = { X: 260, TikTok: 2200, Instagram: 2200 }
+  const ctx = await core(dataDir, fetcher)
+  // Script model replies so the integration test can run offline with no vendor login.
+  const runtime: BotRuntime = {
+    ...fake, id: 'social-video-fixture', worksInFolders: true, seatPluginCommands: true,
+    status: async () => ({ ...await fake.status(), id: 'social-video-fixture' }),
+    async *chat({ bot, messages, workspace, seatTools, signal }) {
+      const prompt = messages.at(-1)?.content
+      const directory = workspace?.folder
+      expect(directory).toBe(folder)
+      let result: string
+      switch (bot.name) {
+        case 'Researcher':
+          expect(prompt).toContain(brief)
+          expect(seatTools).toBeUndefined()
+          result = angle
+          break
+        case 'Writer':
+          expect(prompt).toContain(angle)
+          expect(seatTools).toBeUndefined()
+          result = JSON.stringify({
+            posts: {
+              X: 'Highlight the active row to see where you left off.',
+              TikTok: 'Watch the active row light up in the dashboard.',
+              Instagram: 'A quick dashboard demo showing how to highlight the active row.',
+            },
+            shot: 'Show the dashboard before and after highlighting the active row.',
+            captions,
+          })
+          break
+        case 'Recorder':
+          expect(prompt).toContain('before and after highlighting')
+          expect(seatTools).toBeUndefined()
+          writeFileSync(join(folder, 'take.mp4'), readFileSync(fixture('take.mp4')))
+          result = 'take.mp4'
+          break
+        case 'Editor':
+          expect(prompt).toContain('take.mp4')
+          expect(prompt).toContain(captions)
+          expect(Object.keys(seatTools?.commands ?? {})).toEqual(['perkos_ffmpeg_export'])
+          writeFileSync(join(folder, 'captions.srt'), `1\n00:00:00,000 --> 00:00:30,000\n${captions}\n`)
+          await seatTools!.commands.perkos_ffmpeg_export!(signal)
+          result = 'social.mp4'
+          break
+        default:
+          throw new Error(`Unexpected seat ${bot.name}`)
+      }
+      yield { type: 'text', delta: result }
+    },
+  }
+
+  try {
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+    const deskId = `social-video@${tag}`
+    const desk = await ctx.desks.chosenDesk(deskId)
+    const { project } = await ctx.desks.create({ deskId, orgId: ctx.orgs.active(), atTheWindow: true,
+      answers: {
+        values: { 'project-name': 'Dashboard demo', 'product-folder': folder, 'app-window': 'Dashboard',
+          networks: Object.keys(limits).join(', '), 'account-handle': '@dashboard' },
+        seats: Object.fromEntries(desk.seats.map(seat => [seat.id, { create: { name: seat.name, runtime: runtime.id } }])),
+        power: { 'project.access': 'full', 'project.review': 'person' },
+      } })
+    expect(project.desk?.descriptor).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
+    const pending = await ctx.desks.pluginReviews(project.id, lock)
+    expect(pending.plugins).toMatchObject([
+      { id: 'ffmpeg', status: 'review', grants: [{ seat: 'editor', capabilities: ['video.trim', 'video.captions'] }] },
+      { id: 'impeccable', status: 'review', grants: [{ seat: 'reviewer', capabilities: ['design.polish-review', 'design.slop-check'] }] },
+    ])
+    for (const plugin of pending.plugins) {
+      if (plugin.status !== 'review') throw new Error(JSON.stringify(plugin))
+      const approved = await ctx.desks.pluginReviews(project.id, lock, { kind: 'approve', id: plugin.id, token: plugin.token })
+      expect(approved.plugins.find(each => each.id === plugin.id)).toMatchObject({ status: 'ready' })
+    }
+
+    async function run(seat: string, prompt: string): Promise<string> {
+      const agentId = project.team!.find(each => each.seat === seat)!.agentId
+      const task = ctx.projects.createTask({ projectId: project.id, name: `Social Video ${seat}`, prompt, agentId })
+      ctx.work.start(task.id)
+      await expect.poll(() => {
+        const current = ctx.projects.task(task.id)
+        if (current?.error || current?.waitNotice) throw new Error(current.error ?? current.waitNotice)
+        return current?.status
+      }, { timeout: 10_000 }).toBe('Review')
+      return ctx.projects.task(task.id)!.result!
+    }
+
+    const research = await run('researcher', brief)
+    expect(research).toContain('active row')
+    const draft = JSON.parse(await run('writer', `Write posts for ${Object.keys(limits).join(', ')}. Angle: ${research}`))
+    expect(Object.keys(draft.posts).sort()).toEqual(Object.keys(limits).sort())
+    for (const [network, maximum] of Object.entries(limits)) {
+      const post = draft.posts[network]
+      // Plain ASCII without URLs makes the character count also the X weighted length.
+      expect(post).toMatch(/^[ -~]+$/)
+      expect(post).not.toMatch(/https?:\/\//)
+      expect(post.length).toBeLessThanOrEqual(maximum)
+    }
+    const recording = await run('recorder', draft.shot)
+    const exportName = await run('editor', `Edit ${recording} into a silent 30-second 9:16 video. Caption: ${draft.captions}`)
+    expect(exportName).toBe('social.mp4')
+    const video = join(folder, exportName)
+    const bytes = statSync(video).size
+    expect(bytes).toBeGreaterThan(1024)
+    const subtitle = execFileSync(ffmpeg!, ['-v', 'error', '-i', video, '-map', '0:s:0', '-f', 'srt', '-'],
+      { encoding: 'utf8', timeout: 5_000 })
+    expect(subtitle).toContain(draft.captions)
+
+    const ffprobe = findCli('ffprobe')
+    if (!ffprobe) {
+      console.warn('Social Video: ffprobe is unavailable. Skipping output size metadata, duration, aspect ratio and audio stream checks.')
+      return
+    }
+    const metadata = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', video],
+      { encoding: 'utf8', timeout: 5_000 }))
+    expect(Number(metadata.format.size)).toBe(bytes)
+    expect(Number(metadata.format.duration)).toBeCloseTo(30, 0)
+    expect(metadata.streams.map((stream: { codec_type: string }) => stream.codec_type)).toEqual(['video', 'subtitle'])
+    const [picture] = metadata.streams
+    expect(picture.display_aspect_ratio).toBe('9:16')
+    expect(picture.width * 16).toBe(picture.height * 9)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}, 30_000)
 
 function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find(desk => desk.id === id)) {
   return vi.fn<typeof fetch>(async url => {
