@@ -66,7 +66,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       if (view === 'home') {
         const notice = host.querySelector('.home-dashboard .builder-idle-notice')
         expect(notice?.textContent).toBe(idleBuilders
-          ? 'Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.'
+          ? 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
           : undefined)
         return
       }
@@ -100,7 +100,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       const header = host.querySelector('.project-head')
       expect(header.hasAttribute('data-builder-idle')).toBe(false)
       expect(header.textContent).not.toContain('Nothing is ready to build.')
-      expect(host.querySelector('.board-builder-idle')?.title).toBe('Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.')
+      expect(host.querySelector('.board-builder-idle')?.title).toBe('Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.')
       return
     }
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))
