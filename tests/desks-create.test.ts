@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -178,7 +178,7 @@ describe('reading the PerkOS catalogue', () => {
 
   it.skipIf(process.platform === 'win32')('keeps the catalogue lock with the project and checks manual tools only after window consent', async () => {
     const dataDir = catalogueFolder()
-    const sdkManifest = sdk.cases[0]!.manifest
+    const sdkManifest = { ...sdk.cases[0]!.manifest, settings: { env: { PLUGIN_MODE: 'required' } } }
     const sha256 = 'c'.repeat(64)
     const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: { [sdkManifest.id]: { version: sdkManifest.version, sha256 } } })
     const fetcher: typeof fetch = async url => String(url).endsWith('/desk-templates')
@@ -214,6 +214,14 @@ describe('reading the PerkOS catalogue', () => {
       expect(checked.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
         readiness: { status: 'missing', executionNodeId: shown.node.id },
       }] })
+      const execute = vi.fn(async () => 'executed')
+      const activate = () => ctx.desks.activatePlugin({
+        projectId: project.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: project.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      await expect(activate()).rejects.toThrow('Install Example Tool')
+      expect(execute).not.toHaveBeenCalled()
       const recheck = { ...action, kind: 'recheck' as const }
       writeFileSync(join(tools, 'example-tool'), '#!/perkos-test-no-such-interpreter\n', { mode: 0o700 })
       const failed = await client.desks.pluginReviews(project.id, lock, recheck)
@@ -225,6 +233,45 @@ describe('reading the PerkOS catalogue', () => {
       expect(restored).toMatchObject({ node: shown.node, plugins: [{ status: 'ready', requirements: [{
         readiness: { status: 'ready', executionNodeId: shown.node.id, detectedVersion: '1.3.0' },
       }] }] })
+      const active = await activate()
+      expect(active.commands).toEqual(['version'])
+      await expect(active.invoke('version')).resolves.toBe('executed')
+      expect(execute).toHaveBeenCalledWith({ executable: 'example-tool', args: ['--version'] },
+        { PLUGIN_MODE: 'required' }, expect.any(AbortSignal))
+
+      execute.mockRejectedValueOnce(Object.assign(new Error('Tool went away'), { code: 'ENOENT' }))
+      await expect(active.invoke('version')).rejects.toThrow('Recheck its tool requirements')
+      expect((await client.desks.pluginReviews(project.id, lock)).plugins[0]?.status).toBe('approved')
+      await expect(active.invoke('version')).rejects.toThrow('A plugin command failed')
+      rmSync(join(tools, 'example-tool'))
+      await client.desks.pluginReviews(project.id, lock, recheck)
+      await expect(active.invoke('version')).rejects.toThrow('Install Example Tool')
+      expect(execute).toHaveBeenCalledTimes(2)
+
+      const revoked = await client.desks.pluginReviews(project.id, lock, { ...action, kind: 'decline' })
+      expect(revoked.plugins[0]?.status).toBe('declined')
+      await expect(active.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(activate()).rejects.toThrow('unavailable')
+
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      await client.desks.pluginReviews(project.id, lock, action)
+      const reactivated = await activate()
+      const { project: other } = await make(ctx, answers(project.folder!))
+      const pending = (await client.desks.pluginReviews(other.id, lock)).plugins[0]!
+      if (pending.status !== 'review') throw new Error('Expected a fresh review')
+      await client.desks.pluginReviews(other.id, lock, { ...action, token: pending.token })
+      const handle = await ctx.desks.activatePlugin({
+        projectId: other.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: other.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      ctx.projects.remove(other.id)
+      await expect(handle.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(reactivated.invoke('version')).resolves.toBe('executed')
+      expect(JSON.parse(readFileSync(join(cache, 'plugin.json'), 'utf8'))).toEqual(sdkManifest)
+      ctx.projects.setDesk(project.id, { ...project.desk!, descriptor: { ...project.desk!.descriptor!,
+        pluginsLock: lock.replace(sha256, 'd'.repeat(64)).replace(sdkManifest.version, '0.2.0') } }, project.team!)
+      await expect(reactivated.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
     } finally {
       vi.unstubAllEnvs()
       for (const api of [windowApi, pairedApi, linkedApi]) api.dispose()

@@ -106,6 +106,10 @@ export function ProjectPlugins({ projectId, lock, nodeId, localId, nodeName }: {
       </li>)}</ul>
       <div className="dialog-actions">
         <button type="button" className="ghost" disabled={busy} onClick={() => setSelected(undefined)}>Close</button>
+        {(selected.status === 'approved' || selected.status === 'ready') &&
+          <button type="button" className="ghost" disabled={busy} onClick={() => void update({ kind: 'decline', id: selected.id, token: selected.token })}>Revoke approval</button>}
+        {selected.status === 'declined' &&
+          <button type="button" className="primary" disabled={busy} onClick={() => void update({ kind: 'approve', id: selected.id, token: selected.token })}>Approve and check</button>}
         {selected.status === 'review' && <>
           <button type="button" className="ghost" disabled={busy} onClick={() => void update({ kind: 'decline', id: selected.id, token: selected.token })}>Decline</button>
           <button type="button" className="primary" disabled={busy} onClick={() => void update({ kind: 'approve', id: selected.id, token: selected.token })}>Approve and check</button>
