@@ -14,6 +14,7 @@
 import { validateTheme } from '../renderer/public/theme-palette.js'
 import type { PortableThemeFile } from './themes'
 import { readThemeTemplate } from './theme-template-file'
+import { parsePluginsLock } from './plugin-api'
 import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format used by the public catalogue envelope and descriptors without workflow columns. */
@@ -123,6 +124,8 @@ export interface Desk {
   sparky?: DeskSparky
   home?: HomeComponent[]
   theme?: PortableThemeFile
+  /** The exact plugins.lock text published with this descriptor. */
+  pluginsLock?: string
 }
 
 /** How a desk shows in a list, before it is opened. */
@@ -359,6 +362,11 @@ export function readDesk(value: unknown): Desk {
   if (!targets.includes('project.name')) return fail('steps', 'one question must ask the project\'s name.')
   const unasked = seats.find(seat => !targets.includes(`seat ${seat.id}`))
   if (unasked !== undefined) return fail('steps', `the seat "${unasked.id}" has no question, so the person would never see it.`)
+  const pluginsLock = value['pluginsLock']
+  if (pluginsLock !== undefined) {
+    if (typeof pluginsLock !== 'string' || pluginsLock.length > 65_536) return fail('pluginsLock', 'must contain the published lock JSON.')
+    try { parsePluginsLock(pluginsLock) } catch (error) { return fail('pluginsLock', String(error)) }
+  }
   return {
     id: id(value['id'], 'id'),
     format,
@@ -368,6 +376,7 @@ export function readDesk(value: unknown): Desk {
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
+    ...(typeof pluginsLock === 'string' ? { pluginsLock } : {}),
     ...(value['columns'] === undefined ? {} : { columns: readColumns(value['columns'], seats) }),
     ...(value['theme'] === undefined ? {} : { theme: readDeskTheme(value['theme']) }),
     ...(value['home'] === undefined ? {} : { home: readHome(value['home']) }),

@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 7
+export const HANDBOOK_VERSION = 8
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -57,7 +57,7 @@ Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, act
 Topics: sparky, home, what can, voice, talk, speak, dictate, dictation, microphone, mic, listen, live conversation, propose
 
 - Home shows the dashboard on the left and Sparky on the right. Its buttons are Start a new project, What needs me today? and What can you do? While there is no project, on this computer or on a linked one, they are Start a project, Add an agent and What can you do? Add an agent opens the same form as + New agent on Agents, and a paired phone or browser does not have it.
-- The dashboard shows Needs you, project progress, and computer load. Use Project focus to see task flow and work in progress. Select a project chart under Active projects to open its board. Our conversation brings back the earlier talk with Sparky.
+- The dashboard shows Project alerts, project progress, and computer load. Use Project focus to see task flow and work in progress. Select a project chart under Active projects to open its board. Our conversation brings back the earlier talk with Sparky.
 - On Home you are told about every business: its agents, its projects with their progress, and the work waiting for review. You are also told the person's name, this computer's chip and memory, what can answer on it now, and any subscription that is signed in but not connected yet.
 - In a conversation you can propose two things: opening a project that exists, or starting a new project from a desk with a name and a goal already agreed. The button appears on Home only, with your latest answer, and nothing happens until the person presses it. When you propose, say that the button is on Home. A paired phone or browser gets no button for a desk.
 - The switch inside the box changes the model you think with. On a paired phone or browser it only shows the model.

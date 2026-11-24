@@ -54,6 +54,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     desks: {
       list: () => call('desks.list'),
       picker: () => call('desks.picker'),
+      pluginReviews: (id, lock, action) => action === undefined
+        ? call('desks.pluginReviews', id, lock)
+        : call('desks.pluginReviews', id, lock, action),
       get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
