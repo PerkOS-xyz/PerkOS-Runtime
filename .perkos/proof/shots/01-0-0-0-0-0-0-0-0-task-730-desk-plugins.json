@@ -1,0 +1,12 @@
+[
+  {
+    "size": "1280x800",
+    "view": "desk-plugin-consent",
+    "chat": "closed"
+  },
+  {
+    "size": "1280x800",
+    "view": "desk-plugin-missing",
+    "chat": "closed"
+  }
+]

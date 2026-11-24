@@ -23,6 +23,8 @@ import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import { DeskCatalogue } from './catalogue'
+import { PluginReadiness } from '../tool-plugins/readiness'
+import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -37,13 +39,42 @@ export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
   private readonly catalogue: DeskCatalogue
+  private readonly plugins: PluginReadiness | undefined
 
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
+    this.plugins = config.dataDir === undefined ? undefined : new PluginReadiness(config.dataDir)
     this.catalogue = new DeskCatalogue(config.dataDir, config.fetcher ?? fetch, (event, data) => {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
     })
     ctx.effect(() => () => this.catalogue.dispose())
+  }
+
+  pluginReviews(projectId: string, lock: string, action?: PluginReviewAction): Promise<PluginReviews> {
+    const node = this.ctx.nodes.self()
+    if (!this.plugins) throw new Error('Plugin detection is unavailable on this computer.')
+    return this.plugins.reviews(projectId, node, () => this.pluginProject(projectId, lock, node.id), action)
+  }
+
+  requirePluginReady(projectId: string, lock: string, pin: VerifiedPluginPin & { id: string },
+    seat: string, agentId: string, capability: string): Promise<void> {
+    const node = this.ctx.nodes.self()
+    if (!this.plugins) throw new Error('Plugin detection is unavailable on this computer.')
+    return this.plugins.requireReady(projectId, node, () => this.pluginProject(projectId, lock, node.id), pin, seat, agentId, capability)
+  }
+
+  private pluginProject(projectId: string, lock: string, nodeId: string) {
+    const project = this.ctx.projects.project(projectId)
+    if (!project || project.desk?.descriptor?.pluginsLock !== lock) {
+      throw new Error('This computer does not have this project’s pinned desk lock.')
+    }
+    const seats = (project.team ?? []).flatMap(seat => {
+      if (seat.nodeId !== nodeId) return []
+      const agent = this.ctx.bots.get(seat.agentId)
+      return agent && (agent.orgId === undefined || agent.orgId === project.orgId)
+        ? [{ seat: seat.seat, agentId: agent.id, agentName: agent.name, runtime: agent.runtime }] : []
+    }).sort((left, right) => left.seat.localeCompare(right.seat))
+    return { lock, seats, folder: project.folder }
   }
 
   picker(): Promise<DeskPickerCatalogue> {

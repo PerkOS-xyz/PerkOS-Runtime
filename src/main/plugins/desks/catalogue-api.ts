@@ -61,7 +61,9 @@ export async function readPublicCatalogue(fetcher: typeof fetch, signal: AbortSi
     }
     try {
       if (body?.['ok'] !== true) throw new Error('Invalid desk response.')
-      const desk = readDesk(body['desk'])
+      const descriptor = record(body['desk'])
+      const lock = body['pluginsLock']
+      const desk = readDesk(lock === undefined ? descriptor : { ...descriptor, pluginsLock: lock })
       if (desk.id !== id || desk.version !== card['version'] || desk.tier !== card['tier']) throw new Error('Desk does not match its listing.')
       desks.push(desk)
     } catch (error) {

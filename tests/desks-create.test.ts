@@ -16,6 +16,8 @@ import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
+import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import { sharedData } from './shared-data'
 
@@ -169,6 +171,63 @@ describe('reading the PerkOS catalogue', () => {
         { method: 'GET', credentials: 'omit', redirect: 'error', signal: expect.any(AbortSignal) },
       ]))
     } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+
+  it.skipIf(process.platform === 'win32')('keeps the catalogue lock with the project and checks manual tools only after window consent', async () => {
+    const dataDir = catalogueFolder()
+    const sdkManifest = sdk.cases[0]!.manifest
+    const sha256 = 'c'.repeat(64)
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: { [sdkManifest.id]: { version: sdkManifest.version, sha256 } } })
+    const fetcher: typeof fetch = async url => String(url).endsWith('/desk-templates')
+      ? Response.json({ ok: true, format: 1, desks: [deskCard(development)] })
+      : Response.json({ ok: true, desk: development, pluginsLock: lock })
+    const ctx = await core(dataDir, fetcher)
+    const host: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const windowApi = createApi(ctx, host)
+    const pairedApi = createApi(ctx, { ...host, local: false })
+    const linkedApi = createApi(ctx, { ...host, local: false, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } })
+    const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
+    const client = buildApi(call, () => () => {})
+    try {
+      await ctx.desks.picker()
+      const { project } = await make(ctx, answers(repository()))
+      expect(project.desk?.descriptor?.pluginsLock).toBe(lock)
+      expect((await client.desks.get(development.id)).pluginsLock).toBe(lock)
+      const cache = join(dataDir, 'plugin-cache', sdkManifest.id, sdkManifest.version, sha256)
+      mkdirSync(cache, { recursive: true })
+      writeFileSync(join(cache, 'plugin.json'), JSON.stringify(sdkManifest))
+      const tools = join(dataDir, 'tools')
+      mkdirSync(tools)
+      vi.stubEnv('PATH', tools)
+      const shown = await client.desks.pluginReviews(project.id, lock)
+      const plugin = shown.plugins[0]!
+      expect(shown.node.id).toBe(ctx.nodes.self().id)
+      expect(plugin.status).toBe('review')
+      if (plugin.status !== 'review') throw new Error('Expected plugin review')
+      const action = { kind: 'approve' as const, id: plugin.id, token: plugin.token }
+      expect(() => pairedApi.handlers['desks.pluginReviews']!(project.id, lock, action)).toThrow()
+      await expect(windowApi.handlers['desks.pluginReviews']!(project.id, '{}', action)).rejects.toThrow('pinned desk lock')
+      const checked = await client.desks.pluginReviews(project.id, lock, action)
+      expect(checked.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'missing', executionNodeId: shown.node.id },
+      }] })
+      const recheck = { ...action, kind: 'recheck' as const }
+      writeFileSync(join(tools, 'example-tool'), '#!/perkos-test-no-such-interpreter\n', { mode: 0o700 })
+      const failed = await client.desks.pluginReviews(project.id, lock, recheck)
+      expect(failed.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'unavailable', executionNodeId: shown.node.id },
+      }] })
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      const restored = await linkedApi.handlers['desks.pluginReviews']!(project.id, lock, recheck)
+      expect(restored).toMatchObject({ node: shown.node, plugins: [{ status: 'ready', requirements: [{
+        readiness: { status: 'ready', executionNodeId: shown.node.id, detectedVersion: '1.3.0' },
+      }] }] })
+    } finally {
+      vi.unstubAllEnvs()
+      for (const api of [windowApi, pairedApi, linkedApi]) api.dispose()
       await ctx.fiber.dispose()
     }
   })
