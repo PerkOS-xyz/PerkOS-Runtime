@@ -18,8 +18,8 @@
   {
     "key": "computer-summary",
     "name": "Show which computers are online before the diagnostic detail.",
-    "prompt": "Confirm the issue in screenshots attached to the app proof for the computer list with local diagnostics and linked computers before editing. Report a blocker if the evidence is missing or does not show the issue. Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
-    "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked computer names and states before diagnostics. Use 1440×900 and 1024×700 in the default PerkOS theme.",
+    "prompt": "The Nodes update and builder capacity captures show linked computer status below local diagnostics. Confirm the ordering in the default Nodes list at 1440×900 and 1024×700 before editing. Report a blocker if the evidence is missing or does not show the issue. Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked computer names and states before diagnostics and verify the router warning and update controls remain available. Use 1440×900 and 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status",
       "agent-model-action"

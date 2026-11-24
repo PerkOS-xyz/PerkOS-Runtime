@@ -2,17 +2,32 @@
 
 ## Desktop evidence
 
-The app run attached `nodes-update-planned`, `nodes-update-draining`, `nodes-builder-room`, `settings`, `settings-computer`, `settings-models` and `settings-voice`. Its `devices` capture at 1024×700 timed out and was skipped. The eight previously cited PNGs are absent from this run’s attached proof.
+| Screen or state | Capture reviewed |
+| --- | --- |
+| Computers list, update scheduled | [nodes-update-planned](../../.perkos/proof/shot-eee6c28c-567e-41a4-b28e-742d73e50f01.png), 1280×800 |
+| Computers list, waiting for work to finish | [nodes-update-draining](../../.perkos/proof/shot-8389a4e0-e360-4ca3-9fd7-0ef704f0e9c8.png), 1280×800 |
+| Computers list, builder capacity | [nodes-builder-room](../../.perkos/proof/shot-7663d73f-f28e-43bc-a319-f96ab500065e.png), 1280×800 |
+
+All three reviewed captures use default PerkOS. The app's next desktop run requests eight captures. Their filenames and findings are pending inspection.
+
+| Screen | Requested sizes |
+| --- | --- |
+| Computers list (nodes) | 1440×900 and 1024×700 |
+| Nodes map (nodes-map) | 1440×900 |
+| Agents directory (agents) | 1440×900 and 1024×700 |
+| Startup checks (welcome) | 1440×900 |
+| Desk picker (desk-picker) | 1440×900 |
+| Desk wizard (desk-wizard) | 1024×700 |
 
 ## Ranked problems
 
-Ranking is blocked until the app attaches proof for the target screens. Record the attached filename for each state before ranking the findings or starting the corresponding build tasks.
+1. **The computers list makes it hard to tell which computer is online.** All three captures show “2 linked · 1 online now,” but the first viewport shows a router warning, the local fingerprint, an update control and load graphs before the linked computer’s connection state. The warning names Linux workstation to explain that its board differs. Bring each computer’s name and connection state into a short summary at the top, and keep the router warning, update outcome and diagnostics available. Confirm the ordering at both requested window sizes.
 
 ## Needs capture
 
 | Screen or state | Why it is missing |
 | --- | --- |
-| Compact repeats and theme variants | Capture all target screens at 1440×900 and 1024×700 in default PerkOS, PerkOS Light and Ethereum. |
+| Compact repeats and theme variants | After the eight default-theme captures, capture the remaining size repeats and compare PerkOS Light and Ethereum. |
 | Initial map and empty, offline or updating computers | Capture the computer list and Nodes map, including initial selection and details scrolled to agent actions. |
 | Join form and approval wait | Both screens are missing from the app proof. Capture the form and the replacement waiting view. |
 | Invite permissions, sharing and incoming approval | No capture recorded. Review own-computer and guest permissions, the invitation with code and fingerprint, and the incoming request with its decision controls. |
@@ -28,11 +43,10 @@ Ranking is blocked until the app attaches proof for the target screens. Record t
 
 - **Other states to verify.** Capture the restricted agent warning, Blank project placement during loading and errors, and footer access on longer wizard steps. Record startup with check rows to verify whether the status moves. Keyboard focus, live updates and reduced motion need interaction checks.
 
-### Candidate findings and proposed fixes
+### Unconfirmed findings and proposed fixes
 
 - **Startup.** The current check may be hard to follow. Give its status a stable position and announce meaningful changes if confirmed.
 - **Agent directory.** The counters may separate the unavailable-model warning from Edit. Place Edit beside the warning where permissions allow.
-- **Computer list.** Local diagnostics may push linked computers below the fold. Show computer names and connection states first while retaining diagnostics.
 - **Desk picker.** The cached-catalogue notice may leave people unsure whether the displayed desks work. Clarify which choices remain usable.
 - **Nodes map.** Scrolling may hide the selected computer’s heading. Keep its name visible and provide a keyboard route back to the drawing.
 - **Desk wizard.** Short questions and previews may be too far apart. Bring them closer while keeping navigation and creation controls reachable.
@@ -53,3 +67,4 @@ Contrast across themes, keyboard behavior and layout changes as data arrives nee
 
 - Preserve the task board, its cards, the knowledge graph, and System map drawing, styling, geometry, animation and centering. Adjust the arrangement of controls and details around the Nodes map.
 - Preserve computer approval, verification codes, fingerprints, access scopes and restrictions. Preserve agent runtime and save semantics, business boundaries, desk descriptors, project defaults and the final creation review. Use plain English.
+
