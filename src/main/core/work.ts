@@ -56,6 +56,7 @@ import { field } from './json'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { leftover, wasMerged } from '../../shared/leftover'
+import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { baseBranch, CommitSecretError, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
@@ -1115,7 +1116,8 @@ export class Work extends Service {
     const run = async () => {
       const origin = await git(project.folder!, ['remote', 'get-url', 'origin'], undefined, signal)
       if (origin.code !== 0 || githubRepo(origin.stdout)?.toLowerCase() !== task.pushRepo!.toLowerCase()) return false
-      return checkPeerMerge(project, task, input, { code: task.code ?? task.id, kind: 'merge', signal, log: this.ctx.get('log'), fields: mergeJournal(task) })
+      const mergeAttemptId = typeof input.mergeAttemptId === 'string' && /^[a-f0-9-]{36}$/.test(input.mergeAttemptId) ? input.mergeAttemptId : token
+      return checkPeerMerge(project, task, input, { code: task.code ?? task.id, kind: 'merge', signal, log: this.ctx.get('log'), fields: { ...mergeJournal(task), mergeAttemptId } })
     }
     void run().then(passed => { job.result = passed ? 'passed' : 'failed' }, () => { job.result = 'failed' }).finally(() => {
       this.workFinished()
@@ -1297,7 +1299,7 @@ export class Work extends Service {
         untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
     }
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
-      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>,
+      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string,
     ): Promise<Result> => {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
@@ -1350,7 +1352,7 @@ export class Work extends Service {
           const self = this.ctx.nodes.self()
           return await withMergeTurn(store, controller.signal, validate, notice =>
             showWaiting(!computer && tooHot() ? MERGE_COOLING_NOTICE : notice),
-            (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, data: { ...data } }), runChecks, {
+            (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, mergeAttemptId, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: (started, expiresAt) => {
                 localHolder = { code: taskCode, startedAt: started }
@@ -1558,7 +1560,8 @@ export class Work extends Service {
     const duration = () => Math.round(performance.now() - startedAt)
     const attemptFinished = (data: MergeAttempt): void => {
       attempts += 1
-      if (!this.gone()) this.ctx.get('log')?.write(data.outcome === 'blocked' ? 'warn' : 'info', 'merge.attempt_finished', { ...fields, data: { ...data, attempt: attempts } })
+      const { mergeAttemptId, ...result } = data
+      if (!this.gone()) this.ctx.get('log')?.write(data.outcome === 'blocked' ? 'warn' : 'info', 'merge.attempt_finished', { ...fields, mergeAttemptId, data: { ...result, attempt: attempts } })
     }
     return {
       fields,
@@ -2590,10 +2593,14 @@ export class Work extends Service {
         () => git(folder, ['fetch', 'origin', request.head]))
       if (this.gone()) return
       if (fetched.code !== 0) throw new Error(fetched.stderr.trim().split('\n')[0] || 'Could not read the pull request head')
+      const candidate = { head: request.head, approvalAt: task.mergeApproval?.at, scope: 'approved-head' as const }
+      const telemetry = { log: this.ctx.get('log'), fields }
       const temporary = await makeMergeTemp('perkos-approved-merge-')
       try {
-        const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
-        if (added.code !== 0) throw new Error('Could not prepare the merge folder')
+        await measureMergePhase(telemetry, 'checkout', candidate, async () => {
+          const added = await git(folder, ['worktree', 'add', '--detach', temporary, request.head])
+          if (added.code !== 0) throw new Error('Could not prepare the merge folder')
+        })
         if (!activeApproval()) return
         if (workflow && await reviewedTree(temporary) !== task.reviewApproval?.tree) {
           if (activeApproval()) this.ctx.projects.invalidateWorkflowReview(this.ctx.projects.task(taskId)!)
@@ -2651,7 +2658,10 @@ export class Work extends Service {
           reason: merged ? '' : notice.replace(/^Waiting for you: /, ''),
           ...(merged && notice !== 'Already merged' ? { mergedAt: Date.now(), mergedBy: `Merged by ${project.merger.name}${automaticMerge ? ' after your approval' : ' after you clicked Merge'}` } : {}),
         }, by, merged ? history.merged(notice === 'Already merged' ? 'github' : undefined) : undefined)
-      } finally { await removeMergeTemp(temporary, this.ctx.get('log'), fields, () => git(folder, ['worktree', 'remove', '--force', temporary])) }
+      } finally {
+        await measureMergePhase(telemetry, 'cleanup', candidate, () =>
+          removeMergeTemp(temporary, telemetry.log, fields, () => git(folder, ['worktree', 'remove', '--force', temporary])))
+      }
       if (!automatic) await this.checkMerges()
     } catch (error) {
       if (!activeApproval()) return
@@ -5912,7 +5922,7 @@ export class Work extends Service {
         const tree = await reviewedTree(folder)
         current()
         const checks = await readChecks(folder, project.folder)
-        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache,
+        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual',
           expectedTree: tree, workers, signal, checkMinutes: project.checkMinutes, onFinished: checkJournal(log, fields) })
         if (await reviewedTree(folder) !== tree) throw new Error('Files changed during checks. Run them again.')
         current()
@@ -5960,6 +5970,7 @@ export class Work extends Service {
           proof = await runChecks({
             folder: worktree,
             cache: this.checkCache,
+            proofProducer: 'build',
             expectedTree: tree,
             checkMinutes: project.checkMinutes,
             workers,

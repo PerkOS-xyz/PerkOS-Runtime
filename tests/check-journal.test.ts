@@ -61,7 +61,7 @@ it.each([false, true])('journals real elapsed time for a queued check (aborted: 
   const hold = new Promise<void>(resolve => { release = resolve })
   const running = pool.run({ code: 'RT-1' }, () => hold)
   const checks = vi.fn(async () => {})
-  const fields = { projectId: 'project', taskId: 'task-2', taskCode: 'RT-2', attemptId: 'task-2:1', runId: 'run' }
+  const fields = { projectId: 'project', taskId: 'task-2', taskCode: 'RT-2', attemptId: 'task-2:1', runId: 'run', mergeAttemptId: 'merge-attempt' }
   const waiting = pool.run({ code: 'RT-2', kind: 'merge', signal: stop.signal, log: ctx.log, fields }, checks)
   try {
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -100,5 +100,23 @@ it('reports setup failures with their named files', async () => {
     vi.mocked(runShell).mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'FAIL package-lock.json' })
     await expect(runWorktreeSetup({ projectRoot: dir, worktreePath: dir, onFinished: finished })).rejects.toThrow('Worktree setup failed')
     expect(finished).toHaveBeenCalledWith(expect.objectContaining({ label: 'Setup', command: 'npm ci', status: 'failed' }), expect.any(Number), expect.stringContaining('FAIL package-lock.json'), undefined, expect.any(Array))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('records the worker cap and the runner-reported effective limit independently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'check-workers-'))
+  const write = vi.fn()
+  try {
+    vi.mocked(runShell).mockImplementationOnce(async ({ env, onLine }) => {
+      expect(env).toMatchObject({ PERKOS_TEST_MAX_WORKERS: '6', PERKOS_REPORT_TEST_WORKERS: '1' })
+      onLine?.('PERKOS_TEST_WORKERS=4')
+      return { code: 0, signal: null, timedOut: false, output: '' }
+    }).mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '' })
+    const onFinished = checkJournal({ write } as never, { mergeAttemptId: 'merge-id' }, { kind: 'merge' })
+    const check = { label: 'Tests', command: 'npm test' }
+    for (let index = 0; index < 2; index++) {
+      await runChecks({ folder: dir, full: true, checks: [check], measureWorkers: true, workers: 6, onFinished })
+    }
+    expect(write.mock.calls.map(([, , { data }]) => [data.workerCap, data.effectiveWorkers])).toEqual([[6, 4], [6, null]])
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

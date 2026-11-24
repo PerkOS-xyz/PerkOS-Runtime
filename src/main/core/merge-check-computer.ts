@@ -21,6 +21,7 @@ export interface MergeCheckInput {
   heads?: string[]
   tree: string
   full: boolean
+  mergeAttemptId?: string | undefined
 }
 
 export function checkBudget(typicalMs: number | undefined, checkMinutes = DEFAULT_CHECK_MINUTES): number {
@@ -52,7 +53,7 @@ export async function typicalCheckTime(log: Log | undefined, projectId: string):
   const suites = new Map<string, { ms: number; excluded: boolean }>()
   for (const entry of page?.entries ?? []) {
     const tree = field(entry.data, 'tree')
-    if (field(entry.data, 'kind') !== 'merge' || typeof tree !== 'string') continue
+    if (field(entry.data, 'kind') !== 'merge' || typeof tree !== 'string' || field(entry.data, 'scope') === 'comparison') continue
     const key = JSON.stringify([entry.taskId, tree])
     const suite = suites.get(key) ?? { ms: 0, excluded: false }
     const ms = field(entry.data, 'durationMs')
