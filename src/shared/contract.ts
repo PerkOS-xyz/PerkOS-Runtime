@@ -1,4 +1,25 @@
-import type { ProjectTheme } from './themes'
+import type { ProjectTheme, ThemeTemplate } from './themes'
+
+export interface PublishedThemeTemplate {
+  id: string
+  version: number
+  theme: ThemeTemplate
+}
+
+export interface ThemeCatalogueResult {
+  themes: PublishedThemeTemplate[]
+  offlineSince?: number
+}
+
+export interface RuntimeThemeCatalogue {
+  list(): Promise<ThemeCatalogueResult>
+}
+
+declare global {
+  interface Window {
+    runtimeThemeCatalogue?: RuntimeThemeCatalogue
+  }
+}
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
