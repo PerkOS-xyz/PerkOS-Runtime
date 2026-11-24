@@ -1114,11 +1114,11 @@ export class Work extends Service {
     }
     const task = this.ctx.projects.task(taskId)
     const project = task && this.ctx.projects.project(task.projectId)
-    if (!input || !task?.pushRepo || !project?.folder || input.full !== (project.access === 'full') ||
-      this.freeForMergeChecks(true) === undefined) return undefined
+    if (!input || !task?.pushRepo || !project?.folder || input.full !== (project.access === 'full')) return undefined
     const suite = input.buildSuite
     if (suite ? task.ownerNode !== peer || task.status !== 'In progress' || task.attempt?.runId !== suite.runId
       : !peerMayCheck(task, peer, project.merger?.nodeId) || task.approvedHead !== (input.heads?.[0] ?? input.head)) return undefined
+    if (this.freeForMergeChecks(true) === undefined) return undefined
     const minutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
     const remaining = Math.min(expiresAt - Date.now(), (suite ? MAX_CHECK_MINUTES + 5 : minutes) * 60_000)
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined

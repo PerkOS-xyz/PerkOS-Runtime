@@ -37,7 +37,7 @@ export async function recentSuiteTimes(log: Log | undefined, projectId: string, 
   const page = await log?.query({
     projectId, eventPrefix: 'check.finished', limit: 200,
     from: new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString(),
-  }).catch(() => undefined)
+  }).catch(() => undefined) // Silent: unavailable timing history falls back to the configured suite limit.
   const passed: number[] = []
   let stoppedMs: number | undefined
   let latestBuild = true
