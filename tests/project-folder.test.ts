@@ -207,7 +207,7 @@ describe('Claude Code and Codex as coding agents', () => {
     expect(ask?.args).not.toContain('--permission-prompts')
     const settings = JSON.parse(ask?.args[(ask.args.indexOf('--settings')) + 1] ?? '{}') as { permissions: { allow: string[] } }
     expect(settings.permissions.allow).toEqual(CLAUDE_ASK_TOOLS)
-    expect(CLAUDE_ASK_TOOLS).toEqual(expect.arrayContaining(['Bash(npm test:*)', 'Edit(./**)', 'Write(./**)']))
+    expect(CLAUDE_ASK_TOOLS).toEqual(expect.arrayContaining(['Bash(npm test:*)', 'Edit(/**)']))
     expect(CLAUDE_ASK_TOOLS).not.toContain('Write')
     expect(CLAUDE_ASK_TOOLS.some(tool => tool.startsWith('Bash(git push') || tool.startsWith('Bash(rm') || tool.startsWith('Bash(curl'))).toBe(false)
     expect(ask?.stdin).toBe('Add a menu page.')
