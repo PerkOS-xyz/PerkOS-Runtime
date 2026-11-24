@@ -160,6 +160,9 @@ describe('reading the PerkOS catalogue', () => {
   it.skipIf(process.platform === 'win32')('installs one Social Video release and activates only each seat’s available tools', async () => {
     const dataDir = catalogueFolder()
     const folder = plainFolder()
+    const origin = repository()
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Initial'], { cwd: origin })
+    execFileSync('git', ['clone', '--quiet', origin, folder])
     const commit = '7'.repeat(40)
     const sha256 = 'e'.repeat(64)
     const tag = 'v0.1.0'
