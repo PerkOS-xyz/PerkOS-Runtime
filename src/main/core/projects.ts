@@ -909,6 +909,7 @@ export class Projects extends Service {
     const repository = this.sharedRepository(id)
     if (repository === undefined || !this.items.some(item => item.id === id) || this.isLocalOnly(id)) return undefined
     const started = performance.now()
+    // Silent: An unreachable peer or one that lacks this RPC supplies no readiness report.
     const result = await this.ctx.nodes.call(nodeId, 'projects.folderReadiness', [id], asking).catch(() => undefined)
     if (field(result, 'version') !== 1 || field(result, 'projectId') !== id || field(result, 'nodeId') !== nodeId) return undefined
     const status = folderStatuses.find(value => value === field(result, 'status'))
