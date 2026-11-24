@@ -44,6 +44,7 @@ export type BuilderHold =
 
 export interface BuilderStatus {
   cores: number
+  load?: number
   limit: number
   running: number
   queued: number
@@ -321,6 +322,8 @@ export interface ProofCaptureRun {
 }
 
 export interface TaskProof {
+  /** Computer that executed this suite. */
+  computer?: string
   timedOut?: true
   reusedFrom?: number
   savedMs?: number

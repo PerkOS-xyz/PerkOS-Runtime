@@ -70,8 +70,9 @@ export interface ReadState {
  * a background run, it is refused.
  */
 export const CLAUDE_ASK_TOOLS = [
-  // Files: only inside the folder (`./**` is the working folder in Claude Code's rules).
-  'Read(./**)', 'Edit(./**)', 'Write(./**)', 'MultiEdit(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite',
+  // Inline CLI settings anchor Edit(/**) to the launch directory. Edit covers writes too.
+  'Read(./**)', 'Edit(/**)', 'Glob', 'Grep', 'LS', 'TodoWrite',
+  'Bash(npm run typecheck)', 'Bash(npm run build)', 'Bash(npm run check)',
   'Bash(npm test:*)', 'Bash(npm install:*)', 'Bash(npm ci:*)', 'Bash(npx tsc:*)', 'Bash(npx vitest:*)', 'Bash(npx eslint:*)', 'Bash(npx jest:*)',
   'Bash(cargo build:*)', 'Bash(cargo test:*)', 'Bash(cargo check:*)', 'Bash(cargo clippy:*)', 'Bash(go build:*)', 'Bash(go test:*)', 'Bash(go vet:*)', 'Bash(python -m pytest:*)', 'Bash(python3 -m pytest:*)', 'Bash(pytest:*)',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(git show:*)', 'Bash(git branch:*)',
@@ -95,10 +96,10 @@ export const CLAUDE_SAFE_ALLOW = ['Read(./**)', 'Glob', 'Grep', 'LS', 'TodoWrite
  * Whether Claude Code's pre-allow list covers this tool use, so the host can
  * answer `allow` without asking the person. Patterns are the ones in
  * `CLAUDE_ASK_TOOLS`: a tool name alone (such as `Glob`), or a tool with one
- * argument such as `Bash(npm test:*)` or `Write(./**)`.
+ * argument such as `Bash(npm test:*)` or `Edit(/**)`.
  * @param toolName - the tool Claude Code is asking about.
  * @param input - the tool's input as Claude Code sent it.
- * @param folder - the working folder, for file tools; absolute paths inside it match `./**`.
+ * @param folder - the working folder that anchors file rules.
  * @param allow - the pattern list; `CLAUDE_ASK_TOOLS` by default.
  * @returns whether the host should auto-allow this call.
  */
@@ -118,15 +119,16 @@ export function matchesAllow(toolName: string, input: unknown, folder: string, a
       if (args.some(arg => !['--list', '-l', '-a', '--all', '-r', '--remotes', '-v', '-vv', '--verbose', '--show-current', '--no-color', '--color=never'].includes(arg))) return false
     }
   }
+  const permissionTool = toolName === 'Write' || toolName === 'MultiEdit' ? 'Edit' : toolName
   for (const pattern of allow) {
     const paren = pattern.indexOf('(')
     const name = paren >= 0 ? pattern.slice(0, paren) : pattern
-    if (name !== toolName) continue
+    if (name !== permissionTool) continue
     if (paren < 0) return true
     const arg = pattern.slice(paren + 1, pattern.lastIndexOf(')'))
     if (arg === '') return true
-    // File tools: absolute paths inside the folder match `./**`.
-    if (toolName === 'Read' || toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit') {
+    // File tools: both relative and absolute paths inside the working folder match.
+    if (permissionTool === 'Read' || permissionTool === 'Edit') {
       const path = typeof data['file_path'] === 'string' ? data['file_path'] : ''
       if (pathInFolder(path, folder)) return true
       continue
@@ -138,7 +140,7 @@ export function matchesAllow(toolName: string, input: unknown, folder: string, a
       if (!plainCommand(command)) continue
       const prefix = arg.endsWith(':*') ? arg.slice(0, -2) : arg
       if (command === prefix) return true
-      if (command.startsWith(prefix + ' ')) return true
+      if (arg.endsWith(':*') && command.startsWith(prefix + ' ')) return true
       continue
     }
   }
@@ -376,10 +378,10 @@ export function plainError(raw: string): string {
 
 /**
  * @param allow - commands the person also allows, such as `npm run e2e`.
- * @returns the pre-allow list with each of those commands, with any arguments.
+ * @returns the pre-allow list with extra command prefixes, preserving built-in exact rules.
  */
 export function allowList(allow: readonly string[] = []): string[] {
-  return [...CLAUDE_ASK_TOOLS, ...allow.filter(plainCommand).map(command => `Bash(${command}:*)`)]
+  return [...CLAUDE_ASK_TOOLS, ...allow.filter(command => plainCommand(command) && !CLAUDE_ASK_TOOLS.includes(`Bash(${command})`)).map(command => `Bash(${command}:*)`)]
 }
 
 /**
