@@ -42,6 +42,16 @@ describe('builder room from the last minute of load', () => {
     expect(room.allow(8, 5, false, 3_000)).toBe(6)
   })
 
+  it('does not accumulate extra starts while the queue is idle', () => {
+    const room = new BuilderRoom()
+    room.allow(8, 4, true, 0)
+    room.allow(8, 4, false, 1)
+    expect(room.allow(8, 4, false, 1 + 4 * RAMP_STEP_MS)).toBe(5)
+    expect(room.allow(8, 5, false, 2 + 4 * RAMP_STEP_MS)).toBe(5)
+    expect(room.retryIn(2 + 4 * RAMP_STEP_MS)).toBe(RAMP_STEP_MS - 1)
+    expect(room.allow(8, 5, false, 1 + 5 * RAMP_STEP_MS)).toBe(6)
+  })
+
   it('does not ramp when nothing was held', () => {
     expect(new BuilderRoom().allow(3, 0, false, 0)).toBe(3)
   })

@@ -18,7 +18,7 @@ export class BuilderRoom {
     const last = this.readings.at(-1)
     if (last === undefined || now - last.at >= 1_000) this.readings.push({ at: now, load })
     else last.load = load
-    while (this.readings.length > 1 && now - this.readings[0]!.at > LOAD_SMOOTHING_MS) this.readings.shift()
+    while (this.readings.length > 1 && now - this.readings[0]!.at >= LOAD_SMOOTHING_MS) this.readings.shift()
     return this.readings.reduce((sum, reading) => sum + reading.load, 0) / this.readings.length
   }
 
@@ -39,10 +39,14 @@ export class BuilderRoom {
       this.ceiling = running + 1
       this.rampedAt = now
     } else if (now - this.rampedAt >= RAMP_STEP_MS) {
-      this.ceiling += Math.floor((now - this.rampedAt) / RAMP_STEP_MS)
+      this.ceiling = Math.min(this.ceiling + 1, running + 1)
       this.rampedAt = now
     }
     if (this.ceiling >= limit) this.ramping = false
     return Math.min(limit, this.ceiling)
+  }
+
+  retryIn(now: number): number {
+    return this.ramping ? Math.max(0, this.rampedAt + RAMP_STEP_MS - now) : Infinity
   }
 }

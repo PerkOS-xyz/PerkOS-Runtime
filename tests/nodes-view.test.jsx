@@ -235,6 +235,7 @@ it.each([
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
   const overview = routerOverview()
   const status = overview.statuses[mode === 'list' ? 'studio' : 'here']
+  status.builderLoad = { load: 7.3, cores: 14 }
   window.perkos.router = { overview: vi.fn().mockResolvedValue(overview) }
   vi.useFakeTimers()
   await render()
@@ -251,7 +252,12 @@ it.each([
     Object.assign(status, { limit, hold })
     await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
     const lines = [...container.querySelector(`${selector} .computer-routing`).children].map(item => item.textContent)
-    expect(lines).toEqual([`2 of ${limit} builders working, 4 agents free`, ...(line === undefined ? [] : [line]), 'Takes moved tasks'])
+    expect(lines).toEqual([
+      `2 of ${limit} builders working, 4 agents free`,
+      ...(line === undefined ? [] : [line]),
+      ...(hold?.kind === 'load' ? [] : ['Builder load · 52% per core (smoothed 1-minute load)']),
+      'Takes moved tasks',
+    ])
   }
 })
 
