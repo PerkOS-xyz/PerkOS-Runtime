@@ -7,6 +7,8 @@ import { githubReachable, runAgentAccess } from '../src/main/core/agent-access'
 import { agentAccessLines } from '../src/shared/agent-access'
 import type { Project } from '../src/shared/contract'
 
+vi.unmock('../src/main/core/agent-access')
+
 it('reports one row per item and gives a fix for each failure', () => {
   expect(agentAccessLines({ at: 1, folderReady: true, passed: { read: true, edit: false, run: false, commit: true, github: false } })).toEqual([
     'Read a file · Passed',
