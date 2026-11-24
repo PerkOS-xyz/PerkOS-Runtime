@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Listener, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun } from '../../shared/contract'
-import { compileListenerRule, normalizeListenerEvent } from '../../shared/listeners'
+import { compileListenerRule, listenerWakeNoteId, normalizeListenerEvent } from '../../shared/listeners'
 import type { Db } from './db'
 
 export const LISTENER_LIMITS = {
@@ -19,7 +19,7 @@ type RunRow = {
   status: ListenerOutcome['status']
   task_id: string | null
 }
-type Completion = { status: 'no-match' | 'destination-unavailable' | 'dispatch-failed' } |
+type Completion = { status: 'no-match' | 'destination-unavailable' | 'dispatch-failed' | 'wake-reserved' } |
   Extract<ListenerOutcome, { status: 'handed-off' }>
 
 function readListener(row: ListenerRow): Listener {
@@ -33,7 +33,8 @@ function readListener(row: ListenerRow): Listener {
 function readRun(row: RunRow): ListenerRun {
   const outcome: ListenerOutcome = row.status === 'handed-off'
     ? { status: row.status, taskId: row.task_id! }
-    : { status: row.status }
+    : row.status === 'sparky-woke' ? { status: row.status, noteId: listenerWakeNoteId(row.id) }
+      : { status: row.status }
   return { id: row.id, projectId: row.project_id, listenerId: row.listener_id, receivedAt: row.received_at, outcome }
 }
 
@@ -59,15 +60,17 @@ export class ListenerStore {
   save(projectId: string, draft: ListenerDraft): Listener {
     const { id, name, source, rule, action } = draft
     if (typeof name !== 'string' || !name.trim() || name.length > 120 ||
-      source?.kind !== 'local-webhook' || action?.kind !== 'board-task' ||
-      typeof action.agentId !== 'string' || !action.agentId.trim() || action.agentId.length > 256 ||
+      source?.kind !== 'local-webhook' || (action?.kind !== 'board-task' && action?.kind !== 'wake-sparky') ||
+      (action.kind === 'board-task' && (typeof action.agentId !== 'string' || !action.agentId.trim() || action.agentId.length > 256)) ||
       typeof action.prompt !== 'string' || !action.prompt.trim() || action.prompt.length > 16_384) {
-      throw new Error('Enter a name and a local webhook with a board agent and instructions.')
+      throw new Error('Enter a name, a local webhook, and valid action instructions.')
     }
     compileListenerRule(source.kind, rule)
     const config = JSON.stringify({
       name: name.trim(), rule, source: { kind: source.kind },
-      action: { kind: action.kind, agentId: action.agentId, prompt: action.prompt },
+      action: action.kind === 'board-task'
+        ? { kind: action.kind, agentId: action.agentId, prompt: action.prompt }
+        : { kind: action.kind, prompt: action.prompt },
     })
     return this.db.transaction(() => {
       const listenerId = id ?? randomUUID()
@@ -177,12 +180,26 @@ export class ListenerStore {
         throw new Error('Expected a generated task ID.')
       }
       taskId = outcome.taskId
-    } else if (status !== 'no-match' && status !== 'destination-unavailable' && status !== 'dispatch-failed') {
+    } else if (status !== 'no-match' && status !== 'destination-unavailable' && status !== 'dispatch-failed' && status !== 'wake-reserved') {
       throw new Error('Unsupported listener outcome.')
     }
     return Boolean(this.db.database.prepare(
       "UPDATE listener_runs SET status = ?, task_id = ?, fields = NULL WHERE project_id = ? AND listener_id = ? AND id = ? AND status = 'queued' AND received_at > ?",
     ).run(status, taskId, projectId, id, runId, this.now() - LISTENER_LIMITS.pendingMs).changes)
+  }
+
+  interruptReservedWakes(): void {
+    this.db.database.prepare(
+      `UPDATE listener_runs SET status = 'wake-interrupted' WHERE status = 'wake-reserved' AND EXISTS (
+        SELECT 1 FROM listeners WHERE project_id = listener_runs.project_id AND id = listener_runs.listener_id AND owner_node = ?
+      )`,
+    ).run(this.ownerNode)
+  }
+
+  finishWake(projectId: string, id: string, runId: string, succeeded: boolean): void {
+    this.db.database.prepare(
+      "UPDATE listener_runs SET status = ? WHERE project_id = ? AND listener_id = ? AND id = ? AND status = 'wake-reserved'",
+    ).run(succeeded ? 'sparky-woke' : 'dispatch-failed', projectId, id, runId)
   }
 
   recordTest(projectId: string, id: string, matched: boolean): ListenerRun | undefined {
