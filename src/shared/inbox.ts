@@ -58,6 +58,21 @@ type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; bot
 type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal?: Extract<SparkyCard, { kind: 'proposal' }>; label?: InboxProposal['label'] }
 export type InboxRow = ProjectRow | ApprovalRow | ProposalRow
 
+/** Explicit approvals for Home. Retries, health alerts and dependency waits still appear in Inbox. */
+export function inboxApprovalCount(rows: readonly InboxRow[], pullStates: ReadonlyMap<string, string>): number {
+  const openManual = new Set<string>()
+  let approvals = 0
+  for (const row of rows) {
+    if (row.kind === 'question') continue
+    if (row.kind === 'task' && row.manualMergePr !== undefined) {
+      if (pullStates.get(row.manualMergePr) === 'OPEN') openManual.add(row.manualMergePr)
+      continue
+    }
+    if (row.kind !== 'task' || row.actions.some(action => action.kind === 'approve' || action.kind === 'merge')) approvals++
+  }
+  return approvals + openManual.size
+}
+
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
 
 export function compareInboxRows(a: InboxRow, b: InboxRow): number {

@@ -72,7 +72,7 @@ const rowTitles = () => [...host.querySelectorAll('.inbox-list h2')].map(heading
 it('shows the count in the icon rail before opening and opens Inbox with one click', async () => {
   expect(host.querySelector('.app').dataset.railMinimized).toBe('true')
   expect(inboxButton().previousElementSibling.textContent).toBe('Home')
-  expect(inboxButton().getAttribute('aria-label')).toBe('Inbox, 2 pending decisions')
+  expect(inboxButton().getAttribute('aria-label')).toBe('Inbox, 2 items')
   expect(badge().textContent).toBe('2')
   expect(host.querySelector('.inbox-view')).toBeNull()
 
@@ -95,7 +95,7 @@ it('keeps both businesses in Inbox after switching business and updates the badg
   await act(async () => vi.advanceTimersByTimeAsync(100))
   expect(done).toHaveBeenCalledWith('south-project', 'south-question')
   expect(rowTitles()).toEqual(['Question for north'])
-  expect(inboxButton().getAttribute('aria-label')).toBe('Inbox, 1 pending decision')
+  expect(inboxButton().getAttribute('aria-label')).toBe('Inbox, 1 item')
   expect(badge().textContent).toBe('1')
 
   await act(async () => setActive('north'))

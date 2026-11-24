@@ -103,7 +103,7 @@ it('counts matching requests and puts the oldest action first even with zero pro
     request,
   ])
   expect([...attention(focus).querySelectorAll('p')].map(line => line.textContent)).toEqual([
-    '2 requests for you', 'CAFE-1 Build menu', 'Needs a decision · Waiting 5 min',
+    '2 alerts', 'CAFE-1 Build menu', 'Needs a decision · Waiting 5 min',
   ])
   expect(attention(focus).querySelector('ul')).toBeNull()
   const controls = [...focus.querySelectorAll('select, button')]
@@ -118,7 +118,7 @@ it('opens the existing question action for the oldest request', () => {
   const onOpenItem = vi.fn()
   const question = { ...request, taskId: undefined, questionId: 'question-a', reason: 'Question' }
   const section = attention(render([project], onOpenItem, vi.fn(), [question]))
-  expect(section.textContent).toContain('1 request for you')
+  expect(section.textContent).toContain('1 alert')
   const action = section.querySelector('button')
   expect(action.textContent).toBe('Open question')
   act(() => action.click())
@@ -142,7 +142,7 @@ it('reports each project issue and opens the project when there are no requests'
   const section = attention(render([{
     ...project, home: { problems: { failed: 2, sentBack: 1, mergeBlocked: 3 } },
   }], vi.fn(), onOpenProject))
-  expect(section.querySelector('p').textContent).toBe('No requests for you.')
+  expect(section.querySelector('p').textContent).toBe('No project alerts.')
   expect([...section.querySelectorAll('li')].map(line => line.textContent)).toEqual(['2 failed', '1 sent back', '3 merge blocked'])
   const action = section.querySelector('button')
   expect(action.textContent).toBe('Open project')
@@ -152,6 +152,6 @@ it('reports each project issue and opens the project when there are no requests'
 
 it('shows only the idle request message when issue data is missing', () => {
   const section = attention(render([project]))
-  expect(section.textContent).toBe('Needs attentionNo requests for you.')
+  expect(section.textContent).toBe('Needs attentionNo project alerts.')
   expect(section.querySelector('ul, button')).toBeNull()
 })
