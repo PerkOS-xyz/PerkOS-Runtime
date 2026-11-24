@@ -45,6 +45,7 @@ import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeSt
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
+import { ProjectPlugins } from './ProjectPlugins'
 import { ProjectSettings, type ProjectSettingsHandle } from './ProjectSettings'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { KnowledgeView } from '../knowledge/KnowledgeView'
@@ -685,6 +686,9 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   // These wrappers supply project-control-plan/settings for the responsive More menu.
   const renderControls = (items: readonly HeaderControl[]): ReactNode => items.filter(control => controls[control] !== undefined).map(control => <div key={control} className={`project-control project-control-${control}`}>{controls[control]}</div>)
 
+  const pluginLock = project.desk?.descriptor?.pluginsLock
+  const pluginNodes = [...new Set(project.team?.map(seat => seat.nodeId) ?? [])]
+
   const board = (
     <main ref={boardRef} className="stage board" data-maximized={maximized || undefined} inert={settingsOpen}>
       <ThemeNetworkHeader network={template?.networkHeader} />
@@ -730,6 +734,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
             </div>
           )}
           {error !== undefined && <p className="error-line board-error" role="alert">{error}</p>}
+          {!onDevice && pluginLock && (pluginNodes.length ? pluginNodes : [localId]).filter(Boolean).map(nodeId =>
+            <ProjectPlugins key={JSON.stringify([project.id, pluginLock, nodeId, project.team])}
+              projectId={project.id} lock={pluginLock} nodeId={nodeId} localId={localId}
+              nodeName={crews.find(crew => crew.nodeId === nodeId)?.name} />)}
           {editing && <ProjectEditor projectId={project.id} path={layout.picked} />}
           {routinesOpen && <ProjectRoutines key={project.id} projectId={project.id} crews={crews} tasks={tasks}
             onOpenTask={task => { showBoard(); openTask(task) }} />}

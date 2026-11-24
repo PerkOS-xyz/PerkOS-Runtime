@@ -133,7 +133,8 @@ export function builderIdleNotice(
       }
     }
   }
-  return [idle.idleReason, `${waits(count('parent'), 'another task')}, and ${waits(count('person'), 'you')}.`, ...exclusions].join(' ')
+  const alerts = count('person')
+  return [idle.idleReason, `${waits(count('parent'), 'another task')}. ${alerts} project ${alerts === 1 ? 'alert' : 'alerts'}.`, ...exclusions].join(' ')
 }
 
 export function builderIdleLine(free: number): string {

@@ -73,7 +73,7 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   const window = { isDestroyed: () => false, isFocused: () => focused, webContents: { send, on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   expect(show).toHaveBeenCalledTimes(1)
-  expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('3 tasks wait for you'), announce: true }))
+  expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('3 tasks have alerts'), announce: true }))
   vi.advanceTimersByTime(15 * 60_000)
   expect(show).toHaveBeenCalledTimes(1)
   expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ announce: true }))
@@ -90,7 +90,7 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   vi.advanceTimersByTime(500)
   vi.advanceTimersByTime(30 * 60_000)
   expect(show).toHaveBeenCalledTimes(3)
-  expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('2 tasks wait for you') }))
+  expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('2 tasks have alerts') }))
   tasks = tasks.map(task => ({ ...task, status: 'Done' }))
   callbacks.get('tasks/changed')!()
   vi.advanceTimersByTime(500)
@@ -158,7 +158,7 @@ it('announces a blocked builder once and names it even in a grouped notice', () 
     tasks = [blocked, tasks[1]!]
     callbacks.get('tasks/changed')!()
     vi.advanceTimersByTime(500)
-    expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks wait for you in Runtime changes', body: 'Scout cannot run commands.' })
+    expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks have alerts in Runtime changes', body: 'Scout cannot run commands.' })
     tasks = [blocked]
     callbacks.get('tasks/changed')!()
     vi.advanceTimersByTime(60 * 60_000)

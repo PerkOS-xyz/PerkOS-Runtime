@@ -19,6 +19,9 @@ import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Ta
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
 import { cycleId } from '../../shared/cycles'
+import { readDesk } from '../../shared/desks'
+import { PLUGIN_CATALOGUE_SOURCE, type PluginReviews } from '../../shared/plugin-api'
+import deskSnapshot from '../../main/plugins/desks/public-snapshot.json'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -27,6 +30,33 @@ const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local:
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
+const pluginShot = shotOptions.get('plugins')
+const pluginSha = 'a'.repeat(64)
+const pluginReviews: PluginReviews = {
+  node: { id: 'demo', name: 'Mac Studio' },
+  seats: [{ seat: 'editor', agentName: 'Editor', capability: 'video.trim',
+    reason: pluginShot === 'missing' ? 'Approval and a successful tool check are required.' : 'Approval is required.' },
+  { seat: 'recorder', agentName: 'Recorder', capability: 'video.record-window',
+    reason: 'No verified release in the desk lock provides this capability.' }],
+  plugins: [{
+    id: 'ffmpeg', version: '0.2.0', sha256: pluginSha, token: 'capture', status: pluginShot === 'missing' ? 'approved' : 'review',
+    license: { name: 'LGPL or GPL depending on the build', policy: 'installed-by-person' },
+    capabilities: ['video.trim', 'video.probe'],
+    grants: [{ seat: 'builder', agentId: 'agent-1', agentName: 'Codex', runtime: 'codex', capabilities: ['video.trim', 'video.probe'] }],
+    settings: { env: {} },
+    requirements: [{
+      id: 'ffmpeg', label: 'FFmpeg', probe: { executable: 'ffmpeg', args: ['-version'] },
+      expected: '>=7.1.0 <9.0.0', guidance: 'Install FFmpeg with Homebrew and make it available on PATH.',
+      ...(pluginShot === 'missing' ? { readiness: { requirementId: 'ffmpeg', executionNodeId: 'demo', status: 'missing' } } : {}),
+    }],
+  }],
+}
+if (pluginShot) {
+  const descriptor = readDesk({ ...deskSnapshot.desks[0], pluginsLock: JSON.stringify({
+    source: PLUGIN_CATALOGUE_SOURCE, plugins: { ffmpeg: { version: '0.2.0', sha256: pluginSha } },
+  }) })
+  project.desk = { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }
+}
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const activeBoard = shotOptions.get('active') === 'true'
@@ -120,6 +150,16 @@ if (shotOptions.has('mergeConflict')) {
   const pr = 'https://github.com/perkos/runtime/pull/367'
   Object.assign(task, { pr, dispatchState: 'awaiting_merge', approvalBy: 'person', reviewNotice: 'Person decided.',
     mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', reason: MERGE_CARD_CONFLICT, summary: '' },
+  } satisfies Partial<Task>)
+}
+if (shotOptions.has('mergeSensitive')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  const task = tasks[4]!
+  const pr = 'https://github.com/perkos/runtime/pull/416'
+  Object.assign(task, { name: 'Update the release workflow', pr, dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'approved',
+    mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: changes .github/workflows/release.yml (a sensitive path)',
+    },
   } satisfies Partial<Task>)
 }
 if (shotOptions.has('mergeSendBack')) {
@@ -315,6 +355,7 @@ if (shot === 'board' || deskShot) {
     } : {}) }) } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
+    desks: { pluginReviews: async () => pluginReviews },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
     stats: { get: async (range: { from: number; to: number }) => ({
       ...range, nodeId: 'demo', projects: [project], agents: [], reviews: [], tasks: [],
@@ -406,7 +447,7 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
+      <ProjectBoard localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(questionShot ? { open: { version: 1, taskIds: [], questionId: 'computer-health' } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {

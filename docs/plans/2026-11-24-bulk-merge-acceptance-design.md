@@ -6,4 +6,8 @@ Each selection is bound to its request, reviewed commit, pull request and select
 
 Outcomes are reported individually. A failed or unconfirmed request does not become a success or clear its notice. Closing the dialog stops remaining decisions; work already accepted continues through the normal pipeline. Leaving the project also stops remaining decisions.
 
+The desktop merge RPC may wait for the entire integration and outlive its transport timeout. Submission therefore observes the recorded request for up to ten seconds: a matching request entering merging is an acceptance, not a completed merge. The RPC is issued exactly once and its late rejection is consumed. An ambiguous timeout stops the unsent remainder and asks the person to check the merger before retrying. The dialog names the current task and distinguishes accepted integrations from completed merges.
+
+While sending, the current-task status includes a spinner and the action button reports its busy state to assistive technology. The spinner stops when submission ends; later merge checks are tracked on the board. Reduced-motion preferences keep the indicator static while retaining the status text.
+
 Validation covers mixed selections, stale heads and merger changes, partial failure, cancellation, duplicate clicks, device restrictions and the actual ProjectBoard entry point. Build and repository checks run on an external Mac, followed by a desktop restart and a read-only inspection of the live dialog. No actual merge selection is accepted as part of the UI inspection.

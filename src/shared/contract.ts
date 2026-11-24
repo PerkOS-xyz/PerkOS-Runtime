@@ -651,7 +651,7 @@ export interface Task {
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
-  mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -1885,6 +1885,7 @@ export type InboxProposal = {
 export interface PerkosApi {
   inbox: {
     proposals(): Promise<InboxProposal[]>
+    pullRequestState(url: string): Promise<GitPullRequest['state'] | undefined>
   }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
@@ -1912,6 +1913,8 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    socialVideoReleases(): Promise<string[]>
+    pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>

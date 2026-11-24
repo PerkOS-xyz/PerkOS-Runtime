@@ -22,7 +22,13 @@ it.each([
   { scenario: 'all approvals stay in line', sendBack: false, failGroup: false, order: [1, 2, 3], checksAfter: [[]] },
   { scenario: 'the second approval is sent back', sendBack: true, failGroup: false, order: [1, 3], checksAfter: [[], [1]] },
   { scenario: 'the combined check fails', sendBack: false, failGroup: true, order: [1, 2, 3], checksAfter: [[], [], [1], [1, 2]] },
-])('merges approved tasks when $scenario', async ({ sendBack, failGroup, order, checksAfter }) => {
+  { scenario: 'a train passes', train: true, order: [1, 2, 3], checksAfter: [[]] },
+  { scenario: 'a train member fails', train: true, badMember: true, order: [1, 3], checksAfter: [[], [], [], []] },
+  { scenario: 'a train member conflicts', train: true, conflict: true, order: [1, 3], checksAfter: [[]] },
+  { scenario: 'main moves at the guarded update', train: true, leaseMoves: true, order: [1, 2, 3], checksAfter: [[], []] },
+  { scenario: 'main moves during a train check', train: true, mainMoves: true, order: [1, 2, 3], checksAfter: [[], []] },
+  { scenario: 'a branch moves during a train check', train: true, branchMoves: true, order: [1, 3], checksAfter: [[], []] },
+])('merges approved tasks when $scenario', async ({ sendBack, failGroup, order, checksAfter, train, badMember, conflict, mainMoves, leaseMoves, branchMoves }) => {
   const dir = mkdtempSync(join(tmpdir(), 'merge-group-e2e-'))
   try {
     git(dir, 'init', '-q', '--bare', '-b', 'main', 'origin')
@@ -46,7 +52,8 @@ it.each([
       const branch = `task-${approval}`
       git(repo, 'switch', '-qc', branch, base)
       writeFileSync(join(repo, file), `${branch}\n`)
-      git(repo, 'add', file)
+      if (conflict && index < 2) writeFileSync(join(repo, files[1]!), branch + '\n')
+      git(repo, 'add', '--all')
       git(repo, 'commit', '-qm', branch)
       git(repo, 'push', '-q', 'origin', branch)
       return {
@@ -61,6 +68,9 @@ it.each([
     // A checkout of the bare origin stands in for GitHub's server-side merge.
     const host = clone('host')
     const merged: number[] = []
+    const rejected = new Map<string, string>()
+    const moved = new Set<string>()
+    let leaseMoved = false
     const github = async (args: string[]) => {
       const route = args.find(arg => arg.startsWith('repos/'))
       if (route === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
@@ -83,7 +93,7 @@ it.each([
       const repo = { full_name: 'a/b' }
       const closed = merged.includes(number)
       return JSON.stringify({
-        number, state: closed ? 'closed' : 'open', merged: closed,
+        number, state: closed ? 'closed' : 'open', merged: closed, mergeable_state: 'clean',
         head: { ref: task.branch, sha: task.approvedHead, repo }, base: { ref: 'main', repo },
       })
     }
@@ -93,8 +103,18 @@ it.each([
       const present = files.filter(file => existsSync(join(cwd, file)))
       checked.push({ after: [...merged], files: present })
       // Only the initial combined check fails when it includes the third file.
-      const code = failGroup && merged.length === 0 && present.includes('third.txt') ? 1 : 0
-      return { code, signal: null, timedOut: false, output: '' }
+      if (mainMoves && checked.length === 1) {
+        git(host, 'commit', '--allow-empty', '-qm', 'Main advanced')
+        git(host, 'push', '-q', 'origin', 'main')
+      }
+      if (branchMoves && checked.length === 1) {
+        moved.add(board[1]!.approvedHead!)
+        git(repo, 'branch', '-f', board[1]!.branch!, base)
+        git(repo, 'push', '-qf', 'origin', board[1]!.branch!)
+      }
+      const code = (failGroup && merged.length === 0 && present.includes('third.txt'))
+        || (badMember && present.includes('second.txt')) ? 1 : 0
+      return { code, signal: null, timedOut: false, output: code ? 'FAIL second.test.ts' : '' }
     })
     const groups: MergeGroup[] = []
     const inLine = (task: Task) => task.status === 'Review' && task.dispatchState === 'awaiting_merge'
@@ -111,13 +131,34 @@ it.each([
         groupFollowers: () => board.find(inLine) === task
           ? followersInLine(board, task, Date.now()).flatMap(follower => follower.approvedHead ? [follower.approvedHead] : [])
           : [],
+        ...(train ? { train: {
+          advance: async (_folder: string, _repo: string, name: string, expected: string, commit: string) => {
+            if (leaseMoves && !leaseMoved) {
+              leaseMoved = true
+              git(host, 'commit', '--allow-empty', '-qm', 'Main advanced before the update')
+              git(host, 'push', '-q', 'origin', name)
+            }
+            if (git(origin, 'rev-parse', name) !== expected) return 'moved' as const
+            const head = git(repo, 'rev-parse', commit + '^2')
+            git(repo, 'push', '-q', 'origin', commit + ':refs/heads/' + name)
+            git(host, 'pull', '-q', '--ff-only')
+            merged.push(board.findIndex(task => task.approvedHead === head) + 1)
+            return 'advanced' as const
+          },
+          eligible: async (heads: string[]) => heads.filter(head => !moved.has(head) && board.some(card => card.approvedHead === head && inLine(card))),
+          reject: (head: string, cause: string) => {
+            rejected.set(head, cause)
+            board.find(member => member.approvedHead === head)!.status = 'In progress'
+            return true
+          },
+        } } : {}),
         groupChecked: group => {
           task.mergeGroup = { ...group, at: Date.now(), nodeId: computer }
           groups.push(task.mergeGroup)
         },
         groupProof: head => {
           const group = passedGroup(board, head, Date.now())
-          return group && { heads: group.heads, tree: group.tree, note: 'Reused combined merge checks.' }
+          return group && { ...(train ? { base: group.base } : {}), heads: group.heads, tree: group.tree, note: 'Reused combined merge checks.' }
         },
       })
       expect(notice, task.id).toBe("Merged by PerkOS Runtime after Reviewer's review")
@@ -126,12 +167,23 @@ it.each([
 
     await merge(board[0]!)
     if (sendBack) board[1]!.status = 'In progress'
-    else await merge(board[1]!)
-    await merge(board[2]!)
+    if (!branchMoves && inLine(board[1]!)) await merge(board[1]!)
+    if (inLine(board[2]!)) await merge(board[2]!)
 
     expect(merged).toEqual(order)
     expect(runShell).toHaveBeenCalledTimes(checksAfter.length)
     expect(checked.map(check => check.after)).toEqual(checksAfter)
+    if (train) {
+      const group = groups.at(-1)!
+      expect(group.heads).toEqual(order.map(number => board[number - 1]!.approvedHead))
+      expect(git(origin, 'rev-parse', 'main^{tree}')).toEqual(group.tree)
+      if (mainMoves || leaseMoves) expect(group.base).not.toBe(base)
+      if (badMember || conflict) {
+        expect(rejected.get(board[1]!.approvedHead!)).toContain(badMember ? 'second.test.ts' : 'second.txt')
+        expect(rejected.size).toBe(1)
+      } else expect(rejected.size).toBe(0)
+      return
+    }
     expect(checked.map(check => check.files)).toEqual(failGroup
       ? [files, files.slice(0, 1), files.slice(0, 2), files]
       : sendBack ? [files, [files[0], files[2]]] : [files])

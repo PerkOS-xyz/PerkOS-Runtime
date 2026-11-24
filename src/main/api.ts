@@ -39,7 +39,7 @@ import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
-import { gitBranch, gitCommit, gitDiff, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
+import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
@@ -119,7 +119,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look', 'nodes.setBuilderLimit',
+  'desks.create', 'desks.socialVideoReleases', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -734,9 +734,24 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
+    'desks.socialVideoReleases': () => ctx.desks.socialVideoReleases(),
     'desks.picker': () => ctx.desks.picker(),
+    'desks.pluginReviews': (id, lock, action) => {
+      if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
+      const projectId = text(id, 'project')
+      if (!visibleToCaller(projectId)) throw new Error('This project stays on its own computer.')
+      const expectedLock = text(lock, 'desk lock')
+      if (action === undefined) return ctx.desks.pluginReviews(projectId, expectedLock)
+      const kind = field(action, 'kind')
+      if (kind !== 'approve' && kind !== 'decline' && kind !== 'recheck') throw new Error('Unknown plugin review action.')
+      const plugin = text(field(action, 'id'), 'plugin')
+      const token = field(action, 'token')
+      return ctx.desks.pluginReviews(projectId, expectedLock, kind === 'recheck' && token === undefined
+        ? { kind, id: plugin }
+        : { kind, id: plugin, token: text(token, 'plugin review') })
+    },
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': (id, version) => JSON.parse(serializeDeskForPublish(ctx.desks.get(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
+    'desks.get': async (id, version) => JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
@@ -927,6 +942,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const atWindow = host.local && host.peer === undefined
       if (!atWindow && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.sparkyDesk.pendingProposals(atWindow)
+    },
+    'inbox.pullRequestState': url => {
+      if (!host.local || host.peer !== undefined || agent || coordinate) throw new Error(NOT_FROM_A_DEVICE)
+      return gitHubPullRequestState(text(url, 'pull request'))
     },
     'projects.sparky.history': id => ctx.sparkyDesk.history(text(id, 'project'), host.local),
     'projects.sparky.send': (id, message, spokenProposalId) => {

@@ -52,7 +52,7 @@ it('shows live tasks by computer and opens the selected task in its project', ()
   }
 })
 
-it('counts the rules card once and sends each decision to its grouped proposal', async () => {
+it('keeps project alerts separate from Inbox approvals and opens the right destinations', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const coordination = { act: vi.fn().mockResolvedValue(undefined), done: vi.fn().mockResolvedValue(undefined) }
   vi.stubGlobal('perkos', { coordination })
@@ -63,14 +63,17 @@ it('counts the rules card once and sends each decision to its grouped proposal',
     { projectId: 'p1', id: 'r1', rule: 'Stay within allowed files.', since: 1, tasks: ['TASK-636', 'TASK-651'] },
     { projectId: 'p2', id: 'r2', rule: 'Record the check results.', since: 2, tasks: ['VIDEO-2'] },
   ]
+  const onOpenInbox = vi.fn()
   try {
-    act(() => root.render(<HomeDataPanel projects={[]} waiting={waiting} rulesToReview={rulesToReview} now={3}
+    act(() => root.render(<HomeDataPanel projects={[]} waiting={waiting} rulesToReview={rulesToReview} approvalCount={0} onOpenInbox={onOpenInbox} now={3}
       onOpenItem={vi.fn()} onOpenProject={vi.fn()} />))
-    const needs = container.querySelector('section[aria-label="Needs you"]')
+    const needs = container.querySelector('section[aria-label="Project alerts"]')
     expect(needs.querySelectorAll('.home-attention > li')).toHaveLength(2)
     expect(needs.querySelector('summary').textContent).toBe('Rules to review (2)')
     expect(needs.textContent).toContain('TASK-636, TASK-651')
-    expect(container.querySelector('.home-headlines dd b').textContent).toBe('2')
+    expect(container.querySelector('.home-headlines dd b').textContent).toBe('0')
+    act(() => container.querySelector('.home-headlines button').click())
+    expect(onOpenInbox).toHaveBeenCalledOnce()
     const [accept, , , reject] = needs.querySelectorAll('.home-rules button')
     await act(async () => accept.click())
     await act(async () => reject.click())

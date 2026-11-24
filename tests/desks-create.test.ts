@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -14,8 +14,12 @@ import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
+import { Work } from '../src/main/core/work'
+import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command-server'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
+import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import { sharedData } from './shared-data'
 
@@ -153,6 +157,121 @@ function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find
 }
 
 describe('reading the PerkOS catalogue', () => {
+  it.skipIf(process.platform === 'win32')('installs one Social Video release and activates only each seat’s available tools', async () => {
+    const dataDir = catalogueFolder()
+    const folder = plainFolder()
+    const commit = '7'.repeat(40)
+    const sha256 = 'e'.repeat(64)
+    const tag = 'v0.1.0'
+    const skill = 'skills/editor/SKILL.md'
+    const manifest = {
+      ...sdk.cases[0]!.manifest,
+      capabilities: ['video.trim', 'video.captions'],
+      use: [
+        { kind: 'shell', id: 'trim', command: { executable: 'example-tool', args: ['trim'] } },
+        { kind: 'mcp', id: 'editor', seats: ['codex'], command: { executable: 'example-tool', args: ['mcp'] } },
+        { kind: 'skills', files: [skill] },
+      ],
+      settings: { env: { PLUGIN_MODE: 'fixture' } },
+    }
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE,
+      plugins: { [manifest.id]: { version: manifest.version, sha256 } } })
+    const cache = join(dataDir, 'plugin-cache', manifest.id, manifest.version, sha256)
+    mkdirSync(join(cache, 'skills', 'editor'), { recursive: true })
+    writeFileSync(join(cache, 'plugin.json'), JSON.stringify(manifest))
+    writeFileSync(join(cache, skill), 'Fixture editor skill')
+    const bin = join(dataDir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'example-tool'), `#!/bin/sh
+case "$1" in
+  --version) printf 'example-tool 1.3.0\n';;
+  trim) printf '%s:%s\n' "$1" "$PLUGIN_MODE";;
+  mcp) while read -r line; do printf '{"jsonrpc":"2.0","id":1,"result":{"fixture":"%s"}}\n' "$PLUGIN_MODE"; done;;
+esac
+`, { mode: 0o700 })
+    const descriptor = {
+      ...development, id: 'social-video', name: 'Social Video', version: '0.1.0',
+      seats: [
+        { id: 'editor', role: 'builder', name: 'Editor', uses: ['video.trim'] },
+        { id: 'writer', role: 'builder', name: 'Writer', uses: [] },
+        { id: 'recorder', role: 'builder', name: 'Recorder', uses: ['video.record-window'] },
+      ],
+      steps: [{ id: 'product', title: 'Product', questions: [
+        { id: 'product-folder', kind: 'folder', fills: 'productFolder', label: 'Product folder', required: true },
+        { id: 'app-window', kind: 'text', fills: 'appWindow', label: 'Window', required: true },
+      ] }],
+    }
+    const fetcher = vi.fn<typeof fetch>(async url => {
+      const path = String(url)
+      if (path.endsWith('/releases?per_page=20')) return Response.json([{ tag_name: tag, draft: false }])
+      if (path.endsWith(`/releases/tags/${tag}`)) return Response.json({ tag_name: tag, draft: false })
+      if (path.endsWith(`/commits/${tag}`)) return Response.json({ sha: commit })
+      if (path.endsWith(`/${commit}/desk.json`)) return Response.json(descriptor)
+      if (path.endsWith(`/${commit}/plugins.lock`)) return new Response(lock)
+      throw new Error(`Unexpected request ${path}`)
+    })
+    const ctx = await core(dataDir, fetcher)
+    const runtime: BotRuntime = { ...fake, id: 'codex', worksInFolders: true, seatPluginCommands: true,
+      status: async () => ({ ...await fake.status(), id: 'codex' }) }
+    const stop = new AbortController()
+    let server: Awaited<ReturnType<typeof startSeatCommandServer>> | undefined
+    try {
+      ctx.effect(() => ctx.runtimes.add(runtime))
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+      expect(await ctx.desks.socialVideoReleases()).toEqual([tag])
+      const selector = `social-video@${tag}`
+      expect(await ctx.desks.chosenDesk(selector)).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
+      const { project } = await ctx.desks.create({ deskId: selector, version: 1, orgId: ctx.orgs.active(), atTheWindow: true,
+        answers: { values: { 'project-name': 'Video', 'product-folder': folder, 'app-window': 'Fixture window' },
+          seats: Object.fromEntries(descriptor.seats.map(seat => [seat.id, { create: { name: seat.name, runtime: runtime.id } }])), power: {} } })
+      expect(project).toMatchObject({ goal: 'Window: Fixture window', desk: { descriptor: { release: { tag, commit }, pluginsLock: lock } } })
+      const agent = (seat: string) => project.team!.find(each => each.seat === seat)!.agentId
+      ctx.projects.setAccess(project.id, 'full')
+      const workspace = { folder, access: 'full' as const }
+      const launch = (seat: string, agentId = agent(seat)) => ctx.desks.seatTools(project.id, seat, agentId, runtime, workspace, stop.signal)
+      const pending = await ctx.desks.pluginReviews(project.id, lock)
+      const review = pending.plugins[0]!
+      if (review.status !== 'review') throw new Error('Expected a review before detection.')
+      expect(review.grants).toMatchObject([{ seat: 'editor', capabilities: ['video.trim'] }])
+      expect(pending.seats).toContainEqual(expect.objectContaining({ seat: 'recorder', capability: 'video.record-window',
+        reason: expect.stringContaining('No verified release') }))
+      await expect(launch('editor')).rejects.toThrow('unavailable')
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Record the window', prompt: '', agentId: agent('recorder') })
+      ctx.work.start(task.id)
+      await expect.poll(() => ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'prerequisite_wait',
+        waitNotice: expect.stringContaining('video.record-window') })
+      vi.stubEnv('PATH', [bin, process.env.PATH].join(':'))
+      const action = { id: review.id, token: review.token, kind: 'approve' as const }
+      expect((await ctx.desks.pluginReviews(project.id, lock, action)).plugins[0]?.status).toBe('ready')
+      await expect(launch('writer')).resolves.toBeUndefined()
+      await expect(launch('editor', agent('writer'))).resolves.toBeUndefined()
+      const tools = (await launch('editor'))!
+      const name = `perkos_${manifest.id}_trim`
+      expect(Object.keys(tools.commands)).toEqual([name])
+      await expect(tools.commands[name]!()).resolves.toBe('trim:fixture\n')
+      expect(tools.skills.map(path => readFileSync(path, 'utf8'))).toEqual(['Fixture editor skill'])
+      server = await startSeatCommandServer(tools)
+      const mcpName = `perkos_${manifest.id}_editor`
+      expect(Object.keys(tools.servers)).toEqual([mcpName])
+      const mcp = async () => fetch(`${server!.url}/${mcpName}`, { method: 'POST',
+        headers: { authorization: `Bearer ${server!.token}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'initialize' }) })
+      expect(await (await mcp()).json()).toEqual({ jsonrpc: '2.0', id: 9, result: { fixture: 'fixture' } })
+      await ctx.desks.pluginReviews(project.id, lock, { ...action, kind: 'decline' })
+      expect(tools.signal.aborted).toBe(true)
+      expect(tools.skills.every(path => !existsSync(path))).toBe(true)
+      expect((await mcp()).status).toBe(401)
+      await expect(tools.commands[name]!()).rejects.toThrow()
+      await expect(launch('editor')).rejects.toThrow('unavailable')
+      await tools.dispose()
+    } finally {
+      stop.abort()
+      await server?.stop()
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('validates full descriptors, journals exclusions and uses only anonymous GET requests', async () => {
     const invalid = { ...development, id: 'invalid' }
     const fetcher = deskApi([development, invalid], id => id === invalid.id ? { ...invalid, seats: [] } : development)
@@ -169,6 +288,110 @@ describe('reading the PerkOS catalogue', () => {
         { method: 'GET', credentials: 'omit', redirect: 'error', signal: expect.any(AbortSignal) },
       ]))
     } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+
+  it.skipIf(process.platform === 'win32')('keeps the catalogue lock with the project and checks manual tools only after window consent', async () => {
+    const dataDir = catalogueFolder()
+    const sdkManifest = { ...sdk.cases[0]!.manifest, settings: { env: { PLUGIN_MODE: 'required' } } }
+    const sha256 = 'c'.repeat(64)
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: { [sdkManifest.id]: { version: sdkManifest.version, sha256 } } })
+    const fetcher: typeof fetch = async url => String(url).endsWith('/desk-templates')
+      ? Response.json({ ok: true, format: 1, desks: [deskCard(development)] })
+      : Response.json({ ok: true, desk: development, pluginsLock: lock })
+    const ctx = await core(dataDir, fetcher)
+    const host: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const windowApi = createApi(ctx, host)
+    const pairedApi = createApi(ctx, { ...host, local: false })
+    const linkedApi = createApi(ctx, { ...host, local: false, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } })
+    const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
+    const client = buildApi(call, () => () => {})
+    try {
+      await ctx.desks.picker()
+      const { project } = await make(ctx, answers(repository()))
+      expect(project.desk?.descriptor?.pluginsLock).toBe(lock)
+      expect((await client.desks.get(development.id)).pluginsLock).toBe(lock)
+      const cache = join(dataDir, 'plugin-cache', sdkManifest.id, sdkManifest.version, sha256)
+      mkdirSync(cache, { recursive: true })
+      writeFileSync(join(cache, 'plugin.json'), JSON.stringify(sdkManifest))
+      const tools = join(dataDir, 'tools')
+      mkdirSync(tools)
+      vi.stubEnv('PATH', tools)
+      const shown = await client.desks.pluginReviews(project.id, lock)
+      const plugin = shown.plugins[0]!
+      expect(shown.node.id).toBe(ctx.nodes.self().id)
+      expect(plugin.status).toBe('review')
+      if (plugin.status !== 'review') throw new Error('Expected plugin review')
+      const action = { kind: 'approve' as const, id: plugin.id, token: plugin.token }
+      expect(() => pairedApi.handlers['desks.pluginReviews']!(project.id, lock, action)).toThrow()
+      await expect(windowApi.handlers['desks.pluginReviews']!(project.id, '{}', action)).rejects.toThrow('pinned desk lock')
+      const checked = await client.desks.pluginReviews(project.id, lock, action)
+      expect(checked.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'missing', executionNodeId: shown.node.id },
+      }] })
+      const execute = vi.fn(async () => 'executed')
+      const activate = () => ctx.desks.activatePlugin({
+        projectId: project.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: project.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      await expect(activate()).rejects.toThrow('Install Example Tool')
+      expect(execute).not.toHaveBeenCalled()
+      const recheck = { ...action, kind: 'recheck' as const }
+      writeFileSync(join(tools, 'example-tool'), '#!/perkos-test-no-such-interpreter\n', { mode: 0o700 })
+      const failed = await client.desks.pluginReviews(project.id, lock, recheck)
+      expect(failed.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'unavailable', executionNodeId: shown.node.id },
+      }] })
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      const restored = await linkedApi.handlers['desks.pluginReviews']!(project.id, lock, recheck)
+      expect(restored).toMatchObject({ node: shown.node, plugins: [{ status: 'ready', requirements: [{
+        readiness: { status: 'ready', executionNodeId: shown.node.id, detectedVersion: '1.3.0' },
+      }] }] })
+      const active = await activate()
+      expect(active.commands).toEqual(['version'])
+      await expect(active.invoke('version')).resolves.toBe('executed')
+      expect(execute).toHaveBeenCalledWith({ executable: 'example-tool', args: ['--version'] },
+        { PLUGIN_MODE: 'required' }, expect.any(AbortSignal))
+
+      execute.mockRejectedValueOnce(Object.assign(new Error('Tool went away'), { code: 'ENOENT' }))
+      await expect(active.invoke('version')).rejects.toThrow('Recheck its tool requirements')
+      expect((await client.desks.pluginReviews(project.id, lock)).plugins[0]?.status).toBe('approved')
+      await expect(active.invoke('version')).rejects.toThrow('A plugin command failed')
+      rmSync(join(tools, 'example-tool'))
+      await client.desks.pluginReviews(project.id, lock, recheck)
+      await expect(active.invoke('version')).rejects.toThrow('Install Example Tool')
+      expect(execute).toHaveBeenCalledTimes(2)
+
+      const revoked = await client.desks.pluginReviews(project.id, lock, { ...action, kind: 'decline' })
+      expect(revoked.plugins[0]?.status).toBe('declined')
+      await expect(active.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(activate()).rejects.toThrow('unavailable')
+
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      await client.desks.pluginReviews(project.id, lock, action)
+      const reactivated = await activate()
+      const { project: other } = await make(ctx, answers(project.folder!))
+      const pending = (await client.desks.pluginReviews(other.id, lock)).plugins[0]!
+      if (pending.status !== 'review') throw new Error('Expected a fresh review')
+      await client.desks.pluginReviews(other.id, lock, { ...action, token: pending.token })
+      const handle = await ctx.desks.activatePlugin({
+        projectId: other.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: other.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      ctx.projects.remove(other.id)
+      await expect(handle.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(reactivated.invoke('version')).resolves.toBe('executed')
+      expect(JSON.parse(readFileSync(join(cache, 'plugin.json'), 'utf8'))).toEqual(sdkManifest)
+      ctx.projects.setDesk(project.id, { ...project.desk!, descriptor: { ...project.desk!.descriptor!,
+        pluginsLock: lock.replace(sha256, 'd'.repeat(64)).replace(sdkManifest.version, '0.2.0') } }, project.team!)
+      await expect(reactivated.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+    } finally {
+      vi.unstubAllEnvs()
+      for (const api of [windowApi, pairedApi, linkedApi]) api.dispose()
       await ctx.fiber.dispose()
     }
   })

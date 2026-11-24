@@ -1,9 +1,10 @@
-import { type InboxRow } from '../../shared/inbox'
+import { inboxApprovalCount, type InboxRow } from '../../shared/inbox'
 import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
 import { type InboxReadApi } from './inbox/readInbox'
 import { useInbox } from './inbox/useInbox'
+import { usePullRequestStates } from './inbox/usePullRequestStates'
 import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { READ_CACHE_MS } from '../../shared/read-cache'
@@ -142,7 +143,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     if (view !== 'home' || !showHomeWaiting) return
     document.querySelector<HTMLButtonElement>('.home-map-fold')?.click()
     const frame = requestAnimationFrame(() => {
-      const waiting = document.querySelector<HTMLElement>('.home section[aria-label="Needs you"]')
+      const waiting = document.querySelector<HTMLElement>('.home section[aria-label="Project alerts"]')
       if (waiting) {
         waiting.tabIndex = -1
         waiting.focus()
@@ -1086,6 +1087,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
+            onOpenInbox={() => navigate(() => setView('inbox'))}
             onOpenNeedsYou={({ projectId, orgId, taskId, questionId, mergeStall }) => {
               if (taskId !== undefined || questionId !== undefined || mergeStall) {
                 setOpenRequest({
@@ -1333,6 +1335,7 @@ function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {
   }
   return <InboxView
     snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
+    checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
     onAction={createInboxActionHandler({ api: window.perkos, refresh: inbox.refresh, atWindow: () => !onDevice })}
     onNavigate={(item, destination) => {
       const row = inbox.rows.find(row => row.id === item.id)
@@ -1388,7 +1391,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
       }
     }
     const evidence = row.task.result === undefined ? [] : [{ label: 'Result', text: row.task.result }]
-    return { ...base, title: row.reason, evidence, actions, destinations }
+    return { ...base, title: row.reason, evidence, actions, destinations, manualMergePr: row.manualMergePr }
   }
   if (row.kind === 'question') {
     const { message } = row
@@ -1502,10 +1505,24 @@ function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNaviga
     issues={[...issues, ...rosterGaps.map(computer => `Agent roster unavailable on ${computer.name}.`)]} />
 }
 
-function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed'>) {
+function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus'>) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
-  return <HomeView {...props} live={live} completed={completed} />
+  const inbox = useContext(InboxContext)!
+  const onDevice = useOnDevice()
+  const manual = inbox.rows.filter(row => row.kind === 'task').flatMap(row => row.manualMergePr ?? [])
+  const urlsKey = [...new Set(manual)].sort().join('\n')
+  const checkPullRequest = onDevice ? undefined : window.perkos.inbox?.pullRequestState
+  const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
+  const checking = inbox.loading || (checkPullRequest !== undefined && manual.some(pr => !pullStates.has(pr)))
+  const approvalCount = checking ? undefined : inboxApprovalCount(inbox.rows, pullStates)
+  const incomplete = inbox.unavailableComputers.length > 0 || manual.some(pr => !['OPEN', 'CLOSED', 'MERGED'].includes(pullStates.get(pr) ?? ''))
+  const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
+  const summary = useMemo(() => props.summary && ({
+    ...props.summary,
+    review: props.summary.review.filter(item => item.action !== 'open-pull-request'),
+  }), [props.summary])
+  return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus} live={live} completed={completed} />
 }
 
 function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live' | 'completed'> & {

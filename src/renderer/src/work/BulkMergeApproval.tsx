@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { LoaderCircle } from 'lucide-react'
 import type { Project, Task } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
 import { acceptSelectedMerges, readyMerges, type MergeOutcome } from './bulk-merges'
@@ -44,18 +45,22 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
     setBusy(true)
     setOutcomes([])
     const targets = [...chosen]
-    setWorking(`Processing ${targets.length} selected ${targets.length === 1 ? 'merge' : 'merges'}…`)
+    setWorking(`Sending ${targets.length} decisions. Integrations continue on the merger after acceptance.`)
     let finished = 0
+    let accepted = 0
+    let merged = 0
+    let attention = 0
     try {
       await acceptSelectedMerges(window.perkos, project.id, targets, () => active.current, outcome => {
         finished++
+        if (outcome.state === 'accepted') accepted++
+        else if (outcome.state === 'merged') merged++
+        else attention++
         setOutcomes(previous => [...previous, outcome])
         setSelected(previous => new Set([...previous].filter(identity => identity !== outcome.target.identity)))
-        setWorking(`Processed ${finished} of ${targets.length}.`)
-      })
+      }, (target, position, total) => setWorking(`Sending decision ${position} of ${total}: ${target.code || target.name}. Waiting for the merger to acknowledge it…`))
     } finally {
-      setWorking(finished === targets.length ? `Processed ${finished} of ${targets.length}.`
-        : `Stopped after ${finished} of ${targets.length}. Already accepted merges continue normally.`)
+      setWorking(`${accepted} accepted; ${merged} merged; ${attention} need attention.${finished < targets.length ? ` ${targets.length - finished} decisions were not sent.` : ''} Accepted integrations continue on the board. Close this dialog to follow them.`)
       submitting.current = false
       active.current = false
       setBusy(false)
@@ -66,7 +71,7 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
     {open && <dialog className="dialog bulk-merge-dialog" ref={dialog} aria-labelledby={titleId} aria-describedby={descriptionId}
       onCancel={event => { event.preventDefault(); close() }}>
       <h2 id={titleId}>Merge selected changes</h2>
-      <p id={descriptionId}>{project.name} · {project.merger?.name}. Review the pull requests below. Each selected merge keeps its existing checks and approval requirements.</p>
+      <p id={descriptionId}>{project.name} · {project.merger?.name}. Review the pull requests below. Acceptance starts integration on the merger; checks can take several minutes. Each selected merge keeps its existing approval requirements.</p>
       <div className="bulk-merge-body">
         <label><input type="checkbox" disabled={busy || !ready.length} checked={ready.length > 0 && chosen.length === ready.length}
           onChange={event => setSelected(new Set(event.target.checked ? ready.map(target => target.identity) : []))} /> Select all ready merges</label>
@@ -83,14 +88,17 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
           }}>Open task and evidence</button>
         </li>)}</ul>
         {outcomes.length > 0 && <ul className="bulk-merge-results" aria-label="Merge results">{outcomes.map(outcome =>
-          <li key={outcome.target.identity} role={outcome.state === 'failed' ? 'alert' : undefined}>
+          <li key={outcome.target.identity} role={outcome.state === 'failed' || outcome.state === 'unconfirmed' ? 'alert' : undefined}>
             <strong>{outcome.target.code} {outcome.target.name}</strong>: {outcome.message}
           </li>)}</ul>}
       </div>
-      <p role="status">{working}</p>
+      <p className="bulk-merge-status" role="status">
+        {busy && <LoaderCircle className="bulk-merge-spinner" size={18} aria-hidden="true" />}
+        <span>{working}</span>
+      </p>
       <div className="dialog-actions">
         <button type="button" className="ghost" autoFocus onClick={close}>{busy ? 'Stop remaining and close' : 'Close'}</button>
-        <button type="button" className="primary" disabled={busy || !chosen.length} onClick={() => void merge()}>Merge selected ({chosen.length})</button>
+        <button type="button" className="primary" aria-busy={busy} disabled={busy || !chosen.length} onClick={() => void merge()}>{busy ? 'Sending decisions…' : `Merge selected (${chosen.length})`}</button>
       </div>
     </dialog>}
   </div>

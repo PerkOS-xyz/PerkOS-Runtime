@@ -62,11 +62,11 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const only = count === 1 && ids.size === 1 ? input.tasks.find(task => task.id === taskIds[0]) : undefined
   if (only !== undefined) {
     const reason = found.get(only.id)?.kind === 'review' ? sendBackReason(only) : undefined
-    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} needs you in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
+    return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} has an alert in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
   }
-  const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task waits' : 'tasks wait'} for you in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
+  const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task has an alert' : 'tasks have alerts'} in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
   const commandBlockers = [...new Set(items.flatMap(item => item.commandAttempt === undefined ? [] : [byId.get(item.id)?.error]).filter(Boolean))]
-  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: [...commandBlockers, holdLine].filter(Boolean).join(' ') || 'Open the project to review the waiting work.' } }
+  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: [...commandBlockers, holdLine].filter(Boolean).join(' ') || 'Open the project to see the alerts.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */
