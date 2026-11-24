@@ -48,6 +48,21 @@ const render = (rows, state) => act(async () => root.render(<InboxView snapshot=
 const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
 const click = element => act(async () => element.click())
 
+it('lists unique manual merge links together and removes the section on reconciliation', async () => {
+  const pr = 'https://github.com/o/r/pull/42'
+  const manual = { ...review, id: 'manual', project: 'Plugins', manualMergePr: pr }
+  await render([manual, { ...manual, id: 'duplicate' }, question])
+  const section = host.querySelector('.inbox-manual-merges')
+  expect(section.textContent).toContain('Please review these pull requests and merge them if everything looks good.')
+  expect(section.querySelectorAll('li')).toHaveLength(1)
+  await click(button('Plugins · PR #42'))
+  expect(callbacks.onNavigate).toHaveBeenCalledExactlyOnceWith(manual, pr)
+  expect(callbacks.onAction).not.toHaveBeenCalled()
+  expect(host.querySelector('.inbox-list').children).toHaveLength(1)
+  await render([question])
+  expect(host.querySelector('.inbox-manual-merges')).toBeNull()
+})
+
 it('renders a single ordered list with business, task and computer context, expandable evidence and proposals', async () => {
   await render([review, question, proposal])
   const rows = [...host.querySelector('ol').children]

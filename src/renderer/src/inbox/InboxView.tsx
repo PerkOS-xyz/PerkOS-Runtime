@@ -1,4 +1,5 @@
-import React, { useId, useLayoutEffect, useRef, useState } from 'react'
+import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { pullNumber } from '../../../shared/proof'
 import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import { ProposalCard } from '../chat/ProposalCard'
@@ -20,6 +21,7 @@ export type InboxViewRow = {
   guidance?: string
   actions?: readonly InboxViewAction[]
   destinations?: readonly { id: string; label: string }[]
+  manualMergePr?: string | undefined
 }
 
 export type InboxViewSnapshot = {
@@ -171,12 +173,18 @@ function InboxActionButton({ action, busy, feedbackMissing, onClick }: {
 
 export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxViewProps) {
   const headingId = useId()
+  const manualHeadingId = useId()
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLOListElement>(null)
-  const previousRows = useRef(snapshot.rows)
+  const previousRows = useRef<readonly InboxViewRow[]>([])
   const focusedRow = useRef<string | undefined>(undefined)
   const [followUps, setFollowUps] = useState<ReadonlyMap<string, InboxFollowUpError>>(new Map())
-  const { rows, loading, unavailableComputers } = snapshot
+  const { loading, unavailableComputers } = snapshot
+  const rows = useMemo(() => snapshot.rows.filter(row => row.manualMergePr === undefined), [snapshot.rows])
+  const manual = new Map<string, InboxViewRow>()
+  for (const row of snapshot.rows) {
+    if (row.manualMergePr && !manual.has(row.manualMergePr)) manual.set(row.manualMergePr, row)
+  }
   const incomplete = Boolean(unavailableComputers?.length)
 
   const submit: InboxViewProps['onAction'] = async (row, action, input) => {
@@ -212,7 +220,20 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxView
       <p role="status">Could not check {unavailableComputers?.join(', ')}.</p>
       <button type="button" className="ghost" disabled={loading} onClick={onRetry}>Retry</button>
     </div>}
-    {rows.length === 0 && !loading && <p>{incomplete ? 'No pending decisions from the computers checked.' : 'No pending decisions.'}</p>}
+    {manual.size > 0 && <section className="inbox-row inbox-manual-merges" aria-labelledby={manualHeadingId}>
+      <h2 id={manualHeadingId}>Pull requests to merge on GitHub</h2>
+      <p>Please review these pull requests and merge them if everything looks good.</p>
+      <ul>{[...manual].map(([pr, row]) => {
+        const number = pullNumber(pr)
+        return <li key={pr}>
+          <button type="button" className="link-button" onClick={() => onNavigate(row, pr)}>
+            {row.project ? row.project + ' · ' : ''}{number ? 'PR #' + number : 'Open pull request'}
+          </button>
+          {row.task && <span> — {row.task.name}</span>}
+        </li>
+      })}</ul>
+    </section>}
+    {snapshot.rows.length === 0 && !loading && <p>{incomplete ? 'No pending decisions from the computers checked.' : 'No pending decisions.'}</p>}
     <ol ref={list} className="inbox-list" role="list"
       onFocus={event => { focusedRow.current = (event.target as HTMLElement).closest<HTMLElement>('[data-inbox-row]')?.dataset.inboxRow }}
       onBlur={event => {

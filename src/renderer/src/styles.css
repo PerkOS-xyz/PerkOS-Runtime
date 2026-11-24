@@ -4823,6 +4823,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .inbox-view > h1,
 .inbox-view > p,
 .inbox-list,
+.inbox-manual-merges,
 .inbox-incomplete {
   max-width: 880px;
   margin-inline: auto;
@@ -4848,6 +4849,10 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   margin: 0;
   font-size: 1rem;
 }
+
+.inbox-manual-merges > p { margin: 8px 0; }
+.inbox-manual-merges > ul { margin: 0; padding-inline-start: 20px; }
+.inbox-manual-merges li + li { margin-top: 6px; }
 
 .inbox-row > :is(details, .inbox-feedback, .inbox-auto-run, .inbox-controls) {
   margin-top: 12px;

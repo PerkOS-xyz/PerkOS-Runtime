@@ -70,6 +70,22 @@ it('keeps independent questions and attaches matching reminders to the task deci
   ])
 })
 
+it('identifies manual merge requests without promoting already merged PRs or automatic conflict repair', () => {
+  const pr = 'https://github.com/o/r/pull/42'
+  const manual = task('manual', {
+    pr, dispatchState: 'awaiting_merge', reviewNotice: 'Needs a manual merge on GitHub: changes package-lock.json',
+  })
+  const repairing = task('repairing', {
+    pr, dispatchState: 'awaiting_merge', approvalBy: 'person',
+    mergeRequest: { id: 'mr', pr, head: 'abc', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch' },
+  })
+  expect(rows({ tasks: [manual, repairing] }).filter(row => row.kind === 'task' && row.manualMergePr)).toEqual([
+    expect.objectContaining({ task: manual, manualMergePr: pr }),
+  ])
+  expect(rows({ tasks: [{ ...manual, status: 'Done' }] })).toEqual([])
+})
+
 it('groups keyed reminders by decision and keeps source records and the original waiting time', () => {
   const original = question('original', { key: 'checks', ts: 15 })
   const reminder = question('reminder', { key: 'checks', ts: 40, from: 'laptop', fromName: 'Laptop' })
