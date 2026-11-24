@@ -2,14 +2,14 @@
   {
     "key": "startup-status",
     "name": "Make startup checks easy to follow while setup is waiting.",
-    "prompt": "Give the running check and outcome a stable position and announce meaningful changes. Preserve timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the startup check with and without rows before editing. Report a blocker if the evidence is missing or does not show the issue. Give the running check and outcome a stable position and announce meaningful changes. Preserve timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test waiting, running, failed and ready checks. Capture startup with and without rows, showing that the status stays in the same place. Use 1440×900 in the default PerkOS theme.",
     "waits": []
   },
   {
     "key": "agent-model-action",
     "name": "Put model recovery beside the warning in the Agents directory.",
-    "prompt": "Move the Edit action next to the unavailable-model warning when editing is allowed. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the Agents directory with an unavailable model before editing. Report a blocker if the evidence is missing or does not show the issue. Move the Edit action next to the unavailable-model warning when editing is allowed. Preserve permissions and saves. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test the warning for editable and restricted agents, and keyboard activation of Edit. Capture the unavailable-model warning and adjacent action. Use 1440×900 in the default PerkOS theme.",
     "waits": [
       "startup-status"
@@ -18,7 +18,7 @@
   {
     "key": "computer-summary",
     "name": "Show which computers are online before the diagnostic detail.",
-    "prompt": "Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the computer list with local diagnostics and linked computers before editing. Report a blocker if the evidence is missing or does not show the issue. Put computer names and connection states first and use plain language in the Nodes header. Preserve router warnings, update outcomes and fingerprint access. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test local-only and mixed online and offline computers and keep update report coverage. Capture linked computer names and states before diagnostics. Use 1440×900 and 1024×700 in the default PerkOS theme.",
     "waits": [
       "startup-status",
@@ -28,14 +28,14 @@
   {
     "key": "desk-picker-status",
     "name": "Explain which choices work when the desk catalogue is unavailable.",
-    "prompt": "Say that the displayed cached desks still work when the catalogue cannot refresh. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the desk picker with a cached catalogue before editing. Report a blocker if the evidence is missing or does not show the issue. Say that the displayed cached desks still work when the catalogue cannot refresh. Preserve refresh and keyboard behavior. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Test that the cached notice explains that the displayed desks are usable and that cached desks and Blank project can still be selected. Capture those choices at 1440×900 in the default PerkOS theme.",
     "waits": []
   },
   {
     "key": "map-detail-layout",
     "name": "Keep the selected computer identifiable while browsing map details.",
-    "prompt": "Adjust the placement of the details and provide a keyboard route back to the drawing. Preserve map geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the Nodes map with scrolled computer details before editing. Report a blocker if the evidence is missing or does not show the issue. Adjust the placement of the details and provide a keyboard route back to the drawing. Preserve map geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Verify keyboard navigation from a computer to its agent actions and back. Capture initial and scrolled details to verify selection context and the existing drawing. Use 1440×900 in the default PerkOS theme.",
     "waits": [
       "startup-status",
@@ -46,7 +46,7 @@
   {
     "key": "desk-question-layout",
     "name": "Keep short desk questions and their previews close together.",
-    "prompt": "Close the gap between short questions and previews. Preserve access to actions, defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "prompt": "Confirm the issue in screenshots attached to the app proof for the first desk wizard question with a theme preview before editing. Report a blocker if the evidence is missing or does not show the issue. Close the gap between short questions and previews. Preserve access to actions, defaults and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
     "acceptance": "Capture the first question with its preview nearby and Next visible at 1440×900 and 1024×700 in the default PerkOS theme. Verify Back, validation and access to Next and Create on later steps as regression checks.",
     "waits": [
       "startup-status",
