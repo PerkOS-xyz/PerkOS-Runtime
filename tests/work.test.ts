@@ -2193,7 +2193,7 @@ describe('agents working their tasks', () => {
       expect(ctx.projects.task(item.id)?.error).toBeUndefined()
     } finally { release?.(); await ctx.fiber.dispose() }
   })
-  it.each(['moved', 'conflicts', 'offline', 'dirty-moved', 'dirty-conflicts', 'current', 'cannot-record'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
+  it.each(['moved', 'conflicts', 'offline', 'dirty-moved', 'dirty-conflicts', 'dirty-retry', 'dirty-deferred', 'current', 'cannot-record'] as const)('updates a sent-back task without a pull request when main is %s', async (scenario) => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -2249,23 +2249,50 @@ describe('agents working their tasks', () => {
         head = git(request.workspace!.folder, 'rev-parse', 'HEAD')
         yield 'Finished'
       }
-      ctx.work.sendBack(item.id, 'Try again')
+      if (scenario === 'dirty-retry' || scenario === 'dirty-deferred') {
+        ctx.projects.recordBuild(item.id, {
+          status: 'Backlog', dispatchState: 'prerequisite_wait', feedback: 'Try again', feedbackBy: 'person', sizeRepair: 'retried',
+        })
+        const updater = { holdingStarts: true, beforeWork: async () => true }
+        if (scenario === 'dirty-deferred') ctx.nodes.updater = updater as never
+        ctx.work.start(item.id, { kind: 'person' })
+        if (scenario === 'dirty-deferred') {
+          expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'after_update' })
+          expect((await ctx.log.query({ eventPrefix: 'task.start_deferred' })).entries).toHaveLength(1)
+          expect(ctx.work.states()).toEqual([])
+          updater.holdingStarts = false
+          updater.beforeWork = async () => false
+          ctx.nodes.publishVersion()
+        }
+      } else ctx.work.sendBack(item.id, 'Try again')
       if (scenario === 'offline' || scenario === 'cannot-record') {
-        await until(() => ctx.projects.task(item.id)?.dispatchState === 'prerequisite_wait')
-        expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining('updated from main') })
+        await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed' && ctx.work.states().length === 0)
+        const stopped = ctx.projects.task(item.id)!
+        expect(stopped).toMatchObject({ status: 'Backlog', error: expect.stringContaining('Then press Start.') })
+        expect(stopped.error).toContain(scenario === 'cannot-record' ? 'Possible secret in secret.txt' : 'Check access to the project’s Git remote')
+        expect(stopped.error).not.toMatch(/[\r\n]/)
+        expect(needsYou(ctx.projects.project(item.projectId)!, [stopped])).toEqual([
+          expect.objectContaining({ taskId: item.id, reason: 'Stopped trying: ' + stopped.error }),
+        ])
         expect(prompt).toBe('')
         expect(readFileSync(join(saved.worktree!, 'shared.txt'), 'utf8')).toBe('original\n')
         if (scenario === 'cannot-record') {
           expect(git(saved.worktree!, 'diff', '--cached', '--name-only')).toBe('tracked.txt')
           expect(readFileSync(join(saved.worktree!, 'secret.txt'), 'utf8')).toContain('OPENAI_API_KEY=')
         }
-        await until(() => ctx.work.states().length === 0)
+        ctx.projects.setAutoRun(item.projectId, true)
+        await ctx.plugin(Scheduler)
+        for (let pass = 0; pass < 2; pass++) expect(await ctx.scheduler.look()).not.toContain(item.id)
+        expect(ctx.projects.task(item.id)?.error).toBe(stopped.error)
+        expect((await ctx.log.query({ eventPrefix: 'task.start_refused' })).entries).toEqual([
+          expect.objectContaining({ taskId: item.id, msg: stopped.error }),
+        ])
         return
       }
       await until(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review')
       expect(prompt).toContain('Try again')
-      if (scenario === 'moved' || scenario === 'dirty-moved' || scenario === 'current') {
-        if (scenario !== 'dirty-moved') expect(head).toBe(main)
+      if (!scenario.includes('conflicts')) {
+        if (!scenario.startsWith('dirty')) expect(head).toBe(main)
         else expect(git(saved.worktree!, 'merge-base', '--is-ancestor', main, head)).toBe('')
         expect(content).toBe('main change\n')
       } else if (scenario === 'conflicts' || scenario === 'dirty-conflicts') {
