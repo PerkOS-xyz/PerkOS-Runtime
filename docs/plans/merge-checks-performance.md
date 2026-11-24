@@ -34,6 +34,10 @@ For the laptop and Studio comparison, use the same Runtime revision, candidate t
 
 The historical baseline covers 1,620 merge check completion events across projects from November 18–23, all on the 14-processor Studio. The local journal contains no events carrying a merge attempt ID and no laptop records. Collection is blocked until the laptop journal and matched runs of the instrumented revision on both machines are available. Those runs are also needed for process and filesystem attribution. Expected direct time saved is 0 seconds.
 
+For solo candidate reuse, measure checkout and cleanup separately from the skipped setup and command time. A full local-cache hit has passing command events with `reused: true` and no setup event for that candidate. App-run fresh checks requested in Review appear as `proofProducer: manual`. A linked check computer can use its own cache after reconstructing and validating the requested tree.
+
+For untouched-file retries, use `merge.again.stuckMs` for scheduler delay, then join the retry check and merge outcome by task and approval. Compare the elapsed time from the first failed suite to the next passing proof. On a failed idle retry, recognized runners can run the attributed untouched files for up to 60 seconds. The failed check reports `diagnosticMs` and `diagnosticStatus` when it ran that diagnostic. Subtract `diagnosticMs` from the event duration when comparing full runs. The November 23 baseline has one visible completed retry at 26m 07s and no targeted diagnostic runs. Keep the existing retry schedule until post-change samples show how much time is spent waiting and how often the targeted result differs from the full suite.
+
 ## Ordered plan
 
 1. Instrument the missing phases and provenance. Correlate approval, attempt, candidate identity, queue depth, checkout, setup mode, actual workers, command runs, lease wait, GitHub calls and cleanup. Record laptop and Studio runs under comparable load, including child processes and filesystem activity. Target zero direct time savings. Use this baseline to prevent attributing the same skipped run to multiple changes.
