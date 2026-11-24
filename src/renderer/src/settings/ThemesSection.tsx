@@ -1,6 +1,6 @@
 import { compileThemeTemplate, styleTokens } from '../../public/theme-palette.js'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import { Check } from 'lucide-react'
 import { ThemeNotices, useActiveTemplate } from '../ThemeBranding'
@@ -12,6 +12,39 @@ import { networkNotices, themeNotices } from '../../../shared/trademarks'
 import { MAX_THEME_TEMPLATE_BYTES, parseThemeTemplateFile } from '../../../shared/theme-template-file'
 import { prepareSavedTemplate, useThemeImage } from '../theme'
 import type { BuiltInTheme, PortableThemeFile, ProjectTheme, ThemeFile, ThemeScheme, ThemeTemplate } from '../../../shared/themes'
+import type { ThemeCatalogueResult } from '../../../shared/contract'
+
+const CATALOGUE_POLL_MS = 300_000
+
+function useThemeCatalogue() {
+  const [catalogue, setCatalogue] = useState<ThemeCatalogueResult>()
+  const [unavailable, setUnavailable] = useState(false)
+  useEffect(() => {
+    const bridge = window.runtimeThemeCatalogue
+    if (!bridge) return
+    let mounted = true
+    let timer: ReturnType<typeof setTimeout>
+    const refresh = async () => {
+      try {
+        const result = await bridge.list()
+        if (mounted) {
+          setCatalogue(result)
+          setUnavailable(false)
+        }
+      } catch {
+        if (mounted) setUnavailable(true)
+      } finally {
+        if (mounted) timer = setTimeout(refresh, CATALOGUE_POLL_MS)
+      }
+    }
+    void refresh()
+    return () => {
+      mounted = false
+      clearTimeout(timer)
+    }
+  }, [])
+  return { catalogue, unavailable }
+}
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
   eager: true, query: '?url', import: 'default',
@@ -112,6 +145,7 @@ export function ThemesSection() {
 
 function ThemeControls({ appearance }: { appearance: Appearance }) {
   useSyncExternalStore(subscribeToThemeSettings, getThemeSettingsRevision)
+  const { catalogue, unavailable } = useThemeCatalogue()
   const [useProjectThemes, setUseProjectThemes] = useState(appearance.getUseProjectThemes)
   const [focusedTheme, setFocusedTheme] = useState<string>()
   const [filter, setFilter] = useState('')
@@ -186,6 +220,19 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     setForm(undefined)
   }
 
+  const savePublished = async (theme: ThemeTemplate): Promise<void> => {
+    setError('')
+    setReading(true)
+    try {
+      await appearance.saveTheme(theme, prepareSavedTemplate)
+      setFilter('')
+    } catch (reason) {
+      reportError(reason)
+    } finally {
+      setReading(false)
+    }
+  }
+
   const submit = (): void => {
     if (!form || reading) return
     try {
@@ -209,14 +256,17 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
     PerkOS: [], Dark: [], Light: [], Networks: [], 'Your themes': [],
   }
   const query = filter.toLowerCase()
-  let shown = 0
+  const matches = (...terms: string[]) => terms.some(term => term.toLowerCase().includes(query))
+  const published = catalogue?.themes.filter(({ theme }) =>
+    matches(theme.name, theme.scheme, theme.networkHeader?.name ?? '', 'Networks', 'Published')) ?? []
+  let shown = published.length
   for (const entry of Object.entries(appearance.themes)) {
     const [id, { label, scheme, caption }] = entry
     const group = appearance.getCustomTheme(id) ? 'Your themes'
       : id === 'perkos' || id === 'perkos-light' ? 'PerkOS'
       : caption ? 'Networks'
       : scheme === 'dark' ? 'Dark' : 'Light'
-    if (!label.toLowerCase().includes(query) && !group.toLowerCase().includes(query) && !scheme.includes(query)) continue
+    if (!matches(label, group, scheme)) continue
     shown += 1
     groups[group].push(entry)
   }
@@ -370,10 +420,37 @@ function ThemeControls({ appearance }: { appearance: Appearance }) {
                 }} />
               <small role="status">Showing {shown} themes</small>
             </div>
-            {Object.entries(groups).map(([label, themes], index) => themes.length > 0 && (
+            {catalogue?.offlineSince !== undefined && <p role="status">
+              Catalogue offline. Showing templates from {new Date(catalogue.offlineSince).toLocaleString()}.
+            </p>}
+            {unavailable && <p role="status">Could not reach the theme catalogue.</p>}
+            {Object.entries(groups).map(([label, themes], index) => (themes.length > 0 || (label === 'Networks' && published.length > 0)) && (
               <section className="theme-group" key={label} aria-labelledby={`${groupId}-${index}`}>
                 <h4 id={`${groupId}-${index}`}>{label}</h4>
-                <div className="theme-grid">{themes.map(renderTheme)}</div>
+                <div className="theme-grid">
+                  {themes.map(renderTheme)}
+                  {label === 'Networks' && published.map(({ id, theme }) => (
+                    <div className="theme-entry" key={`published:${id}`} role="group" aria-label={theme.name}>
+                      <div className="theme-card">
+                        <ThemePreview theme={theme} />
+                        <span className="theme-card-label"><NetworkTileLogo theme={theme} />{theme.name}</span>
+                      </div>
+                      <small className="theme-caption">Published</small>
+                      <ThemeNotices notices={networkNotices(theme.networkHeader)} />
+                      <div className="theme-actions">
+                        <button type="button" className="ghost" disabled={reading}
+                          onClick={() => void savePublished(theme)}>Save</button>
+                        <button type="button" className="ghost" disabled={reading} onClick={() => {
+                          try {
+                            openStudio(themeDraft(theme, theme.name.slice(0, 75) + ' copy', appearance.pickerColor))
+                          } catch (reason) {
+                            reportError(reason)
+                          }
+                        }}>Duplicate</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </section>
             ))}
           </div>
