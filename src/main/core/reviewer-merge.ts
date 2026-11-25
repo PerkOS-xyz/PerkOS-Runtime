@@ -24,11 +24,14 @@ import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
 import { checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { WarmCheckWorktrees, warmSetupIdentity, type CheckWorktreeLease } from './warm-check-worktree'
 import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
 import type { CheckCache } from './check-cache'
 
 import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitiveMergePath } from './merge-sensitive'
+
+const warmChecks = new WarmCheckWorktrees()
 
 export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
 
@@ -645,6 +648,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     return trim ? result.stdout.trim() : result.stdout
   }
   let temporary: string | undefined
+  let lease: CheckWorktreeLease | undefined
+  let retainWorktree = false
+  const discard = async (lease: CheckWorktreeLease) => {
+    await removeMergeTemp(lease.path, options.checkTurn?.log, options.checkTurn?.fields, () => warmChecks.unregister(lease))
+  }
   let baseWorktree: string | undefined
   const candidate: Candidate = { scope: 'solo', approvalAt: task.mergeApproval?.at ?? review.finishedAt }
   const comparisonCandidate: Candidate = { scope: 'comparison' }
@@ -745,12 +753,18 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (checksToRun.length === 0) wait('checks: no project checks configured')
     const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
+    const projectRoot = project.folder ?? folder
     finishPreflight()
     checkoutStarted = true
     const checkout = await measureMergePhase(options.checkTurn, 'checkout', candidate, async () => {
-      await command(['worktree', 'prune'])
-      temporary = await makeMergeTemp('perkos-merge-')
-      await command(['worktree', 'add', '--detach', temporary, base])
+      if (!inspectTrainConflict) lease = await warmChecks.take(folder, project.id, projectRoot, full, base, head, discard, signal)
+      candidate.worktreeReused = lease !== undefined
+      if (lease) temporary = lease.path
+      else {
+        await command(['worktree', 'prune'])
+        temporary = await makeMergeTemp('perkos-merge-')
+        await command(['worktree', 'add', '--detach', temporary, base])
+      }
       const merged = await runGit(temporary, ['merge', '--no-commit', '--no-ff', head])
       if (merged.code !== 0) {
         const files = (await command(['diff', '--name-only', '--diff-filter=U', '-z'], temporary)).split('\0').filter(Boolean)
@@ -960,10 +974,27 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const blocked = groupPassed || cached || peerPassed ? undefined : await checkLine.run({ code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle }, async ({ workers }) => {
       await validateChecks()
       progress?.()
-      const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: temporary!, signal: options.checkTurn?.signal, allow: cmd => full || isSafeSetup(cmd), onFinished: checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree }) })
+      await measureMergePhase(options.checkTurn, 'dependency-preparation', candidate, async () => {
+        const setupStarted = performance.now()
+        const setupSignal = options.checkTurn?.signal
+        const identity = await warmSetupIdentity(temporary!, projectRoot, full, setupSignal)
+        setupSignal?.throwIfAborted()
+        if (identity && !lease) lease = await warmChecks.identify(temporary!, folder, project.id, projectRoot, full, base, setupSignal)
+        const setupFinished = checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree })
+        const warmed = lease && await warmChecks.useDependencies(lease, identity)
+        setupSignal?.throwIfAborted()
+        if (warmed && identity) {
+          setupFinished?.({ label: 'Setup', command: identity.command, status: 'passed', at: Date.now() },
+            Math.round(performance.now() - setupStarted), undefined, undefined, undefined, undefined, { setupMode: 'warm' })
+        } else {
+          const setup = await prepareMergeChecks({ projectRoot, worktreePath: temporary!, signal: setupSignal,
+            allow: cmd => full || isSafeSetup(cmd), onFinished: setupFinished, ...(identity && { dependencyProfile: identity.key }) })
+          if (setup === 'skipped') wait('checks: dependency setup needs permission')
+          if (setup === 'done' && lease && identity) await warmChecks.rememberDependencies(lease, identity, tree)
+        }
+      })
       await validateChecks()
       progress?.()
-      if (setup === 'skipped') wait('checks: dependency setup needs permission')
       const checks = await runChecks({
         folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         diagnoseUntouched: whenIdle,
@@ -979,7 +1010,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       reportChecks(checks.flatMap(check => check.reusedFrom === undefined ? [] : [`${check.label} · ${check.note}`]).join('\n'))
       retryTimedOutCheck(checks, 'Merge checks')
       const failed = checks.flatMap((check, index) => check.status === 'passed' ? [] : [{ check, index, ...failures.get(check) }])
-      if (failed.length === 0) return undefined
+      if (failed.length === 0) {
+        retainWorktree = true
+        return undefined
+      }
       const startupFailures = failed.map(failure => !failure.files && checkStartupError(failure.output))
       const outsideTest = failed[0]?.outsideTest
       if (outsideTest && failed.every((failure, index) => failure.outsideTest !== undefined && !startupFailures[index])) {
@@ -1126,11 +1160,21 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     }
     return precheck ? { finish, beforeTake } : await finish(options.mergeTurn)
   } catch (error) {
+    retainWorktree = false
     if (!checkoutStarted) finishPreflight(signal?.aborted ? 'stopped' : 'failed')
     throw error
   } finally {
-    // Both removals update the same repository's worktree metadata.
-    if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn, candidate)
+    // Both cleanups update the same repository's worktree metadata.
+    candidate.worktreeRetained = false
+    if (retainWorktree && lease && !signal?.aborted) {
+      const finishedLease = lease
+      await measureMergePhase(options.checkTurn, 'cleanup', candidate, async () => {
+        candidate.worktreeRetained = await warmChecks.release(finishedLease, discard)
+      })
+    } else if (lease) {
+      const discardedLease = lease
+      await measureMergePhase(options.checkTurn, 'cleanup', candidate, () => discard(discardedLease))
+    } else if (temporary !== undefined) await removeCheckWorktree(folder, temporary, options.checkTurn, candidate)
     if (baseWorktree !== undefined) await removeCheckWorktree(folder, baseWorktree, options.checkTurn, comparisonCandidate)
   }
 }
