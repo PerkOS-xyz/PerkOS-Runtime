@@ -531,6 +531,13 @@ export type ListenerSource = { kind: 'local-webhook' } | {
   repository: string
   repositoryId: number
   binding: ListenerCloudBinding
+} | { kind: 'email'; inbox: ListenerMailInbox }
+
+/** Opaque identifiers for a provisioned, read-only connection. */
+export interface ListenerMailInbox {
+  providerId: string
+  accountId: string
+  inboxId: string
 }
 
 /** Runtime adapter v1. IDs are opaque strings of at most 256 characters. */
@@ -564,7 +571,7 @@ export type ListenerCloudAvailability =
 export type ListenerAction =
   | { kind: 'board-task'; agentId: string; prompt: string }
   | { kind: 'wake-sparky'; prompt: string }
-export type ListenerField = 'event' | 'environment' | 'action' | 'number'
+export type ListenerField = 'event' | 'environment' | 'action' | 'number' | 'sender' | 'verifiedsender' | 'subject' | 'received'
 
 export interface Listener {
   id: string
@@ -597,7 +604,7 @@ export interface ListenerWebhookKey extends ListenerWebhookEndpoint {
 
 export type ListenerDraft = Pick<Listener, 'name' | 'rule' | 'action'> & {
   id?: string
-  source: { kind: ListenerSource['kind'] }
+  source: { kind: 'local-webhook' | 'github' } | { kind: 'email'; inboxId: string }
 }
 
 export interface ListenerEvent {

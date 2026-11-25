@@ -50,14 +50,17 @@ beforeEach(() => {
     routines: { list: vi.fn(async () => []) },
     listeners: {
       list: vi.fn(async id => id === project.id && saved ? [saved] : []),
-      save: vi.fn(async (projectId, draft) => saved = { ...draft, id: 'listener', projectId, enabled: false }),
+      save: vi.fn(async (projectId, draft) => saved = {
+        ...draft, id: 'listener', projectId, enabled: false,
+        source: draft.source.kind === 'email' ? { kind: 'email', inbox: { inboxId: draft.source.inboxId } } : draft.source,
+      }),
       endpoint: vi.fn(async () => ({ url, keyIssued })),
       rotateKey: vi.fn(async () => {
         keyIssued = true
         return { url, keyIssued, key: 'one-time-secret' }
       }),
       test: vi.fn(async (projectId, listenerId, sample) => {
-        const matched = sample.event === 'invoice.paid'
+        const matched = saved.source.kind === 'email' ? sample.subject === 'Order ready' : sample.event === 'invoice.paid'
         const run = { id: 'test-' + history.length, projectId, listenerId, receivedAt: 2, outcome: { status: matched ? 'test-match' : 'test-no-match' } }
         history = [run, ...history]
         return { run, preview: matched ? { name: saved.name, ...saved.action,
@@ -222,4 +225,34 @@ it('renders GitHub rules and samples without local endpoint controls', async () 
   expect(input('rule').placeholder).toContain('pull_request')
   await enter('rule', 'environment is "production"')
   expect(panel().querySelector('[role="alert"]').textContent).toContain('event, action, number')
+})
+
+it('sets up a provisioned email inbox and dry runs a sample without contacting it', async () => {
+  await render()
+  await click(tab('Listeners'))
+  await click(button('New listener'))
+  await enter('source', 'email')
+  expect(panel().textContent).toContain('configured compatible provider and read-only credentials')
+  expect(input('rule').placeholder).toContain('subject')
+  await enter('name', 'Orders')
+  await enter('inbox', 'orders-inbox')
+  await enter('rule', 'subject is "Order ready"')
+  await enter('agent', 'riley')
+  await enter('prompt', 'Review the order.')
+  await click(button('Save paused'))
+  expect(api.listeners.save).toHaveBeenCalledWith('shop', {
+    name: 'Orders', rule: 'subject is "Order ready"', source: { kind: 'email', inboxId: 'orders-inbox' },
+    action: { kind: 'board-task', agentId: 'riley', prompt: 'Review the order.' },
+  })
+  expect(panel().textContent).toContain('Email · orders-inbox')
+  expect(panel().textContent).toContain('skips messages already in the inbox')
+  expect(api.listeners.endpoint).not.toHaveBeenCalled()
+  expect(JSON.parse(input('sample').value)).toEqual(expect.objectContaining({ subject: 'Order ready' }))
+  await click(button('Test without dispatch'))
+  expect(panel().querySelector('[role="status"]').textContent).toContain('Review the order.')
+  expect(api.tasks.create).not.toHaveBeenCalled()
+  expect(api.listeners.pause).not.toHaveBeenCalled()
+  await enter('sample', '{"subject":"Different subject"}')
+  await click(button('Test without dispatch'))
+  expect(panel().querySelector('[role="status"]').textContent).toBe('Test did not match')
 })

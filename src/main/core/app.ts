@@ -55,6 +55,7 @@ import { Roster } from './roster'
 import { Account } from './account'
 import { Log } from './log'
 import { journalPerformance } from './perf'
+import type { ListenerMailProvider } from './listener-mail'
 import { Listeners, ListenerScheduler } from './listeners'
 import { ListenerWebhook } from './listener-webhook'
 import { watchRoutines } from './routines'
@@ -64,6 +65,8 @@ import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
 export interface CoreOptions {
   statsWorker?: StatsWorker
+  /** Supplied by a compatible provider with pre-provisioned inbox credentials. */
+  mailProvider?: ListenerMailProvider
   /** Folder for bots, chats and settings. */
   dataDir: string
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
@@ -183,7 +186,10 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Knowledge, { dir: options.knowledgeDir ?? join(options.dataDir, 'knowledge') })
   await ctx.plugin(KnowledgeSync)
   await ctx.plugin(OplogSync)
-  await ctx.plugin(Listeners, options.now === undefined ? {} : { now: options.now })
+  await ctx.plugin(Listeners, {
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.mailProvider === undefined ? {} : { mailProvider: options.mailProvider }),
+  })
   await ctx.plugin(ListenerWebhook, { dataDir: options.dataDir, ...(options.now === undefined ? {} : { now: options.now }) })
   await ctx.listenerWebhook.ready
   await ctx.plugin(ListenerScheduler)
