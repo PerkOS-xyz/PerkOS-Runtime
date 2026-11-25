@@ -3,7 +3,7 @@
   "plugins": {
     "ffmpeg": {
       "version": "0.1.0",
-      "sha256": "9c0c97c636b56238b9baf48e43e626dcfd1ebe38592b0fc9ae491e627d97f27a"
+      "sha256": "55176e95ea25355737112ca566a8f838bb102cdc3fd23f85fd70b0fe568704fc"
     },
     "impeccable": {
       "version": "0.1.0",
