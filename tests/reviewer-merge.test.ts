@@ -73,6 +73,32 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
 
+it('runs a selected check only with a passing scheduled result for the actual main base', async () => {
+  vi.stubEnv('PERKOS_AFFECTED_TESTS', 'enforce')
+  advance('perkos.json', '{}')
+  advance('package.json', JSON.stringify({ name: 'perkos-runtime', scripts: { typecheck: 'tsc', test: 'vitest run' } }))
+  const file = 'tests/account-name.test.ts'
+  advance(file, '// Original test')
+  sh(repo, 'reset', '--hard', base)
+  write(file, '// Updated test')
+  commit()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const host = vi.fn(async (args: string[]) => args.some(arg => arg.includes('/actions/workflows/')) ? JSON.stringify({
+    workflow_runs: [{ head_sha: base, head_branch: 'main', event: 'schedule', status: 'completed', conclusion: 'success', created_at: new Date().toISOString() }],
+  }) : github(args))
+  const command = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
+  const journal = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', host, approved, undefined, {
+    ...options, checkTurn: { code: 'T', log: { write: journal } as never },
+  })).toContain('Merged by PerkOS Runtime')
+  expect(command.mock.calls.map(([input]) => input.command)).toEqual([
+    'npm run typecheck', expect.stringMatching(/^npm test -- .*tests\/account-name\.test\.ts$/),
+  ])
+  expect(journal).toHaveBeenCalledWith('info', 'merge.affected_tests', expect.objectContaining({
+    data: expect.objectContaining({ base, mode: 'enforce', files: [file], selectedStatus: 'passed' }),
+  }))
+})
+
 it('correlates candidate phases, both queues and the final outcome', async () => {
   const write = vi.fn()
   const attemptFinished = vi.fn()

@@ -23,6 +23,7 @@ import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
+import { planAffectedTests } from './affected-tests'
 import { checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
 import { WarmCheckWorktrees, warmSetupIdentity, type CheckWorktreeLease } from './warm-check-worktree'
 import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
@@ -995,9 +996,28 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       })
       await validateChecks()
       progress?.()
+      const affectedTestMode = process.env.PERKOS_AFFECTED_TESTS ?? 'shadow'
       const checks = await runChecks({
         folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         diagnoseUntouched: whenIdle,
+        ...(!followers?.length && !settingsRerun && !whenIdle && log && affectedTestMode !== 'off' ? {
+          affectedTests: {
+            plan: () => planAffectedTests({
+              mode: affectedTestMode,
+              baseName, base, repo, github,
+              diff: async () => {
+                const diff = await runGit(temporary!, ['diff', '--raw', '--no-ext-diff', '--no-renames', '-z', base])
+                return diff.code === 0 ? diff.stdout : undefined
+              },
+            }),
+            report: result => log.write(
+              result.mode === 'shadow' && result.selectedStatus === 'passed' && result.fullStatus === 'failed' ? 'warn' : 'info',
+              'merge.affected_tests', { ...fields, data: { base, tree, ...result,
+                ...(result.mode === 'shadow' && { miss: result.selectedStatus === 'passed' && result.fullStatus === 'failed' }),
+              } },
+            ),
+          },
+        } : {}),
         ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
         onLine: progress,
         onFinished: (check, duration, output, files, startLoad, outsideTest, metrics) => {

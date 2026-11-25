@@ -20,6 +20,7 @@ import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
 import { checkIdentity, type CheckCache, type CheckProofProducer } from './check-cache'
+import type { AffectedTestPlan, AffectedTestResult } from './affected-tests'
 import { MAX_SHOTS, SHOT_MANIFEST, SHOT_MANIFEST_DIR } from './proof-manifest'
 
 export interface Check {
@@ -35,6 +36,7 @@ interface FailedFiles { own: string[]; untouched: string[] }
 export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
 interface CheckMetrics {
+  scope?: 'affected'
   setupMode?: 'warm' | 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
   proofProducer?: CheckProofProducer | 'unknown'
   workerCap?: number
@@ -234,6 +236,13 @@ export async function limitedCommand(folder: string, command: string, workers: n
   return flag === '' ? command : (await testRunner(folder, command))!.append + flag
 }
 
+async function supportsAffectedTests(folder: string): Promise<boolean> {
+  const pkg = await readJsonFile(join(folder, 'package.json')).catch(() => undefined) as
+    { name?: string; scripts?: Record<string, string> } | undefined
+  return pkg?.name === 'perkos-runtime' && pkg.scripts?.test === 'vitest run' &&
+    pkg.scripts.pretest === undefined && pkg.scripts.posttest === undefined
+}
+
 /** What a test run printed about its failures, heard line by line. */
 interface FailedNames {
   /** Failed test files, from failure headings and per-file lines. */
@@ -388,7 +397,10 @@ export async function reuseChecks(folder: string, expectedTree: string, checks: 
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried; affectedTests?: {
+  plan: () => Promise<AffectedTestPlan | undefined>
+  report: (result: AffectedTestResult) => void
+} }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck } = options
   // Keep a stricter Runtime test cap when passing the machine's allowance to the runner.
   const projectWorkerCap = Number(process.env.PERKOS_TEST_MAX_WORKERS)
@@ -431,6 +443,12 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       proof.push(remote)
       continue
     }
+    const pilot = options.affectedTests
+    const plan = pilot && tests && check.command === 'npm test' &&
+      proof.some(line => line.command === 'npm run typecheck' && line.status === 'passed') &&
+      proof.every(line => line.status === 'passed') && await supportsAffectedTests(folder) &&
+      await pilot.plan()
+    signal?.throwIfAborted()
     started = performance.now()
     onCheck?.(check)
     // The output kept is only its end, so the failures are heard from every line while the tests run.
@@ -448,6 +466,32 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (metrics) options.onFinished?.(line, duration, output, undefined, startLoad, undefined, metrics)
       else options.onFinished?.(line, duration, output, undefined, startLoad)
     }
+    const select = async (selection: AffectedTestPlan): Promise<AffectedTestResult> => {
+      const began = performance.now()
+      const command = `npm test --${await workerFlag(folder, check.command, workers)} ${selection.files.join(' ')}`
+      const run = await runShell({ command, cwd: folder, timeoutMs: Math.min(timeoutMs, 60_000), env, signal, onLine: options.onLine })
+        .catch(() => undefined)
+      signal?.throwIfAborted()
+      return {
+        ...selection,
+        selectedMs: Math.round(performance.now() - began),
+        selectedStatus: run?.timedOut ? 'timed-out' : run?.code === 0 ? 'passed' : 'failed',
+      }
+    }
+    const selected = plan && plan.mode === 'enforce' ? await select(plan) : undefined
+    if (selected?.selectedStatus === 'passed') {
+      pilot?.report(selected)
+      const passed: TaskProof = { ...check, status: 'passed', at: Date.now(),
+        note: `Affected tests passed: ${selected.files.join(', ')}` }
+      proof.push(passed)
+      options.onFinished?.(passed, selected.selectedMs, undefined, undefined, startLoad, undefined, { ...metrics, scope: 'affected' })
+      continue
+    }
+    if (selected) started = performance.now()
+    const reportSelection = async (fullStatus: AffectedTestResult['fullStatus']) => {
+      const sample = selected ?? (plan && plan.mode === 'shadow' ? await select(plan) : undefined)
+      if (sample) pilot?.report({ ...sample, fullStatus })
+    }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
       result = await runShell({
@@ -457,6 +501,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     } catch (error) {
       if (before && !signal?.aborted) await cache?.record(before, check.command)
       finishEarly({ ...check, status: 'failed', at: Date.now() })
+      if (selected) pilot?.report({ ...selected, fullStatus: 'inconclusive' })
       throw error
     }
     const suitePassed = result.code === 0 && !result.timedOut
@@ -504,6 +549,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     if (result.timedOut) {
       const stoppedCheck: TaskProof = { ...check, status: 'skipped', timedOut: true, note: stopped, at: Date.now() }
       finishEarly(stoppedCheck, stopped)
+      if (selected) pilot?.report({ ...selected, fullStatus: 'inconclusive' })
       const remote = tests ? await options.peerSuite?.(check, stoppedCheck) : undefined
       signal?.throwIfAborted()
       proof.push(remote ?? (tests && options.computer ? suiteOnComputer(stoppedCheck, options.computer) : stoppedCheck))
@@ -546,6 +592,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     if (tests && options.computer) proof[proof.length - 1] = suiteOnComputer(proof.at(-1)!, options.computer)
     options.onFinished?.(proof.at(-1)!, duration, result.output, failedFiles, startLoad,
       result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined, metrics)
+    await reportSelection(suitePassed ? 'passed' : 'failed')
   }
   return proof
 }
