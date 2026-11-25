@@ -20,6 +20,7 @@ import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
 import { cycleId } from '../../shared/cycles'
 import { readDesk } from '../../shared/desks'
+import { FOLDER_WAIT_SUFFIX, type JoinedProject } from '../../shared/projects-across-nodes'
 import { PLUGIN_CATALOGUE_SOURCE, type PluginReviews } from '../../shared/plugin-api'
 import deskSnapshot from '../../main/plugins/desks/public-snapshot.json'
 
@@ -30,6 +31,14 @@ const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local:
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
+const folderShot = shotOptions.get('folderSetup') === 'true'
+const shotFolder = '/home/ana/PerkOS/Projects/perkos/runtime'
+if (folderShot) {
+  Object.assign(crews[1]!, { name: 'Linux workstation', short: 'Linux workstation', offline: false })
+  Object.assign(tasks[0]!, {
+    ownerNode: 'away', agentId: 'away-codex', waitNotice: 'Linux workstation has no checked folder for this project.' + FOLDER_WAIT_SUFFIX,
+  })
+}
 const pluginShot = shotOptions.get('plugins')
 const pluginSha = 'a'.repeat(64)
 const pluginReviews: PluginReviews = {
@@ -356,7 +365,12 @@ if (shot === 'board' || deskShot) {
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
     desks: { pluginReviews: async () => pluginReviews },
-    nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
+    nodes: {
+      self: async () => ({ id: 'demo', name: 'Mac Studio' }),
+      ...(folderShot ? { call: async (_node: string, method: string) => method === 'projects.folderJob' ? {
+        id: 'checkout', destination: shotFolder, state: 'cloning', phase: 'Receiving objects', percent: 42,
+      } : undefined } : {}),
+    },
     stats: { get: async (range: { from: number; to: number }) => ({
       ...range, nodeId: 'demo', projects: [project], agents: [], reviews: [], tasks: [],
       steps: Array.from({ length: 5 }, (_, i) => [
@@ -443,7 +457,12 @@ export function ShotBoard() {
   const team = new URLSearchParams(location.search).get('team')
   if (team === 'open') localStorage.setItem('perkos.projectComputers.open.demo', JSON.stringify(crews.map(crew => crew.nodeId)))
   else localStorage.removeItem('perkos.projectComputers.open.demo')
-  const joined = { projectId: project.id, orgId: org.id, name: project.name, working: true, waiting: attention.length, waitingSince: attention[0]?.since, updatedAt: 0, threads: [], nodes: [{ nodeId: undefined, short: crews[0]!.short, name: crews[0]!.name, state: 'working' as const, offline: false, orgId: org.id }] }
+  const joined: JoinedProject = { projectId: project.id, orgId: org.id, name: project.name, working: true, waiting: attention.length, waitingSince: attention[0]?.since, updatedAt: 0, threads: [], nodes: [{ nodeId: undefined, short: crews[0]!.short, name: crews[0]!.name, state: 'working' as const, offline: false, orgId: org.id }] }
+
+  if (folderShot) joined.nodes.push({
+    nodeId: 'away', short: 'Linux workstation', name: 'Linux workstation', state: 'idle', offline: false,
+    orgId: org.id, folderProvisioning: true,
+  })
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />

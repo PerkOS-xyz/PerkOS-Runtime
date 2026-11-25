@@ -873,9 +873,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.remove(text(id, 'project'))
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
-    'projects.overview': () => ctx.home.projects().map(project => ({
-      ...project, folderReady: ctx.projects.readyFolder(project.projectId) !== undefined,
-    })),
+    'projects.overview': () => Promise.all(ctx.home.projects().map(async project => ({
+      ...project,
+      folderReady: project.folderProvisioning
+        ? (await ctx.projects.folderReadiness(project.projectId))?.status === 'ready'
+        : ctx.projects.readyFolder(project.projectId) !== undefined,
+    }))),
     'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
       origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
     'projects.adopt': value => {

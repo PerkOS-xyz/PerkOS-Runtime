@@ -7,6 +7,8 @@
  */
 import type { ProjectOverview, ProjectThread } from './contract'
 
+export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
+
 /** One dot on a project's row. `undefined` nodeId means this computer. */
 export interface NodeChip {
   nodeId: string | undefined
