@@ -1,7 +1,7 @@
 import { readTheme } from './theme'
 import { CheckAccess } from './agents/CheckAccess'
 import { RuntimeModelOptions } from './RuntimeModelOptions'
-import { agentModel, modelEffort } from '../../shared/model'
+import { agentModel, modelEffort, modelEffortLevels, usesAutomaticCodexEffort } from '../../shared/model'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
@@ -114,7 +114,10 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const upload = useRef<HTMLInputElement>(null)
   const blockedProjects = projects?.filter(project => (draft.orgId === undefined || project.orgId === draft.orgId)
     && !accessLevels.includes(project.access ?? 'ask'))
-  const effortLevels = runtime?.modelCatalog?.find(each => each.slug === (draft.model || runtime.defaultModel))?.effortLevels ?? runtime?.effortLevels
+  const effortLevels = modelEffortLevels(runtime, draft.model)
+  const isCodexBuilder = usesAutomaticCodexEffort({ ...draft, codexAutoEffort: true })
+  const offersAutomaticEffort = isCodexBuilder && effortLevels?.includes('high')
+  const automaticEffort = offersAutomaticEffort && usesAutomaticCodexEffort(draft)
   const cannotReview = reviewerModelWarning(draft.role, draft.runtime, runtime?.label ?? draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
   const avatar = picked ?? defaultAvatar(draft.role, draft.name)
@@ -132,6 +135,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
         ...(draft.runtime !== bot.runtime ? { runtime: draft.runtime } : {}),
         ...(draft.model !== bot.model ? { model: draft.model } : {}),
         ...(draft.effort !== bot.effort ? { effort: draft.effort ?? '' } : {}),
+        ...(draft.codexAutoEffort !== bot.codexAutoEffort ? { codexAutoEffort: draft.codexAutoEffort } : {}),
         ...(draft.instructions !== bot.instructions ? { instructions: draft.instructions } : {}),
         ...((draft.dailyTokens ?? 0) !== (bot.dailyTokens ?? 0) ? { dailyTokens: draft.dailyTokens ?? 0 } : {}),
         ...(picked !== bot.avatar ? { avatar } : {}),
@@ -228,10 +232,16 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
         </div>
         {!!effortLevels?.length && <div className="field">
           <label htmlFor="bot-effort">Reasoning effort</label>
-          <select id="bot-effort" value={modelEffort(runtime, draft.model, draft.effort) ?? ''} onChange={event => set({ effort: event.target.value })}>
+          <select id="bot-effort" value={automaticEffort ? 'automatic' : modelEffort(runtime, draft.model, draft.effort) ?? ''} onChange={event => {
+            const value = event.target.value
+            set(value === 'automatic' ? { effort: 'high', codexAutoEffort: true }
+              : { effort: value, ...(isCodexBuilder ? { codexAutoEffort: false } : {}) })
+          }}>
             <option value="">Default</option>
+            {offersAutomaticEffort && <option value="automatic">Automatic (medium or high)</option>}
             {effortLevels.map(level => <option key={level} value={level}>{level}</option>)}
           </select>
+          {automaticEffort && <span className="field-hint">Uses medium when available for small, low-priority documentation tasks. Uses high for other builds.</span>}
         </div>}
         <div className="field">
           <label htmlFor="bot-limit">Daily limit</label>

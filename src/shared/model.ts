@@ -41,10 +41,19 @@ export function identityLabel(identity?: RuntimeIdentity): string {
 }
 export function agentModel(bot?: Bot): string { return identityLabel(bot?.observedRuntime) }
 
+export function usesAutomaticCodexEffort(bot: Pick<Bot, 'role' | 'runtime' | 'effort' | 'codexAutoEffort'>): boolean {
+  return bot.runtime === 'codex' && bot.role.trim().toLowerCase() === 'builder'
+    && (bot.codexAutoEffort ?? bot.effort === 'high')
+}
+
+export function modelEffortLevels(status: Pick<RuntimeStatus, 'defaultModel' | 'modelCatalog' | 'effortLevels'> | undefined, model: string): string[] | undefined {
+  return status?.modelCatalog?.find(each => each.slug === (model || status.defaultModel))?.effortLevels ?? status?.effortLevels
+}
+
 /** Resolve requested effort only against the model's advertised levels. */
 export function modelEffort(status: Pick<RuntimeStatus, 'defaultModel' | 'modelCatalog' | 'effortLevels'> | undefined, model: string, requested?: string): string | undefined {
   if (!requested) return undefined
-  const levels = status?.modelCatalog?.find(each => each.slug === (model || status.defaultModel))?.effortLevels ?? status?.effortLevels
+  const levels = modelEffortLevels(status, model)
   if (!levels?.length) return undefined
   if (levels.includes(requested)) return requested
   const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']

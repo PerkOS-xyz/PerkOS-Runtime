@@ -248,6 +248,7 @@ function draft(value: unknown): BotDraft {
     runtime: text(fields['runtime'], 'runtime'),
     model: typeof fields['model'] === 'string' ? fields['model'] : '',
     ...(typeof fields['effort'] === 'string' ? { effort: fields['effort'] } : {}),
+    ...(typeof fields['codexAutoEffort'] === 'boolean' ? { codexAutoEffort: fields['codexAutoEffort'] } : {}),
     instructions: typeof fields['instructions'] === 'string' ? fields['instructions'] : '',
     ...(typeof fields['dailyTokens'] === 'number' ? { dailyTokens: fields['dailyTokens'] } : {}),
   }

@@ -93,6 +93,8 @@ export interface Bot {
   model: string
   /** Preferred reasoning level; applied only when the selected model advertises levels. */
   effort?: string
+  /** Let Runtime choose native reasoning effort for Codex builds. */
+  codexAutoEffort?: boolean
   observedRuntime?: RuntimeIdentity
   /** Standing instructions sent as the system prompt. */
   instructions: string

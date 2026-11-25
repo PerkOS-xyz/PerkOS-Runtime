@@ -11,7 +11,7 @@ import { FOLDER_WAIT_SUFFIX, type WorkRecord } from './projects'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
 import { journalIdentity, RunJournal } from './run-journal'
-import { lastRunModel } from '../../shared/model'
+import { lastRunModel, modelEffortLevels, usesAutomaticCodexEffort } from '../../shared/model'
 import { mergeJournal, mergeSummary, reviewJournal, taskJournal, type MergeSummary } from './attempt-journal'
 import type { LogFields } from '../../shared/logs'
 import { attemptReviews, countedSendBack, countsAsRound, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
@@ -208,7 +208,16 @@ interface Run {
 
 type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
-type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>>
+type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
+
+function smallDocumentationTask(task: Task, project: Project, attempt: NonNullable<Task['attempt']>): boolean {
+  const file = task.files?.[0]
+  return attempt.runNumber === 1 && task.connectionRetry === undefined && task.priority === 'Low'
+    && !task.feedback && !(task.sendBackNotes?.length) && !(task.notes?.some(note => note.state === 'queued'))
+    && !!task.prompt.trim() && !!task.acceptance?.trim() && task.prompt.length + task.acceptance.length <= 1200
+    && task.files?.length === 1 && file !== undefined && /^(?:readme\.md|docs\/(?:[\w-]+\/)*[\w.-]+\.md)$/i.test(file)
+    && !sensitiveMergePath(project, file)
+}
 
 /**
  * The prompt an agent works a task from: the project's goal, the task, and the person's last note.
@@ -5673,14 +5682,23 @@ export class Work extends Service {
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
       if (this.gone()) return
       const ready = picked !== undefined && !('error' in picked) ? picked : undefined
+      if (agent && task && attempt && ready?.runtime.id === 'codex' && usesAutomaticCodexEffort(agent)) {
+        const levels = modelEffortLevels(ready.status, ready.model)
+        if (levels?.includes('high')) {
+          const current = this.ctx.projects.task(task.id) ?? task
+          const project = this.ctx.projects.project(current.projectId)
+          ready.effortOverride = levels.includes('medium') && project && smallDocumentationTask(current, project, attempt)
+            ? 'medium' : 'high'
+        }
+      }
       runtime = ready?.runtime.id ?? agent?.runtime
       if (runtime !== undefined) {
         const model = ready?.model ?? (this.ctx.get('runtimes')?.get(runtime)?.oneModel ? '' : agent?.model ?? '')
-        identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: agent?.effort, useDefault: !agent?.model, lastModel: runtime === agent?.runtime ? lastRunModel(agent) : undefined })
+        identity = resolveRuntimeIdentity({ model, status: picked?.status, effort: ready?.effortOverride ?? agent?.effort, useDefault: !agent?.model, lastModel: runtime === agent?.runtime ? lastRunModel(agent) : undefined })
       }
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
-      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
+      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined) {
         await this.work(run, attempt, agent, picked, worktree, journalRun, update => { identity = update }, () => { failed = true })
       } else { failed = true }
@@ -6529,7 +6547,7 @@ export class Work extends Service {
 
   private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
-    const picked = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
+    const picked: PickedRuntime = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
     if ('error' in picked) throw new Error(picked.error)
     if (accessTool && workspace && (picked.runtime.id === 'session' || picked.runtime.id !== agent.runtime
@@ -6585,7 +6603,8 @@ export class Work extends Service {
       answer += piece
       onText?.(piece)
     }
-    const selection = { model: picked.model, status: picked.status, effort: agent.effort, useDefault: !agent.model, lastModel: picked.runtime.id === agent.runtime ? lastRunModel(agent) : undefined }
+    const effort = picked.effortOverride ?? agent.effort
+    const selection = { model: picked.model, status: picked.status, effort, useDefault: !agent.model, lastModel: picked.runtime.id === agent.runtime ? lastRunModel(agent) : undefined }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
       if (this.gone()) return
@@ -6618,7 +6637,7 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
-        effort: agent.effort,
+        effort,
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
@@ -6626,7 +6645,7 @@ export class Work extends Service {
         signal,
         seatTools,
         retryConnectionDrops: journalRun.kind === 'build',
-        onIdentity: (model, effort) => observe({ model, modelSource: 'flag', effort, ...(agent.effort && !effort ? { effortUnavailable: true } : {}) }),
+        onIdentity: (model, appliedEffort) => observe({ model, modelSource: 'flag', effort: appliedEffort, ...(effort && !appliedEffort ? { effortUnavailable: true } : {}) }),
         onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
         onText: add,
         onTool: showTool,
@@ -6641,7 +6660,8 @@ export class Work extends Service {
       return answer
     }
     const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
-    const chunks = picked.runtime.chat({ bot: guidance ? { ...agent, instructions: fitted[0]! } : agent, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools, ...(working === undefined ? {} : { workspace: working }) })
+    const runtimeBot = guidance || effort !== agent.effort ? { ...agent, effort, ...(guidance ? { instructions: fitted[0]! } : {}) } : agent
+    const chunks = picked.runtime.chat({ bot: runtimeBot, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       if (planning) {
