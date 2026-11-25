@@ -1,7 +1,7 @@
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import type { FolderInfo, NodeView, Org } from '../../../shared/contract'
+import type { FolderInfo, NodeView, Org, ProjectFolderJob, ProjectFolderPreview } from '../../../shared/contract'
 import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
@@ -134,8 +134,7 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
     onAdopt(nodeId, project).then(
       () => {
         setAdopting(undefined)
-        // The project is there now, with no folder yet: ask for it at once.
-        setEditing(nodeId)
+        if (!project.nodes.some(chip => chip.folderProvisioning)) setEditing(nodeId)
       },
       (error: unknown) => {
         setAdopting(undefined)
@@ -333,6 +332,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
             {chip.folderReady === true && chip.folder !== undefined
               ? <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>
               : <span className="rail-folder-path" data-none="true" title={chip.folder}>Choose its folder to receive tasks</span>}
+            {!onDevice && chip.folderProvisioning && <CheckoutSetup projectId={project.projectId} chip={chip} />}
             {editing === keyOf(chip) && (
               <div className="rail-folder-field">
                 <FolderPathField
@@ -349,4 +349,91 @@ function Folders({ project, nodes, here, editing, onEdit }: {
       {problem !== undefined && <p className="rail-project-error" role="alert" title={problem}>{problem}</p>}
     </div>
   )
+}
+
+const space = (bytes: number) => (bytes / 1024 ** 3).toFixed(1) + ' GiB'
+
+function CheckoutSetup({ projectId, chip: { nodeId, offline, folderReady } }: { projectId: string; chip: NodeChip }) {
+  const [job, setJob] = useState<ProjectFolderJob | undefined>()
+  const [preview, setPreview] = useState<ProjectFolderPreview | undefined>()
+  const [path, setPath] = useState('')
+  const [checking, setChecking] = useState(false)
+  const [problem, setProblem] = useState<string | undefined>()
+  useEffect(() => {
+    if (offline) return
+    let current = true
+    let polling = false
+    const read = async () => {
+      if (polling) return
+      polling = true
+      try {
+        const state = nodeId === undefined ? await window.perkos.projects.folderJob(projectId)
+          : await window.perkos.nodes.call<ProjectFolderJob | undefined>(nodeId, 'projects.folderJob', [projectId])
+        if (current) setJob(state)
+      } catch {
+        // An older peer may not support provisioning. Manual folder selection is still available.
+      } finally {
+        polling = false
+      }
+    }
+    void read()
+    const timer = setInterval(() => void read(), 1500)
+    return () => { current = false; clearInterval(timer) }
+  }, [nodeId, offline, projectId])
+
+  const run = async (work: () => Promise<void>) => {
+    setChecking(true)
+    setProblem(undefined)
+    try { await work() }
+    catch (error) { setProblem(error instanceof Error ? error.message : String(error)) }
+    finally { setChecking(false) }
+  }
+  const check = () => run(async () => {
+    setPreview(undefined)
+    const destination = path.trim() || undefined
+    setPreview(nodeId === undefined ? await window.perkos.projects.folderPreview(projectId, destination)
+      : await window.perkos.nodes.call<ProjectFolderPreview>(nodeId, 'projects.folderPreview', destination === undefined ? [projectId] : [projectId, destination]))
+  })
+  const confirm = (consent: string) => run(async () => {
+    setJob(nodeId === undefined ? await window.perkos.projects.folderStart(projectId, consent)
+      : await window.perkos.nodes.call<ProjectFolderJob>(nodeId, 'projects.folderStart', [projectId, consent]))
+    setPreview(undefined)
+  })
+  const cancel = (id: string) => run(async () => {
+    if (nodeId === undefined) await window.perkos.projects.folderCancel(projectId, id)
+    else await window.perkos.nodes.call(nodeId, 'projects.folderCancel', [projectId, id])
+  })
+
+  const active = job?.state === 'checking' || job?.state === 'cloning' || job?.state === 'verifying'
+  const states = { checking: 'Checking', cloning: 'Cloning', verifying: 'Verifying', ready: 'Ready', canceled: 'Canceled', failed: 'Failed', interrupted: 'Interrupted' }
+  return <div className="rail-folder-field rail-folder-setup">
+    {offline && <p role="status">Offline{job === undefined ? '' : ` · Last reported ${states[job.state].toLowerCase()}`}</p>}
+    {!offline && job !== undefined && (job.state !== 'ready' || folderReady) && <div role="status">
+      {states[job.state]}{active && job.phase ? ` · ${job.phase}` : ''}
+      {job.state === 'ready' && <code title={job.destination}>{job.destination}</code>}
+      {job.state === 'cloning' && <progress aria-label="Checkout progress" max={100} value={job.percent} />}
+      {job.error && <p>{job.error}</p>}
+    </div>}
+    {!offline && active && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void cancel(job.id)}>Cancel setup</button>}
+    {!offline && !folderReady && !active && <>
+      <label>Destination <input value={path} placeholder="Default folder on this computer" onChange={event => {
+        setPath(event.currentTarget.value)
+        setPreview(undefined)
+      }} /></label>
+      <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void check()}>{checking ? 'Checking…' : 'Preview checkout'}</button>
+    </>}
+    {!offline && !active && preview?.status === 'confirm' && <div>
+      <p>{preview.proposal.repository.owner}/{preview.proposal.repository.name}</p>
+      <p><code>{preview.proposal.destination}</code></p>
+      {preview.volumes?.map(volume => <p key={volume.kind}>{space(volume.availableBytes)} free on {volume.path}</p>)}
+      {preview.consent !== undefined && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void confirm(preview.consent!)}>
+        {preview.proposal.action === 'clone' ? 'Clone here' : 'Use existing checkout'}
+      </button>}
+      <button type="button" className="rail-folder-change" disabled={checking} onClick={() => setPreview(undefined)}>Cancel</button>
+    </div>}
+    {!offline && preview?.status === 'blocked' && <p role="status">{preview.reason === 'occupied'
+      ? 'This destination is occupied. Choose another folder.'
+      : preview.volumes.map(volume => `${space(volume.availableBytes)} free on ${volume.path}. Free up space to reach ${space(volume.requiredBytes)}.`).join(' ')}</p>}
+    {problem !== undefined && <p role="alert">{problem}</p>}
+  </div>
 }

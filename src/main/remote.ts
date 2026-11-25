@@ -1315,6 +1315,8 @@ export class RemoteAccess {
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
+      if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
+        || event.message.card?.kind === 'proposal' && event.message.card.folderProjectId !== undefined)) return undefined
       return peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
     }
     const sendEvent = (event: CoreEvent): void => {

@@ -26,7 +26,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -44,6 +44,7 @@ import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
 import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
+import { ProjectFolderJobs } from './project-folder-jobs'
 import { previewNewProjectFolder } from './project-folder-preview'
 
 export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
@@ -284,6 +285,7 @@ export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
+  private readonly folderJobs: ProjectFolderJobs
   private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: SavedProject[]
@@ -299,6 +301,17 @@ export class Projects extends Service {
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
+    this.folderJobs = new ProjectFolderJobs(config.dataDir, {
+      preview: (id, destination) => this.folderPreview(id, destination),
+      verify: async (folder, proposal) => await checkoutStatus(folder, proposal.repository) === 'ready',
+      current: (proposal, folder) => {
+        const project = this.items.find(item => item.id === proposal.projectId)
+        return !config.readOnly && project !== undefined && project.folder === folder && !this.isLocalOnly(project.id)
+          && proposal.nodeId === this.ctx.nodes.self().id && isDeepStrictEqual(proposal.repository, this.sharedRepository(project.id))
+      },
+      save: (id, folder) => this.setFolder(id, folder),
+      computer: () => this.ctx.nodes.self().name,
+    })
     if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
@@ -378,6 +391,7 @@ export class Projects extends Service {
       this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
     }
     ctx.effect(() => () => {
+      this.folderJobs.stop()
       this.journalPending.clear()
       for (const timer of this.boardTimers.values()) clearTimeout(timer)
     })
@@ -914,6 +928,26 @@ export class Projects extends Service {
     return preview
   }
 
+  async offerProjectFolder(id: string, destination?: string, caller = 'window'): Promise<ProjectFolderPreview> {
+    const before = this.items.find(item => item.id === id)
+    const preview = await this.folderPreview(id, destination)
+    return preview.status === 'confirm' ? this.folderJobs.offer(preview, caller, before?.folder) : preview
+  }
+
+  startProjectFolder(id: string, consent: string, caller = 'window', settled?: (job: ProjectFolderJob) => void,
+    progress?: (job: ProjectFolderJob) => void): ProjectFolderJob {
+    return this.folderJobs.start(id, consent, caller, settled, progress)
+  }
+
+  projectFolderJob(id: string): ProjectFolderJob | undefined {
+    if (this.items.some(item => item.id === id) && !this.isLocalOnly(id)) return this.folderJobs.status(id)
+    return undefined
+  }
+
+  cancelProjectFolder(id: string, jobId: string): void {
+    this.folderJobs.cancel(id, jobId)
+  }
+
   /** Verify the current folder in place, including checkouts configured before enrollment. */
   async folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined> {
     const project = this.items.find(item => item.id === id)
@@ -1146,7 +1180,11 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That project no longer exists.')
     const next = { ...edit(current), updatedAt: Date.now() }
     this.items[index] = next
-    this.saveProjects()
+    try { this.saveProjects() }
+    catch (error) {
+      this.items[index] = current
+      throw error
+    }
     return { ...next }
   }
 

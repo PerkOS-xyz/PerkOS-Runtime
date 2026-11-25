@@ -155,20 +155,31 @@ export interface ProjectFolderProposal {
   action: 'clone' | 'reuse'
 }
 
+export interface ProjectFolderVolume {
+  kind: 'destination' | 'worktrees' | 'shared'
+  path: string
+  availableBytes: number
+  requiredBytes: number
+}
+
+export interface ProjectFolderJob {
+  id: string
+  destination: string
+  state: 'checking' | 'cloning' | 'verifying' | 'ready' | 'canceled' | 'failed' | 'interrupted'
+  phase?: string
+  percent?: number
+  error?: string
+}
+
 export type ProjectFolderPreview =
   | { status: 'ready'; destination: string }
-  | { status: 'confirm'; proposal: ProjectFolderProposal }
+  | { status: 'confirm'; proposal: ProjectFolderProposal; volumes?: ProjectFolderVolume[]; consent?: string }
   | { status: 'blocked'; destination: string; reason: 'occupied' }
   | {
     status: 'blocked'
     destination: string
     reason: 'space'
-    volumes: Array<{
-      kind: 'destination' | 'worktrees' | 'shared'
-      path: string
-      availableBytes: number
-      requiredBytes: number
-    }>
+    volumes: ProjectFolderVolume[]
   }
 
 export interface Project {
@@ -876,6 +887,7 @@ export interface ProjectThread {
 
 /** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
 export interface ProjectOverview {
+  folderProvisioning?: true
   folderReady?: boolean
   projectId: string
   orgId: string
@@ -1704,6 +1716,7 @@ export interface ChatMessage {
   /** Full actions on a project proposal card, and per-action outcomes on its result. */
   sparkyProposal?: import('./sparky-proposal').RememberedAction[]
   sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
+  sparkyFolderJob?: { projectId: string; jobId: string }
 }
 
 /** Events the core pushes to clients. */
@@ -1987,6 +2000,9 @@ export interface PerkosApi {
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
     folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
     folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview>
+    folderStart(id: string, consent: string): Promise<ProjectFolderJob>
+    folderJob(id: string): Promise<ProjectFolderJob | undefined>
+    folderCancel(id: string, jobId: string): void
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

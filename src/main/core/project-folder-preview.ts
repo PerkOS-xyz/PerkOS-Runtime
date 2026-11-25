@@ -31,10 +31,13 @@ export function projectDestination(
 }
 
 /** Inspect each component without following links below the runtime home. */
-function inspectDestination(destination: string, home: string): { directory: string; exists: boolean } | undefined {
+export function inspectDestination(destination: string, home: string): { directory: string; exists: boolean } | undefined {
   const path = process.platform === 'win32' ? win32 : posix
   let directory = realpathSync(home)
-  for (const name of path.relative(home, destination).split(path.sep)) {
+  const relative = path.relative(home, destination)
+  if (relative === '') return { directory, exists: true }
+  if (path.isAbsolute(relative) || relative.split(path.sep).includes('..')) return undefined
+  for (const name of relative.split(path.sep)) {
     const names = readdirSync(directory)
     const folded = name.normalize('NFC').toLowerCase()
     if (names.some(entry => entry !== name && entry.normalize('NFC').toLowerCase() === folded)) return undefined
@@ -47,7 +50,7 @@ function inspectDestination(destination: string, home: string): { directory: str
   return { directory, exists: true }
 }
 
-function volumeSpace(directory: string, kind: 'destination' | 'worktrees' | 'shared', requiredBytes: number) {
+export function volumeSpace(directory: string, kind: 'destination' | 'worktrees' | 'shared', requiredBytes: number) {
   const stats = statfsSync(directory, { bigint: true })
   return { kind, path: directory, availableBytes: Number(stats.bavail * stats.bsize), requiredBytes }
 }
@@ -81,5 +84,5 @@ export async function previewNewProjectFolder(
     : [volumeSpace(worktrees, 'worktrees', HEADROOM), ...(clone ? [volumeSpace(found.directory, 'destination', HEADROOM)] : [])]
   const low = volumes.filter(volume => volume.availableBytes < volume.requiredBytes)
   if (low.length > 0) return { status: 'blocked', destination, reason: 'space', volumes: low }
-  return { status: 'confirm', proposal: { version: 1, ...scope, destination, action: clone ? 'clone' : 'reuse' } }
+  return { status: 'confirm', proposal: { version: 1, ...scope, destination, action: clone ? 'clone' : 'reuse' }, volumes }
 }
