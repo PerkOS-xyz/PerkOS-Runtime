@@ -526,7 +526,12 @@ export interface TaskReviewApproval {
   at: number
 }
 
-export type ListenerSource = { kind: 'local-webhook' }
+export type ListenerSource = { kind: 'local-webhook' } | {
+  kind: 'github'
+  repository: string
+  repositoryId: number
+  binding: ListenerCloudBinding
+}
 
 /** Runtime adapter v1. IDs are opaque strings of at most 256 characters. */
 export interface ListenerCloudBinding {
@@ -549,6 +554,8 @@ export interface ListenerCloudEnvelope {
   receivedAt: number
   expiresAt: number
   fields: Partial<Record<ListenerField, string>>
+  /** Original GitHub headers and base64 body, carried by the authenticated transport. */
+  github?: { event: string; deliveryId: string; signature: string; body: string }
 }
 
 export type ListenerCloudAvailability =
@@ -557,7 +564,7 @@ export type ListenerCloudAvailability =
 export type ListenerAction =
   | { kind: 'board-task'; agentId: string; prompt: string }
   | { kind: 'wake-sparky'; prompt: string }
-export type ListenerField = 'event' | 'environment'
+export type ListenerField = 'event' | 'environment' | 'action' | 'number'
 
 export interface Listener {
   id: string
@@ -588,7 +595,10 @@ export interface ListenerWebhookKey extends ListenerWebhookEndpoint {
   key: string
 }
 
-export type ListenerDraft = Pick<Listener, 'name' | 'source' | 'rule' | 'action'> & { id?: string }
+export type ListenerDraft = Pick<Listener, 'name' | 'rule' | 'action'> & {
+  id?: string
+  source: { kind: ListenerSource['kind'] }
+}
 
 export interface ListenerEvent {
   source: ListenerSource['kind']

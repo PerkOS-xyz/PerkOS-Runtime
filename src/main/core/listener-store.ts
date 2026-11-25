@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { Listener, ListenerCloudBinding, ListenerCloudEnvelope, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun } from '../../shared/contract'
+import type { Listener, ListenerCloudBinding, ListenerCloudEnvelope, ListenerDraft, ListenerEvent, ListenerOutcome, ListenerRun, ListenerSource } from '../../shared/contract'
 import { compileListenerRule, listenerWakeNoteId, normalizeListenerEvent } from '../../shared/listeners'
 import type { Db } from './db'
+import type { GitHubListenerSource } from './listener-github'
 
 export const LISTENER_LIMITS = {
   pendingPerListener: 32,
@@ -23,7 +24,7 @@ type Completion = { status: 'no-match' | 'destination-unavailable' | 'dispatch-f
   Extract<ListenerOutcome, { status: 'handed-off' }>
 
 function readListener(row: ListenerRow): Listener {
-  const draft = JSON.parse(row.draft) as ListenerDraft
+  const draft = JSON.parse(row.draft) as ListenerDraft & { source: ListenerSource }
   return {
     ...draft, id: row.id, projectId: row.project_id, ownerNode: row.owner_node,
     enabled: row.enabled === 1, createdAt: row.created_at,
@@ -57,23 +58,26 @@ export class ListenerStore {
     return rows.map(readListener)
   }
 
-  save(projectId: string, draft: ListenerDraft): Listener {
-    const { id, name, source, rule, action } = draft
+  save(projectId: string, draft: ListenerDraft, github?: GitHubListenerSource): Listener {
+    const { id, name, rule, action } = draft
+    const source = draft.source?.kind === 'local-webhook' ? { kind: 'local-webhook' } as const : github
     if (typeof name !== 'string' || !name.trim() || name.length > 120 ||
-      source?.kind !== 'local-webhook' || (action?.kind !== 'board-task' && action?.kind !== 'wake-sparky') ||
+      (!source || source.kind !== draft.source.kind) || (action?.kind !== 'board-task' && action?.kind !== 'wake-sparky') ||
       (action.kind === 'board-task' && (typeof action.agentId !== 'string' || !action.agentId.trim() || action.agentId.length > 256)) ||
       typeof action.prompt !== 'string' || !action.prompt.trim() || action.prompt.length > 16_384) {
       throw new Error('Enter a name, a local webhook, and valid action instructions.')
     }
     compileListenerRule(source.kind, rule)
     const config = JSON.stringify({
-      name: name.trim(), rule, source: { kind: source.kind },
+      name: name.trim(), rule, source,
       action: action.kind === 'board-task'
         ? { kind: action.kind, agentId: action.agentId, prompt: action.prompt }
         : { kind: action.kind, prompt: action.prompt },
     })
     return this.db.transaction(() => {
-      const listenerId = id ?? randomUUID()
+      const listenerId = id ?? github?.binding.listenerId ?? randomUUID()
+      if (github && (github.binding.projectId !== projectId || github.binding.nodeId !== this.ownerNode ||
+        github.binding.listenerId !== listenerId)) throw new Error('Invalid GitHub listener binding.')
       if (id === undefined) {
         this.db.database.prepare('INSERT INTO listeners (project_id, id, owner_node, draft, created_at) VALUES (?, ?, ?, ?, ?)')
           .run(projectId, listenerId, this.ownerNode, config, this.now())
@@ -88,6 +92,13 @@ export class ListenerStore {
 
   setEnabled(projectId: string, id: string, enabled: boolean): boolean {
     return this.db.transaction(() => {
+      const listener = this.get(projectId, id)
+      if (!listener) return false
+      if (listener.source.kind === 'github' && listener.enabled !== enabled) {
+        const { binding } = listener.source
+        binding.revision = randomUUID()
+        this.save(projectId, listener, listener.source)
+      }
       const changed = this.db.database.prepare('UPDATE listeners SET enabled = ? WHERE project_id = ? AND id = ?')
         .run(enabled ? 1 : 0, projectId, id)
       if (changed.changes && !enabled) {
@@ -117,8 +128,8 @@ export class ListenerStore {
       this.db.database.prepare('DELETE FROM listener_runs WHERE received_at <= ?')
         .run(at - LISTENER_LIMITS.retentionMs)
       this.db.database.prepare(
-        "UPDATE listener_runs SET status = 'expired', fields = NULL WHERE status = 'queued' AND received_at <= ?",
-      ).run(at - LISTENER_LIMITS.pendingMs)
+        "UPDATE listener_runs SET status = 'expired', fields = NULL WHERE status = 'queued' AND (received_at <= ? OR json_extract(fields, '$.expiresAt') <= ?)",
+      ).run(at - LISTENER_LIMITS.pendingMs, at)
       this.db.database.prepare(
         "UPDATE listener_runs SET fields = NULL WHERE status = 'cloud-received' AND json_extract(fields, '$.expiresAt') <= ?",
       ).run(at)
@@ -130,14 +141,12 @@ export class ListenerStore {
     return count < LISTENER_LIMITS.ledgerRows
   }
 
-  /** Commit an isolated receipt before the adapter acknowledges the event.
-   * Only 'queued' rows are eligible for local dispatch.
-   */
-  acceptCloud(binding: ListenerCloudBinding, event: ListenerCloudEnvelope): 'accepted' | 'duplicate' | 'refused' | 'full' {
+  /** Commit the receipt before the adapter acknowledges the event. */
+  acceptCloud(binding: ListenerCloudBinding, event: ListenerCloudEnvelope, verified?: ListenerEvent): 'accepted' | 'duplicate' | 'refused' | 'full' {
     const { database } = this.db
     if (database.isTransaction) throw new Error('Cloud receipts require a top-level transaction.')
     const { projectId, listenerId, nodeId, accountId } = binding
-    const deliveryKey = createHash('sha256').update(JSON.stringify([accountId, nodeId, event.eventId])).digest('hex')
+    const deliveryKey = createHash('sha256').update(JSON.stringify(verified ? ['github', event.github?.deliveryId] : [accountId, nodeId, event.eventId])).digest('hex')
     const { synchronous } = database.prepare('PRAGMA synchronous').get() as { synchronous: number }
     // The local ledger uses WAL/NORMAL. Sync this commit before telling ingress it may drop its copy.
     if (synchronous < 2) database.exec('PRAGMA synchronous = FULL')
@@ -148,21 +157,42 @@ export class ListenerStore {
         if (nodeId !== this.ownerNode || listener?.ownerNode !== nodeId || !listener.enabled || event.expiresAt <= at) {
           return 'refused'
         }
+        if (listener.source.kind === 'github') {
+          const expected = listener.source.binding
+          if (verified?.source !== 'github' || !event.github ||
+            expected.revision !== binding.revision || expected.accountId !== accountId ||
+            expected.ingressId !== binding.ingressId) return 'refused'
+        } else if (verified) return 'refused'
         this.prune(at)
         const existing = database.prepare(
           'SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?',
         ).get(projectId, listenerId, deliveryKey)
         if (existing) return 'duplicate'
         if (!this.hasLedgerCapacity()) return 'full'
-        const { fields } = normalizeListenerEvent('local-webhook', event.fields)
+        if (verified && this.pendingCount(projectId, listenerId) >= LISTENER_LIMITS.pendingPerListener) return 'full'
+        const receipt = verified ? { ...verified.fields, expiresAt: event.expiresAt }
+          : { fields: normalizeListenerEvent('local-webhook', event.fields).fields, expiresAt: event.expiresAt }
         database.prepare(
-          "INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, 'cloud-received')",
-        ).run(projectId, listenerId, randomUUID(), deliveryKey, at, JSON.stringify({ fields, expiresAt: event.expiresAt }))
+          'INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(projectId, listenerId, randomUUID(), deliveryKey, at, JSON.stringify(receipt), verified ? 'queued' : 'cloud-received')
         return 'accepted'
       })
     } finally {
       if (synchronous < 2) database.exec(synchronous === 0 ? 'PRAGMA synchronous = OFF' : 'PRAGMA synchronous = NORMAL')
     }
+  }
+
+  private pendingCount(projectId: string, id: string): number {
+    const { count } = this.db.database.prepare(
+      "SELECT count(*) AS count FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued'",
+    ).get(projectId, id) as { count: number }
+    return count
+  }
+
+  activeGitHubListeners(): Listener[] {
+    return (this.db.database.prepare(
+      "SELECT * FROM listeners WHERE owner_node = ? AND enabled = 1 AND json_extract(draft, '$.source.kind') = 'github'",
+    ).all(this.ownerNode) as ListenerRow[]).map(readListener)
   }
 
   accept(projectId: string, id: string, deliveryId: string, payload: unknown):
@@ -173,7 +203,7 @@ export class ListenerStore {
     const key = createHash('sha256').update(JSON.stringify(deliveryId)).digest('hex')
     return this.db.transaction(() => {
       const listener = this.get(projectId, id)
-      if (!listener) return 'missing'
+      if (listener?.source.kind !== 'local-webhook') return 'missing'
       const at = this.now()
       this.prune(at)
       const existing = this.db.database.prepare(
@@ -181,10 +211,7 @@ export class ListenerStore {
       ).get(projectId, id, key)
       if (existing) return 'duplicate'
       if (!this.hasLedgerCapacity()) return 'full'
-      const { count } = this.db.database.prepare(
-        "SELECT count(*) AS count FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued'",
-      ).get(projectId, id) as { count: number }
-      if (count >= LISTENER_LIMITS.pendingPerListener) return 'full'
+      if (this.pendingCount(projectId, id) >= LISTENER_LIMITS.pendingPerListener) return 'full'
       const status = listener.enabled ? 'queued' : 'paused'
       const fields = listener.enabled ? JSON.stringify(normalizeListenerEvent(listener.source.kind, payload).fields) : null
       this.db.database.prepare(
@@ -197,10 +224,13 @@ export class ListenerStore {
   nextPending(projectId: string, id: string): { run: ListenerRun; event: ListenerEvent; deliveryKey: string } | undefined {
     const listener = this.get(projectId, id)
     if (!listener?.enabled) return
+    const at = this.now()
     const row = this.db.database.prepare(
-      "SELECT * FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued' AND received_at > ? ORDER BY received_at, rowid LIMIT 1",
-    ).get(projectId, id, this.now() - LISTENER_LIMITS.pendingMs) as (RunRow & { fields: string; delivery_key: string }) | undefined
-    if (row) return { run: readRun(row), deliveryKey: row.delivery_key, event: { source: listener.source.kind, fields: JSON.parse(row.fields) } }
+      `SELECT * FROM listener_runs WHERE project_id = ? AND listener_id = ? AND status = 'queued'
+        AND received_at > ? AND COALESCE(json_extract(fields, '$.expiresAt') > ?, 1)
+        ORDER BY received_at, rowid LIMIT 1`,
+    ).get(projectId, id, at - LISTENER_LIMITS.pendingMs, at) as (RunRow & { fields: string; delivery_key: string }) | undefined
+    if (row) return { run: readRun(row), deliveryKey: row.delivery_key, event: normalizeListenerEvent(listener.source.kind, JSON.parse(row.fields)) }
   }
 
   pendingListeners(): Listener[] {
@@ -224,9 +254,12 @@ export class ListenerStore {
     } else if (status !== 'no-match' && status !== 'destination-unavailable' && status !== 'dispatch-failed' && status !== 'wake-reserved') {
       throw new Error('Unsupported listener outcome.')
     }
+    const at = this.now()
     return Boolean(this.db.database.prepare(
-      "UPDATE listener_runs SET status = ?, task_id = ?, fields = NULL WHERE project_id = ? AND listener_id = ? AND id = ? AND status = 'queued' AND received_at > ?",
-    ).run(status, taskId, projectId, id, runId, this.now() - LISTENER_LIMITS.pendingMs).changes)
+      `UPDATE listener_runs SET status = ?, task_id = ?, fields = NULL
+        WHERE project_id = ? AND listener_id = ? AND id = ? AND status = 'queued'
+        AND received_at > ? AND COALESCE(json_extract(fields, '$.expiresAt') > ?, 1)`,
+    ).run(status, taskId, projectId, id, runId, at - LISTENER_LIMITS.pendingMs, at).changes)
   }
 
   interruptReservedWakes(): void {
@@ -261,10 +294,10 @@ export class ListenerStore {
     const at = this.now()
     const rows = this.db.database.prepare(
       `SELECT id, project_id, listener_id, received_at, task_id,
-        CASE WHEN status = 'queued' AND received_at <= ? THEN 'expired' ELSE status END AS status
+        CASE WHEN status = 'queued' AND (received_at <= ? OR json_extract(fields, '$.expiresAt') <= ?) THEN 'expired' ELSE status END AS status
       FROM listener_runs WHERE project_id = ? AND listener_id = ? AND received_at > ?
       ORDER BY received_at DESC, rowid DESC LIMIT 100`,
-    ).all(at - LISTENER_LIMITS.pendingMs, projectId, id, at - LISTENER_LIMITS.retentionMs) as RunRow[]
+    ).all(at - LISTENER_LIMITS.pendingMs, at, projectId, id, at - LISTENER_LIMITS.retentionMs) as RunRow[]
     return rows.map(readRun)
   }
 }

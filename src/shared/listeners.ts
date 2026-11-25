@@ -2,11 +2,16 @@ import type { ListenerEvent, ListenerField, ListenerSource } from './contract'
 
 export const LISTENER_FIELDS = {
   'local-webhook': Object.freeze(['event', 'environment'] as const),
+  github: Object.freeze(['event', 'action', 'number'] as const),
 } satisfies Record<ListenerSource['kind'], readonly ListenerField[]>
 
 const MAX_FIELD_LENGTH = 256
 const MAX_RULE_LENGTH = 2_048
 export const LISTENER_RULE_EXAMPLE = 'When event is "invoice.paid" and environment is "production"'
+export const LISTENER_GITHUB_RULE_EXAMPLE = 'When event is "pull_request" and action is "opened"'
+export const LISTENER_GITHUB_SAMPLE = {
+  event: 'pull_request', payload: { action: 'opened', number: 42, pull_request: { number: 42 } },
+}
 export const LISTENER_CLOUD_UNAVAILABLE = 'Cloud webhooks require a compatible PerkOS Cloud ingress and queue service connected through your account.'
 
 export interface ListenerRule {
@@ -36,7 +41,7 @@ export function compileListenerRule(source: ListenerSource['kind'], sentence: st
   const invalid = () => new Error(
     'Use each supported field at most once with "is" and a double-quoted value. ' +
     'Join conditions with "and". Supported fields: ' + LISTENER_FIELDS[source].join(', ') +
-    '. Example: ' + LISTENER_RULE_EXAMPLE,
+    '. Example: ' + (source === 'github' ? LISTENER_GITHUB_RULE_EXAMPLE : LISTENER_RULE_EXAMPLE),
   )
   if (typeof sentence !== 'string' || sentence.length > MAX_RULE_LENGTH || /[\r\n\u2028\u2029]/u.test(sentence)) {
     throw invalid()

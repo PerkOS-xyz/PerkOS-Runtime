@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
-import type { Listener, ListenerRun, ListenerTestResult, ListenerWebhookEndpoint, PerkosApi, Task } from '../../../shared/contract'
-import { compileListenerRule, LISTENER_CLOUD_UNAVAILABLE, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
+import type { Listener, ListenerRun, ListenerSource, ListenerTestResult, ListenerWebhookEndpoint, PerkosApi, Task } from '../../../shared/contract'
+import { compileListenerRule, LISTENER_CLOUD_UNAVAILABLE, LISTENER_GITHUB_RULE_EXAMPLE, LISTENER_GITHUB_SAMPLE, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
 import type { Crew } from './crews'
 
-const source = { kind: 'local-webhook' } as const
 const example = JSON.stringify({ event: 'invoice.paid', environment: 'production' }, null, 2)
 const message = (failure: unknown) => failure instanceof Error ? failure.message : String(failure)
 const outcomes: Record<ListenerRun['outcome']['status'], string> = {
@@ -22,10 +21,10 @@ const outcomes: Record<ListenerRun['outcome']['status'], string> = {
   'handed-off': 'Task created',
 }
 
-function interpret(rule: string) {
+function interpret(source: ListenerSource['kind'], rule: string) {
   if (!rule.trim()) return {}
   try {
-    return { text: compileListenerRule(source.kind, rule).conditions
+    return { text: compileListenerRule(source, rule).conditions
       .map(({ field, value }) => field + ' equals ' + JSON.stringify(value)).join(' and ') }
   } catch (failure) {
     return { error: message(failure) }
@@ -44,10 +43,11 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
   const [selected, setSelected] = useState<string>()
   const [creating, setCreating] = useState(false)
   const [action, setAction] = useState<Listener['action']['kind']>('board-task')
+  const [source, setSource] = useState<ListenerSource['kind']>('local-webhook')
   const [rule, setRule] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const interpreted = interpret(rule)
+  const interpreted = interpret(source, rule)
   const listener = listeners?.find(row => row.id === selected)
   const agentName = (id: string) => agents.find(bot => bot.id === id)?.name ?? id
 
@@ -64,6 +64,7 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       setSelected(undefined)
       setError('')
       setRule('')
+      setSource('local-webhook')
       setAction('board-task')
       setCreating(true)
     }}>New listener</button></div>
@@ -78,7 +79,7 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       try {
         const prompt = String(fields.get('prompt')).trim()
         const saved = await api.save(projectId, {
-          name: String(fields.get('name')).trim(), source, rule: rule.trim(),
+          name: String(fields.get('name')).trim(), source: { kind: source }, rule: rule.trim(),
           action: action === 'board-task' ? { kind: action, agentId: agent!.id, prompt } : { kind: action, prompt },
         })
         setListeners(rows => [...(rows ?? []), saved])
@@ -89,13 +90,17 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
     }}>
       <fieldset disabled={saving}>
         <legend>Listener setup</legend>
-        <label className="field">Source<select name="source" defaultValue={source.kind} aria-describedby="listener-cloud-unavailable">
+        <label className="field">Source<select name="source" value={source} onChange={event => {
+          setError('')
+          setSource(event.target.value === 'github' ? 'github' : 'local-webhook')
+        }} aria-describedby="listener-cloud-unavailable">
           <option value="local-webhook">Local webhook</option>
+          <option value="github">GitHub repository</option>
           <option value="cloud-webhook" disabled>Cloud webhook (unavailable)</option>
         </select></label>
         <p id="listener-cloud-unavailable">{LISTENER_CLOUD_UNAVAILABLE}</p>
         <label className="field">Name<input name="name" required maxLength={120} /></label>
-        <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={LISTENER_RULE_EXAMPLE} /></label>
+        <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={source === 'github' ? LISTENER_GITHUB_RULE_EXAMPLE : LISTENER_RULE_EXAMPLE} /></label>
         {interpreted.text && <p>Interpreted rule · {interpreted.text}</p>}
         {interpreted.error && <p className="error-line" role="alert">{interpreted.error}</p>}
         <label className="field">Action<select name="action" value={action} onChange={event => setAction(event.target.value === 'wake-sparky' ? 'wake-sparky' : 'board-task')}>
@@ -117,7 +122,7 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
     {listeners?.map(row => <div key={row.id}>
       <button type="button" className="ghost" disabled={creating} aria-expanded={selected === row.id}
         onClick={() => setSelected(selected === row.id ? undefined : row.id)}>{row.name}</button>
-      <span>Local webhook · This computer · {row.enabled ? 'Enabled' : 'Paused'}</span>
+      <span>{row.source.kind === 'github' ? 'GitHub · ' + row.source.repository : 'Local webhook'} · This computer · {row.enabled ? 'Enabled' : 'Paused'}</span>
     </div>)}
     {listener && <ListenerDetails key={listener.id} api={api} listener={listener} tasks={tasks}
       agentName={agentName} onUpdate={row => setListeners(rows => rows?.map(item => item.id === row.id ? row : item))}
@@ -134,6 +139,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
   onOpenTask: (task: Task) => void
 }) {
   const { projectId, id } = listener
+  const local = listener.source.kind === 'local-webhook'
   const [endpoint, setEndpoint] = useState<ListenerWebhookEndpoint>()
   const [signingKey, setSigningKey] = useState('')
   const [confirmRotation, setConfirmRotation] = useState(false)
@@ -153,20 +159,20 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
   useEffect(() => {
     let active = true
     const report = (failure: unknown) => { if (active) setError(message(failure)) }
-    api.endpoint(projectId, id).then(value => { if (active) setEndpoint(current => current ?? value) }, report)
+    if (local) api.endpoint(projectId, id).then(value => { if (active) setEndpoint(current => current ?? value) }, report)
     api.log(projectId, id).then(value => { if (active) setRuns(current => current ?? value) }, report)
     return () => { active = false }
-  }, [api, projectId, id])
+  }, [api, projectId, id, local])
 
   return <section aria-label={listener.name}>
-    <p>Interpreted rule · {interpret(listener.rule).text}</p>
+    <p>Interpreted rule · {interpret(listener.source.kind, listener.rule).text}</p>
     <p>{listener.action.kind === 'board-task' ? 'Create a board task for ' + agentName(listener.action.agentId) : 'Wake Sparky'}</p>
     {error && <p className="error-line" role="alert">{error}</p>}
     <button type="button" className="ghost" disabled={busy}
       onClick={() => void change(async () => onUpdate(await api.pause(projectId, id, listener.enabled)))}>
       {listener.enabled ? 'Pause' : 'Resume'}
     </button>
-    {endpoint ? <>
+    {local && (endpoint ? <>
       <label className="field">Webhook endpoint<input readOnly value={endpoint.url} /></label>
       <button type="button" className="ghost" disabled={busy}
         onClick={() => void change(() => navigator.clipboard.writeText(endpoint.url))}>Copy endpoint</button>
@@ -185,7 +191,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
       </>}
     </> : <button type="button" className="ghost" disabled={busy} onClick={() => void change(async () => {
       setEndpoint(await api.endpoint(projectId, id))
-    })}>Load endpoint</button>}
+    })}>Load endpoint</button>)}
     {signingKey && <>
       <p>Copy this signing key now. It is shown once.</p>
       <label className="field">Signing key<input readOnly value={signingKey} /></label>
@@ -207,7 +213,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
         setRuns(await api.log(projectId, id))
       })
     }}>
-      <label className="field">Sample JSON<textarea name="sample" required defaultValue={example} /></label>
+      <label className="field">Sample JSON<textarea name="sample" required defaultValue={local ? example : JSON.stringify(LISTENER_GITHUB_SAMPLE, null, 2)} /></label>
       <button type="submit" className="primary" disabled={busy}>Test without dispatch</button>
     </form>
     {result && <div role="status">
