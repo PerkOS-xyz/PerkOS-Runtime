@@ -102,6 +102,45 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it.each([
+  { label: 'a first, small documentation build', expected: 'medium' },
+  { label: 'a retry of the documentation build', retry: true, expected: 'high' },
+  { label: 'a high-priority documentation build', task: { priority: 'High' as const }, expected: 'high' },
+  { label: 'an unspecified file scope', task: { files: undefined }, expected: 'high' },
+  { label: 'a code build', task: { files: ['src/code.ts'] }, expected: 'high' },
+  { label: 'a sensitive documentation file', sensitive: true, expected: 'high' },
+  { label: 'an agent set to fixed high', fixed: true, expected: 'high' },
+  { label: 'a model with no medium level', levels: ['high'], expected: 'high' },
+])('chooses native Codex effort for $label', async ({ task: change, retry, sensitive, fixed, levels, expected }) => {
+  const ctx = await core()
+  try {
+    const seen: (string | undefined)[] = []
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'codex',
+      status: async () => ({ ...await fake.status(), id: 'codex', effortLevels: levels ?? ['medium', 'high'] }),
+      async *chat(request) {
+        seen.push(request.bot.effort)
+        yield { type: 'text', delta: 'Checked the task.' }
+      },
+    }))
+    const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'codex', model: 'm', effort: 'high',
+      ...(fixed ? { codexAutoEffort: false } : {}), instructions: '' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Documentation' })
+    if (sensitive) ctx.projects.setMergePolicy(project.id, ['docs/**'], 200)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix a typo', priority: 'Low',
+      prompt: 'Correct the typo in the requested file.', acceptance: 'The spelling is corrected.',
+      files: ['docs/guide.md'], agentId: agent.id, ...change })
+    if (retry) ctx.projects.record(task.id, { attempt: { runNumber: 1, attemptId: `${task.id}:1`, runId: 'previous', agentId: agent.id } })
+    ctx.work.start(task.id)
+    await until(() => seen.length === 1)
+    expect(seen).toEqual([expected])
+    expect(ctx.bots.get(agent.id)).toMatchObject({ effort: 'high', observedRuntime: { effort: expected } })
+    expect(ctx.projects.task(task.id)?.observedRuntime?.effort).toBe(expected)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 function planningTask(ctx: Context) {
   const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'fake', model: '', instructions: 'Builder instructions' })
   const planner = ctx.bots.create({ name: 'Planner', role: 'researcher', runtime: 'fake', model: 'planner-model', instructions: 'Planner persona' })

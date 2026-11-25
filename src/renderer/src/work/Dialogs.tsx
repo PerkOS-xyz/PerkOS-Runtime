@@ -512,6 +512,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             <section className="task-dialog-actions" aria-labelledby="task-actions-label" data-failed={summary?.failed === true ? 'true' : undefined}>
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
+              {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}

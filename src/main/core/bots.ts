@@ -71,7 +71,8 @@ function readBot(value: unknown): Bot | undefined {
   const commandDeniedUntil = typeof denied === 'object' && denied !== null
     ? Object.fromEntries(Object.entries(denied).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) : {}
   const accessCheck = readAgentAccess(bot.accessCheck)
-  return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  const codexAutoEffort = runtime === 'codex' && typeof bot.codexAutoEffort === 'boolean' ? bot.codexAutoEffort : undefined
+  return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(codexAutoEffort === undefined ? {} : { codexAutoEffort }), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -204,7 +205,8 @@ export class Bots extends Service {
 
   observe(agent: Bot, identity: NonNullable<Bot['observedRuntime']>): void {
     const bot = this.get(agent.id)
-    if (!bot || bot.runtime !== agent.runtime || bot.model !== agent.model || bot.effort !== agent.effort) return
+    if (!bot || bot.runtime !== agent.runtime || bot.model !== agent.model || bot.effort !== agent.effort
+      || bot.codexAutoEffort !== agent.codexAutoEffort) return
     if (!lastRunModel({ runtime: bot.runtime, observedRuntime: identity }) && lastRunModel(bot)) return
     if (JSON.stringify(bot.observedRuntime) === JSON.stringify(identity)) return
     bot.observedRuntime = identity
@@ -239,6 +241,7 @@ function clean(draft: BotDraft): BotDraft {
     runtime: draft.runtime,
     model: draft.model.trim(),
     ...(draft.effort?.trim() ? { effort: draft.effort.trim() } : {}),
+    ...(draft.runtime === 'codex' && typeof draft.codexAutoEffort === 'boolean' ? { codexAutoEffort: draft.codexAutoEffort } : {}),
     instructions: draft.instructions.trim().slice(0, 8000),
     // A daily limit of zero or none removes it.
     ...(typeof draft.dailyTokens === 'number' && Number.isFinite(draft.dailyTokens) && draft.dailyTokens > 0 ? { dailyTokens: Math.floor(draft.dailyTokens) } : {}),

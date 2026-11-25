@@ -720,6 +720,17 @@ it('offers advertised effort levels from the linked computer and saves its own s
   expect(container.querySelector('#bot-effort')).toBeNull()
 })
 
+it('offers automatic Codex effort for a builder and can switch the linked builder to fixed high', async () => {
+  const codex = { ...runtime, id: 'codex', effortLevels: ['medium', 'high'] }
+  const bot = { ...existing, runtime: 'codex', role: 'builder', model: '', effort: 'high' }
+  call.mockImplementation(async (_id, method) => method === 'runtimes.list' ? [codex] : bot)
+  await act(async () => root.render(<BotDialog bot={bot} computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  expect(container.querySelector('#bot-effort').value).toBe('automatic')
+  await change('#bot-effort', 'high')
+  await click('Save')
+  expect(call).toHaveBeenCalledWith('studio', 'bots.update', [bot.id, { codexAutoEffort: false }])
+})
+
 
 it('shows a command denial on the agent row and clears it after a command runs', async () => {
   const view = commandDeniedUntil => <NodesView nodes={nodes} teams={{ studio: { bots: [{ ...existing, commandDeniedUntil }], runtimes: [runtime] } }} onChat={() => {}} />
