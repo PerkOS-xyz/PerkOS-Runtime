@@ -6,6 +6,7 @@ export { runtimeNeedsUpdate as needsUpdate } from '../../../shared/runtime-failu
  * what the CLI prints.
  */
 import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { field } from '../../core/json'
 import type { AccessMode, RuntimeModel, ToolView } from '../../../shared/contract'
@@ -796,6 +797,88 @@ export const DSH: Vendor = {
   }),
 }
 
+const GEMINI_KEY = 'GEMINI_API_KEY'
+const GEMINI_HOME = 'GEMINI_CLI_HOME'
+
+function geminiTurn({ system, prompt, model }: ChatInput, mode: 'plan' | 'yolo') {
+  // The launcher sets cwd and provides the conversation. Each call starts a fresh session.
+  return {
+    args: [
+      `--prompt=${system}\n\n${prompt}`, '--output-format', 'stream-json', '--approval-mode', mode,
+      ...(model === '' ? [] : [`--model=${model}`]),
+    ],
+  }
+}
+
+export const GEMINI_CLI: Vendor = {
+  id: 'gemini-cli',
+  label: 'Gemini CLI',
+  where: 'Your Google account or Gemini API key',
+  binary: 'gemini',
+  accessLevels: ['full'],
+  install: { detail: 'Install Gemini CLI and sign in with Google or set GEMINI_API_KEY.', url: 'https://geminicli.com/docs/get-started/installation/' },
+  setup: {
+    text: 'Install Gemini CLI with npm, then run gemini in a terminal to sign in.',
+    unix: 'npm install -g @google/gemini-cli',
+    windows: 'npm install -g @google/gemini-cli',
+    account: 'your Google account, or GEMINI_API_KEY set in the app’s environment',
+  },
+  loginArgs: [],
+  loginHosts: ['accounts.google.com'],
+  loginOpensBrowser: true,
+  logoutArgs: [],
+  home: GEMINI_HOME,
+  signInEnv: () => [GEMINI_KEY],
+  async account(binary, env) {
+    const separateHome = env?.[GEMINI_HOME]
+    const home = separateHome || process.env[GEMINI_HOME] || homedir()
+    const result = await runCli(binary, ['--version'], undefined, { [GEMINI_HOME]: home, [GEMINI_KEY]: undefined })
+    if (result.code !== 0) throw new Error('Gemini CLI version check failed.')
+    // Check only for the credential file's existence. The CLI owns its contents.
+    const google = existsSync(join(home, '.gemini', 'oauth_creds.json'))
+    const key = Object.hasOwn(env ?? {}, GEMINI_KEY) || (!separateHome && Object.hasOwn(process.env, GEMINI_KEY))
+    return {
+      signedIn: google || key,
+      detail: google ? 'Signed in with Google.' : key ? 'Signed in with a Gemini API key.' : '',
+      models: ['auto'],
+      defaultModel: 'auto',
+    }
+  },
+  chat: input => geminiTurn(input, 'plan'),
+  agent: input => {
+    if (input.access !== 'full') throw new Error('Gemini CLI agent turns require Full access.')
+    return geminiTurn(input, 'yolo')
+  },
+  read: withIdentity((line, state) => {
+    const kind = field(line, 'type')
+    if (kind === 'message' && field(line, 'role') === 'assistant') {
+      const delta = text(field(line, 'content'))
+      return delta === undefined ? [] : [{ type: 'text', delta }]
+    }
+    if (kind === 'error' && field(line, 'severity') !== 'warning') {
+      throw new Error(text(field(line, 'message')) ?? 'Gemini CLI could not answer.')
+    }
+    if (kind === 'result' && field(line, 'status') === 'error') {
+      throw new Error(text(field(field(line, 'error'), 'message')) ?? 'Gemini CLI did not complete the turn.')
+    }
+    const id = text(field(line, 'tool_id'))
+    const name = text(field(line, 'tool_name'))
+    if (kind === 'tool_use' && id !== undefined && name !== undefined) {
+      const tool: ToolView = { id, name, title: toolTitle(name, field(line, 'parameters'), state.folder), state: 'running' }
+      ;(state.tools ??= new Map()).set(id, tool)
+      return [{ type: 'tool', tool }]
+    }
+    if (kind === 'tool_result' && id !== undefined) {
+      const tool = state.tools?.get(id)
+      if (tool === undefined) return []
+      state.tools?.delete(id)
+      const output = text(field(line, 'output')) ?? text(field(field(line, 'error'), 'message'))
+      return [{ type: 'tool', tool: { ...tool, state: field(line, 'status') === 'error' ? 'failed' : 'done', ...(output === undefined ? {} : { output: shortOutput(output) }) } }]
+    }
+    return []
+  }),
+}
+
 CODEX.read = withIdentity(CODEX.read)
 
 /** Runtime output is authoritative; configured aliases are never evidence. */
@@ -829,7 +912,7 @@ function withIdentity(read: Vendor['read']): Vendor['read'] {
   }
 }
 
-export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK, DSH]
+export const VENDORS: readonly Vendor[] = [CLAUDE_CODE, CODEX, GROK, DSH, GEMINI_CLI]
 
 /** What a login printed that the person needs: the sign-in page, and the code to confirm there. */
 export interface LoginPrompt {

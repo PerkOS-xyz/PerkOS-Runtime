@@ -120,6 +120,7 @@ export function diffSize(diff: string): string {
 
 /**
  * Review runtimes supply either a tools-disabled turn or a read-only folder sandbox.
+ * Gemini CLI plan mode can write plan files, so it cannot enforce the review contract.
  */
 export const supportsReview = (runtime: string): boolean => ['builtin', 'free', 'ollama', 'claude-code', 'grok', 'codex'].includes(runtime)
 

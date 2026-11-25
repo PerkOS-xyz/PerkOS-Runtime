@@ -25,6 +25,7 @@
  * command gives, a QR code to scan with a phone, because a line that only
  * named the command was read past.
  */
+import { VENDORS } from '../main/plugins/runtime-subscriptions/vendors'
 import type { AccountCode, AccountStatus, AccountView, RemoteStatus, RuntimeStatus, WalletChain } from '../shared/contract'
 import type { Row } from './menu'
 import { cannotDraw, qrLines, qrSquares, type NoPicture, type Screen } from './qr'
@@ -436,7 +437,7 @@ const DOES = {
     ? 'show a QR code to sign in to PerkOS Cloud with your phone (optional)'
     : 'sign this computer in to PerkOS Cloud from your phone (optional)'),
   signOut: 'sign this computer out of PerkOS Cloud',
-  status: 'PerkOS Cloud, Claude Code, Codex, Grok, DeepSeek Harness',
+  status: ['PerkOS', ...VENDORS.map(vendor => vendor.label)].join(', '),
   connect: 'let agents here use a subscription',
   help: 'every command',
 } as const

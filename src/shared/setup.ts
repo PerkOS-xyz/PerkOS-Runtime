@@ -6,7 +6,7 @@ import { SPARKY_AVATAR } from './avatars'
 import type { AccessMode, Bot, Project, RosterNode, RuntimeAction, RuntimeStatus } from './contract'
 
 /** The runtimes Sparky prefers: this computer first, then the person's own subscriptions, then free models online. */
-const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'dsh', 'free']
+const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'dsh', 'gemini-cli', 'free']
 
 /**
  * @param runtimes - every runtime's status.
@@ -152,7 +152,7 @@ export type ModelAdvice =
   | { kind: 'offline' }
 
 /** The subscriptions Sparky names first, in order. */
-const SUBSCRIPTIONS = ['claude-code', 'codex', 'grok', 'dsh']
+const SUBSCRIPTIONS = ['claude-code', 'codex', 'grok', 'dsh', 'gemini-cli']
 
 /**
  * @param runtimes - every runtime's status.
