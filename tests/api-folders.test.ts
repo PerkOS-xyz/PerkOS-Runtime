@@ -16,7 +16,7 @@ import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
 import { linkCall } from '../src/main/link-permission'
-import type { LinkPermission } from '../src/shared/contract'
+import type { LinkPermission, ProjectFolderPreview } from '../src/shared/contract'
 
 let dataDir: string
 let site: string
@@ -204,9 +204,11 @@ it('previews a matching checkout only for an authorized desktop and keeps a veri
     await expect(call(createApi(ctx, host).handlers, method, project.id, site)).rejects.toThrow('desktop window')
   }
 
-  expect(await call(desktop.handlers, method, project.id, site)).toEqual({
+  const preview = await call(desktop.handlers, method, project.id, site) as Extract<ProjectFolderPreview, { status: 'confirm' }>
+  expect(preview).toEqual({
     status: 'confirm',
     proposal: { version: 1, projectId: project.id, nodeId: ctx.nodes.self().id, repository, destination: site, action: 'reuse' },
+    consent: expect.any(String), volumes: [expect.objectContaining({ kind: 'worktrees' })],
   })
   const forward = vi.spyOn(ctx.nodes, 'call').mockResolvedValueOnce({ status: 'ready', destination: site })
   try {

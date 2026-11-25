@@ -66,6 +66,7 @@ describe('target folder inspection', () => {
   it('proposes cloning into a vacant location without creating any directories', async () => {
     expect(await preview()).toEqual({
       status: 'confirm', proposal: { version: 1, ...scope, destination, action: 'clone' },
+      volumes: [{ kind: 'shared', path: data, availableBytes: 4 * 1024 ** 3, requiredBytes: 2 * 1024 ** 3 }],
     })
     expect(check).not.toHaveBeenCalled()
     expect(existsSync(join(home, 'PerkOS'))).toBe(false)

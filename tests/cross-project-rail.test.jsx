@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { RailProjects } from '../src/renderer/src/work/RailProjects'
 import { App } from '../src/renderer/src/App'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
@@ -135,4 +136,42 @@ it.each([['2', 'Projects'], ['3', 'Agents'], ['4', 'Nodes']])('keeps shortcut %s
   await press(key)
   expect(host.querySelector('.rail-tab[aria-current="page"]').title).toMatch(new RegExp('^' + label + ' '))
   expect(host.querySelector('.cross-project-view')).toBeNull()
+})
+
+it('previews and confirms a checkout on the target, then shows progress, cancellation and offline status', async () => {
+  const destination = '/target/PerkOS/Projects/owner/repo'
+  const job = { id: 'folder-job', destination, state: 'cloning', phase: 'Receiving objects', percent: 40 }
+  let status
+  api.nodes.call = vi.fn(async (_node, method) => {
+    if (method === 'projects.folderJob') return status
+    if (method === 'projects.folderPreview') return {
+      status: 'confirm', consent: 'target-consent',
+      proposal: { action: 'clone', destination, repository: { owner: 'owner', name: 'repo' } },
+      volumes: [{ kind: 'shared', path: '/target', availableBytes: 3 * 1024 ** 3 }],
+    }
+    if (method === 'projects.folderStart') return (status = job)
+    if (method === 'projects.folderCancel') status = { ...job, state: 'canceled' }
+  })
+  const chip = { nodeId: 'studio', orgId: 'north', name: 'Studio', short: 'Studio', state: 'idle', folderProvisioning: true }
+  const render = offline => act(async () => root.render(<RailProjects projects={[{
+    projectId: 'north-project', orgId: 'north', name: 'Delivery', nodes: [{ ...chip, offline }],
+    threads: [], working: false, waiting: 0, updatedAt: 0,
+  }]} openProjectId="north-project" nodes={[]} onAllProjects={vi.fn()} onBoard={vi.fn()} onOpenLocal={vi.fn()}
+    onOpenRemote={vi.fn()} onAdopt={vi.fn()} />))
+  const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
+  await render(false)
+  await click(button('Preview checkout'))
+  expect(host.textContent).toContain(destination)
+  expect(host.textContent).toContain('3.0 GiB free')
+  expect(api.nodes.call).not.toHaveBeenCalledWith('studio', 'projects.folderStart', expect.anything())
+  await click(button('Clone here'))
+  expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderStart', ['north-project', 'target-consent'])
+  expect(host.querySelector('progress').value).toBe(40)
+  await click(button('Cancel setup'))
+  expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderCancel', ['north-project', 'folder-job'])
+  await act(async () => vi.advanceTimersByTimeAsync(1500))
+  expect(host.textContent).toContain('Canceled')
+  await render(true)
+  expect(host.textContent).toContain('Offline · Last reported canceled')
+  expect(button('Preview checkout')).toBeUndefined()
 })
