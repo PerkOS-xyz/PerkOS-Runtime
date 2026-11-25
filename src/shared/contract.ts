@@ -526,6 +526,33 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
+
+/** Runtime adapter v1. IDs are opaque strings of at most 256 characters. */
+export interface ListenerCloudBinding {
+  accountId: string
+  projectId: string
+  nodeId: string
+  listenerId: string
+  /** Never reuse a revision after configuration changes, including pause or resume. */
+  revision: string
+  /** Changes when the ingress endpoint or its sender credentials are rotated. */
+  ingressId: string
+}
+
+export interface ListenerCloudEnvelope {
+  version: 1
+  binding: ListenerCloudBinding
+  /** Stable across retries and rotation for the same event on this listener. */
+  eventId: string
+  /** Unix milliseconds set by the ingress when it accepts the event. */
+  receivedAt: number
+  expiresAt: number
+  fields: Partial<Record<ListenerField, string>>
+}
+
+export type ListenerCloudAvailability =
+  | { state: 'available' }
+  | { state: 'unavailable'; reason: string }
 export type ListenerAction =
   | { kind: 'board-task'; agentId: string; prompt: string }
   | { kind: 'wake-sparky'; prompt: string }
@@ -569,6 +596,7 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
+  | { status: 'cloud-received' }
   | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
   | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
