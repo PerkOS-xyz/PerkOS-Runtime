@@ -1,5 +1,6 @@
 import type { ListenerCloudAvailability, ListenerCloudBinding, ListenerCloudEnvelope } from '../../shared/contract'
 import { LISTENER_CLOUD_UNAVAILABLE } from '../../shared/listeners'
+import { githubNumericId, verifyGitHubDelivery, type GitHubListenerSource } from './listener-github'
 import type { ListenerStore } from './listener-store'
 
 export const LISTENER_CLOUD_VERSION = 1
@@ -21,6 +22,15 @@ export interface ListenerCloudTransport {
     | { state: 'online'; events: readonly ListenerCloudEnvelope[] }
     | { state: 'offline' }
   >
+  /** Optional GitHub capability on the same authenticated account session.
+   * Bind resolves the provider repository ID and establishes ingress credentials
+   * for this listener. Pull and signingSecret must honor its current revision.
+   */
+  github?: {
+    bind(request: Pick<ListenerCloudBinding, 'projectId' | 'nodeId' | 'listenerId'> & { repository: string }, signal: AbortSignal):
+      Promise<Pick<ListenerCloudBinding, 'accountId' | 'ingressId'> & { repositoryId: number }>
+    signingSecret(binding: ListenerCloudBinding, signal: AbortSignal): Promise<string | undefined>
+  }
   acknowledge(receipt: {
     binding: ListenerCloudBinding
     eventId: string
@@ -50,10 +60,31 @@ export class ListenerCloudAdapter {
       : { state: 'unavailable', reason: LISTENER_CLOUD_UNAVAILABLE }
   }
 
+  githubAvailability(): ListenerCloudAvailability {
+    const provider = this.transport?.github
+    return this.transport?.version === LISTENER_CLOUD_VERSION &&
+      typeof provider?.bind === 'function' && typeof provider.signingSecret === 'function'
+      ? { state: 'available' }
+      : { state: 'unavailable', reason: LISTENER_CLOUD_UNAVAILABLE }
+  }
+
+  async bindGitHub(repository: string, binding: Omit<ListenerCloudBinding, 'accountId' | 'ingressId'>, signal: AbortSignal): Promise<GitHubListenerSource> {
+    const provider = this.transport?.github
+    if (this.githubAvailability().state !== 'available' || !provider) throw new Error(LISTENER_CLOUD_UNAVAILABLE)
+    const { accountId, ingressId, repositoryId } = await provider.bind({
+      projectId: binding.projectId, nodeId: binding.nodeId, listenerId: binding.listenerId, repository,
+    }, signal)
+    signal.throwIfAborted()
+    if (!validId(accountId) || !validId(ingressId) || !githubNumericId(repositoryId)) {
+      throw new Error('Cloud returned an invalid GitHub repository binding.')
+    }
+    return { kind: 'github', repository, repositoryId, binding: { ...binding, accountId, ingressId } }
+  }
+
   /** Read current local configuration again after every network wait. Config
    * changes and account sign-out must also abort the session's in-flight I/O.
    */
-  async replay(current: () => ListenerCloudConfiguration | undefined, signal: AbortSignal): Promise<ReplayResult> {
+  async replay(current: () => ListenerCloudConfiguration | undefined, signal: AbortSignal, github?: GitHubListenerSource): Promise<ReplayResult> {
     const transport = this.transport
     if (transport?.version !== LISTENER_CLOUD_VERSION) return { state: 'unavailable' }
     if (signal.aborted) return { state: 'cancelled' }
@@ -74,6 +105,10 @@ export class ListenerCloudAdapter {
       if (!Array.isArray(batch.events) || batch.events.length > LISTENER_CLOUD_LIMITS.batch) {
         throw new Error('Cloud listener transport exceeded the replay batch limit.')
       }
+      const secret = github && batch.events.length > 0
+        ? await transport.github?.signingSecret(binding, signal) : undefined
+      if (signal.aborted) return { state: 'cancelled' }
+      if (!stillActive()) return { state: 'inactive' }
       const result = { state: 'online' as const, acknowledged: 0, refused: 0, deferred: 0 }
       for (const event of batch.events) {
         if (signal.aborted) return { state: 'cancelled' }
@@ -86,7 +121,9 @@ export class ListenerCloudAdapter {
           result.refused++
           continue
         }
-        const disposition = this.store.acceptCloud(binding, event)
+        const verified = github && secret ? verifyGitHubDelivery(github, event.github, secret) : undefined
+        if (github ? !verified : event.github !== undefined) { result.refused++; continue }
+        const disposition = this.store.acceptCloud(binding, event, verified)
         if (disposition === 'refused') { result.refused++; continue }
         if (disposition === 'full') { result.deferred++; continue }
         await transport.acknowledge({ binding, eventId: event.eventId, disposition }, signal)

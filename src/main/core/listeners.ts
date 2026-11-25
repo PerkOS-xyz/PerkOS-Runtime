@@ -1,9 +1,10 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Listener, ListenerDraft, ListenerTestResult } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { compileListenerRule, listenerWakeNoteId, matchesListenerRule, normalizeListenerEvent } from '../../shared/listeners'
-import { ListenerCloudAdapter } from './listener-cloud'
+import { ListenerCloudAdapter, type ListenerCloudTransport } from './listener-cloud'
+import { githubListenerRepository, githubOriginMatches, githubSample } from './listener-github'
 import { LISTENER_LIMITS, ListenerStore } from './listener-store'
 import { Scheduler } from './scheduler'
 
@@ -19,14 +20,17 @@ export class Listeners extends Service {
   private readonly store: ListenerStore
   private readonly ownerNode: string
   private readonly rotatingKeys = new Set<string>()
+  private readonly cloudReplays = new Map<string, AbortController>()
+  private readonly cloudLifetime = new AbortController()
   private keyRevision = 0
 
-  constructor(ctx: Context, config: { now?: () => number } = {}) {
+  constructor(ctx: Context, config: { now?: () => number; cloudTransport?: ListenerCloudTransport } = {}) {
     super(ctx, 'listeners')
     this.ownerNode = ctx.nodes.self().id
     this.store = new ListenerStore(ctx.db, this.ownerNode, config.now)
-    this.cloud = new ListenerCloudAdapter(this.store, undefined, config.now)
+    this.cloud = new ListenerCloudAdapter(this.store, config.cloudTransport, config.now)
     this.store.interruptReservedWakes()
+    ctx.effect(() => () => this.cloudLifetime.abort())
   }
 
   list(projectId: string): Listener[] {
@@ -35,27 +39,65 @@ export class Listeners extends Service {
   }
 
   save(projectId: string, draft: ListenerDraft): Listener {
+    this.checkDraft(projectId, draft)
+    if (draft.source.kind !== 'local-webhook') throw new Error('Choose a local webhook.')
+    return this.store.save(projectId, draft)
+  }
+
+  async saveGitHub(projectId: string, draft: ListenerDraft): Promise<Listener> {
+    const availability = this.cloud.githubAvailability()
+    if (availability.state === 'unavailable') throw new Error(availability.reason)
+    this.checkDraft(projectId, draft)
+    compileListenerRule('github', draft.rule)
+    if (!draft.name.trim() || draft.name.length > 120 || !draft.action.prompt.trim()) {
+      throw new Error('Enter a name and valid action instructions.')
+    }
+    const repository = await githubListenerRepository(this.requireProject(projectId).folder)
+    const current = draft.id === undefined ? undefined : this.requireListener(projectId, draft.id)
+    const id = current?.id ?? randomUUID()
+    const revision = randomUUID()
+    const source = current?.source.kind === 'github' ? current.source : await this.cloud.bindGitHub(
+      repository, { projectId, listenerId: id, nodeId: this.ownerNode, revision }, AbortSignal.any([this.cloudLifetime.signal, AbortSignal.timeout(5_000)]),
+    )
+    this.checkDraft(projectId, draft)
+    if (source.repository !== repository || !githubOriginMatches(this.requireProject(projectId).folder, repository)) {
+      throw new Error('The GitHub repository changed. Create a listener for the new repository.')
+    }
+    this.cloudReplays.get(id)?.abort()
+    return this.store.save(projectId, draft, { ...source, binding: { ...source.binding, revision } })
+  }
+
+  private checkDraft(projectId: string, draft: ListenerDraft): void {
     this.requireProject(projectId)
-    if (draft.id !== undefined) this.requireListener(projectId, draft.id)
+    if (draft.id !== undefined && this.requireListener(projectId, draft.id).source.kind !== draft.source.kind) {
+      throw new Error('Create a new listener to change its source.')
+    }
     this.checkDestination(projectId, draft.action)
     if (draft.action.prompt.length > 8000) {
       const action = draft.action.kind === 'wake-sparky' ? 'Sparky' : 'Board task'
       throw new Error(action + ' instructions must be at most 8000 characters.')
     }
-    return this.store.save(projectId, draft)
   }
 
   pause(projectId: string, id: string, paused: boolean): Listener {
     const listener = this.requireListener(projectId, id)
     if (!paused) this.checkDestination(projectId, listener.action)
+    if (!paused && listener.source.kind === 'github') {
+      const availability = this.cloud.githubAvailability()
+      if (availability.state === 'unavailable') throw new Error(availability.reason)
+      if (!githubOriginMatches(this.requireProject(projectId).folder, listener.source.repository)) {
+        throw new Error('The project’s GitHub repository changed.')
+      }
+    }
+    if (listener.enabled !== !paused) this.cloudReplays.get(id)?.abort()
     this.store.setEnabled(projectId, id, !paused)
-    return { ...listener, enabled: !paused }
+    return this.requireListener(projectId, id)
   }
 
   test(projectId: string, id: string, sample: unknown): ListenerTestResult {
     const listener = this.requireListener(projectId, id)
     const source = listener.source.kind
-    const event = normalizeListenerEvent(source, sample)
+    const event = source === 'github' ? githubSample(sample) : normalizeListenerEvent(source, sample)
     const matched = matchesListenerRule(compileListenerRule(source, listener.rule), event)
     const run = this.store.recordTest(projectId, id, matched)!
     if (!matched) return { run }
@@ -70,12 +112,16 @@ export class Listeners extends Service {
 
   remove(projectId: string, id: string): void {
     this.requireListener(projectId, id)
+    this.cloudReplays.get(id)?.abort()
     this.revokeWebhookKey(projectId, id)
     this.store.remove(projectId, id)
   }
 
   removeProject(projectId: string): void {
-    for (const listener of this.store.list(projectId)) this.revokeWebhookKey(projectId, listener.id)
+    for (const listener of this.store.list(projectId)) {
+      this.cloudReplays.get(listener.id)?.abort()
+      this.revokeWebhookKey(projectId, listener.id)
+    }
     this.store.removeProject(projectId)
   }
 
@@ -166,13 +212,41 @@ export class Listeners extends Service {
     return project !== undefined && agent !== undefined && (agent.orgId === undefined || agent.orgId === project.orgId)
   }
 
+  async replayGitHub(): Promise<void> {
+    if (this.cloud.githubAvailability().state !== 'available' || this.cloudLifetime.signal.aborted) return
+    for (const { id, projectId, source } of this.store.activeGitHubListeners()) {
+      if (source.kind !== 'github' || this.cloudReplays.has(id)) continue
+      const current = () => {
+        const listener = this.store.get(projectId, id)
+        if (listener?.enabled && listener.source.kind === 'github' &&
+          githubOriginMatches(this.ctx.projects.project(projectId)?.folder, listener.source.repository)) {
+          return { state: 'active' as const, binding: listener.source.binding }
+        }
+      }
+      const controller = new AbortController()
+      this.cloudReplays.set(id, controller)
+      try {
+        const signal = AbortSignal.any([controller.signal, this.cloudLifetime.signal, AbortSignal.timeout(5_000)])
+        await this.cloud.replay(current, signal, source)
+      } catch (error) {
+        this.ctx.get('log')?.error('scheduler.look', 'listener-cloud.ts', error)
+      } finally {
+        this.cloudReplays.delete(id)
+      }
+    }
+  }
+
   dispatch(): void {
     this.store.prune()
     for (const listener of this.store.pendingListeners()) {
+      const source = listener.source
+      const originMatches = source.kind !== 'github' ||
+        githubOriginMatches(this.ctx.projects.project(listener.projectId)?.folder, source.repository)
       for (let i = 0; i < LISTENER_LIMITS.pendingPerListener; i++) {
         const pending = this.store.nextPending(listener.projectId, listener.id)
         if (!pending) break
-        if (this.dispatchDelivery(listener, pending) === 'deferred') break
+        if (!originMatches) this.store.complete(listener.projectId, listener.id, pending.run.id, { status: 'dispatch-failed' })
+        else if (this.dispatchDelivery(listener, pending) === 'deferred') break
       }
     }
   }
@@ -226,7 +300,9 @@ export class Listeners extends Service {
 export class ListenerScheduler extends Scheduler {
   override async look(): Promise<string[]> {
     try {
-      this.ctx.get('listeners')?.dispatch()
+      const listeners = this.ctx.get('listeners')
+      await listeners?.replayGitHub()
+      listeners?.dispatch()
     } catch (error) {
       this.ctx.get('log')?.error('scheduler.look', 'listeners.ts', error)
     }

@@ -815,18 +815,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         const availability = ctx.listeners.cloud.availability()
         if (availability.state === 'unavailable') throw new Error(availability.reason)
       }
-      if (source !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
+      if ((source !== 'local-webhook' && source !== 'github') || (kind !== 'board-task' && kind !== 'wake-sparky')) {
         throw new Error('Choose a local webhook and a supported listener action.')
       }
-      return ctx.listeners.save(text(id, 'project'), {
+      const projectId = text(id, 'project')
+      const draft = {
         ...(listenerId === undefined ? {} : { id: listenerId }),
         name: text(field(value, 'name'), 'name'),
-        source: { kind: 'local-webhook' },
+        source: { kind: source },
         rule: text(field(value, 'rule'), 'rule'),
         action: kind === 'board-task'
           ? { kind, agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') }
           : { kind, prompt: text(field(action, 'prompt'), 'instructions') },
-      })
+      } satisfies import('../shared/contract').ListenerDraft
+      return source === 'github' ? ctx.listeners.saveGitHub(projectId, draft) : ctx.listeners.save(projectId, draft)
     },
     'listeners.pause': (projectId, id, paused) => {
       if (typeof paused !== 'boolean') throw new Error('Choose whether to pause the listener.')

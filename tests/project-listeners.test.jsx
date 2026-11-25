@@ -203,3 +203,23 @@ it('saves a Wake Sparky listener and shows its sample and note reference', async
   expect(panel().querySelector('pre').textContent).toContain('"event": "invoice.paid"')
   expect(panel().textContent).toContain('listener-wake-run')
 })
+
+it('renders GitHub rules and samples without local endpoint controls', async () => {
+  saved = { ...draft, id: 'github', projectId: project.id, enabled: false, name: 'Pull requests',
+    source: { kind: 'github', repository: 'octocat/hello-world' }, rule: 'event is "pull_request" and number is "42"' }
+  await render()
+  await click(tab('Listeners'))
+  await click(button('Pull requests'))
+  expect(panel().textContent).toContain('GitHub · octocat/hello-world')
+  expect(panel().textContent).toContain('event equals "pull_request" and number equals "42"')
+  expect(JSON.parse(input('sample').value)).toMatchObject({
+    event: 'pull_request', payload: { action: 'opened', number: 42, pull_request: { number: 42 } },
+  })
+  expect(api.listeners.endpoint).not.toHaveBeenCalled()
+  expect(button('Load endpoint')).toBeUndefined()
+  await click(button('New listener'))
+  await enter('source', 'github')
+  expect(input('rule').placeholder).toContain('pull_request')
+  await enter('rule', 'environment is "production"')
+  expect(panel().querySelector('[role="alert"]').textContent).toContain('event, action, number')
+})
