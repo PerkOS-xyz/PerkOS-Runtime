@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Listener, ListenerRun, ListenerSource, ListenerTestResult, ListenerWebhookEndpoint, PerkosApi, Task } from '../../../shared/contract'
-import { compileListenerRule, LISTENER_CLOUD_UNAVAILABLE, LISTENER_GITHUB_RULE_EXAMPLE, LISTENER_GITHUB_SAMPLE, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
+import { compileListenerRule, LISTENER_CLOUD_UNAVAILABLE, LISTENER_GITHUB_RULE_EXAMPLE, LISTENER_GITHUB_SAMPLE, LISTENER_MAIL_RULE_EXAMPLE, LISTENER_MAIL_SAMPLE, LISTENER_MAIL_UNAVAILABLE, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
 import type { Crew } from './crews'
 
 const example = JSON.stringify({ event: 'invoice.paid', environment: 'production' }, null, 2)
@@ -79,7 +79,8 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       try {
         const prompt = String(fields.get('prompt')).trim()
         const saved = await api.save(projectId, {
-          name: String(fields.get('name')).trim(), source: { kind: source }, rule: rule.trim(),
+          name: String(fields.get('name')).trim(), rule: rule.trim(),
+          source: source === 'email' ? { kind: source, inboxId: String(fields.get('inbox')).trim() } : { kind: source },
           action: action === 'board-task' ? { kind: action, agentId: agent!.id, prompt } : { kind: action, prompt },
         })
         setListeners(rows => [...(rows ?? []), saved])
@@ -92,15 +93,21 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
         <legend>Listener setup</legend>
         <label className="field">Source<select name="source" value={source} onChange={event => {
           setError('')
-          setSource(event.target.value === 'github' ? 'github' : 'local-webhook')
+          const kind = event.target.value
+          setSource(kind === 'github' || kind === 'email' ? kind : 'local-webhook')
         }} aria-describedby="listener-cloud-unavailable">
           <option value="local-webhook">Local webhook</option>
           <option value="github">GitHub repository</option>
+          <option value="email">Dedicated email inbox</option>
           <option value="cloud-webhook" disabled>Cloud webhook (unavailable)</option>
         </select></label>
         <p id="listener-cloud-unavailable">{LISTENER_CLOUD_UNAVAILABLE}</p>
+        {source === 'email' && <>
+          <label className="field">Inbox ID<input name="inbox" required maxLength={256} aria-describedby="listener-mail-prerequisite" /></label>
+          <p id="listener-mail-prerequisite">{LISTENER_MAIL_UNAVAILABLE}</p>
+        </>}
         <label className="field">Name<input name="name" required maxLength={120} /></label>
-        <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={source === 'github' ? LISTENER_GITHUB_RULE_EXAMPLE : LISTENER_RULE_EXAMPLE} /></label>
+        <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={source === 'email' ? LISTENER_MAIL_RULE_EXAMPLE : source === 'github' ? LISTENER_GITHUB_RULE_EXAMPLE : LISTENER_RULE_EXAMPLE} /></label>
         {interpreted.text && <p>Interpreted rule · {interpreted.text}</p>}
         {interpreted.error && <p className="error-line" role="alert">{interpreted.error}</p>}
         <label className="field">Action<select name="action" value={action} onChange={event => setAction(event.target.value === 'wake-sparky' ? 'wake-sparky' : 'board-task')}>
@@ -122,7 +129,8 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
     {listeners?.map(row => <div key={row.id}>
       <button type="button" className="ghost" disabled={creating} aria-expanded={selected === row.id}
         onClick={() => setSelected(selected === row.id ? undefined : row.id)}>{row.name}</button>
-      <span>{row.source.kind === 'github' ? 'GitHub · ' + row.source.repository : 'Local webhook'} · This computer · {row.enabled ? 'Enabled' : 'Paused'}</span>
+      <span>{row.source.kind === 'email' ? 'Email · ' + row.source.inbox.inboxId
+        : row.source.kind === 'github' ? 'GitHub · ' + row.source.repository : 'Local webhook'} · This computer · {row.enabled ? 'Enabled' : 'Paused'}</span>
     </div>)}
     {listener && <ListenerDetails key={listener.id} api={api} listener={listener} tasks={tasks}
       agentName={agentName} onUpdate={row => setListeners(rows => rows?.map(item => item.id === row.id ? row : item))}
@@ -140,6 +148,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
 }) {
   const { projectId, id } = listener
   const local = listener.source.kind === 'local-webhook'
+  const email = listener.source.kind === 'email'
   const [endpoint, setEndpoint] = useState<ListenerWebhookEndpoint>()
   const [signingKey, setSigningKey] = useState('')
   const [confirmRotation, setConfirmRotation] = useState(false)
@@ -172,6 +181,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
       onClick={() => void change(async () => onUpdate(await api.pause(projectId, id, listener.enabled)))}>
       {listener.enabled ? 'Pause' : 'Resume'}
     </button>
+    {email && <p>Resuming checks the read-only inbox connection and skips messages already in the inbox.</p>}
     {local && (endpoint ? <>
       <label className="field">Webhook endpoint<input readOnly value={endpoint.url} /></label>
       <button type="button" className="ghost" disabled={busy}
@@ -213,7 +223,7 @@ function ListenerDetails({ api, listener, tasks, agentName, onUpdate, onOpenTask
         setRuns(await api.log(projectId, id))
       })
     }}>
-      <label className="field">Sample JSON<textarea name="sample" required defaultValue={local ? example : JSON.stringify(LISTENER_GITHUB_SAMPLE, null, 2)} /></label>
+      <label className="field">Sample JSON<textarea name="sample" required defaultValue={local ? example : JSON.stringify(email ? LISTENER_MAIL_SAMPLE : LISTENER_GITHUB_SAMPLE, null, 2)} /></label>
       <button type="submit" className="primary" disabled={busy}>Test without dispatch</button>
     </form>
     {result && <div role="status">

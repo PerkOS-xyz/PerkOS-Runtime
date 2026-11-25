@@ -1,10 +1,11 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Listener, ListenerDraft, ListenerTestResult } from '../../shared/contract'
+import type { Listener, ListenerDraft, ListenerMailInbox, ListenerTestResult } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { compileListenerRule, listenerWakeNoteId, matchesListenerRule, normalizeListenerEvent } from '../../shared/listeners'
 import { ListenerCloudAdapter, type ListenerCloudTransport } from './listener-cloud'
 import { githubListenerRepository, githubOriginMatches, githubSample } from './listener-github'
+import { ListenerMailAdapter, type ListenerMailProvider } from './listener-mail'
 import { LISTENER_LIMITS, ListenerStore } from './listener-store'
 import { Scheduler } from './scheduler'
 
@@ -17,20 +18,23 @@ declare module '@deepseek-ai/cordis' {
 export class Listeners extends Service {
   static readonly inject = ['db', 'nodes', 'bots', 'projects', 'secrets']
   readonly cloud: ListenerCloudAdapter
+  private readonly mail: ListenerMailAdapter
+  private readonly mailOperations = new Map<string, AbortController>()
   private readonly store: ListenerStore
   private readonly ownerNode: string
   private readonly rotatingKeys = new Set<string>()
   private readonly cloudReplays = new Map<string, AbortController>()
-  private readonly cloudLifetime = new AbortController()
+  private readonly lifetime = new AbortController()
   private keyRevision = 0
 
-  constructor(ctx: Context, config: { now?: () => number; cloudTransport?: ListenerCloudTransport } = {}) {
+  constructor(ctx: Context, config: { now?: () => number; cloudTransport?: ListenerCloudTransport; mailProvider?: ListenerMailProvider } = {}) {
     super(ctx, 'listeners')
     this.ownerNode = ctx.nodes.self().id
     this.store = new ListenerStore(ctx.db, this.ownerNode, config.now)
     this.cloud = new ListenerCloudAdapter(this.store, config.cloudTransport, config.now)
+    this.mail = new ListenerMailAdapter(config.mailProvider)
     this.store.interruptReservedWakes()
-    ctx.effect(() => () => this.cloudLifetime.abort())
+    ctx.effect(() => () => this.lifetime.abort())
   }
 
   list(projectId: string): Listener[] {
@@ -57,7 +61,7 @@ export class Listeners extends Service {
     const id = current?.id ?? randomUUID()
     const revision = randomUUID()
     const source = current?.source.kind === 'github' ? current.source : await this.cloud.bindGitHub(
-      repository, { projectId, listenerId: id, nodeId: this.ownerNode, revision }, AbortSignal.any([this.cloudLifetime.signal, AbortSignal.timeout(5_000)]),
+      repository, { projectId, listenerId: id, nodeId: this.ownerNode, revision }, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5_000)]),
     )
     this.checkDraft(projectId, draft)
     if (source.repository !== repository || !githubOriginMatches(this.requireProject(projectId).folder, repository)) {
@@ -65,6 +69,22 @@ export class Listeners extends Service {
     }
     this.cloudReplays.get(id)?.abort()
     return this.store.save(projectId, draft, { ...source, binding: { ...source.binding, revision } })
+  }
+
+  async saveMail(projectId: string, draft: ListenerDraft): Promise<Listener> {
+    if (draft.source.kind !== 'email') throw new Error('Choose a dedicated email inbox.')
+    this.checkDraft(projectId, draft)
+    compileListenerRule('email', draft.rule)
+    const existing = draft.id === undefined ? undefined : this.requireListener(projectId, draft.id)
+    const inboxId = draft.source.inboxId
+    if (existing?.source.kind === 'email') {
+      if (existing.source.inbox.inboxId !== inboxId) throw new Error('Create a new listener to change its inbox.')
+      return this.store.save(projectId, draft, existing.source)
+    }
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5_000)])
+    const inbox = await this.mail.bind(inboxId, signal)
+    this.checkDraft(projectId, draft)
+    return this.store.save(projectId, draft, { kind: 'email', inbox })
   }
 
   private checkDraft(projectId: string, draft: ListenerDraft): void {
@@ -79,9 +99,13 @@ export class Listeners extends Service {
     }
   }
 
-  pause(projectId: string, id: string, paused: boolean): Listener {
+  pause(projectId: string, id: string, paused: boolean): Listener | Promise<Listener> {
     const listener = this.requireListener(projectId, id)
     if (!paused) this.checkDestination(projectId, listener.action)
+    if (listener.source.kind === 'email') {
+      if (paused) this.mailOperations.get(id)?.abort()
+      else if (!listener.enabled) return this.resumeMail(projectId, id, listener.source.inbox)
+    }
     if (!paused && listener.source.kind === 'github') {
       const availability = this.cloud.githubAvailability()
       if (availability.state === 'unavailable') throw new Error(availability.reason)
@@ -92,6 +116,21 @@ export class Listeners extends Service {
     if (listener.enabled !== !paused) this.cloudReplays.get(id)?.abort()
     this.store.setEnabled(projectId, id, !paused)
     return this.requireListener(projectId, id)
+  }
+
+  private async resumeMail(projectId: string, id: string, inbox: ListenerMailInbox) {
+    const operation = this.beginMailOperation(id)
+    if (!operation) throw new Error('An inbox connection check is in progress.')
+    try {
+      return await this.mail.checkpoint(inbox, operation.signal, cursor => {
+        const current = this.requireListener(projectId, id)
+        this.checkDestination(projectId, current.action)
+        this.store.setEnabled(projectId, id, true, cursor)
+        return this.requireListener(projectId, id)
+      })
+    } finally {
+      operation.finish()
+    }
   }
 
   test(projectId: string, id: string, sample: unknown): ListenerTestResult {
@@ -113,6 +152,7 @@ export class Listeners extends Service {
   remove(projectId: string, id: string): void {
     this.requireListener(projectId, id)
     this.cloudReplays.get(id)?.abort()
+    this.mailOperations.get(id)?.abort()
     this.revokeWebhookKey(projectId, id)
     this.store.remove(projectId, id)
   }
@@ -120,6 +160,7 @@ export class Listeners extends Service {
   removeProject(projectId: string): void {
     for (const listener of this.store.list(projectId)) {
       this.cloudReplays.get(listener.id)?.abort()
+      this.mailOperations.get(listener.id)?.abort()
       this.revokeWebhookKey(projectId, listener.id)
     }
     this.store.removeProject(projectId)
@@ -213,8 +254,8 @@ export class Listeners extends Service {
   }
 
   async replayGitHub(): Promise<void> {
-    if (this.cloud.githubAvailability().state !== 'available' || this.cloudLifetime.signal.aborted) return
-    for (const { id, projectId, source } of this.store.activeGitHubListeners()) {
+    if (this.cloud.githubAvailability().state !== 'available' || this.lifetime.signal.aborted) return
+    for (const { id, projectId, source } of this.store.activeListeners('github')) {
       if (source.kind !== 'github' || this.cloudReplays.has(id)) continue
       const current = () => {
         const listener = this.store.get(projectId, id)
@@ -226,12 +267,46 @@ export class Listeners extends Service {
       const controller = new AbortController()
       this.cloudReplays.set(id, controller)
       try {
-        const signal = AbortSignal.any([controller.signal, this.cloudLifetime.signal, AbortSignal.timeout(5_000)])
+        const signal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(5_000)])
         await this.cloud.replay(current, signal, source)
       } catch (error) {
         this.ctx.get('log')?.error('scheduler.look', 'listener-cloud.ts', error)
       } finally {
         this.cloudReplays.delete(id)
+      }
+    }
+  }
+
+  private beginMailOperation(id: string) {
+    const active = this.mailOperations.get(id)
+    if (this.lifetime.signal.aborted || (active && !active.signal.aborted)) return
+    const controller = new AbortController()
+    this.mailOperations.set(id, controller)
+    return {
+      signal: AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(5_000)]),
+      finish: () => {
+        if (this.mailOperations.get(id) === controller) this.mailOperations.delete(id)
+      },
+    }
+  }
+
+  async pollMail(): Promise<void> {
+    for (const { id, projectId, source } of this.store.activeListeners('email')) {
+      if (source.kind !== 'email' || !this.ctx.projects.project(projectId)) continue
+      const state = this.store.mailState(projectId, id)
+      if (!state) continue
+      const operation = this.beginMailOperation(id)
+      if (!operation) continue
+      try {
+        await this.mail.poll(source.inbox, state.cursor, operation.signal, (cursor, deliveries) => {
+          if (this.ctx.projects.project(projectId)) this.store.acceptMail(projectId, id, state, cursor, deliveries)
+        })
+      } catch {
+        if (!operation.signal.aborted) {
+          this.ctx.get('log')?.error('scheduler.look', 'listener-mail.ts', new Error('Inbox poll failed. The cursor was retained.'))
+        }
+      } finally {
+        operation.finish()
       }
     }
   }
@@ -302,6 +377,7 @@ export class ListenerScheduler extends Scheduler {
     try {
       const listeners = this.ctx.get('listeners')
       await listeners?.replayGitHub()
+      await listeners?.pollMail()
       listeners?.dispatch()
     } catch (error) {
       this.ctx.get('log')?.error('scheduler.look', 'listeners.ts', error)

@@ -11,6 +11,10 @@ export const LISTENER_LIMITS = {
   retentionMs: 7 * 24 * 60 * 60_000,
 } as const
 
+type MailState = { revision: string; cursor: string }
+type StoredDraft = Pick<Listener, 'name' | 'rule' | 'action' | 'source'> & { mail?: MailState }
+type BoundSource = GitHubListenerSource | Extract<ListenerSource, { kind: 'email' }>
+
 type ListenerRow = { id: string; project_id: string; owner_node: string; draft: string; enabled: number; created_at: number }
 type RunRow = {
   id: string
@@ -24,9 +28,9 @@ type Completion = { status: 'no-match' | 'destination-unavailable' | 'dispatch-f
   Extract<ListenerOutcome, { status: 'handed-off' }>
 
 function readListener(row: ListenerRow): Listener {
-  const draft = JSON.parse(row.draft) as ListenerDraft & { source: ListenerSource }
+  const { name, rule, action, source } = JSON.parse(row.draft) as StoredDraft
   return {
-    ...draft, id: row.id, projectId: row.project_id, ownerNode: row.owner_node,
+    name, rule, action, source, id: row.id, projectId: row.project_id, ownerNode: row.owner_node,
     enabled: row.enabled === 1, createdAt: row.created_at,
   }
 }
@@ -58,9 +62,9 @@ export class ListenerStore {
     return rows.map(readListener)
   }
 
-  save(projectId: string, draft: ListenerDraft, github?: GitHubListenerSource): Listener {
+  save(projectId: string, draft: ListenerDraft, bound?: BoundSource): Listener {
     const { id, name, rule, action } = draft
-    const source = draft.source?.kind === 'local-webhook' ? { kind: 'local-webhook' } as const : github
+    const source = draft.source?.kind === 'local-webhook' ? { kind: 'local-webhook' } as const : bound
     if (typeof name !== 'string' || !name.trim() || name.length > 120 ||
       (!source || source.kind !== draft.source.kind) || (action?.kind !== 'board-task' && action?.kind !== 'wake-sparky') ||
       (action.kind === 'board-task' && (typeof action.agentId !== 'string' || !action.agentId.trim() || action.agentId.length > 256)) ||
@@ -68,36 +72,49 @@ export class ListenerStore {
       throw new Error('Enter a name, a local webhook, and valid action instructions.')
     }
     compileListenerRule(source.kind, rule)
-    const config = JSON.stringify({
+    const config = {
       name: name.trim(), rule, source,
       action: action.kind === 'board-task'
         ? { kind: action.kind, agentId: action.agentId, prompt: action.prompt }
         : { kind: action.kind, prompt: action.prompt },
-    })
+    }
     return this.db.transaction(() => {
+      const github = bound?.kind === 'github' ? bound : undefined
       const listenerId = id ?? github?.binding.listenerId ?? randomUUID()
       if (github && (github.binding.projectId !== projectId || github.binding.nodeId !== this.ownerNode ||
         github.binding.listenerId !== listenerId)) throw new Error('Invalid GitHub listener binding.')
       if (id === undefined) {
         this.db.database.prepare('INSERT INTO listeners (project_id, id, owner_node, draft, created_at) VALUES (?, ?, ?, ?, ?)')
-          .run(projectId, listenerId, this.ownerNode, config, this.now())
+          .run(projectId, listenerId, this.ownerNode, JSON.stringify(config), this.now())
       } else {
+        const mail = source.kind === 'email' ? this.mailState(projectId, id) : undefined
         const result = this.db.database.prepare('UPDATE listeners SET draft = ? WHERE project_id = ? AND id = ?')
-          .run(config, projectId, id)
+          .run(JSON.stringify({ ...config, mail }), projectId, id)
         if (!result.changes) throw new Error('Listener not found.')
       }
       return this.get(projectId, listenerId)!
     })
   }
 
-  setEnabled(projectId: string, id: string, enabled: boolean): boolean {
+  setEnabled(projectId: string, id: string, enabled: boolean, cursor?: string): boolean {
     return this.db.transaction(() => {
       const listener = this.get(projectId, id)
       if (!listener) return false
       if (listener.source.kind === 'github' && listener.enabled !== enabled) {
         const { binding } = listener.source
         binding.revision = randomUUID()
-        this.save(projectId, listener, listener.source)
+        this.save(projectId, { ...listener, source: listener.source }, listener.source)
+      }
+      if (listener.source.kind === 'email' && listener.enabled !== enabled) {
+        if (enabled) {
+          if (cursor === undefined) throw new Error('An inbox checkpoint is required.')
+          const state: MailState = { cursor, revision: randomUUID() }
+          this.db.database.prepare("UPDATE listeners SET draft = json_set(draft, '$.mail', json(?)) WHERE project_id = ? AND id = ?")
+            .run(JSON.stringify(state), projectId, id)
+        } else {
+          this.db.database.prepare("UPDATE listeners SET draft = json_remove(draft, '$.mail') WHERE project_id = ? AND id = ?")
+            .run(projectId, id)
+        }
       }
       const changed = this.db.database.prepare('UPDATE listeners SET enabled = ? WHERE project_id = ? AND id = ?')
         .run(enabled ? 1 : 0, projectId, id)
@@ -144,39 +161,79 @@ export class ListenerStore {
   /** Commit the receipt before the adapter acknowledges the event. */
   acceptCloud(binding: ListenerCloudBinding, event: ListenerCloudEnvelope, verified?: ListenerEvent): 'accepted' | 'duplicate' | 'refused' | 'full' {
     const { database } = this.db
-    if (database.isTransaction) throw new Error('Cloud receipts require a top-level transaction.')
     const { projectId, listenerId, nodeId, accountId } = binding
     const deliveryKey = createHash('sha256').update(JSON.stringify(verified ? ['github', event.github?.deliveryId] : [accountId, nodeId, event.eventId])).digest('hex')
+    return this.durableReceipt(() => {
+      const listener = this.get(projectId, listenerId)
+      const at = this.now()
+      if (nodeId !== this.ownerNode || listener?.ownerNode !== nodeId || !listener.enabled || event.expiresAt <= at) {
+        return 'refused'
+      }
+      if (listener.source.kind === 'github') {
+        const expected = listener.source.binding
+        if (verified?.source !== 'github' || !event.github ||
+          expected.revision !== binding.revision || expected.accountId !== accountId ||
+          expected.ingressId !== binding.ingressId) return 'refused'
+      } else if (listener.source.kind !== 'local-webhook' || verified) return 'refused'
+      this.prune(at)
+      const existing = database.prepare(
+        'SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?',
+      ).get(projectId, listenerId, deliveryKey)
+      if (existing) return 'duplicate'
+      if (!this.hasLedgerCapacity()) return 'full'
+      if (verified && this.pendingCount(projectId, listenerId) >= LISTENER_LIMITS.pendingPerListener) return 'full'
+      const receipt = verified ? { ...verified.fields, expiresAt: event.expiresAt }
+        : { fields: normalizeListenerEvent('local-webhook', event.fields).fields, expiresAt: event.expiresAt }
+      database.prepare(
+        'INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(projectId, listenerId, randomUUID(), deliveryKey, at, JSON.stringify(receipt), verified ? 'queued' : 'cloud-received')
+      return 'accepted'
+    })
+  }
+
+  mailState(projectId: string, id: string): MailState | undefined {
+    const row = this.db.database.prepare(
+      "SELECT json_extract(draft, '$.mail') AS mail FROM listeners WHERE project_id = ? AND id = ? AND owner_node = ? AND enabled = 1",
+    ).get(projectId, id, this.ownerNode) as { mail: string | null } | undefined
+    if (row?.mail) return JSON.parse(row.mail) as MailState
+  }
+
+  acceptMail(projectId: string, id: string, expected: MailState, cursor: string,
+    deliveries: { id: string; event: ListenerEvent }[]): void {
+    const { database } = this.db
+    this.durableReceipt(() => {
+      const state = this.mailState(projectId, id)
+      if (state?.revision !== expected.revision || state.cursor !== expected.cursor) return
+      const listener = this.get(projectId, id)
+      if (listener?.source.kind !== 'email') return
+      const { providerId, accountId, inboxId } = listener.source.inbox
+      const at = this.now()
+      this.prune(at)
+      const duplicate = database.prepare('SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?')
+      const insert = database.prepare(
+        "INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, 'queued')",
+      )
+      let pending = this.pendingCount(projectId, id)
+      for (const delivery of deliveries) {
+        const key = createHash('sha256').update(JSON.stringify([providerId, accountId, inboxId, delivery.id])).digest('hex')
+        if (duplicate.get(projectId, id, key)) continue
+        if (pending >= LISTENER_LIMITS.pendingPerListener || !this.hasLedgerCapacity()) throw new Error('Listener ledger is full.')
+        insert.run(projectId, id, randomUUID(), key, at, JSON.stringify(delivery.event.fields))
+        pending++
+      }
+      database.prepare("UPDATE listeners SET draft = json_set(draft, '$.mail.cursor', ?) WHERE project_id = ? AND id = ?")
+        .run(cursor, projectId, id)
+    })
+  }
+
+  private durableReceipt<T>(handle: () => T): T {
+    const { database } = this.db
+    if (database.isTransaction) throw new Error('Listener receipts require a top-level transaction.')
     const { synchronous } = database.prepare('PRAGMA synchronous').get() as { synchronous: number }
-    // The local ledger uses WAL/NORMAL. Sync this commit before telling ingress it may drop its copy.
+    // Sync the receipt and checkpoint before the next read or acknowledgement.
     if (synchronous < 2) database.exec('PRAGMA synchronous = FULL')
     try {
-      return this.db.transaction(() => {
-        const listener = this.get(projectId, listenerId)
-        const at = this.now()
-        if (nodeId !== this.ownerNode || listener?.ownerNode !== nodeId || !listener.enabled || event.expiresAt <= at) {
-          return 'refused'
-        }
-        if (listener.source.kind === 'github') {
-          const expected = listener.source.binding
-          if (verified?.source !== 'github' || !event.github ||
-            expected.revision !== binding.revision || expected.accountId !== accountId ||
-            expected.ingressId !== binding.ingressId) return 'refused'
-        } else if (verified) return 'refused'
-        this.prune(at)
-        const existing = database.prepare(
-          'SELECT 1 FROM listener_runs WHERE project_id = ? AND listener_id = ? AND delivery_key = ?',
-        ).get(projectId, listenerId, deliveryKey)
-        if (existing) return 'duplicate'
-        if (!this.hasLedgerCapacity()) return 'full'
-        if (verified && this.pendingCount(projectId, listenerId) >= LISTENER_LIMITS.pendingPerListener) return 'full'
-        const receipt = verified ? { ...verified.fields, expiresAt: event.expiresAt }
-          : { fields: normalizeListenerEvent('local-webhook', event.fields).fields, expiresAt: event.expiresAt }
-        database.prepare(
-          'INSERT INTO listener_runs (project_id, listener_id, id, delivery_key, received_at, fields, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-        ).run(projectId, listenerId, randomUUID(), deliveryKey, at, JSON.stringify(receipt), verified ? 'queued' : 'cloud-received')
-        return 'accepted'
-      })
+      return this.db.transaction(handle)
     } finally {
       if (synchronous < 2) database.exec(synchronous === 0 ? 'PRAGMA synchronous = OFF' : 'PRAGMA synchronous = NORMAL')
     }
@@ -189,10 +246,10 @@ export class ListenerStore {
     return count
   }
 
-  activeGitHubListeners(): Listener[] {
+  activeListeners(source: 'github' | 'email'): Listener[] {
     return (this.db.database.prepare(
-      "SELECT * FROM listeners WHERE owner_node = ? AND enabled = 1 AND json_extract(draft, '$.source.kind') = 'github'",
-    ).all(this.ownerNode) as ListenerRow[]).map(readListener)
+      "SELECT * FROM listeners WHERE owner_node = ? AND enabled = 1 AND json_extract(draft, '$.source.kind') = ?",
+    ).all(this.ownerNode, source) as ListenerRow[]).map(readListener)
   }
 
   accept(projectId: string, id: string, deliveryId: string, payload: unknown):

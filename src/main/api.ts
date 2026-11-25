@@ -822,24 +822,26 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const listenerId = optionalText(field(value, 'id'), 'listener')
       const action = field(value, 'action')
       const kind = field(action, 'kind')
-      const source = field(field(value, 'source'), 'kind')
+      const inputSource = field(value, 'source')
+      const source = field(inputSource, 'kind')
       if (source === 'cloud-webhook') {
         const availability = ctx.listeners.cloud.availability()
         if (availability.state === 'unavailable') throw new Error(availability.reason)
       }
-      if ((source !== 'local-webhook' && source !== 'github') || (kind !== 'board-task' && kind !== 'wake-sparky')) {
+      if ((source !== 'local-webhook' && source !== 'github' && source !== 'email') || (kind !== 'board-task' && kind !== 'wake-sparky')) {
         throw new Error('Choose a local webhook and a supported listener action.')
       }
       const projectId = text(id, 'project')
       const draft = {
         ...(listenerId === undefined ? {} : { id: listenerId }),
         name: text(field(value, 'name'), 'name'),
-        source: { kind: source },
+        source: source === 'email' ? { kind: source, inboxId: text(field(inputSource, 'inboxId'), 'inbox') } : { kind: source },
         rule: text(field(value, 'rule'), 'rule'),
         action: kind === 'board-task'
           ? { kind, agentId: text(field(action, 'agentId'), 'agent'), prompt: text(field(action, 'prompt'), 'instructions') }
           : { kind, prompt: text(field(action, 'prompt'), 'instructions') },
       } satisfies import('../shared/contract').ListenerDraft
+      if (source === 'email') return ctx.listeners.saveMail(projectId, draft)
       return source === 'github' ? ctx.listeners.saveGitHub(projectId, draft) : ctx.listeners.save(projectId, draft)
     },
     'listeners.pause': (projectId, id, paused) => {
