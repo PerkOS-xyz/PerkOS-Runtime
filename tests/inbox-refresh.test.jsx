@@ -71,3 +71,19 @@ it('coalesces updates and clears a decision settled in another window', async ()
   expect(api.inbox.proposals).toHaveBeenCalledTimes(2)
   expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
 })
+
+it('publishes a slow initial read while routine board events queue a follow-up', async () => {
+  let release
+  api.inbox.proposals.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  await mount()
+  expect(snapshot.loading).toBe(true)
+  await act(async () => {
+    emit({ type: 'tasks/delta' })
+    emit({ type: 'oplog' })
+    release([])
+  })
+  expect(snapshot.loading).toBe(false)
+  expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
+  await advance()
+  expect(api.inbox.proposals).toHaveBeenCalledTimes(2)
+})

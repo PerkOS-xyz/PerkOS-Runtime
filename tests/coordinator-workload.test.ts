@@ -46,10 +46,10 @@ it('reports idle builder slots and the groups of cards that are waiting', async 
     }
     const notice = api.handlers['home.workload']!
     expect(await notice('project')).toHaveProperty('idleNotice',
-      'Nothing is ready to build. 1 task waits for another task, and 1 task waits for you. Studio is reserved for merges and merge checks.')
+      'Nothing is ready to build. 1 task waits for another task. 1 project alert. Studio is reserved for merges and merge checks.')
     otherTasks.push({ id: 'other-approval', status: 'Review' })
     expect(await notice()).toHaveProperty('idleNotice',
-      'Nothing is ready to build. 1 task waits for another task, and 2 tasks wait for you. Studio is reserved for merges and merge checks for Runtime changes.')
+      'Nothing is ready to build. 1 task waits for another task. 2 project alerts. Studio is reserved for merges and merge checks for Runtime changes.')
     otherTasks.push({ id: 'ready', status: 'Backlog' })
     expect(await notice('project')).not.toHaveProperty('idleNotice')
     expect(await notice()).not.toHaveProperty('idleNotice')

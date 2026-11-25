@@ -136,13 +136,14 @@ describe('adoptableNodes', () => {
 describe('folders per node', () => {
   it('keeps each node\'s own folder on its chip', () => {
     const [joined] = joinProjectOverviews({
-      local: [overview({ projectId: 'p1', orgId: 'b', name: 'Site', folder: '/Users/ana/Projects/site' })],
+      local: [overview({ projectId: 'p1', orgId: 'b', name: 'Site', folder: '/Users/ana/Projects/site', folderReady: true })],
       localName: 'Ana\'s MacBook',
       remote: [
-        { nodeId: 'studio', nodeName: 'Ana\'s Mac Studio', offline: false, overviews: [overview({ projectId: 'p1', orgId: 'x', name: 'Site', folder: '/Users/studio/Projects/site' })] },
+        { nodeId: 'studio', nodeName: 'Ana\'s Mac Studio', offline: false, overviews: [overview({ projectId: 'p1', orgId: 'x', name: 'Site', folder: '/Users/studio/Projects/site', folderReady: false })] },
         { nodeId: 'mini', nodeName: 'Ana\'s Mac mini', offline: false, overviews: [overview({ projectId: 'p1', orgId: 'y', name: 'Site' })] },
       ],
     })
+    expect(joined?.nodes.map(chip => chip.folderReady)).toEqual([true, undefined, false])
     expect(joined?.nodes.map(chip => [chip.short, chip.folder])).toEqual([
       ['MacBook', '/Users/ana/Projects/site'],
       ['Mac mini', undefined],

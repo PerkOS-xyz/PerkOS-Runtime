@@ -823,7 +823,8 @@ export class Coordinator extends Service {
       const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
         // A reviewer agent never builds: with it as the builder, nobody is left to review.
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
-      if (found === undefined) return false
+      if (found === undefined || !await this.ctx.projects.computerFolderReady(project.id, found.node.nodeId)) return false
+      if (this.ctx.projects.task(task.id)?.reviewNotice !== current.reviewNotice) return false
       this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: null, reviewAttempt: null })
       this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
       told(`Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}: ${decision.note}`)
@@ -1193,7 +1194,8 @@ export class Coordinator extends Service {
       const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
         // A reviewer agent never builds: with it as the builder, nobody is left to review.
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
-      if (found !== undefined) {
+      if (found !== undefined && await this.ctx.projects.computerFolderReady(project.id, found.node.nodeId)) {
+        if (this.ctx.projects.task(task.id)?.dispatchState !== task.dispatchState) return
         this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
         const answer = `Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
         this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer })

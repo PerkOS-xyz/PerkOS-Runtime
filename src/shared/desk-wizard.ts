@@ -75,7 +75,7 @@ export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly 
   const state: WizardState = { values: {}, seats: {}, power: { access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false } }
   for (const question of questionsOf(desk)) {
     if (question.kind !== 'text' && question.kind !== 'long-text') continue
-    const seeded = question.fills === 'project.name' ? seed.name : seed.goal
+    const seeded = question.fills === 'project.name' ? seed.name : question.fills === 'project.goal' ? seed.goal : undefined
     const value = seeded?.trim() || question.default
     if (value !== undefined && value !== '') state.values[question.id] = value
   }
@@ -207,6 +207,12 @@ export function summary(desk: Desk, state: WizardState, bots: readonly Bot[], ru
   const project: SummaryLine[] = [
     { label: 'Project', value: `${answer('project.name')}, in ${business}` },
     ...(answer('project.goal') === '' ? [] : [{ label: 'Goal', value: answer('project.goal') }]),
+    ...(desk.release ? [{ label: 'Release', value: desk.release.tag }] : []),
+    ...asked.flatMap(question => {
+      const value = state.values[question.id]
+      return (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith('social-video.') && value
+        ? [{ label: question.label, value }] : []
+    }),
     ...(state.look === undefined ? [] : [{ label: 'Folder', value: `${state.look.folder} on this computer` }]),
     ...(state.look === undefined ? [] : [{ label: 'Repository', value: !state.look.repo ? 'Not a git repository: no branches and no pull requests' : state.look.github === undefined ? 'A git repository with no origin on GitHub: no pull requests' : `${state.look.github} on GitHub` }]),
   ]

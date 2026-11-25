@@ -144,6 +144,31 @@ export interface ProjectFolderReadiness {
   status: ProjectFolderStatus
 }
 
+export interface ProjectFolderProposal {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  destination: string
+  action: 'clone' | 'reuse'
+}
+
+export type ProjectFolderPreview =
+  | { status: 'ready'; destination: string }
+  | { status: 'confirm'; proposal: ProjectFolderProposal }
+  | { status: 'blocked'; destination: string; reason: 'occupied' }
+  | {
+    status: 'blocked'
+    destination: string
+    reason: 'space'
+    volumes: Array<{
+      kind: 'destination' | 'worktrees' | 'shared'
+      path: string
+      availableBytes: number
+      requiredBytes: number
+    }>
+  }
+
 export interface Project {
   repository?: ProjectRepository
   /** The palette shared with other computers that work on this project. */
@@ -488,7 +513,9 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
-export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerAction =
+  | { kind: 'board-task'; agentId: string; prompt: string }
+  | { kind: 'wake-sparky'; prompt: string }
 export type ListenerField = 'event' | 'environment'
 
 export interface Listener {
@@ -529,7 +556,8 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
-  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
+  | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
 
 export interface ListenerRun {
@@ -542,7 +570,10 @@ export interface ListenerRun {
 
 export interface ListenerTestResult {
   run: ListenerRun
-  preview?: ListenerAction & { name: string }
+  preview?: { name: string } & (
+    | Extract<ListenerAction, { kind: 'board-task' }>
+    | (Extract<ListenerAction, { kind: 'wake-sparky' }> & { fields: ListenerEvent['fields'] })
+  )
 }
 
 export interface Task {
@@ -645,7 +676,7 @@ export interface Task {
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
-  mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -843,6 +874,7 @@ export interface ProjectThread {
 
 /** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
 export interface ProjectOverview {
+  folderReady?: boolean
   projectId: string
   orgId: string
   name: string
@@ -1880,6 +1912,7 @@ export type InboxProposal = {
 export interface PerkosApi {
   inbox: {
     proposals(): Promise<InboxProposal[]>
+    pullRequestState(url: string): Promise<GitPullRequest['state'] | undefined>
   }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
@@ -1907,6 +1940,8 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    socialVideoReleases(): Promise<string[]>
+    pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
@@ -1950,6 +1985,7 @@ export interface PerkosApi {
     /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
     folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
+    folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

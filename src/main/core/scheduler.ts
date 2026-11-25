@@ -25,7 +25,7 @@ import { waitingFor } from '../../shared/tasks'
 
 export { waitingFor }
 import type {} from './nodes'
-import type {} from './projects'
+import { FOLDER_WAIT_SUFFIX } from './projects'
 import type {} from './work'
 
 declare module '@deepseek-ai/cordis' {
@@ -158,6 +158,7 @@ export class Scheduler extends Service {
     const roster = this.ctx.get('roster')?.list() ?? []
     const access = project.access ?? 'ask'
     const results = await Promise.allSettled(destinations.map(async computer => {
+      if (!await this.ctx.projects.computerFolderReady(project.id, computer.id)) return []
       const local = computer.id === self.id
       const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
       const [bots, states, capacity, orgs, load] = await Promise.all([
@@ -180,7 +181,8 @@ export class Scheduler extends Service {
           : supportsRemoteAccess(project, remote, bot.runtime, remote?.agents.find(agent => agent.id === bot.id && agent.runtime === bot.runtime)?.accessLevels))
         && !(local && this.ctx.work.busy(bot.id))
         && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
-        && !states.some(state => state.agentId === bot.id) && !reservations.has(bot.id))
+        && !states.some(state => state.agentId === bot.id && !(state.state === 'queued' && state.text?.endsWith(FOLDER_WAIT_SUFFIX)))
+        && !reservations.has(bot.id))
         .flatMap(bot => {
           const reason = buildAgentExclusion(project, computer.id, bot.id)
           if (reason === undefined) return [{ computer, bot, use }]
@@ -261,6 +263,8 @@ export class Scheduler extends Service {
         const node = this.ctx.get('roster')?.list().find(each => each.nodeId === task.pin!.nodeId)
         const agent = node?.agents.find(each => each.id === task.pin!.agentId)
         if (agent !== undefined && !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)) continue
+        if (!await this.ctx.projects.computerFolderReady(project.id, task.pin.nodeId)
+          || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const from = { ownerNode: task.ownerNode, agentId: task.agentId }
         const to = { ownerNode: task.pin.nodeId, ownerName: node?.name ?? task.ownerName ?? null,
           ...(task.pin.agentId === undefined ? {} : { agentId: task.pin.agentId, agentName: node?.agents.find(each => each.id === task.pin!.agentId)?.name ?? task.agentName ?? null }) }
@@ -268,6 +272,19 @@ export class Scheduler extends Service {
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
       const board = this.ctx.projects.board(project.id)
+      const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
+      const waitingHere = board.filter(task => local(task) && (task.status === 'Backlog'
+        || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
+      if (waitingHere.length > 0 && this.ctx.projects.readyFolder(project.id) === undefined) {
+        const waitNotice = this.ctx.projects.folderWait(project.id)
+        for (const task of waitingHere) {
+          if (task.waitNotice !== waitNotice) this.ctx.projects.record(task.id, { waitNotice })
+        }
+        continue
+      }
+      for (const task of waitingHere) {
+        if (task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX)) this.ctx.projects.record(task.id, { waitNotice: null })
+      }
       const waiting = waitingFor(board)
       for (const task of board) {
         if (task.status !== 'Backlog' || task.dispatchState !== 'prerequisite_wait' || !this.ctx.projects.owns(task)) continue
@@ -314,7 +331,6 @@ export class Scheduler extends Service {
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
-      const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
       const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
@@ -412,7 +428,9 @@ export class Scheduler extends Service {
         } catch (error) {
           // A task that cannot start here waits for the person instead of being tried on every look.
           if (this.ctx.projects.task(task.id)?.ownerNode === self) {
-            this.ctx.projects.record(task.id, { dispatchState: 'failed', error: error instanceof Error ? error.message : String(error) })
+            const reason = error instanceof Error ? error.message : String(error)
+            this.ctx.projects.record(task.id, reason.endsWith(FOLDER_WAIT_SUFFIX)
+              ? { waitNotice: reason } : { dispatchState: 'failed', error: reason })
           }
         }
       }

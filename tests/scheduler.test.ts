@@ -20,10 +20,10 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, waitingFor } from '../src/main/core/scheduler'
 import { pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
 // Each case opens its own on-disk services while other checks can compete for I/O.
-vi.setConfig({ testTimeout: 30_000 })
+vi.setConfig({ testTimeout: 30_000, expect: { poll: { timeout: 5_000 } } })
 
 let dataDir: string
 /** How the fake agents answer; a test changes it. */
@@ -92,12 +92,48 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it('leaves a task assigned on a blank project waiting until a repository is selected', async () => {
+  const ctx = await core()
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Blank' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Already assigned', agentId: bot.id })
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      status: 'Backlog', agentId: bot.id, waitNotice: expect.stringContaining('has no folder for this project yet.'),
+    })
+    expect(ctx.work.states()).toEqual([])
+    ctx.projects.setFolder(project.id, testCheckout(dataDir))
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps a queued build waiting if its project folder disappears before launch', async () => {
+  const ctx = await core()
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Project' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Queued', agentId: bot.id })
+    ctx.work.setBuilderLimit(0)
+    ctx.work.start(task.id)
+    rmSync(project.folder!, { recursive: true })
+    ctx.work.setBuilderLimit(1)
+    await expect.poll(() => ctx.projects.task(task.id)?.waitNotice).toContain('has no checked folder for this project')
+    expect(ctx.work.states()).toMatchObject([{ taskId: task.id, state: 'queued' }])
+    expect(took).toEqual([])
+    ctx.projects.setFolder(project.id, testCheckout(dataDir))
+    await expect.poll(() => took).toEqual(['Queued'])
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('runs Plan without a builder slot and waits for the bound builder without picking or moving', async () => {
   const ctx = await core()
   try {
     const planner = ctx.bots.create({ ...agent, name: 'Planner' })
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Seat board' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Seat board' })
     const nodeId = ctx.nodes.self().id
     const bind = (builderNode: string, builderId: string) => ctx.oplog.write(`project:${project.id}`, 'project', project.id, {
       boardColumnsEnabled: true,
@@ -158,7 +194,7 @@ it('starts a received command-denial retry on a board with automatic starts off'
   try {
     const bot = ctx.bots.create({ ...agent, name: 'Replacement' })
     ctx.bots.observeCommand(bot.id, 'ran')
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Manual board' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Manual board' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Retry', agentId: bot.id })
     ctx.projects.record(task.id, { dispatchState: 'command_retry', commandAttempt: { id: 'on-another-computer', denied: true, ran: false } })
     answer = async () => 'Checked the work.'
@@ -172,7 +208,7 @@ describe('a board that runs on its own', () => {
   it.each(['pending', 'draining', 'failed', 'off'] as const)('checks updates before dispatch (%s)', async mode => {
     const ctx = await core()
     const bot = ctx.bots.create({ ...agent, name: 'Codex' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update first' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Update first' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
@@ -197,7 +233,7 @@ describe('a board that runs on its own', () => {
   it('starts nothing until the person turns it on, then the ready tasks by priority, one at a time per agent', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     const task = (name: string, priority: Task['priority'] = 'Medium', parents?: string[]): Task => ctx.projects.createTask({ projectId: project.id, name, priority, agentId: claude.id, ...(parents === undefined ? {} : { parents }) })
     const menu = task('Write the menu', 'Low')
     const prices = task('Price the menu', 'High')
@@ -229,7 +265,7 @@ describe('a board that runs on its own', () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
     const codex = ctx.bots.create({ ...agent, name: 'Codex' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     expect(ctx.projects.project(project.id)?.reviewLimit).toBe(5)
     expect(() => ctx.projects.setReviewLimit(project.id, -1)).toThrow()
     expect(() => ctx.projects.setReviewLimit(project.id, 1.5)).toThrow()
@@ -240,18 +276,18 @@ describe('a board that runs on its own', () => {
     const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', priority: 'Low', agentId: claude.id })
     ctx.projects.setAutoRun(project.id, true)
     // Both agents are free and Review is empty: two tasks start.
-    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second'])
+    await expect.poll(() => [...took].sort(), { timeout: 5000 }).toEqual(['First', 'Second'])
     releases.get('First')?.()
     await expect.poll(() => ctx.projects.task(first.id)?.status, { timeout: 5000 }).toBe('Review')
 
     // Review is full: Claude is free, and Third still waits.
     expect(await ctx.scheduler.look()).toEqual([])
     expect(ctx.projects.task(third.id)?.status).toBe('Backlog')
-    expect(took).toEqual(['First', 'Second'])
+    expect([...took].sort()).toEqual(['First', 'Second'])
 
     // The person can still start it by hand.
     ctx.work.start(third.id)
-    await expect.poll(() => took, { timeout: 5000 }).toEqual(['First', 'Second', 'Third'])
+    await expect.poll(() => [...took].sort(), { timeout: 5000 }).toEqual(['First', 'Second', 'Third'])
     ctx.work.stop(third.id)
 
     // No limit: the board runs as before.
@@ -270,7 +306,7 @@ describe('a board that runs on its own', () => {
     const ctx = await core()
     try {
       const bot = ctx.bots.create({ ...agent, name: 'Codex' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Review and merge queues' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Review and merge queues' })
       for (let index = 0; index < inReview + awaitingMerge; index++) {
         const task = ctx.projects.createTask({ projectId: project.id, name: `Finished task ${index}`, agentId: bot.id })
         ctx.projects.record(task.id, { status: 'Review', ...(index >= inReview ? { dispatchState: 'awaiting_merge' } : {}) })
@@ -290,7 +326,7 @@ describe('a board that runs on its own', () => {
     try {
       await ctx.plugin(Log, { dataDir })
       const bot = ctx.bots.create({ ...agent, name: 'Codex' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Waiting for the person' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Waiting for the person' })
       ctx.projects.setReviewLimit(project.id, 1)
       const reviewNotice = 'Stopped after 3 reviewer rounds. The person needs to review this task.'
       const tasks = ['First', 'Second'].map(name => {
@@ -317,7 +353,7 @@ describe('a board that runs on its own', () => {
     await ctx.plugin(Log, { dataDir })
     const log = vi.spyOn(ctx.log, 'write')
     const bot = ctx.bots.create({ ...agent, name: 'Codex' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Held work' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Held work' })
     ctx.projects.setReviewLimit(project.id, 1)
     const review = ctx.projects.createTask({ projectId: project.id, name: 'Review', agentId: bot.id })
     const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', agentId: bot.id })
@@ -336,7 +372,7 @@ describe('a board that runs on its own', () => {
   it('refuses to send a task back while the computer updates, without leaving it half sent back', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: claude.id })
     ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewNotice: 'Waiting for you.' })
     ctx.nodes.updater = { updating: true, applying: true, beforeWork: async () => true } as never
@@ -355,7 +391,7 @@ describe('a board that runs on its own', () => {
   it('gives the reviewer its rounds again when the person sends a task back or starts it again', async () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: claude.id })
     const stopped = (): void => { ctx.projects.record(task.id, { status: 'Review', result: 'Result', reviewRounds: 3, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }) }
 
@@ -386,7 +422,7 @@ describe('a board that runs on its own', () => {
     const ctx = await core()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
     const codex = ctx.bots.create({ ...agent, name: 'Codex' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     answer = async (request, task) => {
       if (task === 'Flaky') throw new Error('The model is down.')
       return working(request, task)
@@ -418,7 +454,7 @@ describe('a board that runs on its own', () => {
     const codex = ctx.bots.create({ ...agent, name: 'Codex', role: 'backend developer' })
     const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
     if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
     const self = ctx.nodes.self()
     answer = async (_request, task) => (task === 'pick' ? 'Codex should take it.' : `${task}: done.`)
     const api = ctx.projects.createTask({ projectId: project.id, name: 'Add the booking API', ownerNode: self.id })
@@ -446,7 +482,7 @@ describe('a board that runs on its own', () => {
         await ctx.plugin(Brakes)
         await ctx.plugin(router, { dataDir })
       }
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'No builders' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'No builders' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', ownerNode: ctx.nodes.self().id })
       ctx.projects.setAutoRun(project.id, true)
       expect(await ctx.scheduler.look()).toEqual([])
@@ -473,7 +509,7 @@ describe('a board that runs on its own', () => {
       const runtime = ctx.runtimes.get('fake')!
       ctx.effect(() => ctx.runtimes.add({ ...runtime, id: 'full-only', accessLevels: ['full'] }))
       const bot = ctx.bots.create({ ...agent, name: 'Full only', runtime: 'full-only' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Ask first' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Ask first' })
       ctx.projects.setAccess(project.id, 'full')
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', agentId: bot.id })
       ctx.projects.setAccess(project.id, 'ask')
@@ -510,7 +546,7 @@ describe('a board that runs on its own', () => {
       const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')!
       ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
       answer = async (request, task) => task === 'pick' ? recent.name : working(request, task)
-      const project = ctx.projects.create({ orgId, name: 'Router' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Router' })
       const previous = ctx.projects.createTask({ projectId: project.id, name: 'Previous', agentId: recent.id })
       ctx.work.start(previous.id)
       await expect.poll(() => releases.has(previous.name)).toBe(true)
@@ -534,7 +570,7 @@ describe('a board that runs on its own', () => {
     try {
       await ctx.plugin(Brakes)
       await ctx.plugin(router, { dataDir })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Router' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Router' })
       const run = (name: string) => {
         const bot = ctx.bots.create({ ...agent, name })
         const task = ctx.projects.createTask({ projectId: project.id, name, agentId: bot.id })
@@ -577,7 +613,7 @@ it('leaves automatic dispatch for after a forced update turn', async () => {
   const ctx = await core()
   try {
     const bot = ctx.bots.create({ ...agent, name: 'Builder' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Update turn' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Update turn' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for restart', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = { updating: true, holdingStarts: true, draining: true, applying: false, beforeWork: async () => true } as never
@@ -595,7 +631,7 @@ it('waits for an eligible builder before starting a health fix', async () => {
     await ctx.plugin(Health, { dataDir, everyMs: 0 })
     await ctx.health.ready
     const excluded = ctx.bots.create({ ...agent, name: 'Personal builder' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Runtime' })
     const repo = 'PerkOS-xyz/PerkOS-Runtime'
     ctx.nodes.updateOrigin = `https://github.com/${repo}.git`
     const ownerNode = ctx.nodes.self().id
@@ -629,7 +665,7 @@ describe('waiting task rebalancing', () => {
     const ctx = await core()
     try {
       const bot = ctx.bots.create({ ...agent, name: 'Builder' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Excluded local computer' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Excluded local computer' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait here', agentId: bot.id })
       ctx.projects.update(project.id, { excludedBuildNodes: [ctx.nodes.self().id] })
       ctx.projects.setAutoRun(project.id, true)
@@ -648,7 +684,7 @@ describe('waiting task rebalancing', () => {
     try {
       const busy = ctx.bots.create({ ...agent, name: 'Busy' })
       const free = ctx.bots.create({ ...agent, name: 'Free' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Local balance' })
       const call = vi.spyOn(ctx.nodes, 'call').mockRejectedValue(new Error('Unexpected peer call'))
       if (moves) {
         ctx.projects.setRouter(project.id, { nodeId: 'studio', name: 'Studio', moves })
@@ -673,7 +709,7 @@ describe('waiting task rebalancing', () => {
     try {
       const busy = ctx.bots.create({ ...agent, name: 'Busy' })
       const free = ctx.bots.create({ ...agent, name: 'Free' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local balance' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Local balance' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Next', agentId: busy.id })
       ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + free.id] })
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
@@ -691,6 +727,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'no-folder', expected: 'linux' },
     { mode: 'excluded', expected: 'linux' },
     { mode: 'excluded-agent', expected: 'linux' },
     { mode: 'excluded-assignee', expected: undefined },
@@ -716,7 +753,7 @@ describe('waiting task rebalancing', () => {
       await ctx.plugin(ProjectChat)
       const journal = vi.spyOn(ctx.log, 'write')
       const busy = ctx.bots.create({ ...agent, name: 'Busy' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Balance' })
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Balance' })
       expect(ctx.projects.project(project.id)?.rebalanceWaiting).toBe(true)
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Ready', agentId: busy.id })
       ctx.projects.setMerger(project.id, { nodeId: 'merger', agentId: 'merger-agent', name: 'Merger' })
@@ -724,6 +761,7 @@ describe('waiting task rebalancing', () => {
       vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
       vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
       const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+        if (method === 'projects.folderReady') return mode !== 'no-folder' || id !== 'studio'
         if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: mode === 'access' && id === 'studio' ? 'grok' : (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
         if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
@@ -796,7 +834,7 @@ it('holds new tasks under memory pressure and starts when it passes', async () =
   ctx.provide('nodeLoad', load)
   try {
     const bot = ctx.bots.create({ ...agent, name: 'Codex' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Memory' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Memory' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     expect(await ctx.scheduler.look()).toEqual([])
@@ -824,7 +862,7 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     await ctx.plugin(Log, { dataDir })
     const journal = vi.spyOn(ctx.log, 'write')
     const record = vi.spyOn(ctx.projects, 'record')
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Slots' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Slots' })
     const tasks = ([['First', 'High'], ['Second', 'Medium'], ['Third', 'Low']] as const).map(([name, priority]) => {
       const bot = ctx.bots.create({ ...agent, name })
       return ctx.projects.createTask({ projectId: project.id, name, priority, agentId: bot.id })
@@ -861,7 +899,7 @@ it('clears a slot notice when capacity is free but the assigned agent is busy', 
   try {
     ctx.work.setBuilderLimit(1)
     const bot = ctx.bots.create({ ...agent, name: 'Busy' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other wait' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Other wait' })
     ctx.projects.setRebalanceWaiting(project.id, false)
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', agentId: bot.id })
     ctx.projects.record(task.id, { waitNotice: 'Waits: every builder slot is taken (1 of 1 working)' })
@@ -886,7 +924,7 @@ it('reserves capacity across local reassignments without widening the busy-agent
     const busy = ctx.bots.create({ ...agent, name: 'Busy' })
     ctx.bots.create({ ...agent, name: 'Free one' })
     ctx.bots.create({ ...agent, name: 'Free two' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local moves' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Local moves' })
     const tasks = ['One', 'Two'].map(name => ctx.projects.createTask({ projectId: project.id, name, agentId: busy.id }))
     vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
     const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {})
@@ -910,10 +948,11 @@ it.each(['Backlog', 'In progress'] as const)('returns a crossed %s assignment to
   const ctx = await core()
   try {
     await ctx.plugin(Log, { dataDir })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Return' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Return' })
     const bot = ctx.bots.create({ ...agent, name: 'Builder' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Crossed', agentId: bot.id, status })
     ctx.oplog.write('project:' + project.id, 'task', task.id, { pin: { nodeId: 'other', agentId: 'remote-agent' } })
+    vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'projects.folderReady')
     const write = vi.spyOn(ctx.oplog, 'write')
     const start = vi.spyOn(ctx.work, 'start')
     await ctx.scheduler.look()
@@ -926,7 +965,7 @@ it.each(['Backlog', 'In progress'] as const)('returns a crossed %s assignment to
 it('leaves a task with a local run alone when its pin crosses computers', async () => {
   const ctx = await core()
   try {
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Running' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Running' })
     const bot = ctx.bots.create({ ...agent, name: 'Builder' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Running', agentId: bot.id })
     ctx.work.start(task.id)

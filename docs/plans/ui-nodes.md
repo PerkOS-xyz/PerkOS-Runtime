@@ -2,37 +2,36 @@
 
 ## Desktop evidence
 
-Six existing desktop captures in `.perkos/proof/` show the intended views at 1024×700 in the default PerkOS theme. The ranking uses these six views. The capture gaps below remain outside the ranking.
+These eight passed images come from PerkOS task proof, attempt 22, in the default PerkOS theme. Each link identifies the saved image by its full proof ID.
 
-| ID | Requested view | Capture file | Visible state |
-| --- | --- | --- | --- |
-| N1 | `nodes` | [shot-2288b8a4-5fbb-444a-ad07-d58c24704c13.png](../../.perkos/proof/shot-2288b8a4-5fbb-444a-ad07-d58c24704c13.png) | List and local diagnostics |
-| N2 | `nodes-map` | [shot-799a639f-2899-4118-b6cf-cec55f5137e1.png](../../.perkos/proof/shot-799a639f-2899-4118-b6cf-cec55f5137e1.png) | Selected computer’s details, scrolled to its agents |
-| A1 | `agents` | [shot-2ed781a3-1a56-4f1e-89c4-574898796409.png](../../.perkos/proof/shot-2ed781a3-1a56-4f1e-89c4-574898796409.png) | Directory, filters and unavailable model |
-| W1 | `welcome` | [shot-6d1c110c-c0cc-4259-81b5-cb59c8db5452.png](../../.perkos/proof/shot-6d1c110c-c0cc-4259-81b5-cb59c8db5452.png) | Startup splash without check rows |
-| D1 | `desk-picker` | [shot-d5b4758d-dbe7-476e-96fd-0b66c0d28c95.png](../../.perkos/proof/shot-d5b4758d-dbe7-476e-96fd-0b66c0d28c95.png) | Cached Development and Theme Studio desks |
-| D2 | `desk-wizard` | [shot-e5432635-eef5-45f1-9e90-e51c63331e1c.png](../../.perkos/proof/shot-e5432635-eef5-45f1-9e90-e51c63331e1c.png) | Studio’s first question and theme preview |
-
-## Screens and sizes without usable captures
-
-| Screen or state | Why it is missing |
-| --- | --- |
-| Nodes at 1440×900 | Electron exited with `SIGABRT` before producing an image on all three attempts. See `.perkos/proof/ui-nodes-capture.log`. |
-| Linking a computer | The Join form ([shot-0861edf4-1660-4606-9b4a-8e32d601b642.png](../../.perkos/proof/shot-0861edf4-1660-4606-9b4a-8e32d601b642.png)) and approval wait ([shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png](../../.perkos/proof/shot-05d50e05-2748-4300-8ceb-032ae26d1f18.png)) both show the Nodes list with Join highlighted. The proof contains no Nodes invite or incoming approval state. |
-| Agent creation and editing | The Agents capture opens the directory. Its fixture uses no-op handlers for New agent and Edit, so it never opens the local or linked agent dialog. |
-| Later setup steps | The Welcome fixture renders only the initial checking splash with an empty check list. No proof shows check rows, naming, model selection or download, or the ready screen. |
-| Desk wizard’s final review | The wizard fixture opens on the first question and the capture stops when its theme preview appears. It never advances to the last step. |
+- [Computers list · nodes 1440×900](../../../../../proof-images/c1ced1104f9b83a0de33a18d1150a7ddb0d27ce120c57f4dcf1ed683cdd3a0cb.png)
+- [Computers list · nodes 1024×700](../../../../../proof-images/1d4303af2441b8724619abec2611af9f9fa9059ffeccd1b2b5b24d364484eead.png)
+- [Scrolled Nodes map · nodes-map 1440×900](../../../../../proof-images/4294aa888f55dc13959194a758414e0434a95de852b66873dc02832c9572ac04.png)
+- [Agents directory · agents 1440×900](../../../../../proof-images/c598a15b699f3e658d3549da679a5785f68b010b07e24af74b873465a8c908a6.png)
+- [Agents directory · agents 1024×700](../../../../../proof-images/cdd297d99c066a985260dbfaacf1e38a3af299914c7c5a78772b4707cf1cd081.png)
+- [Startup splash · welcome 1440×900](../../../../../proof-images/cda740945e77bca2d9f60f9a2f0b98826b4d3a3f28284185e85bfc082fea88cf.png)
+- [Desk picker · desk-picker 1440×900](../../../../../proof-images/0832eb01611c5243c7604d8d158b7ceb26f4b978de346461aee5f150f5751fae.png)
+- [First project question · desk-wizard 1024×700](../../../../../proof-images/b83c67aad4f8cf65186cb971df29527570a9dc60b1cc3ecb286c5408f5913449.png)
 
 ## Ranked problems
 
-The order favors obstacles to getting started or resuming work, then friction in routine navigation and project setup.
+1. **Show which computers are online before diagnostics.** Both Nodes captures show “2 linked · 1 online now” but the first viewport gives priority to the router warning, local fingerprint, update control and load gauges. Linux workstation is named only in the board warning. Show computer names and connection states before diagnostics. Preserve router warnings, updates, fingerprints and linking.
+2. **Keep the selected computer identifiable while browsing map details.** The scrolled Nodes map shows Add an agent, Chat and Edit while the selected computer’s heading is out of view. Keep its name visible while details scroll. Preserve the drawing, geometry, centering, animation and selection.
+3. **Put model recovery beside the warning in the Agents directory.** Both Agents captures show four counters and weekly totals between Codex 1’s unavailable-model warning and Edit. Put the existing edit action beside the warning where editing is allowed. Preserve Chat, permissions and save behavior.
+4. **Explain which choices work when the desk catalogue is unavailable.** The desk picker reports that PerkOS could not be reached above two saved desk choices and Blank project. Say the displayed desks can still be used. Preserve the saved date, refresh behavior and all choices.
+5. **Make the startup status easy to read while setup is waiting.** The Welcome screenshot shows the only current status in a small monospace line under the progress bar and above the checklist. Give the status the size and weight of supporting copy. Preserve status announcements, timing, artwork and reduced motion.
+6. **Keep short desk questions and their previews close together.** The compact wizard leaves about 157 pixels between the project name input and the theme preview label, with Next visible in the footer. Move the preview closer to the question. Preserve its appearance, footer access and final review.
 
-1. **Startup gives little information while a person waits.** W1 places the progress bar and its small monospace label below the large welcome headline and introductory copy. The label says “Checking this computer for models and agents…” without identifying the current check. `Welcome.tsx` renders check rows when supplied and uses a timed animation for the bar. Give the current check and its result the clearest position, keep that position stable when rows appear, and announce status changes. Verify failed and slow checks in the desktop.
-2. **The Agents directory buries the route to model recovery.** A1 says “Unknown model” and “Its model is not available.” Edit sits below four task counters and weekly totals. Put the existing Edit action beside the warning when allowed and explain restrictions where editing is disabled. `AgentsView.tsx` gates linked computer editing and `BotDialog.tsx` loads remote runtimes separately. Verify both entry points and save errors.
-3. **The first computer fills the compact list before any linked computer appears.** N1 spends the first screen on routing diagnostics, fingerprint, updates and load gauges. The header says “2 linked · 1 online now,” but the visible list ends in the local computer’s load gauges and counters. Finding which linked computer is online requires scrolling. Put computer names and connection states before diagnostics in `NodesView.tsx` and replace “each node answers with its own subscriptions” in the heading with a plain connection summary. Keep update outcomes and the fingerprint available.
-4. **In the scrolled map details the computer and drawing disappear from view.** N2 shows agent actions in a narrow right panel and empty space on the left. The fixture deliberately scrolls to the Builder row to check command status. Keep the selected computer identifiable while browsing details and provide a clear route back to the drawing. Compare the initial and scrolled states before deciding how to arrange the panel.
-5. **The cached desk choices look like a failed start.** D1 shows a dated cache notice ending in “Could not reach PerkOS just now” above Development, Theme Studio and Blank project. The notice leaves the person to infer whether the cached desks still work. `DeskWizard.tsx` retries automatically and also handles a hard failure or no search matches. Tell people when displayed desks remain usable and keep Blank project easy to find throughout loading and errors.
-6. **The first desk question is far from its preview and Next.** D2 shows about 150 pixels of empty space between the project name field and the theme preview label. Next is visible in the bottom-right corner. The wizard’s growing question area supports longer steps. Bring the preview closer to short questions and keep the action row accessible as longer content scrolls.
+## Needs capture
+
+| Screen or state | Evidence still needed |
+| --- | --- |
+| Theme and size comparisons | PerkOS Light and a network theme, map, Welcome and desk picker at 1024×700, and desk wizard at 1440×900. |
+| Computers and map | Initial map selection, local-only and offline lists, and additional update outcomes. The old unlinked 1280×800 captures were named `nodes-update-planned`, `nodes-update-draining` and `nodes-builder-room`. |
+| Linking | Join form, approval wait, own-computer and guest invitation settings, invitation sharing and incoming approval. Check focus when waiting replaces the form and after cancellation, denial or expiry. |
+| Agent creation and editing | Local and linked create and edit dialogs, restrictions, runtime discovery, empty model lists and failed saves. Check model-loading feedback and return focus. |
+| Setup | Startup with check rows and ready status, personal and computer names, model recommendation and full chooser, download progress and errors. Check whether status placement moves between states. |
+| Desks | Picker loading, hard failure and no matches, team questions, final review and Blank project. Check action placement on long steps and during refresh. |
 
 ## Component review and desktop checks
 
@@ -44,9 +43,10 @@ The order favors obstacles to getting started or resuming work, then friction in
 | Setup | `Welcome.tsx`, `NamesStep.tsx`, `FirstRunProgress.tsx`, `ModelStep.tsx` and `SetupWizard.tsx`. Wait for checks, enter or skip a name, keep or rename the computer, and choose a model. Naming uses autofocus and guards against held Enter. Check focus when model actions change, progress and errors during download, and the splash under reduced motion. |
 | Desks | `DeskWizard.tsx`. Choose a desk, answer its questions, review and create. Blank project opens a separate path. The modal traps focus and the wizard refocuses the dialog between steps. Check where Tab lands, whether catalogue refresh moves the choices, and whether Back, validation and longer questions leave the footer reachable. |
 
-The captures establish placement and hierarchy, including the small status text in W1 and A1. During implementation, check that text and focus indicators have sufficient contrast in the default theme, and use the component checks above to verify keyboard behavior and motion.
+Contrast across themes, keyboard behavior and layout changes as data arrives need capture or interaction checks. Check for at least 4.5:1 contrast for normal text and 3:1 for large text and essential control boundaries in all three themes.
 
 ## Boundaries
 
 - Preserve the task board, its cards, the knowledge graph, and System map drawing, styling, geometry, animation and centering. Adjust the arrangement of controls and details around the Nodes map.
 - Preserve computer approval, verification codes, fingerprints, access scopes and restrictions. Preserve agent runtime and save semantics, business boundaries, desk descriptors, project defaults and the final creation review. Use plain English.
+

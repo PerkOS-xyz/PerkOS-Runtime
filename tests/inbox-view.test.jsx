@@ -48,6 +48,38 @@ const render = (rows, state) => act(async () => root.render(<InboxView snapshot=
 const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
 const click = element => act(async () => element.click())
 
+it('lists unique manual merge links together and removes the section on reconciliation', async () => {
+  const pr = 'https://github.com/o/r/pull/42'
+  const manual = { ...review, id: 'manual', project: 'Plugins', manualMergePr: pr }
+  await render([manual, { ...manual, id: 'duplicate' }, question])
+  const section = host.querySelector('.inbox-manual-merges')
+  expect(section.textContent).toContain('Please review these pull requests and merge them if everything looks good.')
+  expect(section.querySelectorAll('li')).toHaveLength(1)
+  await click(button('Plugins · PR #42'))
+  expect(callbacks.onNavigate).toHaveBeenCalledExactlyOnceWith(manual, pr)
+  expect(callbacks.onAction).not.toHaveBeenCalled()
+  expect(host.querySelector('.inbox-list').children).toHaveLength(1)
+  await render([question])
+  expect(host.querySelector('.inbox-manual-merges')).toBeNull()
+})
+
+it('hides merged and closed pull requests even when a board still requests a manual merge', async () => {
+  const pr = (number) => 'https://github.com/o/r/pull/' + number
+  const checkPullRequest = vi.fn(async url => {
+    if (url === pr(1)) return 'MERGED'
+    if (url === pr(2)) return 'CLOSED'
+    if (url === pr(3)) return 'OPEN'
+    return undefined
+  })
+  const rows = [1, 2, 3, 4].map(id => ({ ...review, id: String(id), project: 'Plugins', manualMergePr: pr(id) }))
+  await act(async () => root.render(<InboxView snapshot={{ rows }} {...callbacks} checkPullRequest={checkPullRequest} />))
+  expect(checkPullRequest).toHaveBeenCalledTimes(4)
+  expect(button('Plugins · PR #1')).toBeUndefined()
+  expect(button('Plugins · PR #2')).toBeUndefined()
+  expect(button('Plugins · PR #3')).toBeTruthy()
+  expect(button('Plugins · PR #4').parentElement.textContent).toContain('Status unavailable')
+})
+
 it('renders a single ordered list with business, task and computer context, expandable evidence and proposals', async () => {
   await render([review, question, proposal])
   const rows = [...host.querySelector('ol').children]
@@ -125,16 +157,16 @@ it('passes the auto-run choice, blocks duplicate submissions and announces error
 it('keeps available rows in incomplete results and distinguishes loading and empty states', async () => {
   await render([], { loading: true })
   expect(host.querySelector('[role=status]').textContent).toContain('Checking')
-  expect(host.textContent).not.toContain('No pending decisions')
+  expect(host.textContent).not.toContain('No Inbox items')
   await render([review], { unavailableComputers: ['Laptop', 'Desk'] })
   expect(host.querySelector('[role=status]').textContent).toBe('Could not check Laptop, Desk.')
   expect(host.querySelector('li h2').textContent).toBe(review.title)
   await click(button('Retry'))
   expect(callbacks.onRetry).toHaveBeenCalledOnce()
   await render([], { unavailableComputers: ['Laptop'] })
-  expect(host.textContent).toContain('No pending decisions from the computers checked.')
+  expect(host.textContent).toContain('No Inbox items from the computers checked.')
   await render([])
-  expect(host.textContent).toContain('No pending decisions.')
+  expect(host.textContent).toContain('No Inbox items.')
 })
 
 it('moves focus to the next row and then to the heading as focused rows resolve', async () => {

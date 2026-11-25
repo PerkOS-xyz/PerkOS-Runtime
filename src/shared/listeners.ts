@@ -60,6 +60,10 @@ export function compileListenerRule(source: ListenerSource['kind'], sentence: st
   }
 }
 
+export function listenerWakeNoteId(runId: string): string {
+  return 'listener-wake-' + runId
+}
+
 export function matchesListenerRule(rule: ListenerRule, event: ListenerEvent): boolean {
   return event.source === rule.source &&
     rule.conditions.every(({ field, value }) => event.fields[field] === value)

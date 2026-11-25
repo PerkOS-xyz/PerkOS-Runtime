@@ -19,6 +19,9 @@ import type { Bot, ChatMessage, CoordinationMessage, Org, PerkosApi, Project, Ta
 import type { SpeechApi } from '../../shared/speech'
 import { projectChatId } from '../../shared/chats'
 import { cycleId } from '../../shared/cycles'
+import { readDesk } from '../../shared/desks'
+import { PLUGIN_CATALOGUE_SOURCE, type PluginReviews } from '../../shared/plugin-api'
+import deskSnapshot from '../../main/plugins/desks/public-snapshot.json'
 
 const org: Org = { id: 'demo', name: 'PerkOS', isDefault: true, createdAt: 0 }
 const project: Project = { id: 'demo', orgId: 'demo', name: 'PerkOS Runtime', folder: '/demo/runtime', goal: 'One project, several computers, your agents working together.', autoRun: true, reviewLimit: 2, createdAt: 0, updatedAt: 0 }
@@ -27,6 +30,33 @@ const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local:
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
+const pluginShot = shotOptions.get('plugins')
+const pluginSha = 'a'.repeat(64)
+const pluginReviews: PluginReviews = {
+  node: { id: 'demo', name: 'Mac Studio' },
+  seats: [{ seat: 'editor', agentName: 'Editor', capability: 'video.trim',
+    reason: pluginShot === 'missing' ? 'Approval and a successful tool check are required.' : 'Approval is required.' },
+  { seat: 'recorder', agentName: 'Recorder', capability: 'video.record-window',
+    reason: 'No verified release in the desk lock provides this capability.' }],
+  plugins: [{
+    id: 'ffmpeg', version: '0.2.0', sha256: pluginSha, token: 'capture', status: pluginShot === 'missing' ? 'approved' : 'review',
+    license: { name: 'LGPL or GPL depending on the build', policy: 'installed-by-person' },
+    capabilities: ['video.trim', 'video.probe'],
+    grants: [{ seat: 'builder', agentId: 'agent-1', agentName: 'Codex', runtime: 'codex', capabilities: ['video.trim', 'video.probe'] }],
+    settings: { env: {} },
+    requirements: [{
+      id: 'ffmpeg', label: 'FFmpeg', probe: { executable: 'ffmpeg', args: ['-version'] },
+      expected: '>=7.1.0 <9.0.0', guidance: 'Install FFmpeg with Homebrew and make it available on PATH.',
+      ...(pluginShot === 'missing' ? { readiness: { requirementId: 'ffmpeg', executionNodeId: 'demo', status: 'missing' } } : {}),
+    }],
+  }],
+}
+if (pluginShot) {
+  const descriptor = readDesk({ ...deskSnapshot.desks[0], pluginsLock: JSON.stringify({
+    source: PLUGIN_CATALOGUE_SOURCE, plugins: { ffmpeg: { version: '0.2.0', sha256: pluginSha } },
+  }) })
+  project.desk = { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }
+}
 const composerWidth = shotOptions.get('composerWidth')
 const density = shotOptions.get('density')
 const activeBoard = shotOptions.get('active') === 'true'
@@ -42,6 +72,7 @@ if (shotOptions.has('cycles')) {
   for (const task of tasks) task.cycleId = task.status === 'Done' ? previous : current
 }
 const notificationsShot = shotOptions.has('notifications')
+const questionShot = shotOptions.has('question')
 const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && density !== null
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
@@ -121,6 +152,16 @@ if (shotOptions.has('mergeConflict')) {
     mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', reason: MERGE_CARD_CONFLICT, summary: '' },
   } satisfies Partial<Task>)
 }
+if (shotOptions.has('mergeSensitive')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  const task = tasks[4]!
+  const pr = 'https://github.com/perkos/runtime/pull/416'
+  Object.assign(task, { name: 'Update the release workflow', pr, dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'approved',
+    mergeRequest: { id: task.id, pr, head: 'approved', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: changes .github/workflows/release.yml (a sensitive path)',
+    },
+  } satisfies Partial<Task>)
+}
 if (shotOptions.has('mergeSendBack')) {
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   const task = tasks[1]!
@@ -170,6 +211,27 @@ const messages: CoordinationMessage[] = (activeBoard ? [2, 5] : [2, 4, 5]).map(i
   id: 'notice-' + i, taskId: tasks[i]!.id, to: 'person' as const, kind: 'question' as const,
   from: 'demo', fromName: 'Sparky', text: 'Ready for your decision', ts: now - 4 * 60 * 60_000,
 }))
+if (questionShot) messages.push({
+  id: 'computer-health', to: 'person', kind: 'question', from: 'linked-builder', fromName: 'Sparky', ts: now,
+  text: 'The linked Mac Studio has fallen behind on Runtime updates and cannot resume its queued work until it reconnects. Its last update was interrupted while the computer was offline.',
+  detail: [
+    'The computer last checked in before its scheduled Runtime update. Several tasks are waiting for it to reconnect and report a healthy runtime.',
+    'Once it reconnects, the project can check the installed version again. You can keep this computer on the latest Runtime so it can take future work without waiting for a manual update.',
+    'Last installation attempt: the update download finished, but the runtime restarted before it could report the installed build. The next check-in will report whether installation completed.',
+    'The project can still use its other connected computers. Work already running on the Mac Studio will be reconciled after it comes back online.',
+    'If the computer is asleep, wake it and check its network connection. Return to the project after the next health check to see whether the update is still waiting.',
+    'The current queue includes work that needs this computer’s configured build tools. Those tasks will be available again when the computer reports ready.',
+    'Check-in history',
+    '08:12 — Runtime update requested.',
+    '08:15 — Download completed.',
+    '08:17 — Computer became unreachable.',
+    '08:30 — Health check still waiting for a connection.',
+    '09:00 — No version report received.',
+    '09:30 — Tasks remain queued for this computer.',
+    '10:00 — Latest health check still waiting.',
+  ].join('\n\n'),
+  action: { kind: 'keep-latest', label: 'Keep this computer on the latest Runtime', nodeId: 'linked-builder' },
+})
 if (notificationsShot) {
   Object.assign(messages[0]!, {
     text: 'Stopped after 3 reviewer rounds',
@@ -293,6 +355,7 @@ if (shot === 'board' || deskShot) {
     } : {}) }) } }),
     folders: { info: async () => ({ home: '/demo', picker: false }) },
     brakes: { get: async () => ({ stopped: false }) },
+    desks: { pluginReviews: async () => pluginReviews },
     nodes: { self: async () => ({ id: 'demo', name: 'Mac Studio' }) },
     stats: { get: async (range: { from: number; to: number }) => ({
       ...range, nodeId: 'demo', projects: [project], agents: [], reviews: [], tasks: [],
@@ -384,8 +447,9 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
+      <ProjectBoard localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
+        {...(questionShot ? { open: { version: 1, taskIds: [], questionId: 'computer-health' } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
         sparky: <SparkyPanel project={project} mergeStall={mergeStall} sparky={recoveryShot ? { ...agents[0]!, runtime: signedOutModel.id } : agents[0]} runtime={recoveryShot ? signedOutModel : undefined}
           updateNotice={updateShot && <SparkyUpdate computer={{ version: '1.4.80', latestBuild: 82, keepLatest: true, updatingTo: 'abcdef0', updateWaitReason: 'sparky' }} />}

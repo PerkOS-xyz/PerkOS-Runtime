@@ -24,16 +24,50 @@ export type PluginUse =
   | { kind: 'mcp'; id: string; command: Command; seats: readonly Seat[] }
   | { kind: 'skills'; files: readonly string[] }
 
-export interface PluginManifest {
+export const PREREQUISITE_RUNTIME_API = '2.0.0'
+
+export type ToolPlatform = 'darwin' | 'linux' | 'win32'
+
+export interface RequiredTool {
+  kind: 'executable'
+  id: string
+  label: string
+  versions: { minimum: string; before: string }
+  detect: {
+    executable: string
+    versionFlag: '--version' | '-version' | '-V'
+    stdoutPrefix?: string
+  }
+  installInstructions: Readonly<Partial<Record<ToolPlatform, string>>>
+}
+
+export type ToolVersionOutcome =
+  | { status: 'ready' | 'incompatible'; detectedVersion: string }
+  | { status: 'unavailable'; reason: string }
+
+export type PrerequisiteReadiness = {
+  requirementId: string
+  executionNodeId: string
+} & (ToolVersionOutcome | { status: 'missing' } | { status: 'unsupported'; reason: string })
+
+interface PluginBase {
   id: string
   version: string
-  runtimeApi: string
-  detect: Detection
   license: License
   capabilities: readonly string[]
   use: readonly PluginUse[]
   settings: { env: Readonly<Record<string, string>> }
 }
+
+export type PluginManifest = PluginBase & (
+  | { manifestVersion?: never; runtimeApi: string; detect: Detection; prerequisites?: never }
+  | {
+      manifestVersion: '0.2'
+      runtimeApi: typeof PREREQUISITE_RUNTIME_API
+      detect?: never
+      prerequisites: readonly RequiredTool[]
+    }
+)
 
 const integer = '(?:0|[1-9][0-9]*)'
 const identifier = '[0-9A-Za-z-]+'
@@ -44,6 +78,7 @@ const version = [integer, integer, integer].join('\\.') +
 const exactVersion = new RegExp('^' + version + '$')
 const comparator = new RegExp('^(?:<=|>=|<|>|=|\\^|~)?' + version + '$')
 const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+const stableVersion = new RegExp('^' + [integer, integer, integer].join('\\.') + '$')
 
 function invalid(path: string, expected: string): never {
   throw new TypeError('Invalid plugin ' + path + ': expected ' + expected)
@@ -121,6 +156,86 @@ function versionCapture(value: unknown): void {
   if (regex.exec('')?.length === 1) invalid(path, 'a regular expression with a version capture group')
 }
 
+function boundedString(value: unknown, path: string, maximum: number): string {
+  const entry = string(value, path)
+  if (entry.length > maximum) invalid(path, 'at most ' + maximum + ' characters')
+  return entry
+}
+
+function fields(entry: Record<string, unknown>, path: string, allowed: readonly string[]): void {
+  for (const key of Object.keys(entry)) {
+    if (!allowed.includes(key)) invalid(path + '.' + key, 'a supported field')
+  }
+}
+
+function compareStableVersions(left: string, right: string): number {
+  const parts = left.split('.')
+  const other = right.split('.')
+  for (const [index, part] of parts.entries()) {
+    const target = other[index]!
+    if (part !== target) return part.length - target.length || (part < target ? -1 : 1)
+  }
+  return 0
+}
+
+/** Classify a version token obtained by a host from a successful version probe. */
+export function classifyToolVersion(tool: RequiredTool, detectedVersion: string): ToolVersionOutcome {
+  if (detectedVersion.length > 128 || detectedVersion.trim() !== detectedVersion || !exactVersion.test(detectedVersion)) {
+    return { status: 'unavailable', reason: 'The probe did not report a supported SemVer version.' }
+  }
+  const core = detectedVersion.split('+', 1)[0]!
+  const compatible = stableVersion.test(core) &&
+    compareStableVersions(core, tool.versions.minimum) >= 0 &&
+    compareStableVersions(core, tool.versions.before) < 0
+  return { status: compatible ? 'ready' : 'incompatible', detectedVersion }
+}
+
+function prerequisites(value: unknown): void {
+  if (Array.isArray(value) && value.length > 16) invalid('prerequisites', 'at most 16 required tools')
+  const ids = new Set<string>()
+  list(value, 'prerequisites', (item, path) => {
+    const entry = object(item, path)
+    if (entry.kind !== 'executable') {
+      const name = typeof entry.id === 'string' && entry.id.length <= 64 && slug.test(entry.id) ? ' for ' + entry.id : ''
+      invalid(path + '.kind', '"executable" (unsupported prerequisite kind' + name + ')')
+    }
+    fields(entry, path, ['kind', 'id', 'label', 'versions', 'detect', 'installInstructions'])
+    const id = boundedString(entry.id, path + '.id', 64)
+    match(id, path + '.id', slug, 'a lowercase kebab-case identifier')
+    if (ids.has(id)) invalid(path + '.id', 'a unique prerequisite ID')
+    ids.add(id)
+    boundedString(entry.label, path + '.label', 128)
+
+    const versions = object(entry.versions, path + '.versions')
+    fields(versions, path + '.versions', ['minimum', 'before'])
+    const minimum = boundedString(versions.minimum, path + '.versions.minimum', 64)
+    const before = boundedString(versions.before, path + '.versions.before', 64)
+    match(minimum, path + '.versions.minimum', stableVersion, 'a stable major.minor.patch version')
+    match(before, path + '.versions.before', stableVersion, 'a stable major.minor.patch version')
+    if (compareStableVersions(minimum, before) >= 0) invalid(path + '.versions.before', 'a version greater than minimum')
+
+    const detect = object(entry.detect, path + '.detect')
+    fields(detect, path + '.detect', ['executable', 'versionFlag', 'stdoutPrefix'])
+    const executable = boundedString(detect.executable, path + '.detect.executable', 64)
+    match(executable, path + '.detect.executable', /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.exe)?$/, 'a bare executable name')
+    if (detect.versionFlag !== '--version' && detect.versionFlag !== '-version' && detect.versionFlag !== '-V') {
+      invalid(path + '.detect.versionFlag', '"--version", "-version", or "-V"')
+    }
+    if (Object.hasOwn(detect, 'stdoutPrefix')) {
+      const prefix = boundedString(detect.stdoutPrefix, path + '.detect.stdoutPrefix', 128)
+      if (/[^ -~]/.test(prefix)) invalid(path + '.detect.stdoutPrefix', 'a printable literal prefix')
+    }
+
+    const guidance = object(entry.installInstructions, path + '.installInstructions')
+    fields(guidance, path + '.installInstructions', ['darwin', 'linux', 'win32'])
+    const platforms = Object.entries(guidance)
+    if (!platforms.length) invalid(path + '.installInstructions', 'guidance for at least one platform')
+    for (const [platform, instructions] of platforms) {
+      boundedString(instructions, path + '.installInstructions.' + platform, 1024)
+    }
+  })
+}
+
 /** Return the validated declaration or throw a TypeError naming the invalid field. */
 export function readPluginManifest(value: unknown): PluginManifest {
   const plugin = object(value, 'manifest')
@@ -131,10 +246,20 @@ export function readPluginManifest(value: unknown): PluginManifest {
     invalid('runtimeApi', 'a range of full semantic versions with optional comparators')
   }
 
-  const detect = object(plugin.detect, 'detect')
-  command(detect.probe, 'detect.probe')
-  versionCapture(detect.versionPattern)
-  string(detect.installInstructions, 'detect.installInstructions')
+  if (Object.hasOwn(plugin, 'manifestVersion') || Object.hasOwn(plugin, 'prerequisites')) {
+    if (plugin.manifestVersion !== '0.2') invalid('manifestVersion', '"0.2" for prerequisite manifests')
+    if (range !== PREREQUISITE_RUNTIME_API) invalid('runtimeApi', 'exactly ' + PREREQUISITE_RUNTIME_API)
+    if (Object.hasOwn(plugin, 'detect')) invalid('detect', 'detection declared only per prerequisite in v0.2')
+    fields(plugin, 'manifest', [
+      'manifestVersion', 'id', 'version', 'runtimeApi', 'license', 'capabilities', 'use', 'settings', 'prerequisites',
+    ])
+    prerequisites(plugin.prerequisites)
+  } else {
+    const detect = object(plugin.detect, 'detect')
+    command(detect.probe, 'detect.probe')
+    versionCapture(detect.versionPattern)
+    string(detect.installInstructions, 'detect.installInstructions')
+  }
 
   const license = object(plugin.license, 'license')
   if (license.policy !== 'bundled' && license.policy !== 'installed-by-person' && license.policy !== 'not-allowed') {
@@ -156,9 +281,14 @@ export function readPluginManifest(value: unknown): PluginManifest {
 
 export const PLUGIN_CATALOGUE_SOURCE = 'https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins'
 
+export interface VerifiedPluginPin {
+  version: string
+  sha256: string
+}
+
 export interface PluginsLock {
   source: typeof PLUGIN_CATALOGUE_SOURCE
-  plugins: Readonly<Record<string, string>>
+  plugins: Readonly<Record<string, string | VerifiedPluginPin>>
 }
 
 /** Read the root plugin.json text supplied by the release reader. */
@@ -186,9 +316,60 @@ export function parsePluginsLock(json: string): PluginsLock {
     }
   }
 
-  for (const [id, version] of Object.entries(plugins)) {
+  for (const [id, entry] of Object.entries(plugins)) {
     match(id, 'lock.plugins key', slug, 'a lowercase kebab-case identifier')
-    match(version, 'lock.plugins.' + id, exactVersion, 'a semantic version (major.minor.patch)')
+    const path = 'lock.plugins.' + id
+    if (typeof entry === 'string') {
+      match(entry, path, exactVersion, 'a semantic version (major.minor.patch)')
+    } else {
+      const pin = object(entry, path)
+      match(pin.version, path + '.version', exactVersion, 'a semantic version (major.minor.patch)')
+      match(pin.sha256, path + '.sha256', /^[a-f0-9]{64}$/, 'a lowercase hexadecimal SHA-256')
+    }
   }
-  return { source: lock.source, plugins: plugins as Record<string, string> }
+  return { source: lock.source, plugins: plugins as PluginsLock['plugins'] }
 }
+
+export interface PluginSeatGrant {
+  seat: string
+  agentId: string
+  agentName: string
+  runtime: string
+  capabilities: readonly string[]
+}
+
+export interface PluginRequirementReview {
+  id: string
+  label: string
+  probe: Command
+  expected: string
+  guidance: string
+  readiness?: PrerequisiteReadiness
+}
+
+export type PluginReview =
+  | { id: string; version: string; status: 'unavailable'; reason: string }
+  | {
+      id: string
+      version: string
+      status: 'review' | 'declined' | 'blocked' | 'approved' | 'ready'
+      token: string
+      sha256: string
+      license: License
+      capabilities: readonly string[]
+      grants: readonly PluginSeatGrant[]
+      settings: PluginManifest['settings']
+      requirements: PluginRequirementReview[]
+      probeFolder?: string
+      reason?: string
+    }
+
+export interface PluginReviews {
+  node: { id: string; name: string }
+  plugins: PluginReview[]
+  seats?: { seat: string; agentName: string; capability: string; reason?: string }[]
+}
+
+export type PluginReviewAction =
+  | { kind: 'approve' | 'decline'; id: string; token: string }
+  | { kind: 'recheck'; id: string; token?: string }

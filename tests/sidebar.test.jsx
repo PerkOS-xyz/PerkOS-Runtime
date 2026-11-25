@@ -58,7 +58,7 @@ it('gives the open project a visible rail icon and every sidebar button a toolti
     expect(container.querySelector('.rail-adopt-link').title).toContain('Another workstation')
     for (const button of container.querySelectorAll('button')) expect(button.title).not.toBe('')
     expect(container.querySelector('.rail-project-name').title).toBe(project.name)
-    expect(container.querySelector('.rail-folder-path').title).toContain('No folder yet')
+    expect(container.querySelector('.rail-folder-path').textContent).toBe('Choose its folder to receive tasks')
   } finally { act(() => root.unmount()) }
 })
 

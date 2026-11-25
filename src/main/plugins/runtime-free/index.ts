@@ -60,9 +60,17 @@ async function errorText(response: Response, key: string | undefined): Promise<s
   return `HTTP ${response.status}`
 }
 
-async function get(url: string, provider: FreeProvider, key: string | undefined, signal: AbortSignal): Promise<Response> {
+async function request(url: string, provider: FreeProvider, key: string | undefined, signal: AbortSignal, body?: object): Promise<Response> {
   try {
-    return await fetch(url, { headers: { ...provider.headers, ...(key === undefined ? {} : { authorization: `Bearer ${key}` }) }, signal })
+    return await fetch(url, {
+      headers: {
+        ...provider.headers,
+        ...(key === undefined ? {} : { authorization: `Bearer ${key}` }),
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      signal,
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body), redirect: 'error' }),
+    })
   } catch {
     throw new ProviderError(`Could not reach ${provider.label}. Check the internet connection and try again.`)
   }
@@ -78,11 +86,11 @@ async function get(url: string, provider: FreeProvider, key: string | undefined,
 export async function listModels(provider: FreeProvider, key: string | undefined, signal: AbortSignal): Promise<string[]> {
   const keyRefused = `${provider.label} did not accept that key. Copy it again from ${provider.label} and paste it here.`
   if (provider.keyCheckUrl !== undefined && key !== undefined) {
-    const check = await get(provider.keyCheckUrl, provider, key, signal)
+    const check = await request(provider.keyCheckUrl, provider, key, signal)
     if (refused(check.status)) throw new ProviderError(keyRefused, check.status)
     if (!check.ok) throw new ProviderError(`${provider.label} answered ${await errorText(check, key)}. Try again in a minute.`, check.status)
   }
-  const response = await get(provider.modelsUrl ?? `${provider.baseUrl}/models`, provider, key, signal)
+  const response = await request(provider.modelsUrl ?? `${provider.baseUrl}/models`, provider, key, signal)
   if (refused(response.status)) throw new ProviderError(keyRefused, response.status)
   if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response, key)}. Try again in a minute.`, response.status)
   // Silent: a body that is not JSON lists no models, which is handled as an empty list.
@@ -110,6 +118,17 @@ export async function listModels(provider: FreeProvider, key: string | undefined
   if (models.length === 0) throw new ProviderError(`${provider.label} lists no free chat models right now. Try again later.`)
   windows.set(provider.id, { at: Date.now(), sizes, efforts })
   return models
+}
+
+/** Ollama's public catalog cannot prove a key works. A short chat can. */
+async function validateChatKey(url: string, provider: FreeProvider, key: string, models: readonly string[], signal: AbortSignal): Promise<void> {
+  const model = models.includes('gemma4:31b') ? 'gemma4:31b' : pickDefault(models, provider.prefer)
+  const response = await request(url, provider, key, signal, {
+    model, messages: [{ role: 'user', content: 'Reply OK.' }], stream: false, options: { num_predict: 4 },
+  })
+  if (refused(response.status)) throw new ProviderError(`${provider.label} did not accept that key. Copy it again from ${provider.label} and paste it here.`, response.status)
+  if (!response.ok) throw new ProviderError(`${provider.label} answered ${await errorText(response, key)}. Try again in a minute.`, response.status)
+  await response.body?.cancel()
 }
 
 /** The context window each provider gave for its models, from the last time its list was read. */
@@ -290,6 +309,9 @@ export function apply(ctx: Context, config: Config): void {
       ...(provider.keyPlaceholder === undefined ? {} : { keyPlaceholder: provider.keyPlaceholder }),
       ...(provider.caveat === undefined ? {} : { caveat: provider.caveat }),
       check: async (key, signal) => listModels(provider, key, signal),
+      ...(provider.keyChatCheckUrl === undefined ? {} : {
+        validateKey: (key, models, signal) => validateChatKey(provider.keyChatCheckUrl!, provider, key, models, signal),
+      }),
     }))
   }
   ctx.effect(() => ctx.runtimes.add(new FreeRuntime(ctx, providers)))

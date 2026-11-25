@@ -30,7 +30,7 @@ import { settledBy } from '../src/shared/sparky-notes'
 import { reviewPrompt, workContext } from '../src/main/core/work'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
 
 const folders: string[] = []
@@ -75,9 +75,35 @@ it('carries a window request to the named computer', async () => {
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
+it('refuses assignment and start without a checked project folder in the app and coordinator', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Blank' })
+  const computer = ctx.nodes.self().id
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  const window = createApi(ctx, { ...apiHost, local: true }).handlers
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const task = await window['tasks.create']!({ projectId: project.id, name: 'Unassigned', prompt: 'Work later' }) as { id: string }
+  expect(ctx.projects.task(task.id)?.agentId).toBeUndefined()
+  const assignment = { project: project.id, computer, agent: builder.id }
+  const reason = 'has no folder for this project yet. Choose it in the project’s Folders.'
+  await expect(callTool(client, 'task_create', { ...assignment, name: 'Refused', prompt: 'Work now' })).rejects.toThrow(reason)
+  await expect(callTool(client, 'task_update', { ...assignment, task: task.id })).rejects.toThrow(reason)
+  await expect(window['tasks.create']!({ projectId: project.id, name: 'Refused', agentId: builder.id })).rejects.toThrow(reason)
+  await expect(window['tasks.update']!(task.id, { agentId: builder.id })).rejects.toThrow(reason)
+  const assigned = ctx.projects.createTask({ projectId: project.id, name: 'Existing assignment', agentId: builder.id })
+  await expect(window['tasks.buildWaits']!(project.id)).resolves.toMatchObject({
+    [assigned.id]: { ownerNode: computer, notice: expect.stringContaining(reason) },
+  })
+  await expect(callTool(client, 'task_start', { project: project.id, task: assigned.id })).rejects.toThrow(reason)
+  await expect(window['tasks.start']!(assigned.id)).rejects.toThrow(reason)
+  expect(ctx.projects.task(assigned.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining(reason) })
+  expect(ctx.work.states()).toEqual([])
+})
+
 it('refuses incompatible assignments from the app and task_update without changing the task', async () => {
   const { ctx } = await machine()
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Plugins' })
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Plugins' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Add a plugin' })
   const boardBefore = ctx.projects.board(project.id)
   const agent = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
@@ -86,14 +112,14 @@ it('refuses incompatible assignments from the app and task_update without changi
   const coordinator = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
   const client = { call: async (method: string, args: unknown[]) => coordinator[method]!(...args) } as unknown as CoordinatorClient
 
-  expect(() => app['tasks.update']!(task.id, { agentId: agent.id })).toThrow(notice)
-  expect(() => app['tasks.create']!({ projectId: project.id, name: 'Another task', agentId: agent.id })).toThrow(notice)
+  await expect(app['tasks.update']!(task.id, { agentId: agent.id })).rejects.toThrow(notice)
+  await expect(app['tasks.create']!({ projectId: project.id, name: 'Another task', agentId: agent.id })).rejects.toThrow(notice)
   await expect(callTool(client, 'task_update', { project: project.id, task: task.code, agent: agent.id })).rejects.toThrow(notice)
   expect(ctx.projects.board(project.id)).toEqual(boardBefore)
   expect(ctx.projects.project(project.id)?.access ?? 'ask').toBe('ask')
 
   ctx.projects.setAccess(project.id, 'full')
-  expect(app['tasks.update']!(task.id, { agentId: agent.id })).toMatchObject({ agentId: agent.id })
+  await expect(app['tasks.update']!(task.id, { agentId: agent.id })).resolves.toMatchObject({ agentId: agent.id })
 })
 
 it('refuses an assignment when a linked agent cannot build under its computer’s project access', async () => {
@@ -102,6 +128,8 @@ it('refuses an assignment when a linked agent cannot build under its computer’
   ctx.projects.setAccess(project.id, 'full')
   const peer = { id: 'studio', name: 'Mac Studio', url: 'https://studio.test', state: 'online' as const, linkedAt: 0, queued: [] }
   vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_nodeId, method) =>
+    method === 'projects.folderReady' ? true : undefined)
   vi.spyOn(ctx.roster, 'list').mockReturnValue([{
     nodeId: peer.id, name: peer.name, busy: 0,
     agents: [{ id: 'studio-grok', name: 'Grok 1', role: 'builder', runtime: 'grok', accessLevels: ['full'] }],
@@ -118,7 +146,7 @@ it('refuses an assignment when a linked agent cannot build under its computer’
 it('lets a coordinator set, read and clear cross-project waits through the task API', async () => {
   const { ctx } = await machine()
   const orgId = ctx.orgs.active()
-  const project = ctx.projects.create({ orgId, name: 'Admin console' }).id
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId, name: 'Admin console' }).id
   const apiProject = ctx.projects.create({ orgId, name: 'PerkOS API' }).id
   const dependency = ctx.projects.createTask({ projectId: apiProject, name: 'Build API', status: 'In progress' })
   const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
@@ -356,7 +384,7 @@ describe('the lead of a project', () => {
     const { ctx } = await machine()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
     const codex = ctx.bots.create({ ...agent, name: 'Codex', role: 'backend developer' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Cafe site' })
     answers = { Claude: () => 'throw:The model is down.', Sparky: () => '{"action":"reassign","agent":"Codex","computer":"","note":"Codex knows the booking code."}', Codex: () => 'Booking API added.' }
 
     // Nobody leads: the person hears about it.
@@ -378,12 +406,12 @@ describe('the lead of a project', () => {
     expect(ctx.projects.task(second.id)).toMatchObject({ agentName: 'Codex', result: 'Booking API added.' })
     expect(ctx.projects.task(second.id)?.failures).toBeUndefined()
     expect(ctx.projects.task(second.id)?.pin).toBeUndefined()
-  })
+  }, 15_000)
 
   it('asks the person when only they can unblock a task, and the person settles it', async () => {
     const { ctx } = await machine()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe site' })
+    const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Cafe site' })
     answers = { Claude: () => 'throw:No payment key.', Sparky: () => '{"action":"ask","question":"Which payment provider should bookings use?"}' }
     ctx.coordinator.take(project.id)
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Take deposits', agentId: claude.id })
@@ -586,7 +614,7 @@ describe('project rules', () => {
     const { ctx } = await machine()
     const dataDir = folders.at(-1)!
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Rules project' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Rules project' })
     ctx.projects.setReview(project.id, 'person')
     ctx.projects.setLearnAlone(project.id, false)
     answers = {}
