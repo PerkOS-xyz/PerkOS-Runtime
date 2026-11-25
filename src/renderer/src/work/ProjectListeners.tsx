@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Listener, ListenerRun, ListenerTestResult, ListenerWebhookEndpoint, PerkosApi, Task } from '../../../shared/contract'
-import { compileListenerRule, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
+import { compileListenerRule, LISTENER_CLOUD_UNAVAILABLE, LISTENER_RULE_EXAMPLE } from '../../../shared/listeners'
 import type { Crew } from './crews'
 
 const source = { kind: 'local-webhook' } as const
@@ -8,6 +8,7 @@ const example = JSON.stringify({ event: 'invoice.paid', environment: 'production
 const message = (failure: unknown) => failure instanceof Error ? failure.message : String(failure)
 const outcomes: Record<ListenerRun['outcome']['status'], string> = {
   queued: 'Queued',
+  'cloud-received': 'Accepted from Cloud',
   paused: 'Skipped while paused',
   expired: 'Expired before dispatch',
   'no-match': 'Rule did not match',
@@ -87,7 +88,12 @@ export function ProjectListeners({ projectId, crews, tasks, onOpenTask }: {
       finally { setSaving(false) }
     }}>
       <fieldset disabled={saving}>
-        <legend>Local webhook</legend>
+        <legend>Listener setup</legend>
+        <label className="field">Source<select name="source" defaultValue={source.kind} aria-describedby="listener-cloud-unavailable">
+          <option value="local-webhook">Local webhook</option>
+          <option value="cloud-webhook" disabled>Cloud webhook (unavailable)</option>
+        </select></label>
+        <p id="listener-cloud-unavailable">{LISTENER_CLOUD_UNAVAILABLE}</p>
         <label className="field">Name<input name="name" required maxLength={120} /></label>
         <label className="field">Rule<input name="rule" value={rule} onChange={event => setRule(event.target.value)} required maxLength={2048} placeholder={LISTENER_RULE_EXAMPLE} /></label>
         {interpreted.text && <p>Interpreted rule · {interpreted.text}</p>}

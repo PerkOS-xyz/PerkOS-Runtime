@@ -2541,6 +2541,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .rail-folder-path { grid-column: 2 / 4; font-family: var(--font-mono); font-size: 10.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .rail-folder-path[data-none='true'] { color: var(--text-faint); white-space: normal; }
 .rail-folder-field { grid-column: 1 / 4; }
+.rail-folder-setup { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.rail-folder-setup p { margin: 2px 0; }
+.rail-folder-setup code { display: block; color: var(--text); }
+.rail-folder-setup input { box-sizing: border-box; width: 100%; font: inherit; color: var(--text); background: var(--transparent); border: 1px solid var(--line-strong); border-radius: 4px; padding: 4px; }
+.rail-folder-setup progress { display: block; max-width: 100%; accent-color: var(--ember-soft); }
+.rail-folder-setup .rail-folder-change { justify-self: start; margin-right: 5px; }
 /* The path field, narrow: the path takes its own line, the buttons go under it. */
 .rail-folder-field .folder-chip { flex-wrap: wrap; border-radius: 10px; margin-top: 4px; padding: 5px 6px 5px 8px; row-gap: 4px; }
 .rail-folder-field .folder-chip input { flex: 1 1 100%; font-size: 11px; }

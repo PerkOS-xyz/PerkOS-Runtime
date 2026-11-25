@@ -51,6 +51,7 @@ const measure = {
 
 export default [
   { name: 'board', component: 'ShotBoard', check, measure },
+  { name: 'board-folder-setup', component: 'ShotBoard', query: { shot: 'board', folderSetup: 'true' }, ready: '.rail-folder-setup progress' },
   { name: 'board-maximized', component: 'ShotBoard', query: { shot: 'board', maximized: 'true' }, measure },
   { name: 'desk-sparky', component: 'ShotBoard', prepare: context => checkDeskLayout(context) },
   { name: 'desk-project-chat', component: 'ShotBoard' },

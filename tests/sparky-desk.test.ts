@@ -1,4 +1,7 @@
 import { linkComputers } from './link-fixture'
+import * as projectFolderClone from '../src/main/core/project-folder-clone'
+import { projectDestination } from '../src/main/core/project-folder-preview'
+import { linkGrants } from '../src/main/link-permission'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -108,6 +111,115 @@ const signedOut: RuntimeStatus = {
   models: ['plan-model'], defaultModel: 'plan-model', actions: [{ id: 'login', label: 'Sign in' }],
   cli: { installed: true, signedIn: false, connected: true, login: 'login' },
 }
+
+it.each(['ready', 'failed'] as const)('offers checkout setup, waits for desktop Do it, and reports %s in chat', async state => {
+  let finishClone = () => {}
+  const cloning = new Promise<void>(resolve => { finishClone = resolve })
+  const clone = vi.spyOn(projectFolderClone, 'cloneProjectFolder').mockImplementation(async (_proposal, staging, _signal, progress) => {
+    if (state === 'failed') throw new projectFolderClone.FolderCloneError('sign-in')
+    progress('Receiving objects', 25)
+    progress('Receiving objects', 26)
+    progress('Receiving objects', 50)
+    await cloning
+    testCheckout(staging, join(staging, 'checkout'), 'https://github.com/cafe/website.git')
+  })
+  const ctx = await core()
+  try {
+    vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', dataDir)
+    const repository = { owner: 'cafe', name: 'website', revision: 1 }
+    const destination = projectDestination(repository)
+    ctx.nodes.rename('Omarchy')
+    const sparky = sparkyOf(ctx.bots.list())!
+    const peer = 'source-computer'
+    const remoteHost: ApiHost = { local: false, peer, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const desktop = createApi(ctx, { ...remoteHost, asking: AT_THE_WINDOW }).handlers
+    const agent = createApi(ctx, { ...remoteHost, asking: { for: { kind: 'agent', agentId: 'agent' } } }).handlers
+    linkGrants.set(ctx.root, node => node === peer ? {
+      projects: ['cafe-project'], agents: [sparky.id], may: ['see state', 'talk to agents', 'change folders and settings'],
+      givenAt: Date.now(), givenBy: 'person', completed: 0,
+    } : undefined)
+    await desktop['projects.adopt']!({ id: 'cafe-project', name: 'Coffee shop', repository })
+    const history = () => ctx.sparkyDesk.chatHistory(sparky.id, false, true)
+    await vi.waitFor(() => expect(history().at(-1)?.card).toMatchObject({ kind: 'proposal', folderProjectId: 'cafe-project' }))
+    expect(ctx.projects.project('cafe-project')?.folder).toBeUndefined()
+    const words = state === 'ready' ? 'work on this project from Omarchy' : 'Bring the Coffee shop project to this computer.'
+    const wrongTarget = await desktop['chats.send']!(sparky.id, 'work on this project from Studio', 'wrong-target') as { turnId: string }
+    await vi.waitFor(() => expect(history().find(message => message.id === wrongTarget.turnId)).toMatchObject({
+      content: 'Open Sparky’s chat on Studio to set up the project there.',
+    }))
+    expect(history().find(message => message.id === wrongTarget.turnId)?.card).toBeUndefined()
+    const { turnId } = await desktop['chats.send']!(sparky.id, words, 'request-folder') as { turnId: string }
+    await vi.waitFor(() => expect(history().at(-1)).toMatchObject({
+      id: turnId, card: { intro: 'Set up Coffee shop on Omarchy.', available: true, buttonOnly: true, folderProjectId: 'cafe-project',
+        rows: [{ label: 'Clone cafe/website', details: [destination, expect.stringContaining('free on')] }] },
+    }))
+    expect(history().find(message => message.id !== turnId && message.card?.kind === 'proposal')?.card).toMatchObject({ available: false })
+    expect(ctx.projects.project('cafe-project')?.folder).toBeUndefined()
+    expect(clone).not.toHaveBeenCalled()
+    expect(() => agent['projects.folderDecide']!('cafe-project', turnId, true)).toThrow()
+    await desktop['projects.folderDecide']!('cafe-project', turnId, true)
+    expect(history().find(message => message.id === 'result-' + turnId)?.content).toBe('Checking the folder for Coffee shop.')
+    const updates = () => history().filter(message => message.replyTo === turnId).map(message => message.content)
+    if (state === 'ready') {
+      await vi.waitFor(() => expect(updates()).toEqual([
+        'Cloning the repository for Coffee shop.', 'Coffee shop: Receiving objects (25%).', 'Coffee shop: Receiving objects (50%).',
+      ]))
+      expect(ctx.projects.projectFolderJob('cafe-project')?.state).toBe('cloning')
+      finishClone()
+    }
+    const outcome = state === 'ready' ? `Folder set to ${destination}.`
+      : `Folder setup failed. Sign in to GitHub on ${ctx.nodes.self().name}`
+    await vi.waitFor(() => expect(history().at(-1)).toMatchObject({
+      role: 'assistant', replyTo: turnId, content: expect.stringContaining(outcome),
+    }))
+    if (state === 'ready') expect(updates().slice(-2)).toEqual([
+      'Verifying the checkout for Coffee shop.', expect.stringContaining(outcome),
+    ])
+    expect(ctx.sparkyDesk.chatHistory(sparky.id, false).some(message => message.sparkyFolderJob !== undefined)).toBe(false)
+    expect(ctx.projects.projectFolderJob('cafe-project')?.state).toBe(state)
+    expect(ctx.projects.project('cafe-project')?.folder).toBe(state === 'ready' ? destination : undefined)
+    expect(clone).toHaveBeenCalledOnce()
+    expect(requests).toHaveLength(0)
+  } finally {
+    finishClone()
+    linkGrants.delete(ctx.root)
+    clone.mockRestore()
+    vi.unstubAllEnvs()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reports an interrupted folder setup in its original chat after restart', async () => {
+  const ctx = await core()
+  const chatId = sparkyOf(ctx.bots.list())!.id
+  const projectId = 'cafe-project'
+  const proposalId = 'folder-proposal'
+  const jobId = 'folder-job'
+  try {
+    ctx.projects.adopt({ id: projectId, name: 'Coffee shop' })
+    ctx.chats.postOnce(chatId, {
+      id: 'result-' + proposalId, role: 'assistant', content: 'Checking the folder for Coffee shop.', at: Date.now(),
+      sparkyProposalResult: { proposalId, outcomes: ['done'] }, sparkyFolderJob: { projectId, jobId },
+    })
+    const jobs = join(dataDir, 'project-folder-jobs')
+    mkdirSync(jobs)
+    writeFileSync(join(jobs, projectId + '.json'), JSON.stringify({
+      job: { id: jobId, state: 'cloning', destination: join(dataDir, 'checkout') },
+    }))
+  } finally {
+    await ctx.fiber.dispose()
+  }
+
+  const reopened = await core()
+  try {
+    expect(reopened.chats.history(chatId).at(-1)).toMatchObject({
+      replyTo: proposalId, content: expect.stringContaining('Folder setup interrupted.'),
+    })
+    expect(reopened.projects.projectFolderJob(projectId)?.state).toBe('interrupted')
+  } finally {
+    await reopened.fiber.dispose()
+  }
+})
 
 describe('Sparky recovery', () => {
   it('keeps a signed-out request through restart, then answers it once after sign-in', async () => {
@@ -1644,7 +1756,8 @@ describe('Sparky proposals', () => {
       await first.decide(true)
       const second = await offer(ctx, project.id, [latest])
       await second.decide(false)
-      contextWindow = 6_650
+      // Leave room for the compact record alongside the current proposal and computer status.
+      contextWindow = 7_200
       answer = 'I found both proposals.'
       ctx.sparkyDesk.send(project.id, 'Compare my recent proposals.')
       await until(() => requests.length === 3)

@@ -7,6 +7,8 @@
  */
 import type { ProjectOverview, ProjectThread } from './contract'
 
+export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
+
 /** One dot on a project's row. `undefined` nodeId means this computer. */
 export interface NodeChip {
   nodeId: string | undefined
@@ -21,6 +23,7 @@ export interface NodeChip {
   /** Where the project's agents work on that node; none until it chooses a folder there. */
   folder?: string
   folderReady?: boolean
+  folderProvisioning?: true
   /** The project's business on that node, whose agents may take its tasks there. */
   orgId: string
 }
@@ -110,6 +113,7 @@ export function joinProjectOverviews(input: {
       state: chipState,
       offline: source.offline,
       ...(overview.folder === undefined ? {} : { folder: overview.folder }),
+      ...(overview.folderProvisioning ? { folderProvisioning: true } : {}),
       ...(overview.folderReady === undefined ? {} : { folderReady: overview.folderReady }),
       orgId: overview.orgId,
     })

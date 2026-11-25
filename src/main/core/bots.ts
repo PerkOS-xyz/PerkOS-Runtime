@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { readAgentAccess, type AgentAccessResult } from '../../shared/agent-access'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
 import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
 import { lastRunModel, readRuntimeIdentity } from '../../shared/model'
@@ -19,6 +20,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** The bot list changed. */
     'bots/changed'(bots: Bot[]): void
+    'bots/accessChanged'(bot: Bot): void
   }
 }
 
@@ -68,7 +70,8 @@ function readBot(value: unknown): Bot | undefined {
   const denied = bot.commandDeniedUntil
   const commandDeniedUntil = typeof denied === 'object' && denied !== null
     ? Object.fromEntries(Object.entries(denied).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) : {}
-  return { id, name, role, avatar, ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  const accessCheck = readAgentAccess(bot.accessCheck)
+  return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -133,6 +136,7 @@ export class Bots extends Service {
     const bot: Bot = { ...clean({ ...draft, orgId }), id: randomUUID(), createdAt: Date.now() }
     this.items.push(bot)
     this.save()
+    this.ctx.emit('bots/accessChanged', bot)
     return bot
   }
 
@@ -140,7 +144,7 @@ export class Bots extends Service {
     const source = this.get(id)
     if (source === undefined) throw new Error('The source agent no longer exists on this computer.')
     const { id: _id, name: _name, createdAt: _created, observedRuntime: _observed,
-      commandOutcome: _outcome, commandDeniedUntil: _denied, ...settings } = source
+      commandOutcome: _outcome, commandDeniedUntil: _denied, accessCheck: _access, ...settings } = source
     const copies = copyNames(names, this.items.map(bot => bot.name)).map(name => ({
       ...settings, name, id: randomUUID(), createdAt: Date.now(),
     }))
@@ -148,6 +152,7 @@ export class Bots extends Service {
     this.persist(items)
     this.items = items
     this.ctx.emit('bots/changed', this.list())
+    for (const bot of copies) this.ctx.emit('bots/accessChanged', bot)
     return copies
   }
 
@@ -161,9 +166,23 @@ export class Bots extends Service {
     const current = this.items[index]
     if (current === undefined) throw new Error('That agent no longer exists.')
     const next: Bot = { ...(current.runtime !== (patch.runtime ?? current.runtime) || current.commandOutcome === undefined ? {} : { commandOutcome: current.commandOutcome }), ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...(current.commandDeniedUntil === undefined ? {} : { commandDeniedUntil: current.commandDeniedUntil }), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
+    if (current.accessCheck !== undefined) next.accessCheck = current.accessCheck
     this.items[index] = next
     this.save()
+    if (current.runtime !== next.runtime || current.model !== next.model || current.effort !== next.effort
+      || current.orgId !== next.orgId) this.ctx.emit('bots/accessChanged', next)
     return next
+  }
+
+  saveAccessCheck(id: string, result: AgentAccessResult): void {
+    const bot = this.get(id)
+    if (!bot) return
+    bot.accessCheck = result
+    if (result.passed.run) {
+      bot.commandOutcome = 'ran'
+      delete bot.commandDeniedUntil
+    }
+    this.save()
   }
 
   observeCommand(id: string, outcome: CommandOutcome | undefined, projectId?: string, runtime?: string): void {

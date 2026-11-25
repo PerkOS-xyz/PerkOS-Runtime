@@ -6,6 +6,7 @@ import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { withoutAction, withoutActions } from '../../../shared/sparky-actions'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { AnswerText, Conversation, type LiveTurn } from '../chat/Conversation'
+import { ProposalCard } from '../chat/ProposalCard'
 import { FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ago } from './useNodes'
@@ -159,6 +160,16 @@ export function NodeChat({ node, bot, runtime }: { node: NodeView; bot: Bot; run
         placeholder={online ? `Message ${bot.name} on ${node.name}` : `Write to ${bot.name}; it goes when ${node.name} is back`}
         onAnswer={async (approvalId, allow) => {
           await window.perkos.nodes.call(node.id, 'chats.answer', [approvalId, allow])
+        }}
+        card={message => {
+          const proposal = message.card
+          const id = message.id
+          if (proposal?.kind !== 'proposal' || proposal.folderProjectId === undefined || id === undefined) return undefined
+          const projectId = proposal.folderProjectId
+          const settled = history.some(item => item.sparkyProposalResult?.proposalId === id || item.card?.kind === 'proposal' && item.card.replaces?.includes(id))
+          return <ProposalCard proposal={proposal} at={message.at} active={!onDevice && proposal.available && !settled}
+            blockedReason={online ? undefined : `${node.name} is offline.`}
+            onDecision={accept => call('projects.folderDecide', [projectId, id, accept])} />
         }}
         above={queued.length === 0 ? undefined : <Queue items={queued} node={node} bot={bot} busy={live !== undefined} />}
         onSend={text => {

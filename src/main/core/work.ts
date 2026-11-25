@@ -39,7 +39,7 @@ import { resolveBoardColumn } from '../../shared/board-columns'
  * the tasks the person accepts.
  */
 import { coverage } from '../../shared/review-coverage'
-import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
+import { changedLineCount, diffBudget, diffCharacters, diffSize, editedSinceReview, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, matchesReviewerBusiness, reviewBusiness, waitingForReviewer, reviewTimeout, reviewerHistory, REVIEW_HISTORY_MS, expectedWait, reviewDeadline, MAX_MERGE_MAX_DIFF, REVIEW_ROUND_CAP } from '../../shared/review'
 import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, THINKING } from '../../shared/activity'
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
@@ -56,6 +56,8 @@ import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, Build
 import { buildAgentExclusion, buildNodeExclusion, neverStarted } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
+import { agentAccessBlock } from '../../shared/agent-access'
+import { buildWorkspace, runAgentAccess } from './agent-access'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { leftover, wasMerged } from '../../shared/leftover'
@@ -63,10 +65,10 @@ import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
-import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
+import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
-import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
+import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { PAUSED } from './brakes'
@@ -494,6 +496,7 @@ export class Work extends Service {
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
+  private readonly accessChecks = new Map<string, { stop: AbortController; project?: Project }>()
   private readonly reconciling = new Map<string, Promise<PullRequestState>>()
 
   constructor(ctx: Context, config: WorkConfig) {
@@ -502,6 +505,7 @@ export class Work extends Service {
       this.disposed = true
       this.activity.dispose()
       this.sizeRetryStop.abort()
+      for (const check of this.accessChecks.values()) check.stop.abort()
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
@@ -532,7 +536,30 @@ export class Work extends Service {
       }
       retryReviews()
     }
+    const changedAccess = (before: Project, after: Project): boolean =>
+      before.folder !== after.folder || before.access !== after.access || JSON.stringify(before.allow) !== JSON.stringify(after.allow)
+    let accessProjects = new Map(ctx.projects.list().map(project => [project.id, project]))
+    ctx.on('bots/accessChanged', agent => {
+      const available = ctx.projects.list().filter(project => project.folder !== undefined && (agent.orgId === undefined || project.orgId === agent.orgId))
+      const previous = this.accessChecks.get(agent.id)
+      const project = available.find(project => project.id === previous?.project?.id) ?? available[0]
+      previous?.stop.abort()
+      if (project) this.checkAgentAccess(agent.id, project)
+    })
+    ctx.on('projects/changed', projects => {
+      const previous = accessProjects
+      accessProjects = new Map(projects.map(project => [project.id, project]))
+      for (const project of projects) {
+        const before = previous.get(project.id)
+        if (!before?.folder || !project.folder || !changedAccess(before, project)) continue
+        for (const agent of ctx.bots.list()) {
+          if (agent.orgId !== undefined && agent.orgId !== project.orgId) continue
+          this.checkAgentAccess(agent.id, project)
+        }
+      }
+    })
     ctx.on('bots/changed', () => {
+      for (const [id, check] of this.accessChecks) if (!ctx.bots.get(id)) check.stop.abort()
       reviewersChanged()
       this.next()
     })
@@ -2142,6 +2169,8 @@ export class Work extends Service {
         && (task.agentId !== seat.agentId || task.ownerNode !== seat.nodeId)) {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
+      const accessBlock = agentAccessBlock(agent.accessCheck)
+      if (accessBlock) throw new Error(accessBlock)
       if (cannotRunCommands(agent)) throw new Error(`${agent.name} cannot run commands.`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
       const exclusion = buildAgentExclusion(project, self, agent.id) ?? (neverStarted(task) ? buildNodeExclusion(project, self) : undefined)
@@ -4160,6 +4189,10 @@ export class Work extends Service {
             .map(each => this.ctx.projects.reviewRecord(project.id, each.id)!)
           const failedPart = (each: ReviewRecord): boolean => each.state === 'failed' || each.state === 'cancelled' || each.state === 'not started'
           for (const each of group) {
+            if (each.state === 'asked the person' && invalidReviewerVerdict(each)) {
+              each.state = 'failed'
+              each.note = INVALID_REVIEW_VERDICT
+            }
             if (each.state === 'approved' && coverage(each) === 'unproved') {
               each.state = 'failed'
               each.note = 'Reviewer did not confirm reading this part.'
@@ -4182,19 +4215,27 @@ export class Work extends Service {
             for (const each of expired) this.ctx.projects.expireReviewPart(each)
             continue
           }
-          for (const failed of group.filter(each => failedPart(each) && !each.part?.retry && each.alternate)) {
-            const retryId = `${failed.id}:retry`
-            if (group.some(each => each.id === retryId)) continue
-            const alternate = failed.alternate!
-            this.ctx.projects.createReview({
-              ...failed, ...alternate, observedRuntime: undefined, firstLineMs: undefined, starts: undefined, reasons: undefined, decision: undefined, look: undefined, parts: undefined, read: undefined, id: retryId, part: { ...failed.part!, retry: true },
-              alternate: undefined, expiredAt: undefined, state: 'queued', note: '',
-              createdAt: Date.now(), startedAt: undefined, finishedAt: undefined,
-            })
-          }
           const byIndex = new Map(group.map(each => [each.part!.index, each]))
           const latest = Array.from({ length: record.part.total }, (_, index) => byIndex.get(index + 1))
-          if (latest.some(each => !each || each.finishedAt === undefined || (failedPart(each) && !each.part?.retry && each.alternate))) continue
+          let retried = false
+          for (const failed of latest) {
+            if (failed === undefined || !failedPart(failed)) continue
+            const allowed = (reviewer: Pick<TaskReview, 'nodeId' | 'agentId'>): boolean => {
+              const id = reviewer.nodeId + ':' + reviewer.agentId
+              return !project.excludedReviewAgents?.includes(id) && (this.ctx.projects.reviewerVerdicts().get(id)?.invalid ?? 0) < 3
+            }
+            const same = invalidReviewerVerdict(failed) && !failed.id.endsWith(':verdict') && allowed(failed)
+            const alternate = failed.alternate
+            if (!same && (failed.part?.retry || alternate === undefined || !allowed(alternate))) continue
+            const retryId = failed.id + (same ? ':verdict' : ':retry')
+            this.ctx.projects.createReview({
+              ...failed, ...(same ? {} : alternate), observedRuntime: undefined, firstLineMs: undefined, starts: undefined, reasons: undefined, decision: undefined, look: undefined, parts: undefined, read: undefined, id: retryId, part: { ...failed.part!, retry: failed.part?.retry || !same },
+              alternate: same ? alternate : undefined, expiredAt: undefined, state: 'queued', note: '',
+              createdAt: Date.now(), startedAt: undefined, finishedAt: undefined,
+            })
+            retried = true
+          }
+          if (retried || latest.some(each => !each || each.finishedAt === undefined)) continue
           const results = latest as ReviewRecord[]
           const parts = results.map(each => ({
             files: each.part!.files, state: each.state, reviewer: each.agentName, node: each.nodeName,
@@ -4321,11 +4362,13 @@ export class Work extends Service {
           this.ctx.get('coordinator')?.ask(task, stopped ? BUILDER_STOPPED.trimEnd() : ASKS_TO_DECIDE, undefined,
             stopped ? record.note.slice(BUILDER_STOPPED.length) : record.note)
           this.ctx.get('log')?.write('info', 'review.asked_person', { ...reviewJournal(record, task), by: REVIEWER, msg: record.note, data: { decision: record.decision } })
-        } else if (record.state === 'asked the person' && record.finishedAt !== undefined) {
-          // A computer not updated yet still hands a look to the person: under these rules that is no decision, so
-          // it is no verdict either. Another reviewer reads it; it never stops the task for the person.
-          recordTask(task.id, { reviewAttempt: null, reviewNotice: OLD_LOOK_VERDICT, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, failed: true } }) })
-          this.ctx.get('log')?.write('info', 'review.failed', { ...reviewJournal(record, task), msg: OLD_LOOK_VERDICT, data: { ...reviewTiming(record, record.startedAt, record.firstLineMs, record.finishedAt), ...reviewResult(OLD_LOOK_VERDICT, task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP) } })
+        } else if (!record.part && record.finishedAt !== undefined && invalidReviewerVerdict(record)) {
+          const retry = task.reviewRetry
+          const identity = record.nodeId + ':' + record.agentId
+          recordTask(task.id, { reviewAttempt: null, reviewNotice: INVALID_REVIEW_VERDICT, ...(retry === undefined ? {} : {
+            reviewRetry: { ...retry, attempts: Math.max(0, retry.attempts - 1), failed: true, invalidReviewers: [...(retry.invalidReviewers ?? []), identity] },
+          }) })
+          if (record.state === 'asked the person') this.ctx.get('log')?.write('info', 'review.failed', { ...reviewJournal(record, task), msg: INVALID_REVIEW_VERDICT })
         } else if ((record.state === 'failed' || record.state === 'not started' || record.state === 'cancelled') && record.finishedAt !== undefined) {
           if (record.part) {
             recordTask(task.id, { reviewAttempt: null, reviewNotice: `Multipart review failed. The person needs to review this task.\n${record.note}`, reviewRetry: null })
@@ -4338,6 +4381,7 @@ export class Work extends Service {
             continue
           }
           const updateDraining = record.note === REVIEW_UPDATE_DRAINING
+          const reviewerUnavailable = record.note === REVIEWER_UNAVAILABLE
           const timedOut = /timed out|before the deadline/i.test(record.note)
           const timeoutReviewers = [...(retry?.source === retrySource(task) ? retry.timeoutReviewers ?? [] : []), ...(timedOut ? [`${record.nodeId}:${record.agentId}`] : [])]
           const timeoutRuntimes = [...(retry?.source === retrySource(task) ? retry.timeoutRuntimes ?? [] : []), ...(timedOut ? [record.runtime ?? this.ctx.bots.get(record.agentId)?.runtime ?? `${record.nodeId}:${record.agentId}`] : [])]
@@ -4346,7 +4390,7 @@ export class Work extends Service {
           const notice = timedOut && (bothRuntimes || new Set(timeoutReviewers).size < timeoutReviewers.length)
             ? `${bothRuntimes ? 'Both reviewers ran out of time' : 'The reviewer ran out of time twice'} (${record.changedLines ?? 0} changed lines). The person needs to review this task.`
             : record.note
-          recordTask(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - ((runtimeSignedOut(record.note) || updateDraining) ? 1 : 0)), failed: record.state !== 'cancelled' && !updateDraining && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large') } }) })
+          recordTask(task.id, { reviewAttempt: null, reviewNotice: notice, ...(task.reviewRetry === undefined ? {} : { reviewRetry: { ...task.reviewRetry, timeoutReviewers, timeoutRuntimes, attempts: Math.max(0, task.reviewRetry.attempts - ((runtimeSignedOut(record.note) || updateDraining || reviewerUnavailable) ? 1 : 0)), failed: reviewerUnavailable || (record.state !== 'cancelled' && !updateDraining && record.note !== 'Review stopped.' && !record.note.startsWith('Waiting for you: diff too large')) } }) })
         }
       }
       const coordinator = this.ctx.get('coordinator')
@@ -4490,7 +4534,7 @@ export class Work extends Service {
     const retry = task.reviewRetry
     // Three attempts per app version: an update may have fixed what made the reviews fail.
     if (retry?.source === retrySource(task) && retry.version === (this.ctx.nodes.self().version ?? 'unknown') && retry.attempts >= MAX_REVIEW_ATTEMPTS) return false
-    return task.reviewNotice?.startsWith('Reviewer timed out.') === true || task.reviewNotice?.includes('before the deadline') === true
+    return task.reviewNotice === INVALID_REVIEW_VERDICT || task.reviewNotice?.startsWith('Reviewer timed out.') === true || task.reviewNotice?.includes('before the deadline') === true
       || retry?.failed === true || task.reviews?.some(record => record.state === 'failed' && record.note === task.reviewNotice && !record.note.includes('stopped') && !record.note.includes('cancelled')) === true || task.reviewNotice?.startsWith('Waiting for you: diff too large') === true
   }
 
@@ -4544,13 +4588,18 @@ export class Work extends Service {
     const local = { nodeId: self.id, name: self.name, fullAccessProjects: undefined, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
     const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && node.updateDraining !== true)]
-    return nodes.flatMap(node => node.agents.filter(agent => (!requireAccess || (node.nodeId === self.id
-      ? localRuntimeAccess(this.ctx, agent.runtime ?? '').includes(project.access ?? 'ask')
-      : supportsRemoteAccess(project, node, agent.runtime, 'accessLevels' in agent ? agent.accessLevels : undefined)))
-      && (!workflow || this.matchesReviewSeat(task, project.id, { nodeId: node.nodeId, agentId: agent.id }))
-      && agent.role.trim().toLowerCase() === 'reviewer'
-      && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
-      && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)).map(agent => ({ node, agent })))
+    const verdicts = this.ctx.projects.reviewerVerdicts()
+    return nodes.flatMap(node => node.agents.filter(agent => {
+      const id = node.nodeId + ':' + agent.id
+      return !project.excludedReviewAgents?.includes(id) && (verdicts.get(id)?.invalid ?? 0) < 3
+        && (!requireAccess || (node.nodeId === self.id
+          ? localRuntimeAccess(this.ctx, agent.runtime ?? '').includes(project.access ?? 'ask')
+          : supportsRemoteAccess(project, node, agent.runtime, 'accessLevels' in agent ? agent.accessLevels : undefined)))
+        && (!workflow || this.matchesReviewSeat(task, project.id, { nodeId: node.nodeId, agentId: agent.id }))
+        && agent.role.trim().toLowerCase() === 'reviewer'
+        && !(node.nodeId === task.ownerNode && agent.id === task.agentId)
+        && (!('business' in agent) || agent.business === undefined || agent.business.trim().toLowerCase() === business)
+    }).map(agent => ({ node, agent })))
   }
 
   private async reviewerRoute(candidate: ReturnType<Work['reviewCandidates']>[number], project: Project) {
@@ -4670,8 +4719,20 @@ export class Work extends Service {
       if (this.ctx.nodes.updater?.draining) draining.add(self.id)
       const localFirst = LARGE_REVIEW_STORAGE_NOTICE.test(localReviewNotice ?? '')
       if (localFirst) candidates.sort((a, b) => Number(a.node.nodeId !== self.id) - Number(b.node.nodeId !== self.id))
+      const identityOf = ({ node, agent }: (typeof candidates)[number]) => node.nodeId + ':' + agent.id
+      const invalid = previous?.source === retrySource(task) && previous.version === (self.version ?? 'unknown')
+        ? previous.invalidReviewers ?? [] : []
+      const lastValid = (candidate: (typeof candidates)[number]) => {
+        const at = this.ctx.projects.reviewerVerdicts().get(identityOf(candidate))?.lastValid ?? 0
+        return now - at <= REVIEW_HISTORY_MS ? at : 0
+      }
+      const lastInvalid = invalid.at(-1)
+      if (lastInvalid !== undefined && (task.reviewNotice === INVALID_REVIEW_VERDICT || waitingForReviewer(task.reviewNotice))) {
+        candidates.sort((a, b) => Number(identityOf(b) === lastInvalid) - Number(identityOf(a) === lastInvalid) || lastValid(b) - lastValid(a))
+      }
       const available = candidates.filter(candidate => !draining.has(candidate.node.nodeId))
-      let eligible = available.filter(candidate => supportsReview(candidate.agent.runtime ?? ''))
+      let eligible = available.filter(candidate => supportsReview(candidate.agent.runtime ?? '')
+        && invalid.filter(id => id === identityOf(candidate)).length < 2)
       const refusedComputers = new Set<string>()
       let triedReviewers = 0
       const storageNotice = () => {
@@ -4679,6 +4740,10 @@ export class Work extends Service {
         return new Error(`diff is larger than ${MAX_VALUE / 1024} KB. Tried ${triedReviewers} reviewers on ${refusedComputers.size} computers; none can receive it.`)
       }
       if (eligible.length === 0) {
+        if (invalid.length > 0) {
+          this.waitForReviewer(task)
+          throw new Error('No reachable reviewer other than the author. No other eligible reviewer is available after an invalid verdict.')
+        }
         if (localReviewNotice !== undefined && !localFirst) throw new Error(localReviewNotice)
         if (task.worktree !== undefined) {
           // Silent: an unreadable diff leaves the reviewer availability notice in place.
@@ -4774,7 +4839,8 @@ export class Work extends Service {
         if (fresh === undefined || isPullRequestHandoff(fresh.reviewNotice)
           || (this.ctx.projects.boardColumns(project.id)
             && !this.matchesReviewSeat(fresh, project.id, { nodeId: candidate.node.nodeId, agentId: candidate.agent.id }))
-          || reviewSource(fresh) !== source || settings?.review !== 'reviewer' || settings.access !== project.access) return
+          || reviewSource(fresh) !== source || settings?.review !== 'reviewer' || settings.access !== project.access
+          || settings.excludedReviewAgents?.includes(identity)) return
         const limit = fresh.reviewRoundLimit ?? settings.reviewRoundLimit ?? REVIEW_ROUND_CAP
         const rounds = fresh.reviewRounds ?? 0
         if (rounds >= limit) return
@@ -4784,8 +4850,9 @@ export class Work extends Service {
         const create = (requestSource: string): void => {
           if (multipart) {
             const { parts, options } = multipart
+            const alternates = options.slice().sort((a, b) => lastValid(b.candidate) - lastValid(a.candidate))
             for (const [index, part] of parts.entries()) {
-              const alternate = options.find(option => option.candidate !== candidate && !reviewDiffWasCut(reviewPartPrompt(evidence, part.diff, option.window, option.candidate.agent.runtime, part.files, index + 1, parts.length, diff)))
+              const alternate = alternates.find(option => option.candidate !== candidate && !reviewDiffWasCut(reviewPartPrompt(evidence, part.diff, option.window, option.candidate.agent.runtime, part.files, index + 1, parts.length, diff)))
               const changedLines = changedLineCount(part.diff)
               this.ctx.projects.createReview({
                 id: index === 0 ? id : `${id}:part:${index + 1}`, projectId: project.id, taskId: task.id, round,
@@ -4816,7 +4883,7 @@ export class Work extends Service {
         // A rejected large write leaves the task and its retry count untouched.
         if (sendFirst) create(reviewSource({ ...fresh, reviewTree: tree }))
         attempt = id
-        this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, timeoutRuntimes: previous?.source === key && previous.version === version ? previous.timeoutRuntimes : undefined, model: picked?.model, contextWindow: window }, reviewDiffSize: diffSize(diff) })
+        this.ctx.projects.record(task.id, { reviewTree: tree ?? null, reviewRetry: { source: key, attempts: attempts + 1, version, reviewer: identity, invalidReviewers: previous?.source === key && previous.version === version ? previous.invalidReviewers : undefined, timeoutReviewers: previous?.source === key && previous.version === version ? previous.timeoutReviewers : undefined, timeoutRuntimes: previous?.source === key && previous.version === version ? previous.timeoutRuntimes : undefined, model: picked?.model, contextWindow: window }, reviewDiffSize: diffSize(diff) })
         this.ctx.projects.record(task.id, { reviewAttempt: id, reviewNotice: null, reviewTree: tree ?? null, reviewDiffCut: false })
         source = reviewSource(this.ctx.projects.task(task.id)!)
         if (!sendFirst) create(source)
@@ -4949,7 +5016,7 @@ export class Work extends Service {
         if (run.controller.signal.aborted) throw new Error('Review stopped.')
         verdict = readVerdict(answer, emptyChange)
       }
-      if (verdict === undefined) throw new Error('Reviewer returned an invalid verdict. The person needs to review this task.')
+      if (verdict === undefined) throw new Error(INVALID_REVIEW_VERDICT)
       // Older reviewers omit reasons. Keep retrying their publication-only verdicts as failed attempts.
       const limit = this.ctx.projects.task(record.taskId)?.reviewRoundLimit ?? this.ctx.projects.project(record.projectId)?.reviewRoundLimit ?? REVIEW_ROUND_CAP
       const details = reviewResult(verdict.note, limit, verdict)
@@ -5423,6 +5490,14 @@ export class Work extends Service {
         void this.reviewTasks().catch(() => undefined)
         continue
       }
+      const reviewerId = review.nodeId + ':' + review.agentId
+      const project = this.ctx.projects.project(review.projectId)
+      if (project?.excludedReviewAgents?.includes(reviewerId) || (this.ctx.projects.reviewerVerdicts().get(reviewerId)?.invalid ?? 0) >= 3) {
+        this.removeRun(review.id)
+        this.ctx.projects.recordReview(review, { state: 'cancelled', note: REVIEWER_UNAVAILABLE, finishedAt: Date.now() })
+        this.push(true)
+        continue
+      }
       this.startRun(run, review)
       active.set(agentId, run)
     }
@@ -5789,6 +5864,35 @@ export class Work extends Service {
     }
   }
 
+  checkAgentAccess(id: string, project?: Project): void {
+    const agent = this.ctx.bots.get(id)
+    if (!agent) throw new Error('That agent no longer exists.')
+    if (this.gone()) throw new Error('PerkOS is stopping.')
+    if (project && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error('Choose a project in this agent’s business.')
+    const previous = this.accessChecks.get(id)
+    if (previous && !previous.stop.signal.aborted && previous.project?.id === project?.id
+      && previous.project?.folder === project?.folder && previous.project?.access === project?.access
+      && JSON.stringify(previous.project?.allow) === JSON.stringify(project?.allow)) return
+    previous?.stop.abort()
+    const stop = new AbortController()
+    this.accessChecks.set(id, { stop, ...(project && { project }) })
+    void runAgentAccess(project, join(this.dataDir, 'access-checks'), stop.signal, async (prompt, workspace, signal, onTool) => {
+      const journal = new RunJournal(this.ctx, 'build', { agentId: id })
+      try {
+        // Agent management can be delegated without granting execution of arbitrary instructions.
+        return await this.askRuntime({ ...agent, name: 'PerkOS access check', instructions: '' }, prompt, signal, journal, undefined, workspace,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, false, undefined, onTool)
+      } finally {
+        journal.finish(signal)
+      }
+    }).then(result => {
+      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result)
+    }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
+    }).finally(() => {
+      if (this.accessChecks.get(id)?.stop === stop) this.accessChecks.delete(id)
+    })
+  }
+
   private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, worktree: string | undefined, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
@@ -5817,9 +5921,7 @@ export class Work extends Service {
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = await readChecks(folder, checkout.path).catch(() => [])
-      const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
-      const extraAllow = [...(project.allow ?? []), ...checkCmds]
-      const workspace = { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
+      const workspace = buildWorkspace(project, folder, taskId, checks)
       try {
         const current = this.ctx.projects.project(project.id)
         if (!('error' in picked) && current?.desk?.descriptor?.seats.some(seat => seat.uses?.length)) {
@@ -6396,11 +6498,15 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
     if ('error' in picked) throw new Error(picked.error)
+    if (accessTool && workspace && (picked.runtime.id === 'session' || picked.runtime.id !== agent.runtime
+      || !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(workspace.access))) {
+      throw new Error('The configured runtime cannot use this workspace.')
+    }
     if (planning && (workspace !== undefined || ['codex', 'session'].includes(picked.runtime.id))) {
       throw new Error('The assigned planner requires a runtime that supports tool-free chat.')
     }
@@ -6413,12 +6519,13 @@ export class Work extends Service {
     let afterTool = false
     const command = (outcome: CommandOutcome): void => {
       if (this.gone()) return
-      if (outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+      if (!accessTool && outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
       onCommand?.(outcome)
     }
     const showTool = (tool: ToolView): void => {
       if (this.gone()) return
       journalRun.tool(tool)
+      accessTool?.(tool)
       if (onProofIssue && tool.name.toLowerCase() === 'bash') {
         const command = tool.command ?? tool.title.match(/^\$ (.{1,159})$/)?.[1]
         if (command) {
@@ -6455,7 +6562,7 @@ export class Work extends Service {
       if (this.gone()) return
       identity = resolveRuntimeIdentity(selection, identity, update)
       journalRun.identity = identity
-      if (picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
+      if (!accessTool && picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
       onIdentity?.(identity)
     }
     observe()
@@ -6820,13 +6927,13 @@ export function reviewSource(task: Task): string {
 /** Why a reviewer goes by the proof when the builder's own numbers differ: the builder ran in a sandbox. */
 /** How the notice of a task the reviewer handed to the person for a look started, under the old rules. */
 export const ASKS_THE_PERSON = 'The reviewer asks you to look:'
+const REVIEWER_UNAVAILABLE = 'The assigned reviewer is paused or excluded from this project.'
 /** What a task says when a computer not updated yet hands a look to the person: another reviewer reads it. */
 export const OLD_LOOK_VERDICT = 'Reviewer returned an invalid verdict: it asked you to look, which is not a decision. Another reviewer reads it.'
 /** What only the person decides; a look at the app is approved and shown to the person after the merge. */
 export const DECISIONS_ARE_THE_PERSONS = 'Ask the person only for a decision that only a person can make and that the task does not already settle: spending money, a security boundary (secrets, access, what other computers, devices or agents may do), product direction (two acceptable behaviors the task does not choose between), or deleting the person\'s data. Then put DECISION: money, DECISION: security, DECISION: direction or DECISION: data on the line just above VERDICT: ask the person. A look at the running app, a click path, a reading after a restart or a screenshot of the wrong view is not a decision. If the change is right, approve it, and put what to look at in a block that starts with LOOK: just above VERDICT: approve. The app attaches the proof screenshots and shows the look to the person after the merge.'
 const SEND_BACK_REASON_RULE = `For send back, put one line just above the verdict: REASON: ${Object.keys(REVIEW_REASON_LABELS).join(' | ')}. Use comma-separated categories if several apply, main one first. Before the REASON line, add VERDICT JSON: followed by a JSON object with optional reasonKind (${Object.keys(reasonKinds).join(' | ')}) and failedChecks (an array of failing check names).`
 export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
-const BUILDER_STOPPED = 'The builder stopped: '
 const EMPTY_CHANGE_REVIEW = 'The builder changed no file. If its result says the task needs something it was not given (a file outside the named ones, a decision, access), do not approve: answer that the task needs the person and quote what is missing. Approve an empty change only when the task itself allows finishing with no change.'
 const EMPTY_CHANGE_VERDICT = 'For a missing prerequisite on this empty change, quote what is missing in the note, then end with VERDICT: ask the person without a DECISION line.'
 

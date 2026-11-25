@@ -872,11 +872,13 @@ it('shows the move reason on full and compact cards', async () => {
   expect(host.querySelector('.board-compact-task').textContent).toContain(rebalanceNotice)
 })
 
-it('shows and refreshes the Backlog slot wait on full and compact cards', async () => {
+it.each([
+  'Waits: every builder slot is taken (3 of 3 working)',
+  'Mac mini has no checked folder for this project. Choose it in the project’s Folders.',
+])('shows and clears the Backlog wait on full and compact cards (%s)', async notice => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
-  const notice = 'Waits: every builder slot is taken (3 of 3 working)'
   const render = waitNotice => act(async () => root.render(<ProjectBoard project={project} tasks={[{ ...task, waitNotice }]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
   await render()
   await render(notice)

@@ -7,6 +7,7 @@ export const LISTENER_FIELDS = {
 const MAX_FIELD_LENGTH = 256
 const MAX_RULE_LENGTH = 2_048
 export const LISTENER_RULE_EXAMPLE = 'When event is "invoice.paid" and environment is "production"'
+export const LISTENER_CLOUD_UNAVAILABLE = 'Cloud webhooks require a compatible PerkOS Cloud ingress and queue service connected through your account.'
 
 export interface ListenerRule {
   source: ListenerSource['kind']

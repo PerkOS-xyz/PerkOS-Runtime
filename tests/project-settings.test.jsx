@@ -350,6 +350,18 @@ it('defaults agents to Builds tasks and saves per-agent choices with routing off
   expect(api.update).toHaveBeenLastCalledWith('p', { excludedBuildAgents: [] })
 })
 
+it('saves reviewer exclusions independently of builder exclusions', async () => {
+  const reviewer = { id: 'review', name: 'Reviewer', role: 'reviewer' }
+  await render({ crews: [{ ...crews[0], agents: [...crews[0].agents, reviewer] }] })
+  await click('Routing')
+  const choices = container.querySelector('[aria-label="Reviews tasks"]')
+  const inputs = choices.querySelectorAll('input')
+  expect(inputs).toHaveLength(1)
+  await act(async () => inputs[0].click())
+  await click('Save')
+  expect(api.update).toHaveBeenCalledExactlyOnceWith('p', { excludedReviewAgents: ['mac:review'] })
+})
+
 it('shows and saves the three routing choices only when a router is set', async () => {
   const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
     { id: 'codex', name: 'Codex', role: 'developer' },

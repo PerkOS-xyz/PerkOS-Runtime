@@ -44,7 +44,7 @@ export const tools = [
   tool('project_remove', 'Permanently delete a project along with its tasks and chat. Provide the project ID and its exact name. The person must have turned on May delete projects for this device in Settings, Devices.', { project: string, name: string }, ['project', 'name']),
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
   tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
-  tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here or nobody. Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents takes a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
+  tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here or nobody. Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents and excludedReviewAgents take a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
     project: string,
     field: { ...string, description: 'Supported settings: ' + settingFields.join(', ') },
     value: { type: ['string', 'integer', 'boolean', 'object', 'null', 'array'], items: string },

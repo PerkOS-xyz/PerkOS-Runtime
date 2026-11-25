@@ -3,6 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Listener, ListenerDraft, ListenerTestResult } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { compileListenerRule, listenerWakeNoteId, matchesListenerRule, normalizeListenerEvent } from '../../shared/listeners'
+import { ListenerCloudAdapter } from './listener-cloud'
 import { LISTENER_LIMITS, ListenerStore } from './listener-store'
 import { Scheduler } from './scheduler'
 
@@ -14,6 +15,7 @@ declare module '@deepseek-ai/cordis' {
 
 export class Listeners extends Service {
   static readonly inject = ['db', 'nodes', 'bots', 'projects', 'secrets']
+  readonly cloud: ListenerCloudAdapter
   private readonly store: ListenerStore
   private readonly ownerNode: string
   private readonly rotatingKeys = new Set<string>()
@@ -23,6 +25,7 @@ export class Listeners extends Service {
     super(ctx, 'listeners')
     this.ownerNode = ctx.nodes.self().id
     this.store = new ListenerStore(ctx.db, this.ownerNode, config.now)
+    this.cloud = new ListenerCloudAdapter(this.store, undefined, config.now)
     this.store.interruptReservedWakes()
   }
 

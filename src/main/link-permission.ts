@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type CoreEvent, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
@@ -15,10 +15,10 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
   [talk, `tasks.note chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
   [approve, 'tasks.reviewAgain tasks.sendBack projects.setMergeAfterApproval projects.setMerger'],
-  [agents, 'bots.create bots.update bots.remove bots.copy'],
+  [agents, 'bots.create bots.update bots.remove bots.copy bots.checkAccess'],
   [settings, `tasks.writeFile tasks.finishEditing chats.setAccess chats.pickFolder chats.setFolderPath chats.clearFolder
     desks.create desks.pickFolder desks.look orgs.create orgs.rename reports.setDailyHour notices.setPrefs notices.test
-    runtimes.act projects.create projects.adopt projects.update projects.remove projects.pickFolder projects.setFolderPath projects.folderPreview
+    runtimes.act projects.create projects.adopt projects.update projects.remove projects.pickFolder projects.setFolderPath projects.folderPreview projects.folderStart projects.folderJob projects.folderCancel projects.folderDecide
     projects.clearFolder projects.git.branch projects.git.commit projects.git.push projects.git.pull
     projects.git.openPullRequest projects.setAccess projects.setAllowed projects.closeCycle projects.closeCurrentCycle
     projects.setRebalanceWaiting projects.setAutoRun projects.setReviewLimit projects.setReviewRoundLimit
@@ -31,7 +31,7 @@ const approvalFields = new Set(['review', 'mergeAfterApproval', 'merger', 'merge
 const projectOnly = new Set(`projects.folderReady projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
   projects.git.commit projects.git.push projects.git.pull projects.git.openPullRequest projects.pickFolder
   projects.setFolderPath projects.clearFolder projects.setAllowed projects.setAccess projects.update
-  projects.closeCycle projects.closeCurrentCycle projects.folderReadiness projects.folderPreview reports.digest`.split(/\s+/))
+  projects.closeCycle projects.closeCurrentCycle projects.folderReadiness projects.folderPreview projects.folderStart projects.folderJob projects.folderCancel projects.folderDecide reports.digest`.split(/\s+/))
 const unscoped = new Set('nodes.self nodes.named runtimes.list bots.creationOptions folders.info'.split(' '))
 const syncReads = new Set('oplog.vector oplog.since knowledge.sync.hello knowledge.sync.entries knowledge.sync.read'.split(' '))
 
@@ -162,6 +162,11 @@ export function versionForLink(computer: { version?: string; versionCommit?: str
   return { version: computer.version, versionCommit: computer.versionCommit, updateRequestsSupported: computer.updateRequestsSupported }
 }
 
+function folderCardInPermission(permission: LinkPermission, message: ChatMessage): boolean {
+  const id = message.sparkyFolderJob?.projectId ?? (message.card?.kind === 'proposal' ? message.card.folderProjectId : undefined)
+  return id === undefined || permission.may.includes(settings) && includesId(permission.projects, id)
+}
+
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
   if ('projectId' in event && localOnly(ctx, event.projectId)) return undefined
   if (event.type === 'oplog' && localOnly(ctx, scopeProject(event.scope))) return undefined
@@ -170,6 +175,7 @@ export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreE
   if ('botId' in event && 'chatId' in event && localChat(ctx, event.chatId)) return undefined
   if (event.type === 'projects') event = { ...event, projects: event.projects.filter(project => !localOnly(ctx, project.id)) }
   if (event.type === 'work') event = { ...event, work: event.work.filter(work => !localOnly(ctx, work.projectId)) }
+  if (event.type === 'turn/done' && !folderCardInPermission(permission, event.message)) return undefined
   if (fullShare(permission)) return event
   if (event.type === 'computer-name') return event
   if (event.type === 'computer') return { ...event, computer: versionForLink(event.computer) }
@@ -237,6 +243,9 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     },
   ))
   if (method === 'nodes.requestUpdate') return allow(allResources)
+  if (method === 'chats.history') return allow(typeof first === 'string' && includesId(permission.agents, first)
+    && (allResources || ctx.get('bots')?.get(first) !== undefined),
+  result => (result as ChatMessage[]).filter(message => folderCardInPermission(permission, message)))
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
     const { id, name } = result as { id: string; name: string }
@@ -318,6 +327,10 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
       : method === 'tasks.moveWaitingBuild' ? third : method === 'router.handover' ? field(second, 'agentId') : undefined
     return allow(assigned === undefined || includesId(permission.agents, assigned))
   }
+  if (method === 'bots.checkAccess') {
+    return allow(includesId(permission.agents, first)
+      && (second == null || (includesId(permission.projects, second) && !localOnly(ctx, second))))
+  }
   if (method.startsWith('bots.')) {
     return allow(method === 'bots.create' || method === 'bots.copy' ? permission.agents === 'all' : includesId(permission.agents, first))
   }
@@ -385,7 +398,15 @@ function filterHome(ctx: Context, summary: HomeSummary): HomeSummary {
       ...(current === undefined ? {} : { current: current.name }),
     }
   })
-  return { ...summary, projects, agents, review: summary.review.filter(item => !hiddenIds.has(item.projectId)),
+  const visiblePauses = summary.pausedReviewers?.length
+    ? ctx.projects.pausedReviewers(projects.map(project => project.projectId))
+    : summary.pausedReviewers
+  return { ...summary, projects, agents,
+    ...(visiblePauses === undefined ? {} : {
+      pausedReviewers: visiblePauses.filter(({ nodeId, agentId }) =>
+        summary.pausedReviewers?.some(pause => pause.nodeId === nodeId && pause.agentId === agentId)),
+    }),
+    review: summary.review.filter(item => !hiddenIds.has(item.projectId)),
     graph: {
       nodes: summary.graph.nodes.filter(node => !hiddenNodes.has(node.id)),
       links: summary.graph.links.filter(link => !hiddenNodes.has(link.source) && !hiddenNodes.has(link.target)),

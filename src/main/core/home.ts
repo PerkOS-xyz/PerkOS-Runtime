@@ -205,7 +205,7 @@ export class Home extends Service {
       const waiting = items.length + waitingThreads.length
       const waitingSince = waiting === 0 ? undefined : Math.min(items[0]?.since ?? Infinity, ...waitingThreads.map(thread => thread.at))
       const updatedAt = Math.max(project.updatedAt, ...threads.map(thread => thread.at), ...tasks.map(task => task.updatedAt))
-      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
+      return { projectId: project.id, orgId: project.orgId, name: project.name, ...(project.repository === undefined ? {} : { folderProvisioning: true as const }), ...(project.folder === undefined ? {} : { folder: project.folder }), working, waiting, ...(waitingSince === undefined ? {} : { waitingSince }), threads, updatedAt }
     })
     return this.overviewCache = overviews.sort((a, b) => Number(b.waiting > 0) - Number(a.waiting > 0) || Number(b.working > 0) - Number(a.working > 0) || b.updatedAt - a.updatedAt)
   }
@@ -375,6 +375,6 @@ export class Home extends Service {
     const coordinator = this.ctx.get('coordinator')
     const rulesToReview = projects.flatMap(project =>
       (coordinator?.rulesToReview(project.id) ?? []).map(rule => ({ ...rule, projectId: project.id })))
-    return { chats, projects: progress, agents, review, rulesToReview, graph: { nodes, links } }
+    return { chats, projects: progress, agents, review, rulesToReview, pausedReviewers: this.ctx.projects.pausedReviewers(), graph: { nodes, links } }
   }
 }

@@ -8,6 +8,30 @@ import { AT_THE_WINDOW } from '../src/shared/initiator'
 
 const transport = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
+it('shows paused reviewers on linked Home only when visible project history supports the pause', () => {
+  const sharedReviewer = { agentId: 'shared-reviewer', agentName: 'Shared reviewer', nodeId: 'mini', nodeName: 'Mac mini' }
+  const localReviewer = { ...sharedReviewer, agentId: 'local-reviewer', agentName: 'Local reviewer' }
+  const activeReviewer = { ...sharedReviewer, agentId: 'active-reviewer', agentName: 'Active reviewer' }
+  const pausedReviewers = vi.fn((ids: string[]) => ids.flatMap(id =>
+    id === 'shared' ? [sharedReviewer, activeReviewer] : [localReviewer]))
+  const projects = { isLocalOnly: (id: string) => id === 'local', board: () => [], pausedReviewers }
+  const ctx = { projects, get: (service: string) => service === 'projects' ? projects : undefined } as unknown as Context
+  const grant: LinkPermission = { projects: 'all', agents: 'all', may: [...LINK_ACTIONS], givenAt: 1, givenBy: 'person', completed: 0 }
+  const home = linkCall(ctx, grant, 'home.summary', [])
+  expect(home.allowed).toBe(true)
+  expect(home.filter?.({
+    projects: [{ projectId: 'shared' }, { projectId: 'local' }],
+    agents: [],
+    review: [],
+    pausedReviewers: [sharedReviewer, localReviewer],
+    graph: { nodes: [], links: [] },
+  })).toMatchObject({
+    projects: [{ projectId: 'shared' }],
+    pausedReviewers: [sharedReviewer],
+  })
+  expect(pausedReviewers).toHaveBeenCalledExactlyOnceWith(['shared'])
+})
+
 it('passes split confirmation through the local desktop client only', async () => {
   const result = { id: 'task' }
   const confirmTaskSplit = vi.fn(() => result)

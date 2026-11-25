@@ -15,7 +15,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
 import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
-import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, Task, WorkState } from '../../shared/contract'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -47,6 +47,7 @@ import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failu
 import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, peerAgents, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
 import { proposalReferenceNote } from './sparky-references'
 import { type RequestPart, SparkyRequests } from './sparky-requests'
+import { formatBytes } from './project-folder-jobs'
 import { readJson, writeJson } from './store'
 import { namedTaskRunEvidence } from './task-run-evidence'
 import { explainTaskStop, taskStop } from './task-stop'
@@ -280,7 +281,7 @@ function approved(task: Task | undefined): boolean {
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart; outsideWaits?: number[] }
-type PendingProposal = { id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
+type PendingProposal = { folder?: { projectId: string; consent: string }; id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
 
 function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, used: Set<string>): void {
   const keys = new Map<string, string>()
@@ -390,7 +391,20 @@ export class SparkyDesk extends Service {
     this.gapMs = config.gapMs ?? GAP_MS
     const sparky = sparkyOf(ctx.bots.list())
     for (const id of [...ctx.chats.ids('sparky-'), ...(sparky === undefined ? [] : [sparky.id])]) {
-      if (waitingForSparky(ctx.chats.history(id)).size > 0) this.recoveryChats.add(id)
+      const history = ctx.chats.history(id)
+      if (waitingForSparky(history).size > 0) this.recoveryChats.add(id)
+      for (const { sparkyFolderJob, sparkyProposalResult, botId } of history) {
+        if (sparkyFolderJob === undefined || sparkyProposalResult === undefined) continue
+        const { projectId, jobId } = sparkyFolderJob
+        const { proposalId } = sparkyProposalResult
+        if (history.some(message => message.id === 'folder-outcome-' + proposalId)) continue
+        try {
+          const job = ctx.projects.projectFolderJob(projectId)
+          if (job?.id === jobId) this.postFolderOutcome(id, proposalId, projectId, botId, job)
+        } catch (error) {
+          ctx.get('log')?.error('io.step', 'Recover the project folder outcome', error, { projectId })
+        }
+      }
     }
     let wasReady = sparky !== undefined && canAnswer(sparky, ctx.runtimes.known())
     ctx.on('runtimes/changed', statuses => {
@@ -506,20 +520,181 @@ export class SparkyDesk extends Service {
    */
   history(projectId: string, canConfirm = true): ChatMessage[] {
     this.projectOf(projectId)
-    const history = this.ctx.chats.history(sparkyChatId(projectId))
+    const history = this.ctx.chats.history(sparkyChatId(projectId)).filter(message =>
+      canConfirm || message.sparkyFolderJob === undefined
+        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined))
     const pending = this.projectProposals(projectId, history)
     return this.withProposalAvailability(history, id => canConfirm && pending.has(id))
   }
 
-  chatHistory(chatId: string, canConfirm: boolean): ChatMessage[] {
-    const history = this.ctx.chats.history(chatId)
+  private static folderRequestWords(words: string): string {
+    return words.trim().replace(/^(?:(?:can|could|would|will) you +|please +|Sparky[, ]+|I (?:want|need) you to +)+/i, '')
+  }
+
+  private static folderRequestTarget(words: string): string | undefined {
+    return /^work on this project from\s+(.+?)\s*[.!?]*$/i.exec(this.folderRequestWords(words))?.[1]?.trim()
+  }
+
+  static asksForProjectFolder(words: string): boolean {
+    const request = this.folderRequestWords(words)
+    return /^(?:clone|check out)\s/i.test(request)
+      || /^(?:bring|set up|provision)\b[^.!?]*\b(?:here|there|(?:on|onto|to) this computer|on this (?:mac|pc)|a checkout|project folder)\b/i.test(request)
+      || this.folderRequestTarget(words) !== undefined
+  }
+
+  folderRequestProject(words: string, allowed: (id: string) => boolean): string | undefined {
+    const eligible = this.ctx.projects.list().filter(project => project.repository && allowed(project.id))
+    if (SparkyDesk.folderRequestTarget(words) !== undefined) return eligible.length === 1 ? eligible[0]!.id : undefined
+    const lower = words.toLowerCase()
+    const named = eligible.filter(project => [project.id, project.name, project.repository!.name].some(name =>
+      lower.includes(name.toLowerCase())))
+    return named.length === 1 ? named[0]!.id : undefined
+  }
+
+  suggestProjectFolder(projectId: string): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) return
+    void this.postFolderProposal(sparky, sparky.id, projectId, randomUUID(), undefined, true).catch(error => {
+      this.ctx.get('log')?.error('io.step', 'Suggest a project folder', error, { projectId })
+    })
+  }
+
+  requestProjectFolder(
+    sparky: Bot, chatId: string, projectId: string | undefined, words: string, messageId?: string, settled?: () => void,
+  ): { turnId: string } {
+    const turnId = messageId === undefined ? randomUUID() : 'folder-' + messageId
+    const replyTo = messageId ?? 'request-' + turnId
+    if (this.ctx.chats.history(chatId).some(message => message.id === turnId || message.id === replyTo)) return { turnId }
+    const message = this.ctx.chats.recordUserMessage(chatId, words, replyTo)
+    this.ctx.emit('turn/event', { type: 'turn/message', botId: sparky.id, chatId, turnId, message })
+    const target = SparkyDesk.folderRequestTarget(words)
+    void this.postFolderProposal(sparky, chatId, projectId, turnId, replyTo, false, target).finally(() => settled?.()).catch(error => {
+      this.ctx.get('log')?.error('io.step', 'Post a project folder proposal', error, { projectId })
+    })
+    return { turnId }
+  }
+
+  private async postFolderProposal(
+    sparky: Bot, chatId: string, projectId: string | undefined, id: string, replyTo?: string, automatic = false, target?: string,
+  ): Promise<void> {
+    const post = (content: string, extra?: Pick<ChatMessage, 'card'>) => this.ctx.chats.postOnce(chatId, {
+      id, botId: sparky.id, role: 'assistant', content, source: 'PerkOS Runtime', at: Date.now(), replyTo, ...extra,
+    })
+    const computer = this.ctx.nodes.self()
+    if (target !== undefined && ![computer.name, computer.id].some(value => value.toLowerCase() === target.toLowerCase())) {
+      post('Open Sparky’s chat on ' + target + ' to set up the project there.')
+      return
+    }
+    if (projectId === undefined) {
+      post('Name the project you want to bring to this computer.')
+      return
+    }
+    try {
+      const preview = await this.ctx.projects.offerProjectFolder(projectId)
+      if (preview.status !== 'confirm' || preview.consent === undefined) {
+        if (!automatic) post(preview.status === 'ready' ? 'This computer already has a verified checkout.'
+          : 'This destination is unavailable. Open the project’s Folders to see the reason or choose another path.')
+        return
+      }
+      const scope = chatId === sparky.id ? 'home:' + chatId : 'folder:' + projectId
+      const stored = this.proposals()
+      const previous = Object.entries(stored).find(([slot, proposal]) =>
+        slot.startsWith(scope + ':') && proposal.folder?.projectId === projectId)
+      if (automatic && previous?.[1].folder?.consent === preview.consent) return
+      if (previous !== undefined) delete stored[previous[0]]
+      stored[scope + ':' + id] = { id, actions: [], checked: [], folder: { projectId, consent: preview.consent } }
+      writeJson(this.proposalsFile, stored)
+      const { action, repository, destination } = preview.proposal
+      const label = (action === 'clone' ? 'Clone ' : 'Use existing checkout of ') + repository.owner + '/' + repository.name
+      const intro = `Set up ${this.projectOf(projectId).name} on ${computer.name}.`
+      const details = [destination, ...(preview.volumes ?? []).map(volume =>
+        `${formatBytes(volume.availableBytes)} free on ${volume.path}`)]
+      post([intro, label, ...details, 'Choose Do it to confirm.'].join('\n'), {
+        card: { kind: 'proposal', intro, rows: [{ label, details, setting: true }], available: true, buttonOnly: true,
+          folderProjectId: projectId, ...(previous === undefined ? {} : { replaces: [previous[1].id] }) },
+      })
+    } catch {
+      if (!automatic) post('This computer could not preview a checkout. Check the shared GitHub origin and the project’s Folders.')
+    }
+  }
+
+  decideFolderProposal(projectId: string, id: string, accept: boolean): void {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is unavailable on this computer.')
+    const slot = 'home:' + sparky.id + ':' + id
+    const proposal = this.proposals()[slot]
+    if (proposal?.folder?.projectId !== projectId) throw new Error('That folder proposal is no longer available.')
+    this.finishFolderProposal(slot, sparky.id, proposal, accept)
+  }
+
+  private finishFolderProposal(slot: string, chatId: string, proposal: PendingProposal, accept: boolean): void {
+    const { projectId, consent } = proposal.folder!
+    const botId = sparkyOf(this.ctx.bots.list())?.id
+    const projectName = this.ctx.projects.project(projectId)?.name ?? projectId
+    const reported = new Set<string>()
+    const job = accept ? this.ctx.projects.startProjectFolder(projectId, consent, 'window', settled =>
+      this.postFolderOutcome(chatId, proposal.id, projectId, botId, settled), current => {
+      const { state, phase, percent } = current
+      const bucket = percent === undefined ? '' : Math.floor(percent / 25)
+      const key = [state, phase, bucket].join('-')
+      if (reported.has(key)) return
+      reported.add(key)
+      const content = state === 'verifying' ? `Verifying the checkout for ${projectName}.`
+        : phase === undefined ? `Cloning the repository for ${projectName}.`
+          : `${projectName}: ${phase}${percent === undefined ? '' : ' (' + percent + '%)'}.`
+      try {
+        this.ctx.chats.postOnce(chatId, {
+          id: 'folder-progress-' + proposal.id + '-' + key, botId, role: 'assistant', content,
+          source: 'PerkOS Runtime', at: Date.now(), replyTo: proposal.id,
+          sparkyFolderJob: { projectId, jobId: current.id },
+        })
+      } catch (error) {
+        this.ctx.get('log')?.error('io.step', 'Post project folder progress', error, { projectId })
+      }
+    }) : undefined
+    this.saveProposal(slot)
+    this.ctx.chats.postOnce(chatId, {
+      id: 'result-' + proposal.id, botId, role: 'assistant', content: accept ? `Checking the folder for ${projectName}.` : 'Folder setup canceled.',
+      source: 'PerkOS Runtime', at: Date.now(), sparkyProposalResult: { proposalId: proposal.id, outcomes: [accept ? 'done' : 'cancelled'] },
+      ...(job === undefined ? {} : { sparkyFolderJob: { projectId, jobId: job.id } }),
+    })
+  }
+
+  private postFolderOutcome(
+    chatId: string, proposalId: string, projectId: string, botId: string | undefined, job: ProjectFolderJob,
+  ): void {
+    let outcome: string
+    switch (job.state) {
+      case 'ready': outcome = `Folder set to ${job.destination}.`; break
+      case 'canceled': outcome = 'Folder setup canceled.'; break
+      case 'interrupted': outcome = 'Folder setup interrupted.'; break
+      case 'failed': outcome = 'Folder setup failed.'; break
+      default: return
+    }
+    try {
+      const name = this.ctx.projects.project(projectId)?.name ?? projectId
+      this.ctx.chats.postOnce(chatId, {
+        id: 'folder-outcome-' + proposalId, botId, role: 'assistant',
+        content: [name + '.', outcome, job.error].filter(Boolean).join(' '),
+        source: 'PerkOS Runtime', at: Date.now(), replyTo: proposalId,
+        sparkyFolderJob: { projectId, jobId: job.id },
+      })
+    } catch (error) {
+      this.ctx.get('log')?.error('io.step', 'Post the project folder outcome', error, { projectId })
+    }
+  }
+
+  chatHistory(chatId: string, canConfirm: boolean, canConfirmFolder = false): ChatMessage[] {
+    const history = this.ctx.chats.history(chatId).filter(message =>
+      canConfirm || canConfirmFolder || message.sparkyFolderJob === undefined
+        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined))
     if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
 
     const proposals = this.homeProposals('home:' + chatId, history)
     return history.map(message => {
       if (message.card?.kind !== 'proposal' || message.id === undefined) return message
       const state = proposals.get(message.id)
-      return { ...message, card: { ...message.card, available: canConfirm && state?.proposal !== undefined,
+      return { ...message, card: { ...message.card, available: (canConfirm || canConfirmFolder && state?.proposal?.folder !== undefined) && state?.proposal !== undefined,
         ...(state?.reason === undefined ? {} : { unavailableReason: state.reason }) } }
     })
   }
@@ -531,7 +706,7 @@ export class SparkyDesk extends Service {
     const summaries: InboxProposal[] = []
     const append = (chatId: string, history: ChatMessage[], pending: (id: string) => boolean, projectId?: string) => {
       for (const { id, at, card } of history) {
-        if (id === undefined || card?.kind !== 'proposal' || !pending(id)) continue
+        if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && card.folderProjectId !== undefined) continue
         summaries.push({
           proposalId: id, chatId, botId: sparky.id, at, label: 'Sparky proposal pending',
           ...(projectId === undefined ? {} : { projectId }),
@@ -613,7 +788,7 @@ export class SparkyDesk extends Service {
   private projectProposals(projectId: string, history: ChatMessage[]): Map<string, PendingProposal> {
     const stored = this.proposals()
     const messages = new Map(history.map((message, index) => [message.id, { message, index }]))
-    const slots = Object.keys(stored).filter(slot => slot.startsWith(this.stopSlot(projectId, '')))
+    const slots = Object.keys(stored).filter(slot => (slot.startsWith(this.stopSlot(projectId, '')) || slot.startsWith('folder:' + projectId + ':')))
     slots.sort((a, b) => (messages.get(stored[b]!.id)?.index ?? -1) - (messages.get(stored[a]!.id)?.index ?? -1))
     const active = new Map<string, PendingProposal>()
     const claimed = new Set<string>()
@@ -859,6 +1034,9 @@ export class SparkyDesk extends Service {
     const chatId = sparkyChatId(projectId)
     const decision = retry === undefined ? this.decideFromWords(projectId, chatId, sparky.id, text, window, spokenProposalId) : undefined
     if (decision !== undefined) return decision
+    if (canPropose && asking?.for.kind === 'person' && asking.for.device === undefined && SparkyDesk.asksForProjectFolder(text)) {
+      return this.requestProjectFolder(sparky, chatId, projectId, text, undefined, onSettled)
+    }
     if ((retry?.choice?.runtime ?? sparky.runtime) === 'codex' && asksForOpenPullRequests(text)) {
       return this.answerFromPullRequestRecords(chatId, projectId, sparky, text, [project], retry, onSettled)
     }
@@ -1013,6 +1191,9 @@ export class SparkyDesk extends Service {
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     const decision = retry === undefined ? this.decideFromWords(scope, sparky.id, sparky.id, text, window, spokenProposalId, true) : undefined
     if (decision !== undefined) return decision
+    if (canPropose && asking?.for.kind === 'person' && asking.for.device === undefined && SparkyDesk.asksForProjectFolder(text)) {
+      return this.requestProjectFolder(sparky, sparky.id, this.folderRequestProject(text, () => true), text, undefined, onSettled)
+    }
     if ((retry?.choice?.runtime ?? sparky.runtime) === 'codex' && asksForOpenPullRequests(text)) {
       const projects = this.ctx.projects.list()
       const question = text.toLowerCase()
@@ -1769,6 +1950,11 @@ export class SparkyDesk extends Service {
     const homeState = home ? this.homeProposals(scope, history).get(id) : undefined
     const proposal = home ? homeState?.proposal : this.projectProposals(scope, history).get(id)
     if (proposal?.id !== id) throw new Error(homeState?.reason ?? 'That proposal is no longer available. Ask Sparky again.')
+    if (proposal.folder !== undefined) {
+      if (via !== 'button' || by.kind !== 'person' || by.device !== undefined) throw new Error('Choose Do it on the proposal card in a desktop window.')
+      this.finishFolderProposal((home ? scope : 'folder:' + scope) + ':' + id, chatId, proposal, accept)
+      return
+    }
     if (home && this.ctx.chats.answeringIn(chat => chat === chatId)) throw new Error('Wait for Sparky to finish answering.')
     const slot = home ? (this.proposals()[scope]?.id === id ? scope : scope + ':' + id)
       : isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
@@ -1970,7 +2156,7 @@ export class SparkyDesk extends Service {
     const proposals = this.proposals()
     const prefix = this.stopSlot(projectId, '')
     for (const slot of Object.keys(proposals)) {
-      if (slot === projectId || slot.startsWith(prefix)) delete proposals[slot]
+      if (slot === projectId || slot.startsWith(prefix) || slot.startsWith('folder:' + projectId + ':')) delete proposals[slot]
     }
     writeJson(this.proposalsFile, proposals)
     this.ctx.chats.clear(sparkyChatId(projectId))

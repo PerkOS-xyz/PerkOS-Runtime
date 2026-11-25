@@ -9,6 +9,7 @@ import { buildApi } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_ONLY } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import * as projectEnv from '../src/main/core/project-env'
@@ -16,7 +17,7 @@ import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
 import { linkCall } from '../src/main/link-permission'
-import type { LinkPermission } from '../src/shared/contract'
+import type { LinkPermission, ProjectFolderPreview } from '../src/shared/contract'
 
 let dataDir: string
 let site: string
@@ -147,14 +148,18 @@ it('verifies configured checkouts in place and checks the folder and origin afre
   await gitAtSite('config', 'remote.origin.url', 'https://user:secret@github.com/Cafe/Website.git')
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   ctx.projects.setFolder(project.id, site)
+  await ctx.plugin(Home)
   const peer = createApi(ctx, linkedComputer)
   const check = () => call(peer.handlers, 'projects.folderReadiness', project.id)
+  const overview = () => call(peer.handlers, 'projects.overview')
   try {
     expect(await check()).toBeUndefined()
     const repository = await ctx.projects.resolveRepository(project.id)
     expect(await check()).toEqual({
       version: 1, projectId: project.id, nodeId: ctx.nodes.self().id, repository, status: 'ready',
     })
+
+    expect(await overview()).toMatchObject([{ projectId: project.id, folderProvisioning: true, folderReady: true, folder: site }])
 
     const pending = check()
     ctx.projects.setFolder(project.id, undefined)
@@ -173,6 +178,7 @@ it('verifies configured checkouts in place and checks the folder and origin afre
 
     await gitAtSite('config', 'remote.origin.url', 'git@github.com:Cafe/Other.git')
     expect(await check()).toMatchObject({ repository, status: 'mismatched' })
+    expect(await overview()).toMatchObject([{ projectId: project.id, folderReady: false }])
     await ctx.projects.resolveRepository(project.id, { replaceRevision: 1 })
     expect(await check()).toMatchObject({ repository: { name: 'other', revision: 2 }, status: 'ready' })
     renameSync(site, join(dataDir, 'moved'))
@@ -204,9 +210,11 @@ it('previews a matching checkout only for an authorized desktop and keeps a veri
     await expect(call(createApi(ctx, host).handlers, method, project.id, site)).rejects.toThrow('desktop window')
   }
 
-  expect(await call(desktop.handlers, method, project.id, site)).toEqual({
+  const preview = await call(desktop.handlers, method, project.id, site) as Extract<ProjectFolderPreview, { status: 'confirm' }>
+  expect(preview).toEqual({
     status: 'confirm',
     proposal: { version: 1, projectId: project.id, nodeId: ctx.nodes.self().id, repository, destination: site, action: 'reuse' },
+    consent: expect.any(String), volumes: [expect.objectContaining({ kind: 'worktrees' })],
   })
   const forward = vi.spyOn(ctx.nodes, 'call').mockResolvedValueOnce({ status: 'ready', destination: site })
   try {

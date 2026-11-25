@@ -1,3 +1,4 @@
+import type { AgentAccessResult } from './agent-access'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -64,6 +65,7 @@ export type CommandOutcome = 'ran' | 'denied'
 
 /** A bot the person created. Stored locally. */
 export interface Bot {
+  accessCheck?: AgentAccessResult
   /** Its latest build or chat reported a command ran. */
   commandOutcome?: 'ran'
   /** Stored command-denial evidence by project. Cleared when this agent runs a command. */
@@ -153,20 +155,31 @@ export interface ProjectFolderProposal {
   action: 'clone' | 'reuse'
 }
 
+export interface ProjectFolderVolume {
+  kind: 'destination' | 'worktrees' | 'shared'
+  path: string
+  availableBytes: number
+  requiredBytes: number
+}
+
+export interface ProjectFolderJob {
+  id: string
+  destination: string
+  state: 'checking' | 'cloning' | 'verifying' | 'ready' | 'canceled' | 'failed' | 'interrupted'
+  phase?: string
+  percent?: number
+  error?: string
+}
+
 export type ProjectFolderPreview =
   | { status: 'ready'; destination: string }
-  | { status: 'confirm'; proposal: ProjectFolderProposal }
+  | { status: 'confirm'; proposal: ProjectFolderProposal; volumes?: ProjectFolderVolume[]; consent?: string }
   | { status: 'blocked'; destination: string; reason: 'occupied' }
   | {
     status: 'blocked'
     destination: string
     reason: 'space'
-    volumes: Array<{
-      kind: 'destination' | 'worktrees' | 'shared'
-      path: string
-      availableBytes: number
-      requiredBytes: number
-    }>
+    volumes: ProjectFolderVolume[]
   }
 
 export interface Project {
@@ -196,6 +209,7 @@ export interface Project {
   excludedBuildNodes?: string[]
   /** Computer and agent IDs joined by a colon. Applies only to build work. */
   excludedBuildAgents?: string[]
+  excludedReviewAgents?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -513,6 +527,33 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
+
+/** Runtime adapter v1. IDs are opaque strings of at most 256 characters. */
+export interface ListenerCloudBinding {
+  accountId: string
+  projectId: string
+  nodeId: string
+  listenerId: string
+  /** Never reuse a revision after configuration changes, including pause or resume. */
+  revision: string
+  /** Changes when the ingress endpoint or its sender credentials are rotated. */
+  ingressId: string
+}
+
+export interface ListenerCloudEnvelope {
+  version: 1
+  binding: ListenerCloudBinding
+  /** Stable across retries and rotation for the same event on this listener. */
+  eventId: string
+  /** Unix milliseconds set by the ingress when it accepts the event. */
+  receivedAt: number
+  expiresAt: number
+  fields: Partial<Record<ListenerField, string>>
+}
+
+export type ListenerCloudAvailability =
+  | { state: 'available' }
+  | { state: 'unavailable'; reason: string }
 export type ListenerAction =
   | { kind: 'board-task'; agentId: string; prompt: string }
   | { kind: 'wake-sparky'; prompt: string }
@@ -556,6 +597,7 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
+  | { status: 'cloud-received' }
   | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
   | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
@@ -697,7 +739,7 @@ export interface Task {
   healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; invalidReviewers?: string[]; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   firstStartedAt?: number
@@ -874,6 +916,7 @@ export interface ProjectThread {
 
 /** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
 export interface ProjectOverview {
+  folderProvisioning?: true
   folderReady?: boolean
   projectId: string
   orgId: string
@@ -1012,7 +1055,7 @@ export interface RosterNode {
   nodeId: string
   name: string
   /** `business` is the business an agent works for, none for every business; `sparky` marks the coordinator. */
-  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number> }>
+  agents: Array<{ id: string; name: string; role: string; runtime?: string; business?: string; sparky?: boolean; contextWindow?: number; accessLevels?: readonly AccessMode[]; commandDeniedUntil?: Record<string, number>; accessCheck?: AgentAccessResult }>
   /** Projects configured for Full access on this computer. */
   fullAccessProjects?: string[]
   /** Tasks its agents work on now or wait to. */
@@ -1125,6 +1168,7 @@ export interface AgentLoad {
 
 /** What Home shows: where to pick up, and the system as a graph. */
 export interface HomeSummary {
+  pausedReviewers?: { nodeId: string; agentId: string; nodeName: string; agentName: string }[]
   chats: RecentChat[]
   /** Every project, the most recently active first. */
   projects: ProjectProgress[]
@@ -1152,7 +1196,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1702,6 +1746,7 @@ export interface ChatMessage {
   /** Full actions on a project proposal card, and per-action outcomes on its result. */
   sparkyProposal?: import('./sparky-proposal').RememberedAction[]
   sparkyProposalResult?: { proposalId: string; outcomes: import('./sparky-proposal').ProposalOutcome[] }
+  sparkyFolderJob?: { projectId: string; jobId: string }
 }
 
 /** Events the core pushes to clients. */
@@ -1918,6 +1963,7 @@ export interface PerkosApi {
   notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
   bots: {
     list(): Promise<Bot[]>
+    checkAccess(id: string, projectId?: string): Promise<void>
     create(draft: BotDraft): Promise<Bot>
     update(id: string, patch: Partial<BotDraft>): Promise<Bot>
     remove(id: string): Promise<void>
@@ -1968,7 +2014,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -1984,6 +2030,9 @@ export interface PerkosApi {
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
     folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
     folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview>
+    folderStart(id: string, consent: string): Promise<ProjectFolderJob>
+    folderJob(id: string): Promise<ProjectFolderJob | undefined>
+    folderCancel(id: string, jobId: string): void
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

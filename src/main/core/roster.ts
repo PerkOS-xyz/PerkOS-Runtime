@@ -3,6 +3,7 @@
  * its agents (with the business each works for) and how many tasks they are
  * on, so the leader can plan work across computers it may not be linked to.
  */
+import { readAgentAccess } from '../../shared/agent-access'
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { SPARKY_AVATAR } from '../../shared/avatars'
@@ -37,7 +38,8 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     if (typeof raw['id'] !== 'string' || typeof raw['name'] !== 'string') return []
     const levels = raw['accessLevels']
     const access = Array.isArray(levels) && levels.every(level => level === 'ask' || level === 'full') ? { accessLevels: levels } : {}
-    return [{ ...access, id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}), ...(typeof raw.commandDeniedUntil === 'object' && raw.commandDeniedUntil !== null ? { commandDeniedUntil: Object.fromEntries(Object.entries(raw.commandDeniedUntil).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) } : {}) }]
+    const accessCheck = readAgentAccess(raw.accessCheck)
+    return [{ ...access, ...(accessCheck && { accessCheck }), id: raw['id'], name: raw['name'], ...(typeof raw['runtime'] === 'string' ? { runtime: raw['runtime'] } : {}), role: typeof raw['role'] === 'string' ? raw['role'] : '', ...(typeof raw['business'] === 'string' ? { business: raw['business'] } : {}), ...(typeof raw['contextWindow'] === 'number' && Number.isFinite(raw['contextWindow']) && raw['contextWindow'] > 0 ? { contextWindow: raw['contextWindow'] } : {}), ...(raw['sparky'] === true ? { sparky: true } : {}), ...(typeof raw.commandDeniedUntil === 'object' && raw.commandDeniedUntil !== null ? { commandDeniedUntil: Object.fromEntries(Object.entries(raw.commandDeniedUntil).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) } : {}) }]
   }) : []
   const reachable = Array.isArray(fields['reachable']) ? fields['reachable'].filter((id): id is string => typeof id === 'string') : []
   const fullAccessProjects = Array.isArray(fields['fullAccessProjects'])
@@ -136,6 +138,7 @@ export class Roster extends Service {
       business: bot.orgId === undefined ? undefined : orgs.get(bot.orgId),
       contextWindow,
       ...(bot.avatar === SPARKY_AVATAR ? { sparky: true } : {}),
+      ...(bot.accessCheck === undefined ? {} : { accessCheck: bot.accessCheck }),
       ...(bot.commandDeniedUntil === undefined ? {} : { commandDeniedUntil: bot.commandDeniedUntil }),
     })
     publish(bots.map(bot => agent(bot, cached.get(bot.id))))
