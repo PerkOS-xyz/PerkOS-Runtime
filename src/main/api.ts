@@ -867,6 +867,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const projectId = text(id, 'project')
       return visibleToCaller(projectId) ? ctx.projects.folderReadiness(projectId) : undefined
     },
+    'projects.folderPreview': (id, destination) => {
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) {
+        throw new Error('Preview project folders from a desktop window.')
+      }
+      return ctx.projects.folderPreview(text(id, 'project'), optionalText(destination, 'folder'))
+    },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
@@ -1701,6 +1707,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (viewOnly && (!VIEW_CALLS.has(text(method, 'call')) || method === 'nodes.call')) throw new Error(VIEW_ONLY)
       // The other computer is told who asks, and keeps the call under what they could do at it.
       const computer = text(nodeId, 'computer')
+      if (method === 'projects.folderPreview' && !host.local) throw new Error(NOT_FROM_A_DEVICE)
       if (method === 'projects.folderReadiness') {
         return ctx.projects.peerFolderReadiness(text(Array.isArray(args) ? args[0] : undefined, 'project'), computer, through())
       }

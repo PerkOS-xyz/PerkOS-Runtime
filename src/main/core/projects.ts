@@ -26,7 +26,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -44,6 +44,7 @@ import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
 import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
+import { previewNewProjectFolder } from './project-folder-preview'
 
 export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
 
@@ -895,6 +896,22 @@ export class Projects extends Service {
 
   private sharedRepository(id: string): ProjectRepository | undefined {
     return readRepository(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.repository)
+  }
+
+  async folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview> {
+    const project = this.items.find(item => item.id === id)
+    const repository = this.sharedRepository(id)
+    if (project === undefined || repository === undefined || this.isLocalOnly(id)) {
+      throw new Error('Choose a shared project with a verified GitHub origin.')
+    }
+    const nodeId = this.ctx.nodes.self().id
+    const preview: ProjectFolderPreview = project.folder !== undefined && await checkoutStatus(project.folder, repository) === 'ready'
+      ? { status: 'ready', destination: project.folder }
+      : await previewNewProjectFolder({ projectId: id, nodeId, repository }, destination, dirname(this.projectsFile), checkoutStatus)
+    if (!this.items.includes(project) || this.isLocalOnly(id) || !isDeepStrictEqual(repository, this.sharedRepository(id))) {
+      throw new Error('Project settings changed. Preview the folder again.')
+    }
+    return preview
   }
 
   /** Verify the current folder in place, including checkouts configured before enrollment. */

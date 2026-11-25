@@ -144,6 +144,31 @@ export interface ProjectFolderReadiness {
   status: ProjectFolderStatus
 }
 
+export interface ProjectFolderProposal {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  destination: string
+  action: 'clone' | 'reuse'
+}
+
+export type ProjectFolderPreview =
+  | { status: 'ready'; destination: string }
+  | { status: 'confirm'; proposal: ProjectFolderProposal }
+  | { status: 'blocked'; destination: string; reason: 'occupied' }
+  | {
+    status: 'blocked'
+    destination: string
+    reason: 'space'
+    volumes: Array<{
+      kind: 'destination' | 'worktrees' | 'shared'
+      path: string
+      availableBytes: number
+      requiredBytes: number
+    }>
+  }
+
 export interface Project {
   repository?: ProjectRepository
   /** The palette shared with other computers that work on this project. */
@@ -1958,6 +1983,7 @@ export interface PerkosApi {
     /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
     folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
+    folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */
