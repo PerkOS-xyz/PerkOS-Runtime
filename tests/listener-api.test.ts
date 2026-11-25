@@ -17,7 +17,7 @@ import { sharedData } from './shared-data'
 let dataDir: string
 let ctx: Context
 let projectId: string
-let draft: ListenerDraft
+let draft: ListenerDraft & { action: Extract<ListenerDraft['action'], { kind: 'board-task' }> }
 const desktop: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
 
 beforeEach(async () => {
@@ -76,6 +76,8 @@ it('rejects unsupported sources and agents outside the project business', async 
   const { handlers } = createApi(ctx, desktop)
   expect(() => handlers['listeners.save']!(projectId, { ...draft, source: { kind: 'cloud' } }))
     .toThrow('Choose a local webhook')
+  expect(() => handlers['listeners.save']!(projectId, { ...draft, action: { kind: 'unsupported', prompt: 'Check the report.' } }))
+    .toThrow('supported listener action')
   const orgId = ctx.orgs.create('Another business').id
   const { id: agentId } = ctx.bots.create({ name: 'Other builder', orgId, role: 'developer', runtime: 'free', model: '', instructions: '' })
   for (const invalid of [agentId, 'missing-agent']) {

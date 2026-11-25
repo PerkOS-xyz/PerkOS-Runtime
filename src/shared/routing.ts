@@ -2,7 +2,7 @@ import { buildCandidates, buildPreference, runtimeAccess } from './setup'
 import type { AccessMode, BuilderHold, BuilderLimit, Project, Task } from './contract'
 import { waitingFor } from './tasks'
 
-export const ROUTING_VERSION = 1
+export const ROUTING_VERSION = 2
 export const ROUTER_STATUS_MAX_AGE_MS = 45_000
 
 export interface RouterStatus {

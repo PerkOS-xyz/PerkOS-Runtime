@@ -26,14 +26,14 @@ it('only admits a combined peer check when the first head is approved for the ta
 it.each([
   { scenario: 'first', expected: ['earlier', 'later'] },
   { scenario: 'queued', expected: [] },
-  { scenario: 'owned elsewhere', expected: [] },
+  { scenario: 'reviewer owned elsewhere', expected: ['later'] },
   { scenario: 'hot', expected: [] },
   { scenario: 'removed', expected: [] },
   { scenario: 'missing approval time', expected: [] },
   { scenario: 'offline reviewer', expected: ['later'] },
-  { scenario: 'offline merger', expected: ['earlier'] },
+  { scenario: 'offline merger', expected: [] },
   { scenario: 'disposed during checks', expected: ['earlier', 'later'] },
-])('offers merge group followers and records results when $scenario', async ({ scenario, expected }) => {
+])('offers train followers and reuses the local checked result when $scenario', async ({ scenario, expected }) => {
   const approved = (id: string, at: number) => ({
     id, code: id, projectId: 'project', pushRepo: 'a/b', status: 'Review', dispatchState: 'awaiting_merge',
     approvedHead: id, approvalBy: 'person', reviewedAt: at,
@@ -49,78 +49,34 @@ it.each([
 
   const board = [later, earlier, task]
   if (scenario === 'removed') board.pop()
-  const record = vi.fn()
+  const testedTrains = new Map()
   let disposed = false
   const work = Object.assign(Object.create(Work.prototype), {
     ctx: {
       nodes: {
         self: () => ({ id: 'here' }),
-        list: () => [{ id: 'offline', state: 'offline' }, { id: 'online', state: 'online' }],
+        list: () => [{ id: 'offline', state: 'offline' }, { id: 'online', state: 'online' }], reachable: () => new Set(['offline', 'online']),
       },
       projects: {
         board: () => board, task: (id: string) => board.find(card => card.id === id),
-        project: () => ({ merger: { nodeId: scenario === 'offline merger' ? 'offline' : 'here' } }),
-        owns: () => scenario !== 'owned elsewhere', record,
+        project: () => ({ review: 'reviewer', mergeAfterApproval: true, merger: { nodeId: scenario === 'offline merger' ? 'offline' : 'here' } }),
+        owns: () => scenario !== 'reviewer owned elsewhere' && scenario !== 'offline reviewer',
       },
       get: () => ({ thermalPressure: scenario === 'hot' }),
     },
-    gone: () => disposed, mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeOptions: () => ({}),
+    gone: () => disposed, testedTrains, trainAdvance: vi.fn(), mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeOptions: () => ({}),
   }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
 
   await work.inMergeLine(task, async options => {
     expect(options.groupFollowers!()).toEqual(expected)
     disposed = scenario === 'disposed during checks'
     const group = { base: 'base', heads: ['leader', 'earlier'], tree: 'tree', passed: true }
-    const before = Date.now()
     options.groupChecked!(group)
-    if (scenario === 'owned elsewhere' || scenario === 'removed' || disposed) {
-      expect(record).not.toHaveBeenCalled()
-    } else {
-      expect(record).toHaveBeenCalledExactlyOnceWith(task.id, { mergeGroup: { ...group, nodeId: 'here', at: expect.any(Number) } })
-      const at = record.mock.calls[0]![1].mergeGroup.at
-      expect(at).toBeGreaterThanOrEqual(before)
-      expect(at).toBeLessThanOrEqual(Date.now())
-    }
-  })
-})
-
-it.each([
-  { scenario: 'linked computer', nodeId: 'linked', names: 'TASK-12 and TASK-13', computer: 'Mac Studio' },
-  { scenario: 'local computer and missing code', nodeId: 'here', names: 'TASK-12 and Update tests', computer: 'Local Mac' },
-  { scenario: 'unknown computer and missing task heads', nodeId: 'unknown', names: 'other approved tasks', computer: 'another computer' },
-  { scenario: 'no record' },
-  { scenario: 'failed record' },
-  { scenario: 'head absent from record' },
-])('looks up merge group proof with $scenario', async ({ scenario, nodeId, names, computer }) => {
-  const task = { id: 'waiting', projectId: 'project', code: 'TASK-14', approvedHead: 'waiting' } as Task
-  const heads = ['leader', scenario === 'head absent from record' ? 'different' : 'waiting', 'follower']
-  const group = { base: 'base', heads, tree: 'tree', passed: scenario !== 'failed record', at: Date.now(), nodeId: nodeId ?? 'linked' }
-  const leader = {
-    id: 'leader', code: 'TASK-12',
-    approvedHead: nodeId === 'unknown' ? undefined : 'leader',
-    mergeGroup: scenario === 'no record' ? undefined : group,
-  } as Task
-  const follower = {
-    id: 'follower', code: nodeId === 'here' ? undefined : 'TASK-13', name: 'Update tests',
-    approvedHead: nodeId === 'unknown' ? undefined : 'follower',
-  } as Task
-  const board = vi.fn(() => [follower, task, leader])
-  const record = vi.fn()
-  const work = Object.assign(Object.create(Work.prototype), {
-    ctx: {
-      projects: { board, record },
-      nodes: { self: () => ({ id: 'here', name: 'Local Mac' }), list: () => [{ id: 'linked', name: 'Mac Studio' }] },
-    },
-    gone: () => false, mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeOptions: () => ({}),
-  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
-
-  await work.inMergeLine(task, async options => {
-    const proof = options.groupProof!(task.approvedHead!)
-    expect(proof).toEqual(names ? {
-      heads, tree: group.tree, note: `Merge checks passed for this task together with ${names} on ${computer}.`,
-    } : undefined)
-    expect(board).toHaveBeenCalledExactlyOnceWith(task.projectId)
-    expect(record).not.toHaveBeenCalled()
+    expect(options.groupProof!('earlier')).toEqual(disposed ? undefined : expect.objectContaining({
+      base: group.base, heads: group.heads, tree: group.tree,
+    }))
+    options.groupChecked!({ ...group, passed: false })
+    expect(options.groupProof!('earlier')).toBeUndefined()
   })
 })
 

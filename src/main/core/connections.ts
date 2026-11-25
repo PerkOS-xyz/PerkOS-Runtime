@@ -36,6 +36,8 @@ export interface ConnectionProvider {
    * @returns the model ids. Throws with a sentence the person can act on.
    */
   check(key: string | undefined, signal: AbortSignal): Promise<string[]>
+  /** An authenticated probe on explicit connect when the model list is public. */
+  validateKey?(key: string, models: readonly string[], signal: AbortSignal): Promise<void>
 }
 
 /** A provider the person connected, as a runtime uses it. */
@@ -138,8 +140,12 @@ export class Connections extends Service {
     if (provider === undefined) throw new Error('That provider is not available.')
     const trimmed = key?.trim() ?? ''
     if (provider.method === 'key' && trimmed === '') throw new Error(`Paste your ${provider.label} key first.`)
-    const models = await provider.check(provider.method === 'key' ? trimmed : undefined, AbortSignal.timeout(CHECK_TIMEOUT_MS))
-    if (provider.method === 'key') await this.ctx.secrets.set(secretRef(providerId), trimmed)
+    const signal = AbortSignal.timeout(CHECK_TIMEOUT_MS)
+    const models = await provider.check(provider.method === 'key' ? trimmed : undefined, signal)
+    if (provider.method === 'key') {
+      await provider.validateKey?.(trimmed, models, signal)
+      await this.ctx.secrets.set(secretRef(providerId), trimmed)
+    }
     this.stored.set(providerId, { models, checkedAt: Date.now() })
     this.save()
     return this.view(provider)

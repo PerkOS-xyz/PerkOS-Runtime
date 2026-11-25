@@ -1,4 +1,5 @@
 import type { ApprovalView, ChatMessage, CoordinationMessage, InboxProposal, LiveTurnView, Project, ProjectPlan, Task } from './contract'
+import { wasMerged } from './leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
 import { manualMergeLine } from './review'
@@ -42,13 +43,35 @@ interface InboxRowBase {
 }
 
 type ProjectRowBase = InboxRowBase & { project: InboxProject }
-type TaskRow = ProjectRowBase & { kind: 'task'; task: Task; reason: string; actions: InboxTaskAction[]; reminders: CoordinationMessage[] }
+type TaskRow = ProjectRowBase & {
+  kind: 'task'
+  task: Task
+  reason: string
+  actions: InboxTaskAction[]
+  reminders: CoordinationMessage[]
+  manualMergePr?: string
+}
 type QuestionRow = ProjectRowBase & { kind: 'question'; task?: Task; message: CoordinationMessage; reminders: CoordinationMessage[] }
 type ProjectRow = TaskRow | QuestionRow | (ProjectRowBase & { kind: 'plan'; plan: ProjectPlan })
 type ConversationRowBase = InboxRowBase & { chatId: string; project?: InboxProject }
 type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; botId: string; approval: ApprovalView }
 type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal?: Extract<SparkyCard, { kind: 'proposal' }>; label?: InboxProposal['label'] }
 export type InboxRow = ProjectRow | ApprovalRow | ProposalRow
+
+/** Explicit approvals for Home. Retries, health alerts and dependency waits still appear in Inbox. */
+export function inboxApprovalCount(rows: readonly InboxRow[], pullStates: ReadonlyMap<string, string>): number {
+  const openManual = new Set<string>()
+  let approvals = 0
+  for (const row of rows) {
+    if (row.kind === 'question') continue
+    if (row.kind === 'task' && row.manualMergePr !== undefined) {
+      if (pullStates.get(row.manualMergePr) === 'OPEN') openManual.add(row.manualMergePr)
+      continue
+    }
+    if (row.kind !== 'task' || row.actions.some(action => action.kind === 'approve' || action.kind === 'merge')) approvals++
+  }
+  return approvals + openManual.size
+}
 
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
 
@@ -142,10 +165,14 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
     if (task === undefined || task.status === 'Done' || activeIds?.has(task.id) || task.dispatchState === 'working'
       || task.dispatchState === 'queued' || task.dispatchState === 'after_update' || task.mergeRequest?.state === 'merging'
       || task.mergeRequest?.state === 'retry' || task.mergeRequest?.state === 'merged') continue
+    const manualMergePr = item.action === 'open-pull-request' && !wasMerged(task)
+      && manualMergeLine(task, project.selfRepair !== false, today)?.startsWith('Needs a manual merge on GitHub:')
+      ? item.pr : undefined
     taskRows.set(task.id, {
       ...base, id: id('task', task.id), kind: 'task', task, reason: item.reason, since: item.since,
       sourceNode: item.ownerNode ?? sourceNode, sourceName: task.ownerName,
       actions: taskActions(project, task, item, today), reminders: [],
+      ...(manualMergePr === undefined ? {} : { manualMergePr }),
     })
   }
 

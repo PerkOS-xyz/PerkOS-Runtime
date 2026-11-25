@@ -14,7 +14,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as session from '../src/main/plugins/runtime-session'
 import type { DeviceView } from '../src/shared/contract'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 
 it('takes an outside session task through Review and revision, and refuses hand-in after a stop', { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-session-builder-'))
@@ -41,7 +41,7 @@ it('takes an outside session task through Review and revision, and refuses hand-
     await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
 
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Menu board' })
-    ctx.projects.setFolder(project.id, repo)
+    ctx.projects.setFolder(project.id, testCheckout(dataDir, repo))
     ctx.projects.setAccess(project.id, 'full')
     const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other board' })
     const host = {

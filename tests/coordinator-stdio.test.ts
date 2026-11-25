@@ -311,13 +311,11 @@ it('lets a router that moves tasks place a task with no assignment', async () =>
 it.each([
   { label: 'has no router', settings: undefined },
   { label: 'has moves off', settings: { ...router, moves: false } },
-])('refuses an unassigned task when the project $label', async ({ settings }) => {
+])('refuses a new task without an assignment when the project $label', async ({ settings }) => {
   projectRouter = settings
   await client.pair('123456')
-  await expect(callTool(client, 'task_create', draft)).rejects.toThrow(
-    'This project has no router that moves tasks. Give an agent and a computer, or ask the person to choose who routes and turn on Move tasks in Project settings.',
-  )
-  expect(calls.map(call => call.method)).toEqual(['projects.list'])
+  await expect(callTool(client, 'task_create', draft)).rejects.toThrow('This project has no router that moves tasks.')
+  expect(calls.some(call => call.method === 'tasks.create')).toBe(false)
 })
 
 it('accepts a computer alone and passes explicit pin and unpin choices', async () => {

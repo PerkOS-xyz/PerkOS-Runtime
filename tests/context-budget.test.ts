@@ -15,7 +15,7 @@ import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose() })
@@ -71,7 +71,7 @@ async function machine() {
   }
   ctx.effect(() => ctx.runtimes.add(runtime))
   const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: runtime.id, model: 'm', instructions: 'Keep these instructions.' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: 'g'.repeat(20000) })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Project', goal: 'g'.repeat(20000) })
   return { ctx, bot, project, requests, runtime, dataDir }
 }
 

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -9,13 +9,18 @@ import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
+import { Work } from '../src/main/core/work'
+import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command-server'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
+import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import { sharedData } from './shared-data'
 
@@ -143,6 +148,176 @@ const development = readDesk(snapshot.desks.find(desk => desk.id === 'developmen
 const failedFetch = () => Promise.reject(new Error('Offline'))
 const interval = 300_000
 
+it('runs the Social Video desk from a brief to network posts and a captioned export', async ({ skip }) => {
+  const ffmpeg = findCli('ffmpeg')
+  if (!ffmpeg) skip('Social Video export requires FFmpeg. Install ffmpeg to run this test.')
+  // The fixture omits the upstream empty Sparky group and Remotion requirement.
+  // Its FFmpeg release uses literal paths and its design review plugin is a probe stub.
+  const fixture = (name: string) => new URL(`./fixtures/social-video/${name}`, import.meta.url)
+  const deskJson = readFileSync(fixture('desk.json'), 'utf8')
+  const lock = readFileSync(fixture('plugins.lock'), 'utf8')
+  const tag = 'v0.1.0'
+  const commit = '7'.repeat(40)
+  const releaseRepo = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
+  const releaseApi = `https://api.github.com/repos/${releaseRepo}`
+  const releaseFiles = `https://raw.githubusercontent.com/${releaseRepo}/${commit}`
+  const assets = new Map(['ffmpeg', 'impeccable'].map(id => [
+    `${PLUGIN_CATALOGUE_SOURCE}/releases/download/${id}@0.1.0/plugin.zip`, readFileSync(fixture(`${id}.zip`)),
+  ]))
+  const fetcher: typeof fetch = async url => {
+    const address = String(url)
+    if (address === `${releaseApi}/releases/tags/${tag}`) return Response.json({ tag_name: tag, draft: false })
+    if (address === `${releaseApi}/commits/${tag}`) return Response.json({ sha: commit })
+    if (address === `${releaseFiles}/desk.json`) return new Response(deskJson)
+    if (address === `${releaseFiles}/plugins.lock`) return new Response(lock)
+    const asset = assets.get(address)
+    if (asset) return new Response(new Uint8Array(asset))
+    throw new Error(`Unexpected release request ${address}`)
+  }
+  const dataDir = catalogueFolder()
+  const folder = plainFolder()
+  const origin = repository()
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false',
+    'commit', '--allow-empty', '-qm', 'Initial'], { cwd: origin })
+  execFileSync('git', ['clone', '--quiet', origin, folder])
+  const brief = 'The shipped dashboard lets a user highlight the active row. Our last post covered navigation.'
+  const angle = 'Show how highlighting makes the active row easy to spot.'
+  const captions = 'Highlight the active row.'
+  // Social Video's desk limits X to 260 and uses the 2200-character limits for TikTok and Instagram.
+  const limits = { X: 260, TikTok: 2200, Instagram: 2200 }
+  const ctx = await core(dataDir, fetcher)
+  let recordingFile: string | undefined
+  let video: string | undefined
+  // Script model replies so the integration test can run offline with no vendor login.
+  const runtime: BotRuntime = {
+    ...fake, id: 'social-video-fixture', worksInFolders: true, seatPluginCommands: true,
+    status: async () => ({ ...await fake.status(), id: 'social-video-fixture' }),
+    async *chat({ bot, messages, workspace, seatTools, signal }) {
+      const prompt = messages.at(-1)?.content
+      const directory = workspace?.folder
+      if (directory === undefined) throw new Error('The seat needs a task worktree.')
+      expect(directory).not.toBe(folder)
+      let result: string
+      switch (bot.name) {
+        case 'Researcher':
+          expect(prompt).toContain(brief)
+          expect(seatTools).toBeUndefined()
+          result = angle
+          break
+        case 'Writer':
+          expect(prompt).toContain(angle)
+          expect(seatTools).toBeUndefined()
+          result = JSON.stringify({
+            posts: {
+              X: 'Highlight the active row to see where you left off.',
+              TikTok: 'Watch the active row light up in the dashboard.',
+              Instagram: 'A quick dashboard demo showing how to highlight the active row.',
+            },
+            shot: 'Show the dashboard before and after highlighting the active row.',
+            captions,
+          })
+          break
+        case 'Recorder':
+          expect(prompt).toContain('before and after highlighting')
+          expect(seatTools).toBeUndefined()
+          recordingFile = join(directory, 'take.mp4')
+          writeFileSync(recordingFile, readFileSync(fixture('take.mp4')))
+          result = 'take.mp4'
+          break
+        case 'Editor':
+          expect(prompt).toContain('take.mp4')
+          expect(prompt).toContain(captions)
+          expect(Object.keys(seatTools?.commands ?? {})).toEqual(['perkos_ffmpeg_export'])
+          if (recordingFile === undefined) throw new Error('The recording was not handed off.')
+          writeFileSync(join(directory, 'take.mp4'), readFileSync(recordingFile))
+          writeFileSync(join(directory, 'captions.srt'), `1\n00:00:00,000 --> 00:00:30,000\n${captions}\n`)
+          await seatTools!.commands.perkos_ffmpeg_export!(signal)
+          video = join(directory, 'social.mp4')
+          result = 'social.mp4'
+          break
+        default:
+          throw new Error(`Unexpected seat ${bot.name}`)
+      }
+      yield { type: 'text', delta: result }
+    },
+  }
+
+  try {
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+    const deskId = `social-video@${tag}`
+    const desk = await ctx.desks.chosenDesk(deskId)
+    const { project } = await ctx.desks.create({ deskId, orgId: ctx.orgs.active(), atTheWindow: true,
+      answers: {
+        values: { 'project-name': 'Dashboard demo', 'product-folder': folder, 'app-window': 'Dashboard',
+          networks: Object.keys(limits).join(', '), 'account-handle': '@dashboard' },
+        seats: Object.fromEntries(desk.seats.map(seat => [seat.id, { create: { name: seat.name, runtime: runtime.id } }])),
+        power: { 'project.access': 'full', 'project.review': 'person' },
+      } })
+    expect(project.desk?.descriptor).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
+    const pending = await ctx.desks.pluginReviews(project.id, lock)
+    expect(pending.plugins).toMatchObject([
+      { id: 'ffmpeg', status: 'review', grants: [{ seat: 'editor', capabilities: ['video.trim', 'video.captions'] }] },
+      { id: 'impeccable', status: 'review', grants: [{ seat: 'reviewer', capabilities: ['design.polish-review', 'design.slop-check'] }] },
+    ])
+    for (const plugin of pending.plugins) {
+      if (plugin.status !== 'review') throw new Error(JSON.stringify(plugin))
+      const approved = await ctx.desks.pluginReviews(project.id, lock, { kind: 'approve', id: plugin.id, token: plugin.token })
+      expect(approved.plugins.find(each => each.id === plugin.id)).toMatchObject({ status: 'ready' })
+    }
+
+    async function run(seat: string, prompt: string): Promise<string> {
+      const agentId = project.team!.find(each => each.seat === seat)!.agentId
+      const task = ctx.projects.createTask({ projectId: project.id, name: `Social Video ${seat}`, prompt, agentId })
+      ctx.work.start(task.id)
+      await expect.poll(() => {
+        const current = ctx.projects.task(task.id)
+        if (current?.error || current?.waitNotice) throw new Error(current.error ?? current.waitNotice)
+        return current?.status
+      }, { timeout: 10_000 }).toBe('Review')
+      return ctx.projects.task(task.id)!.result!
+    }
+
+    const research = await run('researcher', brief)
+    expect(research).toContain('active row')
+    const draft = JSON.parse(await run('writer', `Write posts for ${Object.keys(limits).join(', ')}. Angle: ${research}`))
+    expect(Object.keys(draft.posts).sort()).toEqual(Object.keys(limits).sort())
+    for (const [network, maximum] of Object.entries(limits)) {
+      const post = draft.posts[network]
+      // Plain ASCII without URLs makes the character count also the X weighted length.
+      expect(post).toMatch(/^[ -~]+$/)
+      expect(post).not.toMatch(/https?:\/\//)
+      expect(post.length).toBeLessThanOrEqual(maximum)
+    }
+    const recording = await run('recorder', draft.shot)
+    const exportName = await run('editor', `Edit ${recording} into a silent 30-second 9:16 video. Caption: ${draft.captions}`)
+    expect(exportName).toBe('social.mp4')
+    if (video === undefined) throw new Error('The editor did not produce a video.')
+    const bytes = statSync(video).size
+    expect(bytes).toBeGreaterThan(1024)
+    const subtitle = execFileSync(ffmpeg!, ['-v', 'error', '-i', video, '-map', '0:s:0', '-f', 'srt', '-'],
+      { encoding: 'utf8', timeout: 5_000 })
+    expect(subtitle).toContain(draft.captions)
+
+    const ffprobe = findCli('ffprobe')
+    if (!ffprobe) {
+      console.warn('Social Video: ffprobe is unavailable. Skipping output size metadata, duration, aspect ratio and audio stream checks.')
+      return
+    }
+    const metadata = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', video],
+      { encoding: 'utf8', timeout: 5_000 }))
+    expect(Number(metadata.format.size)).toBe(bytes)
+    expect(Number(metadata.format.duration)).toBeCloseTo(30, 0)
+    expect(metadata.streams.map((stream: { codec_type: string }) => stream.codec_type)).toEqual(['video', 'subtitle'])
+    const [picture] = metadata.streams
+    expect(picture.display_aspect_ratio).toBe('9:16')
+    expect(picture.width * 16).toBe(picture.height * 9)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}, 30_000)
+
 function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find(desk => desk.id === id)) {
   return vi.fn<typeof fetch>(async url => {
     const id = String(url).split('/').at(-1)!
@@ -153,6 +328,124 @@ function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find
 }
 
 describe('reading the PerkOS catalogue', () => {
+  it.skipIf(process.platform === 'win32')('installs one Social Video release and activates only each seat’s available tools', async () => {
+    const dataDir = catalogueFolder()
+    const folder = plainFolder()
+    const origin = repository()
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Initial'], { cwd: origin })
+    execFileSync('git', ['clone', '--quiet', origin, folder])
+    const commit = '7'.repeat(40)
+    const sha256 = 'e'.repeat(64)
+    const tag = 'v0.1.0'
+    const skill = 'skills/editor/SKILL.md'
+    const manifest = {
+      ...sdk.cases[0]!.manifest,
+      capabilities: ['video.trim', 'video.captions'],
+      use: [
+        { kind: 'shell', id: 'trim', command: { executable: 'example-tool', args: ['trim'] } },
+        { kind: 'mcp', id: 'editor', seats: ['codex'], command: { executable: 'example-tool', args: ['mcp'] } },
+        { kind: 'skills', files: [skill] },
+      ],
+      settings: { env: { PLUGIN_MODE: 'fixture' } },
+    }
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE,
+      plugins: { [manifest.id]: { version: manifest.version, sha256 } } })
+    const cache = join(dataDir, 'plugin-cache', manifest.id, manifest.version, sha256)
+    mkdirSync(join(cache, 'skills', 'editor'), { recursive: true })
+    writeFileSync(join(cache, 'plugin.json'), JSON.stringify(manifest))
+    writeFileSync(join(cache, skill), 'Fixture editor skill')
+    const bin = join(dataDir, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'example-tool'), `#!/bin/sh
+case "$1" in
+  --version) printf 'example-tool 1.3.0\n';;
+  trim) printf '%s:%s\n' "$1" "$PLUGIN_MODE";;
+  mcp) while read -r line; do printf '{"jsonrpc":"2.0","id":1,"result":{"fixture":"%s"}}\n' "$PLUGIN_MODE"; done;;
+esac
+`, { mode: 0o700 })
+    const descriptor = {
+      ...development, id: 'social-video', name: 'Social Video', version: '0.1.0',
+      seats: [
+        { id: 'editor', role: 'builder', name: 'Editor', uses: ['video.trim'] },
+        { id: 'writer', role: 'builder', name: 'Writer', uses: [] },
+        { id: 'recorder', role: 'builder', name: 'Recorder', uses: ['video.record-window'] },
+      ],
+      steps: [{ id: 'product', title: 'Product', questions: [
+        { id: 'product-folder', kind: 'folder', fills: 'productFolder', label: 'Product folder', required: true },
+        { id: 'app-window', kind: 'text', fills: 'appWindow', label: 'Window', required: true },
+      ] }],
+    }
+    const fetcher = vi.fn<typeof fetch>(async url => {
+      const path = String(url)
+      if (path.endsWith('/releases?per_page=20')) return Response.json([{ tag_name: tag, draft: false }])
+      if (path.endsWith(`/releases/tags/${tag}`)) return Response.json({ tag_name: tag, draft: false })
+      if (path.endsWith(`/commits/${tag}`)) return Response.json({ sha: commit })
+      if (path.endsWith(`/${commit}/desk.json`)) return Response.json(descriptor)
+      if (path.endsWith(`/${commit}/plugins.lock`)) return new Response(lock)
+      throw new Error(`Unexpected request ${path}`)
+    })
+    const ctx = await core(dataDir, fetcher)
+    const runtime: BotRuntime = { ...fake, id: 'codex', worksInFolders: true, seatPluginCommands: true,
+      status: async () => ({ ...await fake.status(), id: 'codex' }) }
+    const stop = new AbortController()
+    let server: Awaited<ReturnType<typeof startSeatCommandServer>> | undefined
+    try {
+      ctx.effect(() => ctx.runtimes.add(runtime))
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+      expect(await ctx.desks.socialVideoReleases()).toEqual([tag])
+      const selector = `social-video@${tag}`
+      expect(await ctx.desks.chosenDesk(selector)).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
+      const { project } = await ctx.desks.create({ deskId: selector, version: 1, orgId: ctx.orgs.active(), atTheWindow: true,
+        answers: { values: { 'project-name': 'Video', 'product-folder': folder, 'app-window': 'Fixture window' },
+          seats: Object.fromEntries(descriptor.seats.map(seat => [seat.id, { create: { name: seat.name, runtime: runtime.id } }])), power: {} } })
+      expect(project).toMatchObject({ goal: 'Window: Fixture window', desk: { descriptor: { release: { tag, commit }, pluginsLock: lock } } })
+      const agent = (seat: string) => project.team!.find(each => each.seat === seat)!.agentId
+      ctx.projects.setAccess(project.id, 'full')
+      const workspace = { folder, access: 'full' as const }
+      const launch = (seat: string, agentId = agent(seat)) => ctx.desks.seatTools(project.id, seat, agentId, runtime, workspace, stop.signal)
+      const pending = await ctx.desks.pluginReviews(project.id, lock)
+      const review = pending.plugins[0]!
+      if (review.status !== 'review') throw new Error('Expected a review before detection.')
+      expect(review.grants).toMatchObject([{ seat: 'editor', capabilities: ['video.trim'] }])
+      expect(pending.seats).toContainEqual(expect.objectContaining({ seat: 'recorder', capability: 'video.record-window',
+        reason: expect.stringContaining('No verified release') }))
+      await expect(launch('editor')).rejects.toThrow('unavailable')
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Record the window', prompt: '', agentId: agent('recorder') })
+      ctx.work.start(task.id)
+      await expect.poll(() => ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', dispatchState: 'prerequisite_wait',
+        waitNotice: expect.stringContaining('video.record-window') })
+      vi.stubEnv('PATH', [bin, process.env.PATH].join(':'))
+      const action = { id: review.id, token: review.token, kind: 'approve' as const }
+      expect((await ctx.desks.pluginReviews(project.id, lock, action)).plugins[0]?.status).toBe('ready')
+      await expect(launch('writer')).resolves.toBeUndefined()
+      await expect(launch('editor', agent('writer'))).resolves.toBeUndefined()
+      const tools = (await launch('editor'))!
+      const name = `perkos_${manifest.id}_trim`
+      expect(Object.keys(tools.commands)).toEqual([name])
+      await expect(tools.commands[name]!()).resolves.toBe('trim:fixture\n')
+      expect(tools.skills.map(path => readFileSync(path, 'utf8'))).toEqual(['Fixture editor skill'])
+      server = await startSeatCommandServer(tools)
+      const mcpName = `perkos_${manifest.id}_editor`
+      expect(Object.keys(tools.servers)).toEqual([mcpName])
+      const mcp = async () => fetch(`${server!.url}/${mcpName}`, { method: 'POST',
+        headers: { authorization: `Bearer ${server!.token}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'initialize' }) })
+      expect(await (await mcp()).json()).toEqual({ jsonrpc: '2.0', id: 9, result: { fixture: 'fixture' } })
+      await ctx.desks.pluginReviews(project.id, lock, { ...action, kind: 'decline' })
+      expect(tools.signal.aborted).toBe(true)
+      expect(tools.skills.every(path => !existsSync(path))).toBe(true)
+      expect((await mcp()).status).toBe(401)
+      await expect(tools.commands[name]!()).rejects.toThrow()
+      await expect(launch('editor')).rejects.toThrow('unavailable')
+      await tools.dispose()
+    } finally {
+      stop.abort()
+      await server?.stop()
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('validates full descriptors, journals exclusions and uses only anonymous GET requests', async () => {
     const invalid = { ...development, id: 'invalid' }
     const fetcher = deskApi([development, invalid], id => id === invalid.id ? { ...invalid, seats: [] } : development)
@@ -169,6 +462,110 @@ describe('reading the PerkOS catalogue', () => {
         { method: 'GET', credentials: 'omit', redirect: 'error', signal: expect.any(AbortSignal) },
       ]))
     } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+
+  it.skipIf(process.platform === 'win32')('keeps the catalogue lock with the project and checks manual tools only after window consent', async () => {
+    const dataDir = catalogueFolder()
+    const sdkManifest = { ...sdk.cases[0]!.manifest, settings: { env: { PLUGIN_MODE: 'required' } } }
+    const sha256 = 'c'.repeat(64)
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: { [sdkManifest.id]: { version: sdkManifest.version, sha256 } } })
+    const fetcher: typeof fetch = async url => String(url).endsWith('/desk-templates')
+      ? Response.json({ ok: true, format: 1, desks: [deskCard(development)] })
+      : Response.json({ ok: true, desk: development, pluginsLock: lock })
+    const ctx = await core(dataDir, fetcher)
+    const host: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const windowApi = createApi(ctx, host)
+    const pairedApi = createApi(ctx, { ...host, local: false })
+    const linkedApi = createApi(ctx, { ...host, local: false, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } })
+    const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
+    const client = buildApi(call, () => () => {})
+    try {
+      await ctx.desks.picker()
+      const { project } = await make(ctx, answers(repository()))
+      expect(project.desk?.descriptor?.pluginsLock).toBe(lock)
+      expect((await client.desks.get(development.id)).pluginsLock).toBe(lock)
+      const cache = join(dataDir, 'plugin-cache', sdkManifest.id, sdkManifest.version, sha256)
+      mkdirSync(cache, { recursive: true })
+      writeFileSync(join(cache, 'plugin.json'), JSON.stringify(sdkManifest))
+      const tools = join(dataDir, 'tools')
+      mkdirSync(tools)
+      vi.stubEnv('PATH', tools)
+      const shown = await client.desks.pluginReviews(project.id, lock)
+      const plugin = shown.plugins[0]!
+      expect(shown.node.id).toBe(ctx.nodes.self().id)
+      expect(plugin.status).toBe('review')
+      if (plugin.status !== 'review') throw new Error('Expected plugin review')
+      const action = { kind: 'approve' as const, id: plugin.id, token: plugin.token }
+      expect(() => pairedApi.handlers['desks.pluginReviews']!(project.id, lock, action)).toThrow()
+      await expect(windowApi.handlers['desks.pluginReviews']!(project.id, '{}', action)).rejects.toThrow('pinned desk lock')
+      const checked = await client.desks.pluginReviews(project.id, lock, action)
+      expect(checked.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'missing', executionNodeId: shown.node.id },
+      }] })
+      const execute = vi.fn(async () => 'executed')
+      const activate = () => ctx.desks.activatePlugin({
+        projectId: project.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: project.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      await expect(activate()).rejects.toThrow('Install Example Tool')
+      expect(execute).not.toHaveBeenCalled()
+      const recheck = { ...action, kind: 'recheck' as const }
+      writeFileSync(join(tools, 'example-tool'), '#!/perkos-test-no-such-interpreter\n', { mode: 0o700 })
+      const failed = await client.desks.pluginReviews(project.id, lock, recheck)
+      expect(failed.plugins[0]).toMatchObject({ status: 'approved', requirements: [{
+        readiness: { status: 'unavailable', executionNodeId: shown.node.id },
+      }] })
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      const restored = await linkedApi.handlers['desks.pluginReviews']!(project.id, lock, recheck)
+      expect(restored).toMatchObject({ node: shown.node, plugins: [{ status: 'ready', requirements: [{
+        readiness: { status: 'ready', executionNodeId: shown.node.id, detectedVersion: '1.3.0' },
+      }] }] })
+      const active = await activate()
+      expect(active.commands).toEqual(['version'])
+      await expect(active.invoke('version')).resolves.toBe('executed')
+      expect(execute).toHaveBeenCalledWith({ executable: 'example-tool', args: ['--version'] },
+        { PLUGIN_MODE: 'required' }, expect.any(AbortSignal))
+
+      execute.mockRejectedValueOnce(Object.assign(new Error('Tool went away'), { code: 'ENOENT' }))
+      await expect(active.invoke('version')).rejects.toThrow('Recheck its tool requirements')
+      expect((await client.desks.pluginReviews(project.id, lock)).plugins[0]?.status).toBe('approved')
+      await expect(active.invoke('version')).rejects.toThrow('A plugin command failed')
+      rmSync(join(tools, 'example-tool'))
+      await client.desks.pluginReviews(project.id, lock, recheck)
+      await expect(active.invoke('version')).rejects.toThrow('Install Example Tool')
+      expect(execute).toHaveBeenCalledTimes(2)
+
+      const revoked = await client.desks.pluginReviews(project.id, lock, { ...action, kind: 'decline' })
+      expect(revoked.plugins[0]?.status).toBe('declined')
+      await expect(active.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(activate()).rejects.toThrow('unavailable')
+
+      writeFileSync(join(tools, 'example-tool'), '#!/bin/sh\nprintf "example-tool 1.3.0\\n"\n', { mode: 0o700 })
+      await client.desks.pluginReviews(project.id, lock, action)
+      const reactivated = await activate()
+      const { project: other } = await make(ctx, answers(project.folder!))
+      const pending = (await client.desks.pluginReviews(other.id, lock)).plugins[0]!
+      if (pending.status !== 'review') throw new Error('Expected a fresh review')
+      await client.desks.pluginReviews(other.id, lock, { ...action, token: pending.token })
+      const handle = await ctx.desks.activatePlugin({
+        projectId: other.id, lock, pin: { id: plugin.id, version: plugin.version, sha256 },
+        seat: 'builder', agentId: other.team!.find(seat => seat.seat === 'builder')!.agentId,
+        capability: 'example.version', execute,
+      })
+      ctx.projects.remove(other.id)
+      await expect(handle.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(reactivated.invoke('version')).resolves.toBe('executed')
+      expect(JSON.parse(readFileSync(join(cache, 'plugin.json'), 'utf8'))).toEqual(sdkManifest)
+      ctx.projects.setDesk(project.id, { ...project.desk!, descriptor: { ...project.desk!.descriptor!,
+        pluginsLock: lock.replace(sha256, 'd'.repeat(64)).replace(sdkManifest.version, '0.2.0') } }, project.team!)
+      await expect(reactivated.invoke('version')).rejects.toMatchObject({ name: 'AbortError' })
+    } finally {
+      vi.unstubAllEnvs()
+      for (const api of [windowApi, pairedApi, linkedApi]) api.dispose()
       await ctx.fiber.dispose()
     }
   })

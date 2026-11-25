@@ -16,7 +16,10 @@ export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
-    inbox: { proposals: () => call('inbox.proposals') },
+    inbox: {
+      proposals: () => call('inbox.proposals'),
+      pullRequestState: url => call('inbox.pullRequestState', url),
+    },
     reports: {
       digest: (projectId, sinceMs) => call('reports.digest', projectId, sinceMs),
       dailyHour: () => call('reports.dailyHour'),
@@ -52,6 +55,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     desks: {
       list: () => call('desks.list'),
       picker: () => call('desks.picker'),
+      socialVideoReleases: () => call('desks.socialVideoReleases'),
+      pluginReviews: (id, lock, action) => action === undefined
+        ? call('desks.pluginReviews', id, lock)
+        : call('desks.pluginReviews', id, lock, action),
       get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
@@ -84,6 +91,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       adopt: shared => call('projects.adopt', shared),
       shareRepository: (id, revision) => call('projects.shareRepository', id, revision),
       folderReadiness: id => call('projects.folderReadiness', id),
+      folderPreview: (id, destination) => call('projects.folderPreview', id, ...(destination === undefined ? [] : [destination])),
       pickFolder: (id, preview) => preview === true ? call('projects.pickFolder', id, true) : call('projects.pickFolder', id),
       setFolderPath: (id, path, picked) => picked === true ? call('projects.setFolderPath', id, path, true) : call('projects.setFolderPath', id, path),
       clearFolder: id => call('projects.clearFolder', id),

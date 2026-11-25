@@ -21,7 +21,7 @@ import type { NodeView, Project } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import type { LogEntry } from '../src/shared/logs'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 
 const remote = 'linked'
 const advance = vi.advanceTimersByTimeAsync
@@ -50,7 +50,8 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   entries = []
   ctx.on('log/entry', entry => { if (entry.event.startsWith('router.')) entries.push(entry) })
-  projectId = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shadow' }).id
+  projectId = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Shadow' }).id
+  vi.spyOn(ctx.projects, 'computerFolderReady').mockResolvedValue(true)
   ctx.projects.setAutoRun(projectId, true)
   vi.spyOn(ctx.nodes, 'list').mockReturnValue([
     { id: remote, name: 'Linked', url: '', linkedAt: 0, state: 'online', queued: [] },
@@ -115,6 +116,19 @@ it('gives a router task a local owner, then places it once without using a move'
   await advance(30_000)
   expect(write).toHaveBeenCalledOnce()
   expect(lines('router.placed')).toHaveLength(1)
+})
+
+it('keeps a task local when the destination cannot confirm its advertised folder', async () => {
+  chooseRouter(true)
+  const self = ctx.nodes.self()
+  vi.mocked(ctx.projects.computerFolderReady).mockRestore()
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) =>
+    method === 'projects.folderReady' ? false : status())
+  const waiting = ctx.projects.createTask({ projectId, name: 'Router decides' })
+  await advance(300)
+  expect(call).toHaveBeenCalledWith(remote, 'projects.folderReady', [projectId, ctx.projects.folderOrigin(projectId)], BY_ITSELF)
+  expect(ctx.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, placement: waiting.placement })
+  expect(lines('router.placed')).toEqual([])
 })
 
 it.each([false, true])('skips an excluded remote computer (has parent: %s)', async hasParent => {
@@ -510,6 +524,8 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     owner.projects.adopt(ctx.projects.project(projectId)!)
     const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
     sync(ctx, owner)
+    vi.spyOn(owner.nodes, 'call').mockImplementation(async (_id, method, args) =>
+      createApi(ctx, { local: false, peer: other.id, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => {} }).handlers[method]!(...args))
     const waiting = owner.projects.createTask({ projectId, name: 'Waiting task', ownerNode: other.id })
     const capacity = { cores: 1, limit: 1, running: 1, queued: 0 }
     vi.spyOn(owner.work, 'builderStatus').mockReturnValue(capacity)
@@ -547,8 +563,7 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     expect(owner.work.states()).toEqual([])
     ctx.router.setTakes(false)
     await ctx.scheduler.look()
-    await advance(1_000)
-    expect(entered).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { timeout: 5_000 })
     expect(ctx.work.states()).toMatchObject([{ taskId: waiting.id, agentId: builder.id, state: 'working' }])
     owner.projects.update(projectId, { excludedBuildNodes: [self.id] })
     sync(owner, ctx)

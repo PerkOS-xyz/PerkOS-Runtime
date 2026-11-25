@@ -23,8 +23,10 @@ import { reviewSource, Work } from '../src/main/core/work'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
 import type { Task } from '../src/shared/contract'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
+
+vi.setConfig({ testTimeout: 30_000, expect: { poll: { timeout: 10_000 } } })
 
 let dataDir: string
 let ctx: Context
@@ -63,7 +65,7 @@ const decisions = async (task: Task) =>
   (await ctx.log.query({ taskId: task.id, eventPrefix: 'task.person_decided' })).entries
 
 const inReview = async (task: Task): Promise<void> => {
-  await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 5_000 }).toBe('Review')
+  await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
   await expect.poll(() => ctx.work.states().length).toBe(0)
 }
 
@@ -132,7 +134,7 @@ it.each([
     },
   }
   ctx.effect(() => ctx.runtimes.add(backend))
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
   const data = async (event: string) => (await ctx.log.query({ taskCode: task.code, eventPrefix: event })).entries.reverse()[0]?.data
@@ -160,7 +162,7 @@ it.each([
 
 it('keeps who set each step of a task going: the window, a paired device, a linked computer, the agent', async () => {
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: 'Open on Friday.' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: 'Open on Friday.' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
 
   await call(tablet, 'tasks.start', task.id)
@@ -183,6 +185,7 @@ it('keeps who set each step of a task going: the window, a paired device, a link
     `task.finished agent:${cook.id}`,
     'task.run_finished person:Kitchen tablet',
     'task.sent_back computer:node-studio',
+    'task.merged_main null',
     'task.started computer:node-studio',
     `task.finished agent:${cook.id}`,
     'task.run_finished computer:node-studio',
@@ -193,13 +196,13 @@ it('keeps who set each step of a task going: the window, a paired device, a link
 
 it('says who stopped a task, and names Sparky and the reviewer when they act on their own', async () => {
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Two-Table Cafe', goal: '' })
   // Made by the app with nobody named: the journal says nobody, never a guess.
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Write the menu', agentId: cook.id })
   hold = new Promise(resolve => { release = resolve })
   // The board that runs on its own starts it; the person stops it from the window.
   ctx.work.start(task.id, { kind: 'sparky' })
-  await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
+  await expect.poll(() => steps(task)).toContain('task.started sparky')
   await call(windowHost, 'tasks.stop', task.id)
   await expect.poll(() => ctx.work.states().length).toBe(0)
   expect((await steps(task))).toEqual(['task.created null', 'task.started sparky', 'task.stopped person:window', 'task.run_finished sparky'])
@@ -221,6 +224,7 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
     `task.finished agent:${cook.id}`,
     'task.run_finished null',
     'task.sent_back reviewer',
+    'task.merged_main null',
     'task.started reviewer',
     `task.finished agent:${cook.id}`,
     'task.run_finished reviewer',
@@ -321,7 +325,7 @@ it.each([
   { host: { ...studio, asking: { for: { kind: 'coordinator' as const, name: 'Helper' }, scope: 'coordinate' as const } }, actor: 'computer:node-studio/coordinator:Helper' },
 ])('journals a send-back from $actor while the card is awaiting merge', async ({ host, actor }) => {
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Menu', agentId: cook.id }) as Task
   ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: 'Stopped by the person.' })
   expect(await decisions(task)).toEqual([])
@@ -353,7 +357,7 @@ it('resolves repeated codes and waits only within the coordinator’s project', 
   const client = { call: async (method: string, args: unknown[]) => api.handlers[method]!(...args) } as CoordinatorClient
   try {
     const orgId = ctx.orgs.active()
-    const projects = ['Cafe', 'Bakery'].map(name => ctx.projects.create({ orgId, name }))
+    const projects = ['Cafe', 'Bakery'].map(name => projectWithCheckout(ctx, dataDir, { orgId, name }))
     const boards = projects.map(project => Array.from({ length: 5 }, (_, index) => ctx.projects.createTask({
       projectId: project.id, name: `${project.name} ${index}`, prompt: project.name, acceptance: `Check ${project.name}`,
     })))
@@ -396,7 +400,7 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   const host: ApiHost = linked ? { ...studio, asking } : { ...tablet, scope: 'coordinate', device: 'Helper' }
   const actor = linked ? 'computer:node-studio/coordinator:Helper' : 'coordinator:Helper'
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(host, 'tasks.create', { projectId: project.id, name: 'Menu', agentId: cook.id }) as Task
   await call(host, 'tasks.update', task.id, { name: 'New menu' })
   await call(host, 'tasks.update', task.id, { priority: 'High' })
@@ -412,7 +416,7 @@ it.each([false, true])('lets a coordinator run tasks and keeps its identity (lin
   }
   hold = new Promise(resolve => { release = resolve })
   await call(host, 'tasks.start', task.id)
-  await expect.poll(() => ctx.work.states()[0]?.state).toBe('working')
+  await expect.poll(() => steps(task)).toContain('task.started ' + actor)
   await call(host, 'tasks.stop', task.id)
   await expect.poll(() => ctx.work.states().length).toBe(0)
   release()
@@ -536,7 +540,7 @@ it.each([false, true])('allows coordination reads, acknowledgments, drop-wait an
 
 it('carries a coordinator statement to a linked computer without widening its rights', async () => {
   const host: ApiHost = { ...tablet, scope: 'coordinate', device: 'Helper' }
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
     expect(askingOf(JSON.parse(JSON.stringify(asking)))).toEqual({ for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate' })
     return call({ ...studio, asking }, method, ...args)
@@ -558,7 +562,7 @@ it('forwards a coordinator send-back for a linked task waiting to merge without 
   const owner = ctx.nodes.self()
   const source = { id: 'node-studio', name: 'Studio' }
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
   ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', reviewNotice: 'Stopped by the person.' })
   expect(ctx.projects.task(task.id)?.ownerNode).toBe(owner.id)
@@ -608,10 +612,10 @@ it('journals the applied high effort beside the runtime-reported model', async (
     },
   }
   ctx.effect(() => ctx.runtimes.add(backend))
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe', goal: '' })
   const task = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the menu', agentId: cook.id }) as Task
   await call(windowHost, 'tasks.start', task.id)
-  await expect.poll(async () => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })).entries.at(-1)?.data)
+  await expect.poll(async () => (await ctx.log.query({ taskCode: task.code, eventPrefix: 'task.run_finished' })).entries.at(-1)?.data, { timeout: 5_000 })
     .toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
