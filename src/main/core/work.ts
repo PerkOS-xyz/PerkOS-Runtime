@@ -315,7 +315,7 @@ export function workContext(input: { project: Project; business: string; task: T
     APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
-      : `You work in the project's folder ${input.folder}. Do the task there now: ${workInstructions} Keep logs, screenshots and other proof in .perkos/proof/ in that folder: they are not part of the change. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, ${checkInstructions}, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
+      : `You work in the project's folder ${input.folder}. Do the task there now: ${workInstructions} Keep any proof files in .perkos/proof/. If the task limits edits to specific files, put evidence in your reply unless the task or the app explicitly asks for a proof file. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, ${checkInstructions}, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].map((text, i) => ({
     name: i === 8 ? 'Knowledge' : i === 7 ? 'Project rules' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
     priority: i === 8 ? 4 : i === 7 ? 2 : i === 6 ? 2 : i < 2 ? 3 : 1,
@@ -6730,7 +6730,7 @@ export class Work extends Service {
   }
 }
 
-const CHECK_PROOF_INSTRUCTIONS = 'The proof is the app’s own run of the checks, so do not send a task back only because the builder’s own logs or screenshots are missing when the app’s checks cover it, and send back for a defect, a failing own test, or a missing part of the task.'
+const CHECK_PROOF_INSTRUCTIONS = 'The proof is the app’s own run of the checks, so do not send a task back only because the builder’s own logs or screenshots are missing when the app’s checks cover it, and send back for a defect, a failing own test, or a missing part of the task. When the diff covers the requested change, missing evidence for optional claims in the builder’s summary is not a reason to send it back. Judge the final submission, including any extra files it still contains, without treating removal of an unwanted file from an earlier attempt as a new defect.'
 
 const GIT_ONLY_REVIEW = 'Review verdict ignored because it only requested app-managed Git steps.'
 
