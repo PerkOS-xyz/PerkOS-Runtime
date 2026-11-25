@@ -164,7 +164,7 @@ it('shows Routines after Knowledge and opens the last run on the board', async (
   mockRoutines([routine])
   await render({ tasks: [lastTask] })
   const tabs = host.querySelectorAll('.desk-center-tabs [role="tab"]')
-  expect([...tabs].map(node => node.textContent)).toEqual(['Board', 'Editor', 'Knowledge', 'Routines'])
+  expect([...tabs].map(node => node.textContent)).toEqual(['Board', 'Editor', 'Knowledge', 'Routines', 'Listeners'])
   await click(tab('Knowledge'))
   await click(tab('Routines'))
   const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
@@ -370,4 +370,66 @@ it('renders neither Files nor Editor on a paired phone or browser', async () => 
   await click(switchTo('Project chat'))
   expect(right().textContent).toContain('Team chat here')
   expect(right().querySelector('.sparky-panel')).toBeNull()
+})
+
+it('opens one exact plugin review and rechecks on the computer running the seat', async () => {
+  const original = HTMLDialogElement.prototype.showModal
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  const lock = JSON.stringify({ source: 'https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins',
+    plugins: { ffmpeg: { version: '0.2.0', sha256: 'a'.repeat(64) } } })
+  const shown = { ...project, desk: { descriptor: { pluginsLock: lock } },
+    team: [{ seat: 'editor', agentId: 'codex', agentName: 'Codex', nodeId: 'mini' }] }
+  const requirement = { id: 'ffmpeg', label: 'FFmpeg', expected: '>=7.1.0 <9.0.0',
+    probe: { executable: 'ffmpeg', args: ['-version'] }, guidance: 'Install FFmpeg using Homebrew.' }
+  const pending = { id: 'ffmpeg', version: '0.2.0', sha256: 'a'.repeat(64), status: 'review', token: 'review-mini',
+    license: { name: 'LGPL', policy: 'installed-by-person' }, settings: { env: { EXAMPLE_TELEMETRY: 'off' } },
+    capabilities: ['video.trim'], grants: [{ seat: 'editor', agentName: 'Codex', runtime: 'codex', capabilities: ['video.trim'] }],
+    requirements: [requirement] }
+  api.nodes = { call: vi.fn(async (node, _method, [, , action]) => ({
+    node: { id: node, name: node === 'mini' ? 'Mac mini' : 'Other Mac' },
+    seats: [{ seat: 'editor', agentName: 'Codex', capability: 'video.record-window', reason: 'No verified release in the desk lock provides this capability.' }], plugins: [
+      action?.kind === 'decline' ? { ...pending, status: 'declined' } :
+        action ? { ...pending, status: 'approved', requirements: [{ ...requirement,
+        readiness: { status: 'missing', executionNodeId: node } }] } : pending,
+    ],
+  })) }
+  try {
+    await render({ shown })
+    expect(host.textContent).toContain('Codex (editor) · video.record-window · No verified release')
+    await click(button('Review plugin'))
+    const dialog = host.querySelector('dialog[open]')
+    expect(dialog.textContent).toContain('ffmpeg@0.2.0')
+    expect(dialog.textContent).toContain('Mac mini (mini)')
+    expect(dialog.textContent).toContain('LGPL')
+    expect(dialog.textContent).toContain('video.trim')
+    expect(dialog.textContent).toContain('editor (Codex, codex)')
+    expect(dialog.textContent).toContain('["ffmpeg","-version"]')
+    expect(dialog.textContent).toContain('EXAMPLE_TELEMETRY')
+    await click(button('Approve and check'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'approve', id: 'ffmpeg', token: pending.token }])
+    expect(host.textContent).toContain('FFmpeg · missing · Expected >=7.1.0 <9.0.0 · Detected none.')
+    expect(host.textContent).toContain(requirement.guidance)
+    await click(button('Recheck'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'recheck', id: 'ffmpeg', token: pending.token }])
+
+    await click(button('View plugin review'))
+    await click(button('Revoke approval'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'decline', id: 'ffmpeg', token: pending.token }])
+    expect(host.textContent).toContain('Declined for these seats.')
+    await click(button('View plugin review'))
+    await click(button('Approve and check'))
+    expect(api.nodes.call).toHaveBeenLastCalledWith('mini', 'desks.pluginReviews',
+      ['shop', lock, { kind: 'approve', id: 'ffmpeg', token: pending.token }])
+
+    await render({ shown: { ...shown, team: [{ ...shown.team[0], nodeId: 'other' }] } })
+    expect(host.textContent).not.toContain('Mac mini')
+    expect(host.textContent).toContain('Other Mac · Review required')
+    expect(api.nodes.call).toHaveBeenLastCalledWith('other', 'desks.pluginReviews', ['shop', lock])
+  } finally {
+    if (original) HTMLDialogElement.prototype.showModal = original
+    else delete HTMLDialogElement.prototype.showModal
+  }
 })

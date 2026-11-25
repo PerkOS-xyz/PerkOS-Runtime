@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ChatMessage, CoordinationMessage, LiveTurnView, ProjectPlan, Task } from '../src/shared/contract'
-import { compareInboxRows, projectConversationInbox, projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
+import { compareInboxRows, inboxApprovalCount, projectConversationInbox, projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
 
 const project = { id: 'project', name: 'Project', orgId: 'business' }
 const task = (id: string, patch: Partial<Task> = {}): Task => ({
@@ -68,6 +68,40 @@ it('keeps independent questions and attaches matching reminders to the task deci
     expect.objectContaining({ kind: 'question', message: first, since: 40 }),
     expect.objectContaining({ kind: 'task', task: review, reminders: [reminder], since: 20 }),
   ])
+})
+
+it('identifies manual merge requests without promoting already merged PRs or automatic conflict repair', () => {
+  const pr = 'https://github.com/o/r/pull/42'
+  const manual = task('manual', {
+    pr, dispatchState: 'awaiting_merge', reviewNotice: 'Needs a manual merge on GitHub: changes package-lock.json',
+  })
+  const repairing = task('repairing', {
+    pr, dispatchState: 'awaiting_merge', approvalBy: 'person',
+    mergeRequest: { id: 'mr', pr, head: 'abc', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: the pull request has conflicts with the default branch' },
+  })
+  expect(rows({ tasks: [manual, repairing] }).filter(row => row.kind === 'task' && row.manualMergePr)).toEqual([
+    expect.objectContaining({ task: manual, manualMergePr: pr }),
+  ])
+  expect(rows({ tasks: [{ ...manual, status: 'Done' }] })).toEqual([])
+})
+
+it('counts explicit approvals and unique confirmed manual merges for Home', () => {
+  const open = 'https://github.com/o/r/pull/1'
+  const merged = 'https://github.com/o/r/pull/2'
+  const unknown = 'https://github.com/o/r/pull/3'
+  const projected = rows({
+    tasks: [
+      task('person', { reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }),
+      task('stopped', { status: 'In progress', dispatchState: 'failed', error: 'Checks failed' }),
+      ...[open, open, merged, unknown].map((pr, i) => task('manual-' + i, {
+        pr, dispatchState: 'awaiting_merge', reviewNotice: 'Needs a manual merge on GitHub: changes package-lock.json',
+      })),
+    ],
+    messages: [question('independent')],
+  })
+  expect(inboxApprovalCount(projected, new Map())).toBe(1)
+  expect(inboxApprovalCount(projected, new Map([[open, 'OPEN'], [merged, 'MERGED'], [unknown, 'UNKNOWN']]))).toBe(2)
 })
 
 it('groups keyed reminders by decision and keeps source records and the original waiting time', () => {

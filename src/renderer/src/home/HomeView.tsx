@@ -51,10 +51,13 @@ function homeAuthorLabel(message?: ChatMessage): string {
   return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
 }
 
-export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, approvalCount, approvalStatus, onOpenInbox, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
+  approvalCount?: number | undefined
+  approvalStatus?: string | undefined
+  onOpenInbox?: (() => void) | undefined
   /**
    * There is no project yet, on this computer or on a linked one: nothing needs the person, so the question and
    * the starts are the ones that make sense before any work exists. The app knows it before Home shows, so that
@@ -256,6 +259,7 @@ export function HomeView({ profile, sparky, summary, firstDay, bots, orgs, activ
     <section className="home-pick" aria-label="At a glance">
       <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} rulesToReview={summary?.rulesToReview} onOpenProject={onOpenProject}
         openTaskGroups={workload === 'failed' ? undefined : workload?.openTaskGroups} graph={summary?.graph}
+        approvalCount={approvalCount} approvalStatus={approvalStatus} onOpenInbox={onOpenInbox}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (
         <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}

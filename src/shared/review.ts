@@ -277,3 +277,10 @@ export function canReviewAgain(task: ReviewAgainTask, now = Date.now()): boolean
   const at = reviewAgainAt(task)
   return at !== undefined && now >= at
 }
+
+export function sensitiveMergeApproval(task: Pick<Task, 'mergeRequest' | 'approvedHead' | 'pr' | 'dispatchState'>): { path: string; request: string } | undefined {
+  const card = task.mergeRequest
+  if (task.dispatchState !== 'awaiting_merge' || card?.state !== 'blocked' || card.head !== task.approvedHead || card.pr !== task.pr) return undefined
+  const path = /^Needs a manual merge on GitHub: changes (.+) \(a sensitive path\)$/.exec(card.reason)?.[1]
+  return path === undefined ? undefined : { path, request: 'sensitive:' + card.id + ':' + path }
+}

@@ -1,7 +1,7 @@
 const healthFields = ['cause', 'count', 'version'] as const
 const repeatFields = ['count', 'firstAt', 'lastAt'] as const
 const reviewFields = ['verdict', 'reason', 'durationMs', 'queuedMs', 'deadlineMs', 'changedLines', 'round', 'firstOutputMs', 'reasonKind', 'maxRounds', 'failedChecks', 'summary'] as const
-const checkWaitFields = ['phase', 'kind', 'tasksAhead'] as const
+const checkWaitFields = ['phase', 'kind', 'tasksAhead', 'whenIdle', 'active', 'pending'] as const
 const runtimeFields = ['runtime', 'model', 'modelSource', 'effort', 'effortUnavailable', 'cliVersion'] as const
 
 /** Only a successful pull request merge produces the 'merged' attempt outcome. */
@@ -27,9 +27,9 @@ export const journalEvents = {
   'brakes.stopped': ['stopped'],
   'build.no_commands': [],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
-  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'savedMs', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure'],
+  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'savedMs', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure', 'setupMode', 'workerCap', 'effectiveWorkers', 'proofSource', 'proofProducer', 'scope', 'diagnosticMs', 'diagnosticStatus'],
   'capture.retried': ['label', 'reason', 'loadavg', 'processors', 'waitMs', 'status', 'attemptId'],
-  'check.started': [...checkWaitFields, 'waitMs', 'durationMs', 'waited', 'startLoad'],
+  'check.started': [...checkWaitFields, 'waitMs', 'durationMs', 'waited', 'startLoad', 'workerCap', 'slots', 'processors'],
   'check.waiting': [...checkWaitFields, 'runningTaskCode'],
   'context.trimmed': ['window', 'budget', 'cut', 'chatId'],
   'coordination.settled': [],
@@ -56,6 +56,7 @@ export const journalEvents = {
   'knowledge.sent': ['titles'],
   'log.capped': [],
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
+  'merge.phase': ['phase', 'durationMs', 'status', 'base', 'head', 'tree', 'scope', 'approvalAt', 'proofSource', 'loadavg', 'processors'],
   'merge.temp_removed': ['path', 'bytes'],
   'merge.again': ['reason', 'attempt', 'stuckMs'],
   'merge.base_moved': ['attempt'],
@@ -67,7 +68,7 @@ export const journalEvents = {
   'merge.checks_failed': ['ownFailedFiles', 'untouchedFailedFiles', 'output'],
   'merge.checks_outside_test': ['error', 'file', 'repairId'],
   'merge.checks_without': ['key', 'base', 'checks'],
-  'merge.group_checked': ['tree', 'heads', 'passed'],
+  'merge.group_checked': ['tree', 'heads', 'passed', 'base', 'tasks', 'durationMs', 'result', 'files', 'expected', 'reason'],
   'merge.group_reused': ['tree', 'heads'],
   'merge.conflicts_to_builder': ['files', 'round'],
   'merge.conflicts_to_builder_failed': [],

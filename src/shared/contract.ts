@@ -1,4 +1,25 @@
-import type { ProjectTheme } from './themes'
+import type { ProjectTheme, ThemeTemplate } from './themes'
+
+export interface PublishedThemeTemplate {
+  id: string
+  version: number
+  theme: ThemeTemplate
+}
+
+export interface ThemeCatalogueResult {
+  themes: PublishedThemeTemplate[]
+  offlineSince?: number
+}
+
+export interface RuntimeThemeCatalogue {
+  list(): Promise<ThemeCatalogueResult>
+}
+
+declare global {
+  interface Window {
+    runtimeThemeCatalogue?: RuntimeThemeCatalogue
+  }
+}
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
@@ -22,6 +43,7 @@ export type BuilderHold =
 
 export interface BuilderStatus {
   cores: number
+  load?: number
   limit: number
   running: number
   queued: number
@@ -110,6 +132,42 @@ export interface ProjectRepository {
   name: string
   revision: number
 }
+
+export type ProjectFolderStatus = 'ready' | 'missing' | 'moved' | 'mismatched' | 'unusable' | 'stale'
+
+/** A live check by the computer that owns the folder. Paths stay on that computer. */
+export interface ProjectFolderReadiness {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  status: ProjectFolderStatus
+}
+
+export interface ProjectFolderProposal {
+  version: 1
+  projectId: string
+  nodeId: string
+  repository: ProjectRepository
+  destination: string
+  action: 'clone' | 'reuse'
+}
+
+export type ProjectFolderPreview =
+  | { status: 'ready'; destination: string }
+  | { status: 'confirm'; proposal: ProjectFolderProposal }
+  | { status: 'blocked'; destination: string; reason: 'occupied' }
+  | {
+    status: 'blocked'
+    destination: string
+    reason: 'space'
+    volumes: Array<{
+      kind: 'destination' | 'worktrees' | 'shared'
+      path: string
+      availableBytes: number
+      requiredBytes: number
+    }>
+  }
 
 export interface Project {
   repository?: ProjectRepository
@@ -299,6 +357,8 @@ export interface ProofCaptureRun {
 }
 
 export interface TaskProof {
+  /** Computer that executed this suite. */
+  computer?: string
   timedOut?: true
   reusedFrom?: number
   savedMs?: number
@@ -454,7 +514,9 @@ export interface TaskReviewApproval {
 }
 
 export type ListenerSource = { kind: 'local-webhook' }
-export type ListenerAction = { kind: 'board-task'; agentId: string; prompt: string }
+export type ListenerAction =
+  | { kind: 'board-task'; agentId: string; prompt: string }
+  | { kind: 'wake-sparky'; prompt: string }
 export type ListenerField = 'event' | 'environment'
 
 export interface Listener {
@@ -469,6 +531,23 @@ export interface Listener {
   createdAt: number
 }
 
+/** The address on the owning computer and whether a signing key has been issued. */
+export interface ListenerWebhookEndpoint {
+  url: string
+  keyIssued: boolean
+}
+
+/**
+ * The key is returned only when issued or rotated. Use it as a UTF-8 string
+ * for HMAC-SHA256 over the exact bytes of timestamp + LF + delivery ID + LF + body.
+ * Send the Unix timestamp in seconds in X-PerkOS-Timestamp, the stable delivery ID
+ * in X-PerkOS-Delivery, and sha256=<lowercase hex digest> in X-PerkOS-Signature.
+ */
+export interface ListenerWebhookKey extends ListenerWebhookEndpoint {
+  keyIssued: true
+  key: string
+}
+
 export type ListenerDraft = Pick<Listener, 'name' | 'source' | 'rule' | 'action'> & { id?: string }
 
 export interface ListenerEvent {
@@ -478,7 +557,8 @@ export interface ListenerEvent {
 
 export type ListenerOutcome =
   | { status: 'queued' | 'paused' | 'expired' | 'no-match' | 'destination-unavailable' | 'dispatch-failed' }
-  | { status: 'test-match' | 'test-no-match' }
+  | { status: 'test-match' | 'test-no-match' | 'wake-reserved' | 'wake-interrupted' }
+  | { status: 'sparky-woke'; noteId: string }
   | { status: 'handed-off'; taskId: string }
 
 export interface ListenerRun {
@@ -491,7 +571,10 @@ export interface ListenerRun {
 
 export interface ListenerTestResult {
   run: ListenerRun
-  preview?: ListenerAction & { name: string }
+  preview?: { name: string } & (
+    | Extract<ListenerAction, { kind: 'board-task' }>
+    | (Extract<ListenerAction, { kind: 'wake-sparky' }> & { fields: ListenerEvent['fields'] })
+  )
 }
 
 export interface Task {
@@ -594,7 +677,7 @@ export interface Task {
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
-  mergeRequest?: { mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
@@ -792,6 +875,7 @@ export interface ProjectThread {
 
 /** A project at a glance: who works on it now and what waits for the person, on this computer or a linked one. */
 export interface ProjectOverview {
+  folderReady?: boolean
   projectId: string
   orgId: string
   name: string
@@ -1828,6 +1912,7 @@ export type InboxProposal = {
 export interface PerkosApi {
   inbox: {
     proposals(): Promise<InboxProposal[]>
+    pullRequestState(url: string): Promise<GitPullRequest['state'] | undefined>
   }
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
@@ -1855,6 +1940,8 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    socialVideoReleases(): Promise<string[]>
+    pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
@@ -1870,6 +1957,8 @@ export interface PerkosApi {
     test(projectId: string, id: string, sample: unknown): Promise<ListenerTestResult>
     log(projectId: string, id: string): Promise<ListenerRun[]>
     remove(projectId: string, id: string): Promise<void>
+    endpoint(projectId: string, id: string): Promise<ListenerWebhookEndpoint>
+    rotateKey(projectId: string, id: string): Promise<ListenerWebhookKey>
   }
   routines: {
     list(projectId: string): Promise<Routine[]>
@@ -1895,6 +1984,8 @@ export interface PerkosApi {
     adopt(shared: { id: string; name: string; goal?: string; business?: string; repository?: ProjectRepository }): Promise<Project>
     /** Use the local checkout's origin, confirming the currently shared revision when replacing it. */
     shareRepository(id: string, replaceRevision?: number): Promise<Project>
+    folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined>
+    folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview>
     /** Choose a project folder on this computer. With preview, return the path without saving it. */
     pickFolder(id: string, preview?: boolean): Promise<string | undefined>
     /** Save a typed path, or save a path exactly as returned by this computer's native picker. */

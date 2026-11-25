@@ -19,7 +19,7 @@ import { readProofShot } from '../../shared/proof'
 import { DEFAULT_CHECK_MINUTES } from '../../shared/review'
 import { runShell } from './shell'
 import { git } from './git'
-import { checkIdentity, type CheckCache } from './check-cache'
+import { checkIdentity, type CheckCache, type CheckProofProducer } from './check-cache'
 import { MAX_SHOTS, SHOT_MANIFEST, SHOT_MANIFEST_DIR } from './proof-manifest'
 
 export interface Check {
@@ -27,10 +27,23 @@ export interface Check {
   command: string
 }
 
+export function suiteOnComputer(proof: TaskProof, computer: string): TaskProof {
+  return { ...proof, computer, note: ['Ran on ' + computer, proof.note].filter(Boolean).join('\n') }
+}
+
 interface FailedFiles { own: string[]; untouched: string[] }
 export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
-export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError) => void
+interface CheckMetrics {
+  setupMode?: 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
+  proofProducer?: CheckProofProducer | 'unknown'
+  workerCap?: number
+  effectiveWorkers?: number | null
+  diagnosticMs?: number
+  diagnosticStatus?: 'passed' | 'failed' | 'timed-out'
+}
+
+export type CheckFinished = (check: TaskProof, durationMs: number, output?: string, failedFiles?: FailedFiles, startLoad?: number[], outsideTest?: OutsideTestError, metrics?: CheckMetrics) => void
 
 /** Keep only recognized failure headings, never arbitrary output or source excerpts. */
 export function failingNames(output: string): string[] {
@@ -45,15 +58,16 @@ export function failingNames(output: string): string[] {
   return names
 }
 
-export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string } = {}): CheckFinished {
+export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string; scope?: 'comparison' } = {}): CheckFinished {
   const phaseStartLoad = log && loadavg()
-  return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad) => log?.write('info', 'check.finished', {
+  return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad, _outsideTest, metrics) => log?.write('info', 'check.finished', {
     ...fields,
-    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
+    data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...metrics, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
-      ...(check.reusedFrom === undefined ? {} : { reused: true, proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
+      ...(check.reusedFrom === undefined ? {} : { reused: true, proofSource: 'local-cache', proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
       ...(check.captureToolFailure ? { captureToolFailure: check.captureToolFailure } : {}),
+      ...(context.kind === 'merge' && context.phase !== 'setup' && check.reusedFrom === undefined && check.status !== 'skipped' ? { proofSource: 'fresh' } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
       ...(check.status === 'failed' ? { failingNames: failingNames(output) } : {}) },
   })
@@ -342,6 +356,28 @@ function ownFileResult(file: string, output: string, isolated = false): string {
   return 'result unavailable'
 }
 
+function cachedCheck(check: Check, tree: string, run: { at: number; durationMs: number }): TaskProof {
+  const time = new Date(run.at).toTimeString().slice(0, 5)
+  return { ...check, status: 'passed', tree, at: Date.now(),
+    note: `Reused the passing run from ${time} (same code)`, reusedFrom: run.at, savedMs: run.durationMs }
+}
+
+/** Only a complete set of local passes can replace setup and execution. */
+export async function reuseChecks(folder: string, expectedTree: string, checks: Check[], full: boolean, cache: CheckCache, signal?: AbortSignal, onFinished?: CheckFinished): Promise<TaskProof[] | undefined> {
+  if (!checks.length || (!full && checks.some(check => !isSafeCheck(check.command)))) return undefined
+  const identity = await checkIdentity(folder, signal)
+  signal?.throwIfAborted()
+  if (identity?.tree !== expectedTree) return undefined
+  const runs = await Promise.all(checks.map(check => cache.find(identity, check.command)))
+  signal?.throwIfAborted()
+  if (!runs.every(run => run !== undefined)) return undefined
+  return runs.map((run, index) => {
+    const check = cachedCheck(checks[index]!, identity.tree, run)
+    onFinished?.(check, 0, undefined, undefined, loadavg(), undefined, { proofProducer: run.producer ?? 'unknown' })
+    return check
+  })
+}
+
 /**
  * Run a task's checks in its worktree, one after another.
  * @param options.folder - the task's worktree.
@@ -352,11 +388,8 @@ function ownFileResult(file: string, output: string, isolated = false): string {
  * @param options.onCheck - hears each check as it starts.
  * @returns one proof line per check, passed, failed or skipped.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; full: boolean; checkMinutes?: number | undefined; workers?: number; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
   const { folder, projectRoot, base, full, signal, onCheck, workers } = options
-  const checkMinutes = options.checkMinutes ?? DEFAULT_CHECK_MINUTES
-  const timeoutMs = checkMinutes * 60_000
-  const stopped = `Stopped after ${checkMinutes} minutes`
   const proof: TaskProof[] = []
   const cache = options.cache
   const identity = async () => {
@@ -378,32 +411,47 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const reused = before && !options.fresh ? await cache?.find(before, check.command) : undefined
     signal?.throwIfAborted()
     if (reused && before) {
-      const time = new Date(reused.at).toTimeString().slice(0, 5)
-      const reusedCheck: TaskProof = { ...check, status: 'passed', tree: before.tree, at: Date.now(),
-        note: `Reused the passing run from ${time} (same code)`, reusedFrom: reused.at, savedMs: reused.durationMs }
+      const reusedCheck = cachedCheck(check, before.tree, reused)
       proof.push(reusedCheck)
-      options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad)
+      options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad, undefined, { proofProducer: reused.producer ?? 'unknown' })
+      continue
+    }
+    const tests = check.label.toLowerCase() === 'tests'
+    const checkMinutes = (tests ? options.suiteMinutes : undefined) ?? options.checkMinutes ?? DEFAULT_CHECK_MINUTES
+    const timeoutMs = checkMinutes * 60_000
+    const stopped = `Stopped after ${checkMinutes} minutes`
+    const remote = tests ? await options.peerSuite?.(check) : undefined
+    signal?.throwIfAborted()
+    if (remote) {
+      proof.push(remote)
       continue
     }
     started = performance.now()
     onCheck?.(check)
-    const tests = check.label.toLowerCase() === 'tests'
     // The output kept is only its end, so the failures are heard from every line while the tests run.
     const found: FailedNames = { files: new Set(), frames: new Set(), mentions: new Map(), heading: undefined }
+    const metrics: CheckMetrics | undefined = options.measureWorkers && tests ? { ...(workers === undefined ? {} : { workerCap: workers }), effectiveWorkers: null } : undefined
     const onLine = tests || options.onLine ? (line: string) => {
+      const reported = metrics && /^PERKOS_TEST_WORKERS=([1-9]\d*)$/.exec(line.trim())
+      if (metrics && reported && Number.isSafeInteger(Number(reported[1]))) metrics.effectiveWorkers = Number(reported[1])
       if (tests) hearFailure(found, line)
       options.onLine?.(line)
     } : undefined
     const env = { CI: '1', ...(workers === undefined ? {} : { PERKOS_TEST_MAX_WORKERS: String(workers) }) }
+    const finishEarly = (line: TaskProof, output?: string) => {
+      const duration = Math.round(performance.now() - started)
+      if (metrics) options.onFinished?.(line, duration, output, undefined, startLoad, undefined, metrics)
+      else options.onFinished?.(line, duration, output, undefined, startLoad)
+    }
     let result: Awaited<ReturnType<typeof runShell>>
     try {
       result = await runShell({
-        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env,
+        command: await limitedCommand(folder, check.command, workers), cwd: folder, timeoutMs, env: metrics ? { ...env, PERKOS_REPORT_TEST_WORKERS: '1' } : env,
         ...(onLine === undefined ? {} : { onLine }), ...(signal === undefined ? {} : { signal }),
       })
     } catch (error) {
       if (before && !signal?.aborted) await cache?.record(before, check.command)
-      options.onFinished?.({ ...check, status: 'failed', at: Date.now() }, Math.round(performance.now() - started), undefined, undefined, startLoad)
+      finishEarly({ ...check, status: 'failed', at: Date.now() })
       throw error
     }
     const suitePassed = result.code === 0 && !result.timedOut
@@ -423,22 +471,37 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (base !== undefined && !failedFiles?.own.length && !complete) failedFiles = undefined
       if (failedFiles) {
         prefix = `Task’s own failed files: ${failedFiles.own.join(', ') || 'none'}.\nUntouched failed files: ${failedFiles.untouched.join(', ') || 'none'}.\n`
-        const command = options.retryUntouchedInPlace === false ? undefined : await fileCommand(folder, check.command)
+        const diagnostic = options.diagnoseUntouched && metrics && !found.unhandled
+          && failedFiles.untouched.every(file => !file.split('/').includes('..'))
+        const command = options.retryUntouchedInPlace === false && !diagnostic ? undefined : await fileCommand(folder, check.command)
         if (!failedFiles.own.length && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
-          result = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs, env, ...(signal === undefined ? {} : { signal }) })
-          const passed = result.code === 0 && !result.timedOut
+          const diagnosticStarted = performance.now()
+          const retry = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: diagnostic ? Math.min(timeoutMs, 60_000) : timeoutMs, env, ...(signal === undefined ? {} : { signal }) }).catch(error => {
+            signal?.throwIfAborted()
+            if (!diagnostic) throw error
+            return undefined
+          })
+          const passed = retry?.code === 0 && !retry.timedOut
           options.onRetried?.(failedFiles.untouched, passed)
-          prefix += passed
-            ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
-            : 'Untouched files still failed when run alone.\n'
+          if (diagnostic) {
+            metrics.diagnosticMs = Math.round(performance.now() - diagnosticStarted)
+            metrics.diagnosticStatus = retry?.timedOut ? 'timed-out' : passed ? 'passed' : 'failed'
+          } else {
+            result = retry!
+            prefix += passed
+              ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
+              : 'Untouched files still failed when run alone.\n'
+          }
         }
       }
     }
     if (result.timedOut) {
       const stoppedCheck: TaskProof = { ...check, status: 'skipped', timedOut: true, note: stopped, at: Date.now() }
-      proof.push(stoppedCheck)
-      options.onFinished?.(stoppedCheck, Math.round(performance.now() - started), stopped, undefined, startLoad)
+      finishEarly(stoppedCheck, stopped)
+      const remote = tests ? await options.peerSuite?.(check, stoppedCheck) : undefined
+      signal?.throwIfAborted()
+      proof.push(remote ?? (tests && options.computer ? suiteOnComputer(stoppedCheck, options.computer) : stoppedCheck))
       continue
     }
     if (tests) {
@@ -472,10 +535,11 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const duration = Math.round(performance.now() - started)
     const after = before && suitePassed && isolatedPassed ? await identity() : undefined
     const stable = after && after.tree === before?.tree && after.versions === before.versions
-    if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration } : undefined)
+    if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration, ...(options.proofProducer ? { producer: options.proofProducer } : {}) } : undefined)
     proof.push({ ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at })
+    if (tests && options.computer) proof[proof.length - 1] = suiteOnComputer(proof.at(-1)!, options.computer)
     options.onFinished?.(proof.at(-1)!, duration, result.output, failedFiles, startLoad,
-      result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined)
+      result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined, metrics)
   }
   return proof
 }

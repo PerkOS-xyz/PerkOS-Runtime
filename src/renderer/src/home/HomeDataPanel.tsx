@@ -15,6 +15,14 @@ const plural = (value: number, noun: string) => `${value} ${noun}${value === 1 ?
 const activeProjectLimit = 6
 const waitingCount = ({ total, done, review, working }: ProjectProgress) => Math.max(0, total - done - review - working)
 
+function RequestAction({ item, onOpen }: { item: Waiting; onOpen: (item: Waiting) => void }) {
+  const pr = item.action === 'open-pull-request' ? item.pr : undefined
+  const question = !item.mergeStall && item.questionId !== undefined
+  return <button type="button" onClick={() => pr === undefined ? onOpen(item) : void window.perkos.openExternal(pr)}>
+    {pr !== undefined ? 'Open PR' : question ? 'Open question' : item.taskId === undefined ? 'Open project' : 'Open task'}
+  </button>
+}
+
 function taskCounts(project: ProjectProgress) {
   const { done, review, working } = project
   return [
@@ -97,7 +105,7 @@ function ComputerGauge({ computer, isLocal, tasks, onOpen, onOpenItem }: {
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
+export function HomeDataPanel({ projects, waiting, rulesToReview = [], approvalCount, approvalStatus, onOpenInbox, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
   computers: Computer[] | 'failed' | undefined
   openTaskGroups: HomeWorkload['openTaskGroups'] | undefined
   graph: HomeSummary['graph'] | undefined
@@ -105,6 +113,9 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
   projects: readonly ProjectProgress[]
   waiting: readonly Waiting[]
   rulesToReview?: HomeSummary['rulesToReview']
+  approvalCount?: number | undefined
+  approvalStatus?: string | undefined
+  onOpenInbox?: (() => void) | undefined
   onOpenProject: (id: string, orgId: string) => void
   onOpenItem: (item: Waiting) => void
   onOpenNodes: ((id: string) => void) | undefined
@@ -170,15 +181,15 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
   const age = (item: Waiting) => Math.max(0, now - item.since)
   const total = (count: (project: ProjectProgress) => number) => projects.reduce((sum, project) => sum + count(project), 0)
   const builders = new Set(projects.flatMap(project => (project.building ?? []).map(task => task.ownerNode ?? readings[0]?.id ?? '')))
-  const oldest = Math.min(ordered[0]?.since ?? Infinity, ...rulesToReview.map(rule => rule.since))
   const headlines = [
-    ['Needs you', waiting.length + Number(hasRules), oldest === Infinity ? 'Nothing waiting' : `Oldest · ${duration(Math.max(0, now - oldest))}`],
     ['Building', total(project => project.working), `On ${plural(builders.size, 'computer')}`],
     ['In review', total(project => project.review), `${plural(total(project => project.home?.pullRequests ?? 0), 'pull request')} open`],
     ['Merged today', total(project => project.home?.mergedToday ?? 0), ''],
   ] as const
   const building = focus?.building?.[0]
   const queued = focus === undefined ? 0 : waitingCount(focus)
+  const requests = ordered.filter(item => item.projectId === focus?.projectId && item.orgId === focus?.orgId)
+  const oldestRequest = requests[0]
   const problems = focus?.home?.problems
   const issues = problems === undefined ? [] : ([
     [problems.failed, 'failed'], [problems.sentBack, 'sent back'], [problems.mergeBlocked, 'merge blocked'],
@@ -186,13 +197,21 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
 
   return <section className="home-data" aria-label="Work at a glance">
     <dl className="home-headlines" aria-label="Work totals">
+      <div data-approvals={approvalCount !== undefined && approvalCount > 0}>
+        <dt>Approvals</dt>
+        <dd>
+          <b>{approvalCount ?? '—'}</b>
+          {approvalStatus && <small role="status">{approvalStatus}</small>}
+          {onOpenInbox && <button type="button" onClick={onOpenInbox}>Open Inbox</button>}
+        </dd>
+      </div>
       {headlines.map(([label, count, note]) => <div key={label}>
         <dt>{label}</dt><dd><b>{count}</b>{note && <small>{note}</small>}</dd>
       </div>)}
     </dl>
-    <section aria-label="Needs you">
-      <h2>Needs you</h2>
-      {ordered.length === 0 && !hasRules ? <p>Nothing waiting for you.</p> : <ul className="home-attention">
+    <section aria-label="Project alerts">
+      <h2>Project alerts</h2>
+      {ordered.length === 0 && !hasRules ? <p>No project alerts.</p> : <ul className="home-attention">
         {hasRules && <li className="home-rules">
           <details>
             <summary>Rules to review ({rulesToReview.length})</summary>
@@ -210,12 +229,9 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
         {ordered.slice(0, expanded ? undefined : visibleWaiting).map(item => {
           const project = projectNames.get(item.projectId) ?? item.projectId
           const computer = item.ownerNode === undefined ? 'Computer unknown' : names.get(item.ownerNode) ?? item.ownerNode
-          const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' :
-            item.action === 'open-pull-request' || /^(Ready to merge|Needs a decision)$/.test(item.reason) ? 'Approve' : 'Review'
+          const type = item.mergeStall ? 'Merge' : item.questionId !== undefined ? 'Question' : 'Alert'
           const subject = [item.code, item.taskId === undefined ? project : item.name].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
-          const sentence = item.mergeStall ? item.reason : type === 'Question' ? `The coordinator has a question about “${subject}”.` :
-            type === 'Approve' ? `“${subject}” needs a decision.` : `“${subject}” needs your review.`
-          const pr = item.action === 'open-pull-request' ? item.pr : undefined
+          const sentence = item.mergeStall ? item.reason : `${subject} · ${item.reason}`
           const elapsed = age(item)
           return <li key={JSON.stringify([item.orgId, item.projectId, item.taskId, item.questionId])}>
             <span className="home-chip" data-kind={type}>{type}</span>
@@ -223,9 +239,7 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
             <div className="home-age" data-overdue={elapsed >= day}>
               <time>{duration(elapsed)}</time><i aria-hidden="true" style={width(Math.max(4, Math.min(100, elapsed / day * 100)))} />
             </div>
-            <button type="button" onClick={() => pr === undefined ? onOpenItem(item) : void window.perkos.openExternal(pr)}>
-              {pr !== undefined ? 'Open PR' : type === 'Question' ? 'Open question' : item.taskId === undefined ? 'Open project' : 'Open task'}
-            </button>
+            <RequestAction item={item} onOpen={onOpenItem} />
           </li>
         })}
       </ul>}
@@ -240,9 +254,21 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], onOpenPro
         </select>}
       </header>
       {focus === undefined ? <p>No projects yet.</p> : <>
-        <span className="home-chip" data-kind={issues.length ? 'issues' : 'healthy'}>
-          {issues.length ? issues.map(([count, label]) => `${count} ${label}`).join(' · ') : 'No problems'}
-        </span>
+        <section className="home-focus-summary" aria-label="Needs attention">
+          <h3>Needs attention</h3>
+          {oldestRequest === undefined ? <p>No project alerts.</p> : <>
+            <p>{plural(requests.length, 'alert')}</p>
+            <p><strong>{[oldestRequest.code, oldestRequest.name].filter(Boolean).join(' ')}</strong></p>
+            <p className="home-focus-secondary">{oldestRequest.reason} · Waiting <time>{duration(age(oldestRequest))}</time></p>
+            <RequestAction item={oldestRequest} onOpen={onOpenItem} />
+          </>}
+          {issues.length > 0 && <>
+            <ul className="home-focus-issues" aria-label="Project issues">
+              {issues.map(([count, label]) => <li key={label}>{count} {label}</li>)}
+            </ul>
+            <button type="button" onClick={() => onOpenProject(focus.projectId, focus.orgId)}>Open project</button>
+          </>}
+        </section>
         <div className="home-focus-summary">
           <h3>Happening now</h3>
           <p>{focus.working > 0

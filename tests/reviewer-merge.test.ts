@@ -15,7 +15,7 @@ import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/mai
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -72,6 +72,30 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it('correlates candidate phases, both queues and the final outcome', async () => {
+  const write = vi.fn()
+  const attemptFinished = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options,
+    checkTurn: { code: 'T', log: { write } as never },
+    beforeTurn: () => {},
+    runAttempt: run => run(),
+    attemptFinished,
+  })).toContain('Merged by PerkOS Runtime')
+  const id = attemptFinished.mock.calls[0]?.[0]?.mergeAttemptId
+  expect(id).toEqual(expect.any(String))
+  const entries = write.mock.calls.filter(([, event]) => ['merge.phase', 'check.started', 'check.finished'].includes(event))
+  expect(entries.every(([, , entry]) => entry.mergeAttemptId === id)).toBe(true)
+  const phases = entries.filter(([, event]) => event === 'merge.phase').map(([, , entry]) => entry.data)
+  expect(phases.map(data => data.phase)).toEqual(['preflight', 'checkout', 'cleanup', 'project-queue', 'github-merge', 'finalization'])
+  expect(phases[1]).toMatchObject({ approvalAt: 2, head, base, tree: task.reviewTree, durationMs: expect.any(Number) })
+  expect(entries.find(([, event]) => event === 'check.started')?.[2].data)
+    .toMatchObject({ waitMs: expect.any(Number), workerCap: expect.any(Number), slots: expect.any(Number) })
+  expect(entries.find(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')?.[2].data)
+    .toMatchObject({ setupMode: 'none' })
+})
 
 it.each(['already equal', 'catches up while waiting', 'gets the same tree while waiting'])('skips the turn when main is %s', async scenario => {
   if (scenario === 'already equal') {
@@ -176,6 +200,48 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
   },
 )
+
+it('runs build proof on the peer only after reconstructing the unpublished task tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const command = 'npm test'
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command }] }))
+  write('unpublished', 'only on the builder\n')
+  const tree = await reviewedTree(repo)
+  const patch = execFileSync('git', ['diff', '--binary', base, tree], { cwd: repo, encoding: 'utf8' })
+  const runner = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    expect(cwd).not.toBe(repo)
+    expect(await reviewedTree(cwd)).toBe(tree)
+    expect(existsSync(join(cwd, 'unpublished'))).toBe(true)
+    return { code: 0, signal: null, timedOut: false, output: 'Finished the suite' }
+  })
+  const input = { base, head: base, tree, full: true, buildSuite: { patch, command, runId: 'build' } }
+  const turn = { code: 'peer-build', kind: 'build' as const, signal: AbortSignal.timeout(20_000) }
+  const linkedProject = { ...project, folder: repo }
+  expect(await checkPeerBuildSuite(linkedProject, task, { ...input, tree: '0'.repeat(40) }, turn, 20)).toBeUndefined()
+  expect(runner).not.toHaveBeenCalled()
+  expect(await checkPeerBuildSuite(linkedProject, task, input, turn, 20)).toMatchObject({
+    label: 'Tests', command, tree, status: 'passed', note: expect.stringContaining('Finished the suite'),
+  })
+  expect(runner).toHaveBeenCalledOnce()
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-peer-')
+})
+
+it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
+  vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  const cache = new CheckCache(dir, 'reviewer')
+  const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual', expectedTree: tree })
+  const check = vi.spyOn(shell, 'runShell')
+  const prepare = vi.spyOn(setup, 'runWorktreeSetup')
+  const turn = { code: 'peer-check', signal: AbortSignal.timeout(20_000) }
+  const input = { base, head, tree, full: true, reuseLocalProof: true }
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toBe(true)
+  expect(prepare).not.toHaveBeenCalled()
+  expect(check).not.toHaveBeenCalled()
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toBe(true)
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(check).toHaveBeenCalledOnce()
+})
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
   const origin = join(dir, 'origin')
@@ -465,7 +531,7 @@ it.each([
   } else {
     expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
     const [{ tree }] = groupChecked.mock.calls[0]!
-    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower] }, undefined, undefined)
+    expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower], mergeAttemptId: expect.any(String) }, undefined, undefined)
     expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
   }
   if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')
@@ -721,7 +787,7 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
   const cache = new CheckCache(dir, 'owner')
-  const [built] = await runChecks({ folder: repo, full: true, cache })
+  const [built] = await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual' })
   task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
   if (moved === 'same content') advance('feature', 'new\n')
   if (moved === 'different content') advance('base-change', 'new on main')
@@ -736,18 +802,21 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
     checkCache: new CheckCache(dir, 'owner'), reusedChecks, checksMerged, checkTurn: { code: 'T', log: { write } as never },
   })).toContain('Merged by PerkOS Runtime')
   expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished')
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup')
   expect(finished).toHaveLength(1)
   expect(finished[0]?.[2]).toMatchObject({ attemptId: 't:1', runId: 'approved-run' })
   const data = finished[0]![2].data
+  const setupEvents = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase === 'setup')
   expect(data).toMatchObject({ phase: 'merge', kind: 'merge', startLoad: expect.any(Array), status: 'passed', tree: expect.stringMatching(/^[a-f0-9]{40}$/), durationMs: expect.any(Number) })
   if (moved === 'different content') {
+    expect(setupEvents).toHaveLength(1)
     expect(shellRun).toHaveBeenCalledOnce()
     expect(data.tree).not.toBe(tree)
     expect(data.reused).toBeUndefined()
   } else {
+    expect(setupEvents).toHaveLength(0)
     expect(shellRun).not.toHaveBeenCalled()
-    expect(data).toMatchObject({ tree, reused: true, proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
+    expect(data).toMatchObject({ tree, reused: true, proofProducer: 'manual', proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
       note: expect.stringMatching(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/) })
     expect(reusedChecks).toHaveBeenLastCalledWith(`${command} · ${data.note}`)
   }
@@ -769,7 +838,7 @@ it('runs locally despite matching task proof and reuses that local pass after an
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
     .toContain('Merged by PerkOS Runtime')
   expect(shellRun).toHaveBeenCalledOnce()
-  expect(write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data.reused))
+  expect(write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data.reused))
     .toEqual([undefined, true])
 })
 
@@ -787,17 +856,17 @@ it('measures build to merge reuse across five tasks on this computer', async () 
     merged = false
     const current = { ...task, id: `fixture-${index}`, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
     const fields = { taskId: current.id }
-    const built = await runChecks({ folder: repo, full: true, cache, onFinished: checkJournal(log, fields) })
+    const built = await runChecks({ folder: repo, full: true, cache, proofProducer: 'build', onFinished: checkJournal(log, fields) })
     expect(built.every(check => check.status === 'passed' && check.reusedFrom === undefined)).toBe(true)
     expect(await mergeReviewedTask(repo, project, current, review, 'owner', github, approved, undefined, {
       checkCache: cache, checkTurn: { code: current.id, fields, log },
     })).toContain('Merged by PerkOS Runtime')
   }
-  const finished = write.mock.calls.filter(([, event]) => event === 'check.finished').map(([, , fields]) => fields.data)
+  const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data)
   const reused = finished.filter(data => data.reused === true)
   expect(finished).toHaveLength(20)
   expect(reused).toHaveLength(10)
-  expect(reused.every(data => data.phase === 'merge' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
+  expect(reused.every(data => data.phase === 'merge' && data.proofProducer === 'build' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
   const savedMs = reused.reduce((total, data) => total + Number(data.savedMs), 0)
   expect(savedMs).toBeGreaterThan(0)
   console.info(`Five fixture tasks: ${reused.length} of ${finished.length} checks reused, ${(savedMs / 60_000).toFixed(3)} minutes of check time saved`)
@@ -828,16 +897,17 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   project.folder = join(dir, 'main')
   sh(repo, 'worktree', 'add', '--detach', project.folder, base)
   const runShell = shell.runShell
-  const installed: string[] = []
+  const installed = new Set<string>()
   const checked: string[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async args => {
     if (args.command === 'npm ci --include=dev --ignore-scripts --no-audit --no-fund') {
-      const result = await runShell({ ...args, env: { npm_config_cache: join(dir, 'npm-cache') } })
+      const result = await runShell({ ...args, env: { ...args.env, npm_config_cache: join(dir, 'npm-cache') } })
       expect(result.output, 'npm ci output').not.toMatch(/npm error/i)
       expect(result.code).toBe(0)
-      installed.push(args.cwd)
+      installed.add(args.cwd)
       return result
     }
+    if (process.platform !== 'darwin') expect(installed.has(args.cwd)).toBe(true)
     expect(existsSync(join(args.cwd, 'node_modules', 'fixture-dependency', 'index.js'))).toBe(true)
     checked.push(args.cwd)
     return runShell(args)
@@ -846,7 +916,8 @@ it('prepares locked npm dependencies for both merge check copies without a setup
   expect(await run()).toContain('Waiting for you: checks: Tests')
   expect(checked.some(path => path.includes('perkos-merge-base-'))).toBe(true)
   expect(checked.some(path => /perkos-merge-(?!base-)/.test(path))).toBe(true)
-  expect(installed).toHaveLength(process.platform === 'darwin' ? 1 : 2)
+  // Retrying the candidate creates another copy. On macOS copies can reuse the first install.
+  expect(installed.size).toBeGreaterThan(0)
   expect(existsSync(join(repo, 'node_modules'))).toBe(false)
   expect(merged).toBe(false)
 })
@@ -1330,6 +1401,27 @@ it('person approval cannot bypass sensitive paths', async () => {
   task.approvedHead = head
   expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('sensitive path')
   expect(merged).toBe(false)
+})
+it('sends a read-only pull request workflow to the person even with custom sensitive paths', async () => {
+  project.mergeSensitivePaths = ['custom/**']
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
+  commit()
+  expect(await run()).toContain('Needs a manual merge on GitHub: changes .github/workflows/check.yml')
+  expect(merged).toBe(false)
+})
+it('allows an explicitly accepted workflow path and still runs the merge gates', async () => {
+  write('.github/workflows/check.yml', 'on: pull_request\npermissions: read-all\njobs: {}\n')
+  commit()
+  task.approvedHead = head
+  const personGithub = async (args: string[]) => {
+    const value = JSON.parse(await github(args))
+    if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
+    return JSON.stringify(value)
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head, {
+    sensitivePaths: ['.github/workflows/check.yml'],
+  })).toContain('Merged by')
+  expect(merged).toBe(true)
 })
 it('blocks failed GitHub checks and shows their names', async () => {
   const personGithub = async (args: string[]) => {

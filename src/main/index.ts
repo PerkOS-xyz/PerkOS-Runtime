@@ -13,6 +13,7 @@ import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, 
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { Themes } from './plugins/themes'
 import { AppWindows } from './app-windows'
 import { timed } from './core/perf'
 import { connectSpeech } from './speech'
@@ -89,6 +90,9 @@ async function main(): Promise<void> {
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
+  await ctx.plugin(Themes, { dataDir })
+  ipcMain.handle('perkos:themes.list', () => ctx.themes.list())
+  ctx.effect(() => () => ipcMain.removeHandler('perkos:themes.list'))
   crashes.attach(ctx.log)
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))

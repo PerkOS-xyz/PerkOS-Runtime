@@ -18,7 +18,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
   [agents, 'bots.create bots.update bots.remove bots.copy'],
   [settings, `tasks.writeFile tasks.finishEditing chats.setAccess chats.pickFolder chats.setFolderPath chats.clearFolder
     desks.create desks.pickFolder desks.look orgs.create orgs.rename reports.setDailyHour notices.setPrefs notices.test
-    runtimes.act projects.create projects.adopt projects.update projects.remove projects.pickFolder projects.setFolderPath
+    runtimes.act projects.create projects.adopt projects.update projects.remove projects.pickFolder projects.setFolderPath projects.folderPreview
     projects.clearFolder projects.git.branch projects.git.commit projects.git.push projects.git.pull
     projects.git.openPullRequest projects.setAccess projects.setAllowed projects.closeCycle projects.closeCurrentCycle
     projects.setRebalanceWaiting projects.setAutoRun projects.setReviewLimit projects.setReviewRoundLimit
@@ -28,10 +28,10 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
 const byMethod = new Map(groups.flatMap(([action, names]) => names.split(/\s+/).map(name => [name, action] as const)))
 const approvalSettings = new Set(['projects.setReview', 'projects.setMergePolicy', 'projects.setMergeAfterApproval', 'projects.setMerger'])
 const approvalFields = new Set(['review', 'mergeAfterApproval', 'merger', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes'])
-const projectOnly = new Set(`projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
+const projectOnly = new Set(`projects.folderReady projects.git.status projects.git.diff projects.git.pullRequest projects.git.branch
   projects.git.commit projects.git.push projects.git.pull projects.git.openPullRequest projects.pickFolder
   projects.setFolderPath projects.clearFolder projects.setAllowed projects.setAccess projects.update
-  projects.closeCycle projects.closeCurrentCycle reports.digest`.split(/\s+/))
+  projects.closeCycle projects.closeCurrentCycle projects.folderReadiness projects.folderPreview reports.digest`.split(/\s+/))
 const unscoped = new Set('nodes.self nodes.named runtimes.list bots.creationOptions folders.info'.split(' '))
 const syncReads = new Set('oplog.vector oplog.since knowledge.sync.hello knowledge.sync.entries knowledge.sync.read'.split(' '))
 

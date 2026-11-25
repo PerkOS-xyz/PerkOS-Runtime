@@ -14,7 +14,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as session from '../src/main/plugins/runtime-session'
 import type { DeviceView } from '../src/shared/contract'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 
 it('takes an outside session task through Review and revision, and refuses hand-in after a stop', { timeout: 60_000 }, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-session-builder-'))
@@ -40,15 +40,18 @@ it('takes an outside session task through Review and revision, and refuses hand-
     await ctx.plugin(session, { devices: () => [device] })
     await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
 
-    const api = createApi(ctx, {
-      local: false, scope: 'coordinate', deviceId: device.id, buildTasks: device.buildTasks,
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Menu board' })
+    ctx.projects.setFolder(project.id, testCheckout(dataDir, repo))
+    ctx.projects.setAccess(project.id, 'full')
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other board' })
+    const host = {
+      local: false, scope: 'coordinate' as const, deviceId: device.id, buildTasks: device.buildTasks,
       pickFolder: async () => undefined, openExternal: async () => undefined,
-    })
+    }
+    const api = createApi(ctx, { ...host, workProjectId: project.id })
+    const wrongProject = createApi(ctx, { ...host, workProjectId: other.id })
     try {
       const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'session', model: device.id, instructions: '' })
-      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Menu board' })
-      ctx.projects.setFolder(project.id, repo)
-      ctx.projects.setAccess(project.id, 'full')
 
       const next = api.handlers['work.next']!
       const handIn = api.handlers['work.handIn']!
@@ -60,6 +63,8 @@ it('takes an outside session task through Review and revision, and refuses hand-
           status: ctx.projects.task(taskId)?.status,
           error: ctx.projects.task(taskId)?.error,
         }), { timeout: 10_000 }).toEqual({ offered: true, status: 'In progress', error: undefined })
+        expect(wrongProject.handlers['work.next']!()).toBeNull()
+        expect(ctx.workOrders.open(agent.id)?.takenAt).toBeUndefined()
         const order = next()
         expect.assert(typeof order === 'object' && order !== null && 'folder' in order && typeof order.folder === 'string',
           'The paired device should receive a work order with a folder.')
@@ -108,6 +113,7 @@ it('takes an outside session task through Review and revision, and refuses hand-
       }), { timeout: 10_000 }).toEqual({ status: 'Backlog', working: false })
     } finally {
       api.dispose()
+      wrongProject.dispose()
     }
   } finally {
     await ctx.fiber.dispose()

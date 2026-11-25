@@ -29,7 +29,7 @@ export const tools = [
   tool('performance', 'Summarize CPU, load, memory, agent activity, event loop lag, operation timings, and work counts from every computer’s own journal. Use ISO times. The end defaults to now and the start defaults to 15 minutes before the end.', { from: string, to: string }),
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
-  tool('pair', 'Pair using a code opened by the person in Settings, Devices.', { code: string, name: string }, ['code']),
+  tool('pair', 'Pair using the one-time invitation key from Settings → Devices, or a six-digit device code.', { code: string, name: string }, ['code']),
   tool('work_next', 'Wait for your next task. Requires May work on tasks. Waits 60 seconds by default, up to 600 seconds. Follow the instructions you receive and work only inside the folder you are given. Never commit, push or open a pull request. The app does that. When finished, call work_hand_in with one or two sentences on what changed, then call work_next again.', { wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 60 } }),
   tool('work_hand_in', 'Hand in your finished task with one or two sentences on what changed. The app runs checks and handles review and merge. Call work_next again for the next task.', { summary: string }, ['summary']),
   tool('work_release', 'Give back the task if you cannot finish it. Say why, then call work_next for the next task.', { reason: string }, ['reason']),
@@ -239,7 +239,8 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (input.agent && !input.computer) throw new Error('Give the computer of that agent too.')
     if (!input.agent && !input.computer) {
       const project = (await client.call<Project[]>('projects.list')).find(p => p.id === input.project)
-      if (project?.router?.moves !== true) throw new Error('This project has no router that moves tasks. Give an agent and a computer, or ask the person to choose who routes and turn on Move tasks in Project settings.')
+      if (project === undefined) throw new Error('That project no longer exists.')
+      if (project.router?.moves !== true) throw new Error('Choose a computer or an agent. This project has no router that moves tasks.')
     }
   }
   const tasks = await client.call<Task[]>('tasks.list', [input.project])
@@ -268,7 +269,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     ...(t.outsideWaits?.length ? { outsideWaits: t.outsideWaits.map(wait => `${wait.label} (${wait.status})`) } : {}),
     notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
       : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
-      : t.reviewNotice ?? t.error,
+      : t.reviewNotice ?? t.error ?? t.waitNotice,
     ...(t.pin ? { pinned: true } : {}),
     ...(t.rebalanceNotice === undefined ? {} : { moved: t.rebalanceNotice }),
     ...(t.warning === undefined ? {} : { warning: t.warning }),

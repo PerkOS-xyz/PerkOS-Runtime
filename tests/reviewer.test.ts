@@ -33,7 +33,7 @@ import { reviewArgs, CLAUDE_CODE, GROK } from '../src/main/plugins/runtime-subsc
 import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
@@ -42,6 +42,16 @@ import { freePort } from './free-port'
 vi.setConfig({ expect: { poll: { timeout: 7_000 } }, testTimeout: 20_000 })
 
 const machines: Array<{ ctx: Context; dir: string }> = []
+it('shows the app suite timeout to reviewers as a limit of the check runner', () => {
+  const task = { name: 'Task', prompt: 'Change the menu' } as import('../src/shared/contract').Task
+  const prompt = reviewPrompt({ ...task, proof: [{
+    label: 'Tests', command: 'npm test', at: 1, status: 'skipped', timedOut: true, computer: 'Omarchy',
+  }] }, 'diff', 4096)
+  expect(prompt).toContain('do not send the builder back for the app’s suite limit')
+  expect(prompt).toContain('"timedOut":true,"computer":"Omarchy"')
+  expect(prompt).not.toContain('Missing evidence means send back')
+})
+
 it('waits when local and remote reviewers both require Full access', async () => {
   const ctx = await machine()
   const { task: change, project } = task(ctx)
@@ -135,9 +145,10 @@ async function machine(existing = false, useReviewCooldown = false): Promise<Con
   }
   return ctx
 }
-function task(ctx: Context, role = 'builder') {
+function task(ctx: Context, role = 'builder', checkout = true) {
   const author = ctx.bots.create({ name: 'Author', role, runtime: 'ollama', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  if (checkout) ctx.projects.setFolder(project.id, testCheckout(machines.find(machine => machine.ctx === ctx)!.dir))
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', agentId: author.id })
   return { task, author, project }
 }
@@ -172,7 +183,7 @@ it.each([false, true])('applies a completed local review after the reconciliatio
 
 it('reconciles 800 historical reviews with one lightweight task scan and one review sort', async () => {
   const ctx = await machine()
-  const { task: first, author, project } = task(ctx)
+  const { task: first, author, project } = task(ctx, 'builder', false)
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', agentId: author.id })
   const scope = `project:${project.id}`
   for (let index = 0; index < 800; index++) {
@@ -364,7 +375,7 @@ it('chooses an incoming linked reviewer only while online and runs on that compu
   b.oplog.apply(scope, a.oplog.since(scope, {}))
   await expect.poll(() => b.projects.reviews(project.id)[0]?.state).toBe('approved')
   expect(asked[0]?.bot.id).toBe(remote.id)
-  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other')
+  expect(asked[0]?.messages[0]?.content).toContain('REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other')
   a.oplog.apply(scope, b.oplog.since(scope, {}))
   await expect.poll(() => a.projects.task(t.id)?.reviewedBy).toBe(remote.name)
   a.emit('nodes/event', b.nodes.self().id, { type: 'activity/link', online: false })
@@ -468,15 +479,70 @@ it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line scr
   if (kind !== 'multi-line script') expect(asked[1]?.messages[0]?.content).not.toContain(diff)
 })
 
+it.each([
+  { result: 'No files changed.', notes: ['No files changed', 'diff changes "plan-a.md", "plan-b.md"'] },
+  { result: 'Changed files:\n- `plan-a.md`\n- [unchanged.md](unchanged.md:1)', notes: ['changing "unchanged.md", but that path is absent from the diff'] },
+  { result: 'Neither plan file changed and `npm run shot` crashed.', notes: ['Neither plan file changed', 'diff changes "plan-a.md", "plan-b.md"', 'app proof passed "npm run shot" in all 8 runs'] },
+  { result: '`npm run shot` crashed.', notes: ['app proof passed "npm run shot" in all 8 runs'], repeat: true },
+  { result: 'Updated plan-a.md and plan-b.md. `npm run shot` passed. No tests failed. Read unchanged.md.', notes: [] },
+  { result: 'Updated plan-a.md and plan-b.md. `npm run shot` crashed.', notes: [], failedCapture: true },
+])('checks the builder result before assigning a reviewer ($result)', async ({ result, notes, repeat, failedCapture }) => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx, 'builder', false)
+  reviewer(ctx)
+  ctx.projects.setReview(project.id, 'reviewer')
+  const folder = join(machines.at(-1)!.dir, 'project')
+  mkdirSync(folder)
+  const paths = ['plan-a.md', 'plan-b.md', 'unchanged.md']
+  for (const path of paths) writeFileSync(join(folder, path), 'Before\n')
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
+  execFileSync('git', ['add', ...paths], { cwd: folder })
+  execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Result fixture'], { cwd: folder })
+  ctx.projects.setFolder(project.id, testCheckout(machines.at(-1)!.dir, folder))
+  buildResult = result
+  const corrected = 'Updated plan-a.md and plan-b.md. The app proof passed.'
+  let builds = 0
+  vi.spyOn(ctx.work as unknown as { check: (run: unknown, worktree: string) => Promise<unknown> }, 'check').mockImplementation(async (_run, worktree) => {
+    if (builds++ === 0) {
+      for (const path of paths.slice(0, 2)) writeFileSync(join(worktree, path), 'After\n')
+      if (notes.length && !repeat) buildResult = corrected
+    }
+    const captures = Array.from({ length: 8 }, (_, index) => ({
+      label: `Screenshot ${index + 1}`, command: `npm run shot -- --view board --out shot-${index}.png`,
+      status: failedCapture && index === 0 ? 'failed' : 'passed', at: 1,
+    }))
+    return [...captures, { label: 'Tests', command: 'npm test', status: 'passed', at: 1 }]
+  })
+  answer = async () => 'Choose a direction for this change.\nDECISION: direction\nVERDICT: ask the person'
+
+  ctx.work.start(t.id, { kind: 'person' })
+  if (repeat) {
+    await expect.poll(() => ctx.projects.task(t.id)?.dispatchState).toBe('held')
+    expect(ctx.projects.task(t.id)?.error).toContain(notes[0])
+    expect(ctx.projects.reviews(project.id)).toEqual([])
+    expect(asked.map(request => request.reviewOnly === true)).toEqual([false, false])
+  } else {
+    await expect.poll(() => {
+      const current = ctx.projects.task(t.id)
+      return { reviews: ctx.projects.reviews(project.id).map(record => record.state), error: current?.error, result: current?.result }
+    }).toEqual({ reviews: ['asked the person'], error: undefined, result: notes.length ? corrected : result })
+    expect(ctx.projects.reviews(project.id)).toEqual([expect.objectContaining({ round: 1 })])
+    expect(asked.map(request => request.reviewOnly === true)).toEqual(notes.length ? [false, false, true] : [false, true])
+  }
+  if (notes.length) {
+    const retry = asked[1]?.messages.map(message => message.content).join('\n')
+    for (const note of notes) expect(retry).toContain(note)
+  }
+})
+
 it.each(['configured check', 'denied check', 'check named in the prompt', 'check named in acceptance', 'failed launch'])('routes blocked proof from a %s', async kind => {
   const ctx = await machine()
-  const { task: t, project } = task(ctx)
+  const { task: t, project } = task(ctx, 'builder', false)
   reviewer(ctx)
   const dataDir = machines.at(-1)!.dir
   await ctx.plugin(Log, { dataDir })
   const folder = join(dataDir, 'project')
   mkdirSync(folder)
-  ctx.projects.setFolder(project.id, folder)
   const configured = kind === 'configured check'
   const named = kind === 'check named in the prompt' || kind === 'check named in acceptance'
   const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : named ? 'npm test -- reviewer.test.ts' : 'npm run desktop-proof'
@@ -485,6 +551,7 @@ it.each(['configured check', 'denied check', 'check named in the prompt', 'check
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
   execFileSync('git', ['add', 'package.json', 'perkos.json'], { cwd: folder })
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Proof fixture'], { cwd: folder })
+  ctx.projects.setFolder(project.id, testCheckout(dataDir, folder))
   if (kind === 'check named in the prompt') ctx.projects.updateTask(t.id, { prompt: 'Run `' + command + '`' })
   if (kind === 'check named in acceptance' || kind === 'failed launch') ctx.projects.updateTask(t.id, { acceptance: 'Provide the output of ' + command })
   buildResult = kind === 'failed launch' ? 'The Electron launcher aborted before the script started.' : 'The builder could not run ' + command
@@ -737,7 +804,7 @@ it('gives a reviewer one retry before waiting for another eligible reviewer', as
   expect(ctx.projects.taskReviews(t.projectId, t.id).map(review => [review.state, review.round])).toEqual([['failed', 1], ['failed', 1]])
   expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
   const prompts = asked.map(request => request.messages[0]?.content)
-  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | commit-pr | no-work | other'
+  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other'
   expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
   expect(prompts.find(prompt => prompt?.includes('Restate your review'))).toContain(reasonRule)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
@@ -2336,7 +2403,19 @@ it.each(['**VERDICT: send back**', '`VERDICT: send back`', '  VERDICT: send back
   expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
 })
 
-it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`', 'Checked.\n**VERDICT:** send back\n**VERDICT:** approve', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
+it.each(['Verdict: Approve', 'VERDICT: approve.', '**VERDICT:** Approve.', 'VERDICT: approve\n```'])('reads a final approval a small model words loosely: %s', line => {
+  expect(readVerdict(`Checked.\n${line}`)).toEqual({ kind: 'approve', note: 'Checked.' })
+})
+
+it.each(['Verdict: Send back.', 'VERDICT: send-back', 'VERDICT: SEND_BACK\n```text'])('reads a loosely worded send back: %s', line => {
+  expect(readVerdict(`Add tests.\n${line}`)).toEqual({ kind: 'send back', note: 'Add tests.', reasons: ['other'] })
+})
+
+it.each(['Checked.\nverdict: approve\nVerdict: send back', 'Checked.\nVERDICT: approve\n```\nExtra'])('still rejects conflicting loose verdicts: %s', answer => {
+  expect(readVerdict(answer)).toBeUndefined()
+})
+
+it.each(['Checked.\n**VERDICT: approve**\n`VERDICT: send back`','Checked.\n**VERDICT:** send back\n**VERDICT:** approve', '  \n**VERDICT: approve**', '\n`VERDICT: send back`', 'Checked.\n**VERDICT: approve`', 'Checked.\nVERDICT: approve\nExtra'])('rejects an ambiguous or incomplete verdict: %s', answer => {
   expect(readVerdict(answer)).toBeUndefined()
 })
 

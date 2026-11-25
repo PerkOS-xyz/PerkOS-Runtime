@@ -21,7 +21,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
 import { applyBoardEvent, type BoardDelta } from '../src/shared/board-events'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import { freePort } from './free-port'
 
 const folders: string[] = []
@@ -200,8 +200,9 @@ describe('one board across linked computers', () => {
     }
     const source = await machine(false, runtime)
     const target = await machine(true, runtime)
-    const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Move a waiting task' })
+    const project = projectWithCheckout(source.ctx, folders.at(-2)!, { orgId: source.ctx.orgs.active(), name: 'Move a waiting task' })
     target.ctx.projects.adopt({ id: project.id, name: project.name })
+    target.ctx.projects.setFolder(project.id, testCheckout(folders.at(-1)!, undefined, project.folder))
     const node = await linkComputers(source.ctx.nodes, target.remote!)
     await until(() => source.ctx.nodes.list()[0]?.state === 'online')
     const builder = (computer: Machine, name: string) => computer.ctx.bots.create({ name, role: 'builder', runtime: 'fake', model: '', instructions: '' })
@@ -340,9 +341,26 @@ describe('one board across linked computers', () => {
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
     studio.ctx.projects.adopt({ id: project.id, name: project.name })
     const window = createApi(laptop.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+    const draft = { projectId: project.id, name: 'Price the menu', agentId: chef.id, ownerNode: node.id }
+    await expect(window['tasks.create']!(draft)).rejects.toThrow('has no checked folder for this project')
+    const studioFolder = testCheckout(folders.at(-2)!)
+    studio.ctx.projects.setFolder(project.id, studioFolder)
+    await laptop.ctx.oplogSync.sync(node.id)
+    studio.ctx.projects.setFolder(project.id, testCheckout(folders.at(-2)!, join(folders.at(-2)!, 'unrelated')))
+    const refusal = 'has no checked folder for this project'
+    await expect(window['tasks.create']!(draft)).rejects.toThrow(refusal)
+    const waiting = laptop.ctx.projects.createTask({ projectId: project.id, name: 'Legacy assignment' })
+    await expect(window['tasks.update']!(waiting.id, { agentId: chef.id, ownerNode: node.id })).rejects.toThrow(refusal)
+    laptop.ctx.projects.updateTask(waiting.id, { agentId: chef.id, ownerNode: node.id })
+    await expect(window['tasks.start']!(waiting.id)).rejects.toThrow(refusal)
+    await expect(window['tasks.buildWaits']!(project.id)).resolves.toMatchObject({
+      [waiting.id]: { ownerNode: node.id, notice: expect.stringContaining(refusal) },
+    })
+    laptop.ctx.projects.removeTask(waiting.id)
+    studio.ctx.projects.setFolder(project.id, studioFolder)
 
     // Made on the laptop for the studio's agent: it shows on both boards.
-    const task = await window['tasks.create']?.({ projectId: project.id, name: 'Price the menu', agentId: chef.id, ownerNode: node.id }) as { id: string }
+    const task = await window['tasks.create']?.(draft) as { id: string }
     expect(laptop.ctx.projects.task(task.id)).toMatchObject({ agentId: chef.id, ownerNode: node.id, ownerName: node.name })
     await until(() => studio.ctx.projects.task(task.id)?.name === 'Price the menu')
 
@@ -362,6 +380,6 @@ describe('one board across linked computers', () => {
     // A project the studio does not work on cannot send it a task to run.
     const other = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Only here' })
     const stranded = laptop.ctx.projects.createTask({ projectId: other.id, name: 'Count the chairs', agentId: chef.id, ownerNode: node.id })
-    await expect(Promise.resolve(window['tasks.start']?.(stranded.id))).rejects.toThrow(/does not work on this project yet/)
+    await expect(Promise.resolve(window['tasks.start']?.(stranded.id))).rejects.toThrow(/has no checked folder for this project/)
   }, 20_000)
 })

@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} approvalCount={more.approvalCount} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -377,18 +377,19 @@ it('shows global totals, project focus and computer gauges at the load threshold
   }))
   const workload = vi.fn(async () => ({ computers }))
   window.perkos.home = { workload }
-  await home([], undefined, { summary: { ...summary, projects } })
+  await home([], undefined, { summary: { ...summary, projects }, approvalCount: 0 })
   expect(workload).toHaveBeenCalledExactlyOnceWith()
   const query = selector => container.querySelector(selector)
   const rows = selector => [...container.querySelectorAll(selector)]
   expect(rows('.home-headlines > div').map(tile => [tile.querySelector('dt').textContent, tile.querySelector('b').textContent, tile.querySelector('small')?.textContent])).toEqual([
-    ['Needs you', '0', 'Nothing waiting'], ['Building', '2', 'On 2 computers'],
+    ['Approvals', '0', undefined], ['Building', '2', 'On 2 computers'],
     ['In review', '2', '1 pull request open'], ['Merged today', '3', undefined],
   ])
   expect(rows('.home-project-focus p').map(line => line.textContent)).toEqual([
-    '2 tasks building · 2 tasks in review', '2 tasks finished today', '3 of 8 finished overall',
+    'No project alerts.', '2 tasks building · 2 tasks in review', '2 tasks finished today', '3 of 8 finished overall',
   ])
-  expect(query('.home-project-focus .home-chip').textContent).toBe('No problems')
+  expect(query('[aria-label="Needs attention"] h3').textContent).toBe('Needs attention')
+  expect(query('[aria-label="Project issues"]')).toBeNull()
   expect(query('.home-building').textContent).toContain('TASK-1 Build menuBuilder · Computer 0')
   expect(rows('.home-computer').map(card => card.dataset.load)).toEqual(['healthy', 'high', 'high', 'full', 'unknown'])
   expect(query('.home-slots').textContent).toBe('1 of 3 builders busy · 3 allowed (Auto)')
@@ -415,7 +416,7 @@ it('shows global totals, project focus and computer gauges at the load threshold
   expect(document.getElementById(chart.getAttribute('aria-labelledby')).textContent).toBe('38% done. Done 3, Review 2, Building 2, Waiting 1.')
   expect(query('[aria-label="Active projects"] p').textContent).toBe('2 projects with no tasks')
   await act(async () => { const select = query('[aria-label="Focus project"]'); select.value = 'p2'; select.dispatchEvent(new Event('change', { bubbles: true })) })
-  expect(query('.home-project-focus .home-chip').textContent).toBe('2 failed · 1 merge blocked')
+  expect(rows('[aria-label="Project issues"] li').map(issue => issue.textContent)).toEqual(['2 failed', '1 merge blocked'])
   expect(query('.home-building')).toBeNull()
   expect(workload).toHaveBeenCalledTimes(1)
   const css = readFileSync('src/renderer/src/styles.css', 'utf8')

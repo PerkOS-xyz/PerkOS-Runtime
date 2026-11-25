@@ -2,18 +2,17 @@ import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import * as gitOperations from '../src/main/core/git'
 import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dataDir: string
@@ -58,7 +57,6 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
-  vi.restoreAllMocks()
   await ctx.fiber.dispose()
   rmSync(dataDir, { recursive: true, force: true })
 })
@@ -167,11 +165,9 @@ describe('a project in a folder', () => {
   })
 
   it('has a board task worked in the folder, showing what the agent runs', async () => {
-    // A temporary folder inside the checkout can inherit its Git repository.
-    vi.spyOn(gitOperations, 'gitStatus').mockResolvedValue({ repo: false, ahead: 0, behind: 0, files: [] })
     const coderBot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'coder', model: '', instructions: '' })
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Cafe site' })
-    ctx.projects.setFolder(project.id, repo)
+    ctx.projects.setFolder(project.id, testCheckout(dataDir, repo))
     ctx.projects.setAccess(project.id, 'full')
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu page', prompt: 'Add /menu with five dishes.', agentId: coderBot.id })
     const activity: string[] = []
@@ -181,17 +177,17 @@ describe('a project in a folder', () => {
     ctx.work.start(task.id)
     await until(() => ctx.projects.task(task.id)?.status === 'Review')
     const request = requests.at(-1)
-    expect(request?.workspace).toEqual({ folder: repo, access: 'full' })
-    expect(request?.messages[0]?.content).toContain(`You work in the project's folder ${repo}.`)
+    const worktree = ctx.projects.task(task.id)?.worktree
+    expect(worktree).toBeDefined()
+    expect(request?.workspace).toMatchObject({ folder: worktree, access: 'full' })
     expect(activity).toContain('Running npm test')
     expect(ctx.projects.task(task.id)?.result).toBe('Changed the menu page; the tests pass.')
 
     // A folder that is gone stops the task with a sentence, instead of working somewhere else.
     rmSync(repo, { recursive: true })
     const again = ctx.projects.createTask({ projectId: project.id, name: 'About page', agentId: coderBot.id })
-    ctx.work.start(again.id)
-    await until(() => ctx.projects.task(again.id)?.error !== undefined)
-    expect(ctx.projects.task(again.id)?.error).toMatch(/folder cafe-site is gone/)
+    expect(() => ctx.work.start(again.id)).toThrow('Choose it in the project’s Folders.')
+    expect(ctx.projects.task(again.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining('Choose it in the project’s Folders.') })
   })
 })
 
@@ -207,7 +203,7 @@ describe('Claude Code and Codex as coding agents', () => {
     expect(ask?.args).not.toContain('--permission-prompts')
     const settings = JSON.parse(ask?.args[(ask.args.indexOf('--settings')) + 1] ?? '{}') as { permissions: { allow: string[] } }
     expect(settings.permissions.allow).toEqual(CLAUDE_ASK_TOOLS)
-    expect(CLAUDE_ASK_TOOLS).toEqual(expect.arrayContaining(['Bash(npm test:*)', 'Edit(./**)', 'Write(./**)']))
+    expect(CLAUDE_ASK_TOOLS).toEqual(expect.arrayContaining(['Bash(npm test:*)', 'Edit(/**)']))
     expect(CLAUDE_ASK_TOOLS).not.toContain('Write')
     expect(CLAUDE_ASK_TOOLS.some(tool => tool.startsWith('Bash(git push') || tool.startsWith('Bash(rm') || tool.startsWith('Bash(curl'))).toBe(false)
     expect(ask?.stdin).toBe('Add a menu page.')

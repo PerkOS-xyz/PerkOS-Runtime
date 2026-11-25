@@ -17,10 +17,12 @@ const models = ['deepseek-v4.1-flash', 'glm-5.3', 'kimi-k3.1-pro']
 let ctx: Context
 let dir: string
 let server: Server
+let chatRequests: unknown[]
 
 beforeEach(async () => {
   const provider = FREE_PROVIDERS.find(entry => entry.id === 'ollama-cloud')!
-  expect(provider).toMatchObject({ baseUrl: 'https://ollama.com/v1', keyCheckUrl: 'https://ollama.com/api/ps' })
+  expect(provider).toMatchObject({ baseUrl: 'https://ollama.com/v1', keyChatCheckUrl: 'https://ollama.com/api/chat' })
+  chatRequests = []
   dir = mkdtempSync(join(tmpdir(), 'perkos-ollama-cloud-'))
   ctx = new Context()
   server = createServer((request, response) => {
@@ -28,17 +30,24 @@ beforeEach(async () => {
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: models.map(id => ({ id })) }))
       return
     }
-    if (request.method !== 'GET' || request.url !== '/api/ps') {
+    if (request.method === 'GET' && request.url === '/api/ps') {
+      response.writeHead(401).end()
+      return
+    }
+    if (request.method !== 'POST' || request.url !== '/api/chat') {
       response.writeHead(404).end()
       return
     }
+    let payload = ''
+    request.setEncoding('utf8').on('data', chunk => { payload += chunk })
+    request.on('end', () => { chatRequests.push(JSON.parse(payload)) })
     const authorization = request.headers.authorization
     if (authorization === 'Bearer ollama-test-offline') {
       request.socket.destroy()
       return
     }
     const status = authorization === `Bearer ${key}` ? 200 : authorization === `Bearer ${wrongKey}` ? 401 : 503
-    const body = status === 200 ? { models: [] } : { error: { message: authorization } }
+    const body = status === 200 ? { message: { role: 'assistant', content: 'OK' }, done: true } : { error: { message: authorization } }
     response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
   })
   await new Promise<void>((resolve, reject) => {
@@ -53,7 +62,7 @@ beforeEach(async () => {
     decrypt: async sealed => [...sealed.toString()].reverse().join(''),
   } })
   await ctx.plugin(Connections, { dataDir: dir })
-  await ctx.plugin(free, { providers: FREE_PROVIDERS.map(entry => entry === provider ? { ...entry, baseUrl: baseUrl + '/v1', keyCheckUrl: baseUrl + '/api/ps' } : entry) })
+  await ctx.plugin(free, { providers: FREE_PROVIDERS.map(entry => entry === provider ? { ...entry, baseUrl: baseUrl + '/v1', keyChatCheckUrl: baseUrl + '/api/chat' } : entry) })
 })
 
 afterEach(async () => {
@@ -71,6 +80,11 @@ it('lists Ollama Cloud, keeps an accepted key in secrets, and routes agents to t
   }))
   const view = await ctx.connections.connect('ollama-cloud', key)
   expect(view).toMatchObject({ state: 'on', models })
+  expect(chatRequests).toEqual([{
+    model: 'kimi-k3.1-pro', messages: [{ role: 'user', content: 'Reply OK.' }], stream: false, options: { num_predict: 4 },
+  }])
+  expect(await ctx.connections.recheck()).toEqual([{ label: 'Ollama Cloud', ok: true }])
+  expect(chatRequests).toHaveLength(1)
   expect(await ctx.secrets.get('connection/ollama-cloud')).toBe(key)
   const runtime = ctx.runtimes.get('free')!
   const status = await runtime.status()

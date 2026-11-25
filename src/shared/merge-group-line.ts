@@ -25,7 +25,7 @@ function currentGroup(group: MergeGroup | undefined, now: number): group is Merg
   return group !== undefined && group.at <= now + MERGE_GROUP_SKEW_MS && now - group.at < MERGE_GROUP_AGE_MS
 }
 
-export function followersInLine(board: readonly Task[], task: Task, now: number): Task[] {
+export function followersInLine(board: readonly Task[], task: Task, now: number, maximum = MERGE_GROUP_MAX): Task[] {
   const approvedAt = task.mergeApproval?.at ?? task.reviewedAt
   if (!task.approvedHead || approvedAt === undefined) return []
 
@@ -50,7 +50,7 @@ export function followersInLine(board: readonly Task[], task: Task, now: number)
   }
   return followers
     .sort((a, b) => a.at - b.at || (a.task.id < b.task.id ? -1 : a.task.id > b.task.id ? 1 : 0))
-    .slice(0, MERGE_GROUP_MAX - 1)
+    .slice(0, maximum - 1)
     .map(follower => follower.task)
 }
 

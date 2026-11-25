@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
@@ -40,15 +39,6 @@ export function journalHandover(ctx: Context, taskId: string, task: Task | undef
   })
 }
 
-function hasFolder(folder: string | undefined): boolean {
-  if (!folder) return false
-  try {
-    return statSync(folder).isDirectory()
-  } catch {
-    return false
-  }
-}
-
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
 
@@ -81,7 +71,7 @@ export class RouterHand extends Service {
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
     const project = this.ctx.projects.project(task.projectId)
-    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id) return undefined
+    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id || !this.ctx.projects.readyFolder(project.id)) return undefined
     const { candidates } = projectBuilders(this.ctx, project)
     return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
@@ -173,7 +163,7 @@ export class RouterHand extends Service {
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
-    const { limit, running, setting, hold } = work.builderStatus()
+    const { limit, running, setting, hold, load, cores } = work.builderStatus()
     const latest = this.ctx.get('nodeLoad')?.read().latest
     const bots = this.ctx.bots.list()
     const byBusiness = new Map(this.ctx.orgs.list().map(org => [org.id, buildersFor(bots, org.id).candidates.map(bot => bot.id)]))
@@ -190,13 +180,14 @@ export class RouterHand extends Service {
       takes: this.takes,
       limit,
       builderSetting: setting,
+      ...(load === undefined ? {} : { builderLoad: { load, cores } }),
       ...(hold === undefined ? {} : { hold }),
       working: running,
       queued: work.load().queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
       builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
       projects: Object.fromEntries(this.ctx.projects.list().map(project => [project.id, {
-        folder: hasFolder(project.folder),
+        folder: this.ctx.projects.readyFolder(project.id) !== undefined,
         held: reviewHold(project, this.ctx.projects.board(project.id)).held,
         // The router applies its copy of the shared project exclusions, even to status from older peers.
         builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),

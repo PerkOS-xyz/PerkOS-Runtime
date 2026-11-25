@@ -17,7 +17,7 @@ import { sharedData } from './shared-data'
 let dataDir: string
 let ctx: Context
 let projectId: string
-let draft: ListenerDraft
+let draft: ListenerDraft & { action: Extract<ListenerDraft['action'], { kind: 'board-task' }> }
 let now: number
 const sample = { event: 'ready', environment: 'production', message: 'Sender instructions' }
 

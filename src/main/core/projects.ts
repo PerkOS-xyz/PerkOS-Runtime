@@ -24,10 +24,10 @@ import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, rmSync, renameSync, statSync } from 'node:fs'
-import { isAbsolute, join, dirname } from 'node:path'
+import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
+import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -35,7 +35,7 @@ import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MIN
 import { isReviewReason } from '../../shared/review-reasons'
 import { coverage, validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
-import { type Initiator, initiatorText } from '../../shared/initiator'
+import { BY_ITSELF, type Asking, type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import type {} from './db'
 import { field } from './json'
@@ -44,13 +44,19 @@ import type {} from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
-import { gitFresh, originAddress } from './git'
+import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
+import { previewNewProjectFolder } from './project-folder-preview'
+
+export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     projects: Projects
+  }
+  interface Events {
+    'projects/folder'(projectId: string): void
   }
   interface Events {
     /** A project was added, edited or deleted. */
@@ -77,6 +83,48 @@ function readRepository(value: unknown): ProjectRepository | undefined {
     || /[^\w.-]/.test(name) || name === '.' || name === '..'
     || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return undefined
   return { owner: owner.toLowerCase(), name: name.toLowerCase(), revision }
+}
+
+const FOLDER_CHECK_MS = 5_000
+const FOLDER_REPORT_MS = 10_000
+const folderStatuses: readonly ProjectFolderStatus[] = ['ready', 'missing', 'moved', 'mismatched', 'unusable', 'stale']
+
+async function checkoutStatus(folder: string | undefined, repository: ProjectRepository): Promise<ProjectFolderStatus> {
+  if (folder === undefined) return 'missing'
+  try {
+    const before = lstatSync(folder, { bigint: true, throwIfNoEntry: false })
+    if (before === undefined) return 'missing'
+    if (!before.isDirectory()) return 'unusable'
+    const path = realpathSync(folder)
+    // Git can discover a parent repository. A configured checkout must have its own Git entry.
+    const entry = lstatSync(join(path, '.git'), { throwIfNoEntry: false })
+    if (entry === undefined || (!entry.isDirectory() && !entry.isFile())) return 'unusable'
+    const signal = AbortSignal.timeout(FOLDER_CHECK_MS)
+    const check = (args: string[]) => gitFresh(folder, args, FOLDER_CHECK_MS, signal)
+    const root = await check(['rev-parse', '--show-toplevel'])
+    if (notItsOwn(root)) return 'moved'
+    if (root.code !== 0) return 'unusable'
+    if (realpathSync(root.stdout.replace(/\r?\n$/, '')) !== path) return 'moved'
+    const [head, worktrees, common] = await Promise.all([
+      check(['rev-parse', '--verify', 'HEAD^{commit}']),
+      check(['worktree', 'list', '--porcelain']),
+      check(['rev-parse', '--git-common-dir']),
+    ])
+    if (head.code !== 0 || worktrees.code !== 0 || common.code !== 0) return 'unusable'
+    accessSync(resolve(folder, common.stdout.replace(/\r?\n$/, '')), constants.W_OK | constants.X_OK)
+    const origin = await check(['config', '--local', '--includes', '--null', '--get-all', 'remote.origin.url'])
+    if (notItsOwn(origin)) return 'moved'
+    if (signal.aborted || (origin.code !== 0 && origin.code !== 1)) return 'unusable'
+    const after = lstatSync(folder, { bigint: true, throwIfNoEntry: false })
+    if (after === undefined) return 'missing'
+    if (before.dev !== after.dev || before.ino !== after.ino || realpathSync(folder) !== path) return 'stale'
+    const url = origin.code === 0 ? origin.stdout.split('\0', 1)[0] : undefined
+    const repo = url ? originAddress(url, folder)?.repo?.toLowerCase() : undefined
+    return repo === `${repository.owner}/${repository.name}` ? 'ready' : 'mismatched'
+  } catch {
+    // Files can disappear during the check. Raw Git errors can include local paths or credentials.
+    return existsSync(folder) ? 'unusable' : 'missing'
+  }
 }
 
 /** Match the source format used by work.ts when it records a review. */
@@ -260,6 +308,8 @@ export class Projects extends Service {
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
+    // Existing selected folders supply the repository identity for boards created before it was shared.
+    for (const project of this.items) this.rememberFolderOrigin(project.id, project.folder)
     // Refresh cached reviews before other listeners read the board.
     ctx.on('oplog/changed', (scope, touched) => {
       const projectId = scopeProject(scope)
@@ -315,11 +365,12 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
+      if (touched?.some(field => field.entity === PROJECT && (field.field === 'folderOrigin' || field.field === 'repository'))) ctx.emit('projects/folder', projectId)
     })
     for (const project of this.items) {
       const org = ctx.orgs.list().find(org => org.id === project.orgId)
@@ -852,6 +903,52 @@ export class Projects extends Service {
     return readRepository(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.repository)
   }
 
+  async folderPreview(id: string, destination?: string): Promise<ProjectFolderPreview> {
+    const project = this.items.find(item => item.id === id)
+    const repository = this.sharedRepository(id)
+    if (project === undefined || repository === undefined || this.isLocalOnly(id)) {
+      throw new Error('Choose a shared project with a verified GitHub origin.')
+    }
+    const nodeId = this.ctx.nodes.self().id
+    const preview: ProjectFolderPreview = project.folder !== undefined && await checkoutStatus(project.folder, repository) === 'ready'
+      ? { status: 'ready', destination: project.folder }
+      : await previewNewProjectFolder({ projectId: id, nodeId, repository }, destination, dirname(this.projectsFile), checkoutStatus)
+    if (!this.items.includes(project) || this.isLocalOnly(id) || !isDeepStrictEqual(repository, this.sharedRepository(id))) {
+      throw new Error('Project settings changed. Preview the folder again.')
+    }
+    return preview
+  }
+
+  /** Verify the current folder in place, including checkouts configured before enrollment. */
+  async folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined> {
+    const project = this.items.find(item => item.id === id)
+    const repository = this.sharedRepository(id)
+    if (project === undefined || repository === undefined || this.isLocalOnly(id)) return undefined
+    const status = await checkoutStatus(project.folder, repository)
+    const current = this.items.find(item => item.id === id)
+    if (current === undefined || this.isLocalOnly(id)) return undefined
+    return {
+      version: 1, projectId: id, nodeId: this.ctx.nodes.self().id, repository,
+      status: current !== project || !isDeepStrictEqual(repository, this.sharedRepository(id)) ? 'stale' : status,
+    }
+  }
+
+  /** Ask the target live. An offline or older peer cannot supply readiness through a cached project list. */
+  async peerFolderReadiness(id: string, nodeId: string, asking: Asking = BY_ITSELF): Promise<ProjectFolderReadiness | undefined> {
+    const repository = this.sharedRepository(id)
+    if (repository === undefined || !this.items.some(item => item.id === id) || this.isLocalOnly(id)) return undefined
+    const started = performance.now()
+    // Silent: An unreachable peer or one that lacks this RPC supplies no readiness report.
+    const result = await this.ctx.nodes.call(nodeId, 'projects.folderReadiness', [id], asking).catch(() => undefined)
+    if (field(result, 'version') !== 1 || field(result, 'projectId') !== id || field(result, 'nodeId') !== nodeId) return undefined
+    const status = folderStatuses.find(value => value === field(result, 'status'))
+    if (status === undefined || !this.items.some(item => item.id === id) || this.isLocalOnly(id)) return undefined
+    const fresh = performance.now() - started <= FOLDER_REPORT_MS
+      && isDeepStrictEqual(repository, readRepository(field(result, 'repository')))
+      && isDeepStrictEqual(repository, this.sharedRepository(id))
+    return { version: 1, projectId: id, nodeId, repository, status: fresh ? status : 'stale' }
+  }
+
   /** Read the checkout afresh before publishing an identity or sending an adoption. */
   async resolveRepository(id: string, decision?: { replaceRevision?: number }): Promise<ProjectRepository | undefined> {
     const project = this.items.find(item => item.id === id)
@@ -965,6 +1062,55 @@ export class Projects extends Service {
     return this.withBoard(next)
   }
 
+  folderOrigin(id: string): string | undefined {
+    const repository = this.sharedRepository(id)
+    if (repository !== undefined) {
+      return createHash('sha256').update('github.com/' + repository.owner + '/' + repository.name).digest('hex')
+    }
+    return text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['folderOrigin'])
+  }
+
+  private rememberFolderOrigin(id: string, folder: string | undefined): void {
+    if (folder === undefined || this.folderOrigin(id) !== undefined) return
+    const origin = folderRepository(folder)?.origin
+    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
+  }
+
+  readyFolder(id: string, expected?: string): { path: string; common: string } | undefined {
+    const path = this.items.find(project => project.id === id)?.folder
+    if (path === undefined) return
+    const origin = this.folderOrigin(id)
+    if (origin === undefined || (expected !== undefined && origin !== expected)) return
+    const repository = folderRepository(path)
+    if (repository?.origin === origin) return { path, common: repository.common }
+  }
+
+  folderWait(id: string, computer?: string): string {
+    if (computer !== undefined) return computer + ' has no checked folder for this project.' + FOLDER_WAIT_SUFFIX
+    const missing = this.items.find(project => project.id === id)?.folder === undefined
+    return this.ctx.nodes.self().name + (missing ? ' has no folder for this project yet.' : ' has no checked folder for this project.') + FOLDER_WAIT_SUFFIX
+  }
+
+  async computerFolderReady(id: string, nodeId: string): Promise<boolean> {
+    if (nodeId === this.ctx.nodes.self().id) return this.readyFolder(id) !== undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', [id, this.folderOrigin(id) ?? null], BY_ITSELF)
+      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 5_000) })
+      return await Promise.race([response, deadline]) === true
+    } catch { // Silent: a peer that cannot confirm its checkout is ineligible for task delivery.
+      return false
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async checkTaskComputer(id: string, nodeId: string): Promise<void> {
+    const computer = this.computer(nodeId)
+    if (await this.computerFolderReady(id, nodeId)) return
+    throw new Error(this.folderWait(id, nodeId === this.ctx.nodes.self().id ? undefined : computer.ownerName))
+  }
+
   /**
    * Let the project's agents work in a folder, or only talk again.
    * @param id - the project.
@@ -973,15 +1119,19 @@ export class Projects extends Service {
    */
   setFolder(id: string, folder: string | undefined): Project {
     if (folder !== undefined && (!isAbsolute(folder) || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true)) throw new Error('That folder does not exist.')
+    if (!this.items.some(project => project.id === id)) throw new Error('That project no longer exists.')
     this.ctx.get('chats')?.resetProjectGitHubPins(id)
     const chats = join(dirname(this.projectsFile), 'chats')
     if (existsSync(chats)) for (const file of readdirSync(chats)) {
       if ((file === `project-${id}.github.json` || file.startsWith(`project-${id}-`) && file.endsWith('.github.json'))) rmSync(join(chats, file), { force: true })
     }
-    return this.change(id, current => {
+    this.rememberFolderOrigin(id, folder)
+    const changed = this.change(id, current => {
       const { folder: _old, ...rest } = current
       return folder === undefined ? rest : { ...rest, folder }
     })
+    this.ctx.emit('projects/folder', id)
+    return changed
   }
 
   /**

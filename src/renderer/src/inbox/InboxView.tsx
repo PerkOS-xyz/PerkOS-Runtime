@@ -1,8 +1,11 @@
-import React, { useId, useLayoutEffect, useRef, useState } from 'react'
+import React, { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { PerkosApi } from '../../../shared/contract'
+import { pullNumber } from '../../../shared/proof'
 import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import { ProposalCard } from '../chat/ProposalCard'
 import { InboxFollowUpError, type InboxDecisionInput, type InboxViewAction } from './inboxActions'
+import { usePullRequestStates } from './usePullRequestStates'
 
 export type { InboxViewAction } from './inboxActions'
 
@@ -20,6 +23,7 @@ export type InboxViewRow = {
   guidance?: string
   actions?: readonly InboxViewAction[]
   destinations?: readonly { id: string; label: string }[]
+  manualMergePr?: string | undefined
 }
 
 export type InboxViewSnapshot = {
@@ -33,6 +37,7 @@ export type InboxViewProps = {
   onAction: (row: InboxViewRow, action: InboxViewAction, input: InboxDecisionInput) => void | Promise<void>
   onNavigate: (row: InboxViewRow, destinationId: string) => void
   onRetry: () => void
+  checkPullRequest?: PerkosApi['inbox']['pullRequestState'] | undefined
 }
 
 const needsFeedback = (action: InboxViewAction): boolean => action.decision
@@ -169,14 +174,24 @@ function InboxActionButton({ action, busy, feedbackMissing, onClick }: {
   </div>
 }
 
-export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxViewProps) {
+export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRequest }: InboxViewProps) {
   const headingId = useId()
+  const manualHeadingId = useId()
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLOListElement>(null)
-  const previousRows = useRef(snapshot.rows)
+  const previousRows = useRef<readonly InboxViewRow[]>([])
   const focusedRow = useRef<string | undefined>(undefined)
   const [followUps, setFollowUps] = useState<ReadonlyMap<string, InboxFollowUpError>>(new Map())
-  const { rows, loading, unavailableComputers } = snapshot
+  const { loading, unavailableComputers } = snapshot
+  const rows = useMemo(() => snapshot.rows.filter(row => row.manualMergePr === undefined), [snapshot.rows])
+  const manual = new Map<string, InboxViewRow>()
+  for (const row of snapshot.rows) {
+    if (row.manualMergePr && !manual.has(row.manualMergePr)) manual.set(row.manualMergePr, row)
+  }
+  const urlsKey = [...manual.keys()].sort().join('\n')
+  const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
+  const manualLinks = [...manual].filter(([pr]) => !checkPullRequest || ['OPEN', 'UNKNOWN'].includes(pullStates.get(pr) ?? ''))
+  const checkingPullRequests = Boolean(checkPullRequest && [...manual.keys()].some(pr => !pullStates.has(pr)))
   const incomplete = Boolean(unavailableComputers?.length)
 
   const submit: InboxViewProps['onAction'] = async (row, action, input) => {
@@ -207,12 +222,28 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry }: InboxView
 
   return <section className="inbox-view" aria-labelledby={headingId}>
     <h1 id={headingId} ref={heading} tabIndex={-1}>Inbox</h1>
-    {loading && <p role="status">Checking for pending decisions…</p>}
+    {loading && <p role="status">Checking Inbox…</p>}
     {incomplete && <div className="inbox-incomplete">
       <p role="status">Could not check {unavailableComputers?.join(', ')}.</p>
       <button type="button" className="ghost" disabled={loading} onClick={onRetry}>Retry</button>
     </div>}
-    {rows.length === 0 && !loading && <p>{incomplete ? 'No pending decisions from the computers checked.' : 'No pending decisions.'}</p>}
+    {checkingPullRequests && <p role="status">Checking pull requests on GitHub…</p>}
+    {manualLinks.length > 0 && <section className="inbox-row inbox-manual-merges" aria-labelledby={manualHeadingId}>
+      <h2 id={manualHeadingId}>Pull requests to merge on GitHub</h2>
+      <p>Please review these pull requests and merge them if everything looks good.</p>
+      <ul>{manualLinks.map(([pr, row]) => {
+        const number = pullNumber(pr)
+        return <li key={pr}>
+          <button type="button" className="link-button" onClick={() => onNavigate(row, pr)}>
+            {row.project ? row.project + ' · ' : ''}{number ? 'PR #' + number : 'Open pull request'}
+          </button>
+          {row.task && <span> — {row.task.name}</span>}
+          {pullStates.get(pr) === 'UNKNOWN' && <span> · Status unavailable</span>}
+        </li>
+      })}</ul>
+    </section>}
+    {rows.length === 0 && manualLinks.length === 0 && !loading && !checkingPullRequests &&
+      <p>{incomplete ? 'No Inbox items from the computers checked.' : 'No Inbox items.'}</p>}
     <ol ref={list} className="inbox-list" role="list"
       onFocus={event => { focusedRow.current = (event.target as HTMLElement).closest<HTMLElement>('[data-inbox-row]')?.dataset.inboxRow }}
       onBlur={event => {
