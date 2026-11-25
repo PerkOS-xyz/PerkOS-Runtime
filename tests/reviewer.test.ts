@@ -32,7 +32,7 @@ import { reviewArgs, CLAUDE_CODE, GROK } from '../src/main/plugins/runtime-subsc
 import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { RemoteAccess } from '../src/main/remote'
 import { OplogSync } from '../src/main/core/oplog-sync'
@@ -144,9 +144,10 @@ async function machine(existing = false, useReviewCooldown = false): Promise<Con
   }
   return ctx
 }
-function task(ctx: Context, role = 'builder') {
+function task(ctx: Context, role = 'builder', checkout = true) {
   const author = ctx.bots.create({ name: 'Author', role, runtime: 'ollama', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  if (checkout) ctx.projects.setFolder(project.id, testCheckout(machines.find(machine => machine.ctx === ctx)!.dir))
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', prompt: 'Do the change', agentId: author.id })
   return { task, author, project }
 }
@@ -181,7 +182,7 @@ it.each([false, true])('applies a completed local review after the reconciliatio
 
 it('reconciles 800 historical reviews with one lightweight task scan and one review sort', async () => {
   const ctx = await machine()
-  const { task: first, author, project } = task(ctx)
+  const { task: first, author, project } = task(ctx, 'builder', false)
   const second = ctx.projects.createTask({ projectId: project.id, name: 'Second change', agentId: author.id })
   const scope = `project:${project.id}`
   for (let index = 0; index < 800; index++) {
@@ -486,7 +487,7 @@ it.each([
   { result: 'Updated plan-a.md and plan-b.md. `npm run shot` crashed.', notes: [], failedCapture: true },
 ])('checks the builder result before assigning a reviewer ($result)', async ({ result, notes, repeat, failedCapture }) => {
   const ctx = await machine()
-  const { task: t, project } = task(ctx)
+  const { task: t, project } = task(ctx, 'builder', false)
   reviewer(ctx)
   ctx.projects.setReview(project.id, 'reviewer')
   const folder = join(machines.at(-1)!.dir, 'project')
@@ -496,8 +497,7 @@ it.each([
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
   execFileSync('git', ['add', ...paths], { cwd: folder })
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Result fixture'], { cwd: folder })
-  execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: folder })
-  ctx.projects.setFolder(project.id, folder)
+  ctx.projects.setFolder(project.id, testCheckout(machines.at(-1)!.dir, folder))
   buildResult = result
   const corrected = 'Updated plan-a.md and plan-b.md. The app proof passed.'
   let builds = 0
@@ -536,13 +536,12 @@ it.each([
 
 it.each(['configured check', 'denied check', 'check named in the prompt', 'check named in acceptance', 'failed launch'])('routes blocked proof from a %s', async kind => {
   const ctx = await machine()
-  const { task: t, project } = task(ctx)
+  const { task: t, project } = task(ctx, 'builder', false)
   reviewer(ctx)
   const dataDir = machines.at(-1)!.dir
   await ctx.plugin(Log, { dataDir })
   const folder = join(dataDir, 'project')
   mkdirSync(folder)
-  ctx.projects.setFolder(project.id, folder)
   const configured = kind === 'configured check'
   const named = kind === 'check named in the prompt' || kind === 'check named in acceptance'
   const command = configured ? 'npm run verify' : kind === 'denied check' ? 'npm run verify && npm run verify' : named ? 'npm test -- reviewer.test.ts' : 'npm run desktop-proof'
@@ -551,6 +550,7 @@ it.each(['configured check', 'denied check', 'check named in the prompt', 'check
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: folder })
   execFileSync('git', ['add', 'package.json', 'perkos.json'], { cwd: folder })
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Proof fixture'], { cwd: folder })
+  ctx.projects.setFolder(project.id, testCheckout(dataDir, folder))
   if (kind === 'check named in the prompt') ctx.projects.updateTask(t.id, { prompt: 'Run `' + command + '`' })
   if (kind === 'check named in acceptance' || kind === 'failed launch') ctx.projects.updateTask(t.id, { acceptance: 'Provide the output of ' + command })
   buildResult = kind === 'failed launch' ? 'The Electron launcher aborted before the script started.' : 'The builder could not run ' + command

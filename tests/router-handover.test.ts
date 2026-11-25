@@ -18,7 +18,7 @@ import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import type { Task } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 
 const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => {} }
 const peer: ApiHost = { ...device, peer: 'routing-computer', asking: BY_ITSELF }
@@ -52,7 +52,8 @@ beforeEach(async () => {
   ctx.work.setBuilderLimit(1)
   const orgId = ctx.orgs.active()
   builderId = ctx.bots.create({ name: 'Local builder', role: 'developer', runtime: 'fake', model: '', instructions: '', orgId }).id
-  projectId = ctx.projects.create({ orgId, name: 'Routed project' }).id
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'projects.folderReady')
+  projectId = projectWithCheckout(ctx, dataDir, { orgId, name: 'Routed project' }).id
   ctx.projects.setAutoRun(projectId, true)
   ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router' })
   task = ctx.projects.createTask({ projectId, name: 'Waiting task', agentId: builderId })
@@ -71,17 +72,23 @@ function request(host: ApiHost = peer) {
   return createApi(ctx, host).handlers['router.handover']!(task.id, target, why)
 }
 
-it('refuses an incompatible destination and accepts it under Full access', () => {
+it('refuses an incompatible destination and accepts it under Full access', async () => {
   ctx.oplog.write('global', 'node', target.ownerNode, {
     agents: [{ id: target.agentId, name: target.agentName, role: 'developer', runtime: 'fake', accessLevels: ['full'] }],
   })
-  expect(request()).toEqual({ moved: false, reason: 'The destination agent cannot work at this project’s access level.' })
+  expect(await request()).toEqual({ moved: false, reason: 'The destination agent cannot work at this project’s access level.' })
   expect(ctx.projects.task(task.id)?.agentId).toBe(builderId)
   ctx.projects.setAccess(projectId, 'full')
-  expect(request()).toMatchObject({ moved: false })
+  expect(await request()).toMatchObject({ moved: false })
   ctx.oplog.write('global', 'node', target.ownerNode, { fullAccessProjects: [projectId] })
-  expect(request()).toEqual({ moved: true })
+  expect(await request()).toEqual({ moved: true })
   expect(ctx.projects.task(task.id)?.agentId).toBe(target.agentId)
+})
+
+it('refuses a linked destination without a ready folder', async () => {
+  vi.mocked(ctx.nodes.call).mockResolvedValue(false)
+  expect(await request()).toEqual({ moved: false, reason: 'no folder' })
+  expect(ctx.projects.task(task.id)?.agentId).toBe(builderId)
 })
 
 it('moves a ready task in one write and journals where it went and why', async () => {
@@ -93,7 +100,7 @@ it('moves a ready task in one write and journals where it went and why', async (
   const journal = vi.spyOn(ctx.log, 'write')
   const notice = `Moved from ${self.name} to Destination, Destination builder: ${why.text}`
 
-  expect(request()).toEqual({ moved: true })
+  expect(await request()).toEqual({ moved: true })
   expect(write).toHaveBeenCalledTimes(1)
   expect(write).toHaveBeenCalledWith(projectScope(projectId), 'task', task.id, expect.objectContaining({
     ...target, waitNotice: null, rebalanceNotice: notice, route: {
@@ -118,10 +125,10 @@ it('moves a ready task in one write and journals where it went and why', async (
 it.each([
   [{ deadline: 0 }, 'handover expired'],
   [{ expectedAgentId: 'old-agent' }, 'agent changed'],
-] as const)('refuses an automated request with stale details %j', (details, reason) => {
+] as const)('refuses an automated request with stale details %j', async (details, reason) => {
   const write = vi.spyOn(ctx.oplog, 'write')
   const api = createApi(ctx, peer)
-  expect(api.handlers['router.handover']!(task.id, target, { ...why, ...details })).toEqual({ moved: false, reason })
+  expect(await api.handlers['router.handover']!(task.id, target, { ...why, ...details })).toEqual({ moved: false, reason })
   expect(write).not.toHaveBeenCalled()
 })
 
@@ -155,11 +162,11 @@ it.each([
   ['emergency stop', () => ctx.brakes.stop()],
   ['board does not run on its own', () => ctx.projects.setAutoRun(projectId, false)],
   ['moving waiting tasks is off', () => ctx.projects.setRebalanceWaiting(projectId, false)],
-] as const)('refuses without writing when the reason is %s', (reason, arrange) => {
+] as const)('refuses without writing when the reason is %s', async (reason, arrange) => {
   arrange()
   const write = vi.spyOn(ctx.oplog, 'write')
   const journal = vi.spyOn(ctx.log, 'write')
-  expect(request()).toEqual({ moved: false, reason })
+  expect(await request()).toEqual({ moved: false, reason })
   expect(write).not.toHaveBeenCalled()
   expect(journal).toHaveBeenCalledWith('info', 'router.handover_refused', expect.objectContaining({
     taskId: task.id, data: { task: task.id, from: ctx.projects.task(task.id)?.ownerNode, to: target.ownerNode, rule: why.rule, reason },
@@ -197,7 +204,7 @@ it('drops an old queue entry if ownership changes while dispatch is waiting', as
   try {
     await expect.poll(() => beforeWork.mock.calls.length).toBeGreaterThan(0)
     expect(ctx.work.states()).toMatchObject([{ taskId: task.id, state: 'queued' }])
-    expect(request()).toEqual({ moved: false, reason: 'not waiting in Backlog' })
+    expect(await request()).toEqual({ moved: false, reason: 'not waiting in Backlog' })
     // Simulate a stale local queue entry surviving an ownership write.
     ctx.projects.reassign(task.id, target)
   } finally {
@@ -220,7 +227,7 @@ it('refuses an old-owner start that was waiting for agent selection', async () =
   const starting = ctx.work.assignAndStart(task.id)
   try {
     expect(pick).toHaveBeenCalledWith(task.id)
-    expect(request()).toEqual({ moved: true })
+    expect(await request()).toEqual({ moved: true })
   } finally {
     resume()
   }

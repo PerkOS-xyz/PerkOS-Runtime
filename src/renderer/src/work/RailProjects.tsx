@@ -316,7 +316,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
       <span className="rail-project-adopt-head" title="Folders">Folders</span>
       <ul>
         {rows.map(chip => (
-          <li key={keyOf(chip)} className="rail-folder" data-set={chip.folder !== undefined} data-offline={chip.offline}>
+          <li key={keyOf(chip)} className="rail-folder" data-set={chip.folderReady === true} data-offline={chip.offline}>
             {chip.nodeId === undefined
               ? <span className="rail-chip-here" aria-hidden="true" />
               : <MonitorSmartphone className="rail-chip-icon" aria-hidden="true" />}
@@ -330,9 +330,9 @@ function Folders({ project, nodes, here, editing, onEdit }: {
             >
               {chip.folder === undefined ? 'Choose' : 'Change'}
             </button>}
-            {chip.folder === undefined
-              ? <span className="rail-folder-path" data-none="true" title="No folder yet: its agents only talk">No folder yet: its agents only talk</span>
-              : <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>}
+            {chip.folderReady === true && chip.folder !== undefined
+              ? <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>
+              : <span className="rail-folder-path" data-none="true" title={chip.folder}>Choose its folder to receive tasks</span>}
             {editing === keyOf(chip) && (
               <div className="rail-folder-field">
                 <FolderPathField

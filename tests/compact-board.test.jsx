@@ -974,7 +974,8 @@ it('shows a moved build’s destination wait in both board layouts', async () =>
     await render({ dispatchState: 'after_update' })
     if (card === '.board-compact-task') await act(async () => host.querySelector('[aria-label="Compact view"]').click())
     expect(host.querySelector(card).textContent).toContain('Starts after the update')
-    for (const waitNotice of ['Paused by the emergency stop.', 'Waits for a free builder slot on this computer.']) {
+    for (const waitNotice of ['Paused by the emergency stop.', 'Waits for a free builder slot on this computer.',
+      'Mac mini has no folder for this project yet. Choose it in the project’s Folders.']) {
       await render({ dispatchState: 'queued', waitNotice })
       expect(host.querySelector(card).textContent).toContain(waitNotice)
     }

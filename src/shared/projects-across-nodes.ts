@@ -20,6 +20,7 @@ export interface NodeChip {
   offline: boolean
   /** Where the project's agents work on that node; none until it chooses a folder there. */
   folder?: string
+  folderReady?: boolean
   /** The project's business on that node, whose agents may take its tasks there. */
   orgId: string
 }
@@ -109,6 +110,7 @@ export function joinProjectOverviews(input: {
       state: chipState,
       offline: source.offline,
       ...(overview.folder === undefined ? {} : { folder: overview.folder }),
+      ...(overview.folderReady === undefined ? {} : { folderReady: overview.folderReady }),
       orgId: overview.orgId,
     })
     joined.waiting += overview.waiting

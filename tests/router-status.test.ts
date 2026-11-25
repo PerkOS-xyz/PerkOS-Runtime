@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -17,8 +17,9 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import * as router from '../src/main/plugins/router'
+import { ROUTING_VERSION } from '../src/shared/routing'
 import { BY_ITSELF } from '../src/shared/initiator'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
 const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => undefined }
 const peer: ApiHost = { ...device, peer: 'linked-computer', asking: BY_ITSELF }
@@ -83,25 +84,25 @@ it('reports the builder slots, queue, availability and last finish across busine
   const second = ctx.bots.create({ ...agent, name: 'Second', orgId: otherOrg })
   const free = ctx.bots.create({ ...agent, name: 'Free', orgId })
   ctx.bots.create({ ...agent, role: 'Reviewer', name: 'Reviewer', orgId })
-  const project = ctx.projects.create({ orgId, name: 'First project' })
-  const other = ctx.projects.create({ orgId: otherOrg, name: 'Other project' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'First project' })
+  const other = projectWithCheckout(ctx, dataDir, { orgId: otherOrg, name: 'Other project' })
   const running = ctx.projects.createTask({ projectId: project.id, name: 'Private task', agentId: first.id })
   const queued = ctx.projects.createTask({ projectId: other.id, name: 'Another private task', agentId: second.id })
   ctx.work.start(running.id)
-  await expect.poll(() => finish).toBeTypeOf('function')
+  await expect.poll(() => finish, { timeout: 5_000 }).toBeTypeOf('function')
   ctx.work.start(queued.id)
 
   const status = ctx.router.status()
   const self = ctx.nodes.self()
-  expect(status).toMatchObject({ version: 1, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
+  expect(status).toMatchObject({ version: ROUTING_VERSION, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
   expect(status.builders).toEqual([
     { id: first.id, name: first.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
     { id: second.id, name: second.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
     { id: free.id, name: free.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
-    [project.id]: { folder: false, held: false, builders: [first.id, free.id] },
-    [other.id]: { folder: false, held: false, builders: [second.id] },
+    [project.id]: { folder: true, held: false, builders: [first.id, free.id] },
+    [other.id]: { folder: true, held: false, builders: [second.id] },
   })
   expect(status).not.toHaveProperty('load')
   expect(JSON.stringify(status)).not.toContain('Private')
@@ -118,8 +119,7 @@ it('reports the review hold and whether the project folder exists', async () => 
   await core()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project' })
   const folder = join(dataDir, 'project')
-  mkdirSync(folder)
-  ctx.projects.setFolder(project.id, folder)
+  ctx.projects.setFolder(project.id, testCheckout(dataDir, folder))
   ctx.projects.setReviewLimit(project.id, 1)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Review me' })
   ctx.projects.record(task.id, { status: 'Review' })
@@ -210,7 +210,7 @@ it('saves taking tasks only from the local window and keeps the choice across a 
 it('blocks local models under memory pressure and prefers builders over reviewer names', async () => {
   await core()
   await ctx.plugin(nodeLoad, { appLoad: undefined })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', ownerNode: ctx.nodes.self().id })
   const local = ctx.bots.create({ ...agent, name: 'Local builder', role: 'builder', runtime: 'ollama' })
   const named = ctx.bots.create({ ...agent, name: 'Cloud Reviewer', role: 'builder' })
