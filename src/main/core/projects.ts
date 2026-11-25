@@ -4,6 +4,7 @@ import { readThemeTemplate } from '../../shared/theme-template-file'
 import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
+import { invalidReviewerVerdict } from '../../shared/review-exits'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -26,7 +27,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -44,6 +45,7 @@ import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
 import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
+import { ProjectFolderJobs } from './project-folder-jobs'
 import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
 import { localRuntimeAccess } from './runtime'
 import { previewNewProjectFolder } from './project-folder-preview'
@@ -275,6 +277,8 @@ interface ReviewIndex {
   summaries?: { sorted: TaskReview[]; byTask: Map<string, TaskReview[]> }
 }
 
+type ReviewerVerdicts = ReadonlyMap<string, { invalid: number; lastValid: number; reviewer: TaskReview }>
+
 const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
 const THEME_IMAGE_PART_COUNT = 4 // A 128 KiB image needs at most four parts.
 
@@ -286,10 +290,12 @@ export class Projects extends Service {
   static readonly inject = ['orgs', 'bots', 'nodes', 'db', 'oplog']
 
   private readonly projectsFile: string
+  private readonly folderJobs: ProjectFolderJobs
   private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: SavedProject[]
   private readonly reviewsRead = new Map<string, ReviewIndex>()
+  private verdictCache?: { snapshots: TaskReview[][]; history: ReviewerVerdicts }
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
   private readonly settings = new Map<string, string>()
 
@@ -301,6 +307,17 @@ export class Projects extends Service {
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
     this.projectsFile = join(config.dataDir, 'projects.json')
+    this.folderJobs = new ProjectFolderJobs(config.dataDir, {
+      preview: (id, destination) => this.folderPreview(id, destination),
+      verify: async (folder, proposal) => await checkoutStatus(folder, proposal.repository) === 'ready',
+      current: (proposal, folder) => {
+        const project = this.items.find(item => item.id === proposal.projectId)
+        return !config.readOnly && project !== undefined && project.folder === folder && !this.isLocalOnly(project.id)
+          && proposal.nodeId === this.ctx.nodes.self().id && isDeepStrictEqual(proposal.repository, this.sharedRepository(project.id))
+      },
+      save: (id, folder) => this.setFolder(id, folder),
+      computer: () => this.ctx.nodes.self().name,
+    })
     if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
@@ -363,7 +380,7 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.theme, project?.repository, this.folderOrigin(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId)])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -380,6 +397,7 @@ export class Projects extends Service {
       this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
     }
     ctx.effect(() => () => {
+      this.folderJobs.stop()
       this.journalPending.clear()
       for (const timer of this.boardTimers.values()) clearTimeout(timer)
     })
@@ -466,7 +484,8 @@ export class Projects extends Service {
     const excludedBuildNodes = Array.isArray(excluded) ? excluded.filter((id): id is string => typeof id === 'string') : []
     const excludedAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildAgents']
     const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
-    return { ...project, ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    const excludedReviewAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedReviewAgents']
+    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
   }
 
   private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>): void {
@@ -916,6 +935,26 @@ export class Projects extends Service {
     return preview
   }
 
+  async offerProjectFolder(id: string, destination?: string, caller = 'window'): Promise<ProjectFolderPreview> {
+    const before = this.items.find(item => item.id === id)
+    const preview = await this.folderPreview(id, destination)
+    return preview.status === 'confirm' ? this.folderJobs.offer(preview, caller, before?.folder) : preview
+  }
+
+  startProjectFolder(id: string, consent: string, caller = 'window', settled?: (job: ProjectFolderJob) => void,
+    progress?: (job: ProjectFolderJob) => void): ProjectFolderJob {
+    return this.folderJobs.start(id, consent, caller, settled, progress)
+  }
+
+  projectFolderJob(id: string): ProjectFolderJob | undefined {
+    if (this.items.some(item => item.id === id) && !this.isLocalOnly(id)) return this.folderJobs.status(id)
+    return undefined
+  }
+
+  cancelProjectFolder(id: string, jobId: string): void {
+    this.folderJobs.cancel(id, jobId)
+  }
+
   /** Verify the current folder in place, including checkouts configured before enrollment. */
   async folderReadiness(id: string): Promise<ProjectFolderReadiness | undefined> {
     const project = this.items.find(item => item.id === id)
@@ -1014,7 +1053,7 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown }): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown }): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
@@ -1028,12 +1067,13 @@ export class Projects extends Service {
       }
       shared.excludedBuildNodes = [...new Set(ids)]
     }
-    if (patch.excludedBuildAgents !== undefined) {
-      const ids = patch.excludedBuildAgents
+    for (const field of ['excludedBuildAgents', 'excludedReviewAgents'] as const) {
+      const ids = patch[field]
+      if (ids === undefined) continue
       if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[^:\s]+:[^:\s]+$/.test(id))) {
         throw new Error('Choose agents by their computer and agent IDs.')
       }
-      shared.excludedBuildAgents = [...new Set(ids)]
+      shared[field] = [...new Set(ids)]
     }
     if (patch.key !== undefined) {
       const key = patch.key.trim().toUpperCase()
@@ -1148,7 +1188,11 @@ export class Projects extends Service {
     if (current === undefined) throw new Error('That project no longer exists.')
     const next = { ...edit(current), updatedAt: Date.now() }
     this.items[index] = next
-    this.saveProjects()
+    try { this.saveProjects() }
+    catch (error) {
+      this.items[index] = current
+      throw error
+    }
     return { ...next }
   }
 
@@ -1410,6 +1454,32 @@ export class Projects extends Service {
   /** Review metadata shared with boards, tasks and the review queue. */
   reviewSummaries(projectId: string): TaskReview[] {
     return this.reviewSummaryIndex(projectId).sorted.map(review => ({ ...review }))
+  }
+
+  reviewerVerdicts(projectIds?: string[]): ReviewerVerdicts {
+    const snapshots = (projectIds ?? this.items.map(project => project.id)).map(id => this.reviewSummaryIndex(id).sorted)
+    const cached = projectIds === undefined ? this.verdictCache : undefined
+    if (cached?.snapshots.length === snapshots.length && snapshots.every((snapshot, i) => snapshot === cached.snapshots[i])) return cached.history
+    const history = new Map<string, { invalid: number; lastValid: number; reviewer: TaskReview }>()
+    const finished = snapshots.flat()
+      .filter(review => review.finishedAt !== undefined)
+      .sort((a, b) => a.finishedAt! - b.finishedAt! || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    for (const review of finished) {
+      const invalid = invalidReviewerVerdict(review)
+      const valid = review.state === 'approved' || review.state === 'sent back' || review.state === 'asked the person'
+      if (!invalid && !valid) continue
+      const id = review.nodeId + ':' + review.agentId
+      const previous = history.get(id)
+      history.set(id, { invalid: invalid ? (previous?.invalid ?? 0) + 1 : 0,
+        lastValid: invalid ? previous?.lastValid ?? 0 : review.finishedAt!, reviewer: review })
+    }
+    if (projectIds === undefined) this.verdictCache = { snapshots, history }
+    return history
+  }
+
+  pausedReviewers(projectIds?: string[]): NonNullable<import('../../shared/contract').HomeSummary['pausedReviewers']> {
+    return [...this.reviewerVerdicts(projectIds).values()].filter(entry => entry.invalid >= 3)
+      .map(({ reviewer: { nodeId, agentId, nodeName, agentName } }) => ({ nodeId, agentId, nodeName, agentName }))
   }
 
   taskReviews(projectId: string, taskId: string): TaskReview[] {

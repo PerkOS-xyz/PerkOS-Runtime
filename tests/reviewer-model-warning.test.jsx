@@ -30,6 +30,7 @@ beforeEach(() => {
   window.perkos = {
     bots: { create: vi.fn(async draft => ({ id: 'b1', ...draft })), update: vi.fn(async (id, draft) => ({ id, ...draft })) },
     runtimes: { refresh: vi.fn(async () => {}) },
+    onEvent: () => () => {},
     projects: { list: vi.fn(async () => [
       { id: 'plugins', name: 'Plugins', orgId: 'work' },
       { id: 'allowed', name: 'Full project', access: 'full', orgId: 'work' },

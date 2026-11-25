@@ -660,6 +660,48 @@ it('waits for an eligible builder before starting a health fix', async () => {
   } finally { await ctx.fiber.dispose() }
 })
 
+it('checks an agent once on creation and when its runtime or project access changes', async () => {
+  const ctx = await core()
+  const check = vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build access' })
+    ctx.projects.setFolder(project.id, dataDir)
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    expect(check).toHaveBeenCalledExactlyOnceWith(builder.id, expect.objectContaining({ id: project.id }))
+    check.mockClear()
+    ctx.bots.update(builder.id, { name: 'Renamed' })
+    expect(check).not.toHaveBeenCalled()
+    ctx.bots.update(builder.id, { runtime: 'codex' })
+    expect(check).toHaveBeenCalledExactlyOnceWith(builder.id, expect.objectContaining({ id: project.id }))
+    check.mockClear()
+    ctx.projects.setAccess(project.id, 'full')
+    expect(check.mock.calls.filter(([id]) => id === builder.id)).toEqual([[builder.id, expect.objectContaining({ id: project.id, access: 'full' })]])
+  } finally {
+    check.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('assigns a build to the next agent when the last access check failed for editing or commands', async () => {
+  const ctx = await core()
+  try {
+    const blocked = ctx.bots.create({ ...agent, name: 'Blocked' })
+    const commandBlocked = ctx.bots.create({ ...agent, name: 'Command blocked' })
+    const available = ctx.bots.create({ ...agent, name: 'Available' })
+    const passed = { read: true, edit: true, run: true, commit: false, github: false }
+    ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true, passed: { ...passed, edit: false } })
+    ctx.bots.saveAccessCheck(commandBlocked.id, { at: Date.now(), folderReady: true, passed: { ...passed, run: false } })
+    ctx.bots.saveAccessCheck(available.id, { at: Date.now(), folderReady: true, passed })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build access' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', ownerNode: ctx.nodes.self().id })
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    expect(ctx.projects.task(task.id)?.agentId).toBe(available.id)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('waiting task rebalancing', () => {
   it('holds new local builds while the computer is excluded, then resumes them when included', async () => {
     const ctx = await core()

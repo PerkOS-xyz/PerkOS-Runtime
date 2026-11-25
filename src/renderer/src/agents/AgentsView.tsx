@@ -1,3 +1,5 @@
+import { agentAccessBlock } from '../../../shared/agent-access'
+import { CheckAccess } from './CheckAccess'
 import { agentModel, modelEffort } from '../../../shared/model'
 import { useState } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
@@ -78,6 +80,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
               {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
               <ul className="overview-grid">
                 {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
+                  const blocked = agentAccessBlock(agent.accessCheck)
                   const week = stats?.week[agent.id]
                   const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
@@ -92,6 +95,8 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                           </span>
                         </button>
                         <AgentDoing taskId={taskId} busy={busy} fallback={doing} />
+                        {blocked && <p className="agent-card-doing">{blocked}</p>}
+                        {blocked && !onDevice && <CheckAccess bot={agent} computerId={node?.id} disabled={offline} card />}
                         {!offline && (node === undefined || activity[node.id] !== undefined) && <AgentTaskCounts load={load} done={stats === undefined ? undefined : week?.done ?? 0} />}
                         <AgentWeekLine week={week} role={agent.role} />
                         <footer className="agent-card-foot">

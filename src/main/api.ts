@@ -46,7 +46,9 @@ import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
-import type {} from './core/sparky-desk'
+import { SparkyDesk } from './core/sparky-desk'
+import { linkCall, linkGrants } from './link-permission'
+import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
 import { isSharedScope, sharedOps } from './core/oplog-sync'
@@ -115,9 +117,9 @@ export type Handler = (...args: unknown[]) => unknown
  * the computer. It still reads the repository: its status, its diff and its pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
-  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
+  'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'bots.checkAccess', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
   'chats.setAccess', 'projects.setAccess', 'projects.setAllowed',
-  'projects.setFolderPath', 'projects.clearFolder', 'chats.setFolderPath', 'chats.clearFolder',
+  'projects.setFolderPath', 'projects.clearFolder', 'projects.folderStart', 'projects.folderJob', 'projects.folderCancel', 'projects.folderDecide', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
   'desks.create', 'desks.socialVideoReleases', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
@@ -251,13 +253,13 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
-  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedReviewAgents: field(value, 'excludedReviewAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -309,6 +311,7 @@ function projectSettings(project: Project) {
     router: router === undefined ? null : { nodeId: router.nodeId, name: router.name },
     routerMoves: router?.moves === true,
     excludedBuildAgents: project.excludedBuildAgents ?? [],
+    excludedReviewAgents: project.excludedReviewAgents ?? [],
     merger: project.merger ?? null,
     mergeAfterApproval: project.mergeAfterApproval === true,
     autoRun: project.autoRun === true,
@@ -440,6 +443,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (device) throw new Error('Only linked computers sync knowledge.')
   }
   const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
+  const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
+  const desktopCaller = () => {
+    if (host.local) return 'window'
+    if (desktopPeer) return 'peer:' + host.peer
+    throw new Error('Set up project folders from a desktop window.')
+  }
   const visibleProjects = <T>(items: Record<string, T>): Record<string, T> =>
     host.peer === undefined ? items : Object.fromEntries(Object.entries(items).filter(([id]) => visibleToCaller(id)))
   const sharedScope = (value: unknown): string => {
@@ -641,6 +650,21 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (project === undefined) throw new Error('That project no longer exists.')
     return project
   }
+  const setProjectFolder = (id: string, folder: string): Project => {
+    const firstFolder = ctx.projects.project(id)?.folder === undefined
+    const updated = ctx.projects.setFolder(id, folder)
+    const work = ctx.get('work')
+    const project = ctx.projects.project(id) ?? updated
+    if (firstFolder && work) {
+      // Agents created before a folder was available can now run their first check.
+      for (const agent of ctx.bots.list()) {
+        if (agent.accessCheck === undefined && (agent.orgId === undefined || agent.orgId === project.orgId)) {
+          work.checkAgentAccess(agent.id, project)
+        }
+      }
+    }
+    return project
+  }
   const requireCoordinator = (): void => {
     if (!coordinate) throw new Error(NOT_FROM_A_DEVICE)
   }
@@ -725,6 +749,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'notices.prefs': () => ctx.profile.noticePrefs(),
     'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
     'bots.list': () => ctx.bots.list(),
+    'bots.checkAccess': (id, projectId) => {
+      if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
+      const project = projectId == null ? undefined : projectForAction(projectId)
+      if (project && !visibleToCaller(project.id)) throw new Error('That project is unavailable on this link.')
+      ctx.work.checkAgentAccess(text(id, 'agent'), project)
+    },
     'bots.create': value => ctx.bots.create(draft(value)),
     'bots.copy': (id, names) => {
       if (!host.local && behind?.for.kind !== 'person') throw new Error(NOT_FROM_A_DEVICE)
@@ -792,7 +822,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const listenerId = optionalText(field(value, 'id'), 'listener')
       const action = field(value, 'action')
       const kind = field(action, 'kind')
-      if (field(field(value, 'source'), 'kind') !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
+      const source = field(field(value, 'source'), 'kind')
+      if (source === 'cloud-webhook') {
+        const availability = ctx.listeners.cloud.availability()
+        if (availability.state === 'unavailable') throw new Error(availability.reason)
+      }
+      if (source !== 'local-webhook' || (kind !== 'board-task' && kind !== 'wake-sparky')) {
         throw new Error('Choose a local webhook and a supported listener action.')
       }
       return ctx.listeners.save(text(id, 'project'), {
@@ -866,6 +901,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
         repository: field(value, 'repository'),
       })
+      if (adopted.repository !== undefined && _folder === undefined) ctx.get('sparkyDesk')?.suggestProjectFolder(adopted.id)
       return adopted
     },
     'projects.shareRepository': async (id, revision) => {
@@ -880,16 +916,31 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return visibleToCaller(projectId) ? ctx.projects.folderReadiness(projectId) : undefined
     },
     'projects.folderPreview': (id, destination) => {
-      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) {
-        throw new Error('Preview project folders from a desktop window.')
-      }
-      return ctx.projects.folderPreview(text(id, 'project'), optionalText(destination, 'folder'))
+      const caller = desktopCaller()
+      return ctx.projects.offerProjectFolder(text(id, 'project'), optionalText(destination, 'folder'), caller)
+    },
+    'projects.folderStart': (id, consent) => {
+      const caller = desktopCaller()
+      return ctx.projects.startProjectFolder(text(id, 'project'), text(consent, 'folder consent'), caller)
+    },
+    'projects.folderJob': id => {
+      desktopCaller()
+      return ctx.projects.projectFolderJob(text(id, 'project'))
+    },
+    'projects.folderCancel': (id, jobId) => {
+      desktopCaller()
+      return ctx.projects.cancelProjectFolder(text(id, 'project'), text(jobId, 'folder job'))
+    },
+    'projects.folderDecide': (id, proposalId, accept) => {
+      desktopCaller()
+      if (typeof accept !== 'boolean') throw new Error('Choose Do it or Cancel.')
+      return ctx.sparkyDesk.decideFolderProposal(text(id, 'project'), text(proposalId, 'proposal'), accept)
     },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
       const folder = await host.pickFolder(ctx.projects.project(projectId)?.folder)
       if (folder === undefined) return undefined
-      if (preview !== true) ctx.projects.setFolder(projectId, folder)
+      if (preview !== true) setProjectFolder(projectId, folder)
       return folder
     },
     'projects.setFolderPath': (id, path, picked) => {
@@ -897,7 +948,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
       const folder = text(path, 'folder')
       if (picked === true) onThisComputer()
-      return ctx.projects.setFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
+      return setProjectFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
@@ -1388,9 +1439,23 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'chats.history': botId => {
       const id = text(botId, 'agent')
-      return ctx.sparkyDesk?.chatHistory(id, host.local) ?? ctx.chats.history(id)
+      return ctx.sparkyDesk?.chatHistory(id, host.local, desktopPeer) ?? ctx.chats.history(id)
     },
-    'chats.send': (botId, message, messageId) => ctx.chats.send(text(botId, 'agent'), text(message, 'message'), optionalText(messageId, 'message id')),
+    'chats.send': (botId, message, messageId) => {
+      const id = text(botId, 'agent')
+      const words = text(message, 'message')
+      const requestId = optionalText(messageId, 'message id')
+      if (desktopPeer && SparkyDesk.asksForProjectFolder(words)) {
+        const sparky = sparkyOf(ctx.bots.list())
+        const grant = linkGrants.get(ctx.root)?.(host.peer!)
+        if (sparky?.id === id && grant !== undefined) {
+          const project = ctx.sparkyDesk.folderRequestProject(words, projectId =>
+            linkCall(ctx, grant, 'projects.folderPreview', [projectId]).allowed)
+          return ctx.sparkyDesk.requestProjectFolder(sparky, id, project, words, requestId)
+        }
+      }
+      return ctx.chats.send(id, words, requestId)
+    },
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
     'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),

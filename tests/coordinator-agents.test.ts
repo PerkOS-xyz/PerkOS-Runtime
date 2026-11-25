@@ -256,7 +256,7 @@ describe('coordinator project settings and cycles', () => {
     expect(await callTool(client, 'project_settings', { project })).toEqual({
       project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
       router: null, routerMoves: false, merger: null, mergeAfterApproval: false, autoRun: false,
-      excludedBuildAgents: [],
+      excludedBuildAgents: [], excludedReviewAgents: [],
       mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true, learnAlone: true,
     })
 
@@ -264,7 +264,7 @@ describe('coordinator project settings and cycles', () => {
       review: 'person', reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
       merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
       checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
-      excludedBuildAgents: [nodeId + ':' + agent.id],
+      excludedBuildAgents: [nodeId + ':' + agent.id], excludedReviewAgents: [nodeId + ':reviewer'],
     }
     for (const [field, value] of Object.entries(changes)) {
       await callTool(client, 'project_set_setting', { project, field, value })

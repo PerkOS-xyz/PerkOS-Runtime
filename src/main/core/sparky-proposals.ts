@@ -28,10 +28,10 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
     const business = byId.get(bot.id)?.business
     return bot.orgId === undefined || business === undefined ? [] : [[bot.orgId, business] as const]
   }))
-  return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil }) => {
+  return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil, accessCheck }) => {
     const agent = byId.get(id)
     return {
-      id, name, role, runtime, commandDeniedUntil,
+      id, name, role, runtime, commandDeniedUntil, accessCheck,
       business: orgId === undefined ? undefined : businessOf(orgId) ?? agent?.business ?? businesses.get(orgId) ?? orgId,
       sparky: avatar === SPARKY_AVATAR,
       accessLevels: (agent?.runtime === undefined || agent.runtime === runtime ? agent?.accessLevels : undefined) ?? byRuntime.get(runtime),
@@ -44,7 +44,7 @@ export type SettingCall =
   | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
   | ['projects.setAutoRun' | 'projects.setSelfRepair' | 'projects.setRebalanceWaiting' | 'projects.setLearnAlone' | 'projects.setMergeAfterApproval', string, boolean]
   | ['projects.setRouter', string, true | null | { moves: boolean }]
-  | ['projects.update', string, { excludedBuildAgents: string[] }]
+  | ['projects.update', string, Partial<Pick<Project, 'excludedBuildAgents' | 'excludedReviewAgents'>>]
   | ['projects.setMerger', string, Project['merger']]
   | ['projects.setMergePolicy', string, string[], number, number?, number?]
 
@@ -246,10 +246,11 @@ export function checkSetting(project: Project, computers: readonly Assignment[],
       project.router = { ...current, moves: value }
       return row('whether the router moves tasks', routerLabel(current), routerLabel(project.router), ['projects.setRouter', id, { moves: value }], current)
     }
-    case 'excludedBuildAgents': {
-      const current = project.excludedBuildAgents ?? []
+    case 'excludedBuildAgents':
+    case 'excludedReviewAgents': {
+      const current = project[field] ?? []
       const label = (ids: string[]) => ids.join(', ') || 'None'
-      return row('which agents are kept out of builds', label(current), label(value), ['projects.update', id, { excludedBuildAgents: value }])
+      return row(field === 'excludedBuildAgents' ? 'which agents are kept out of builds' : 'which agents are kept out of reviews', label(current), label(value), ['projects.update', id, { [field]: value }])
     }
     case 'merger': {
       let next: Project['merger']

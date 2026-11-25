@@ -17,6 +17,7 @@ import { ProjectChat } from '../src/main/core/project-chat'
 import { needsYou } from '../src/shared/needs-you'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Home } from '../src/main/core/home'
 import { DECISIONS_ARE_THE_PERSONS, OLD_LOOK_VERDICT, PROOF_IS_THE_APPS, REVIEW_RESUMED, REVIEWER_WAIT_MS, REVIEW_INSTRUCTIONS, Work, diffDigest, readVerdict, reviewDiffWasCut, splitReviewDiff, reviewPrompt, reviewSource, workPrompt } from '../src/main/core/work'
 import { noticeLine, PERSON_APPROVED, REVIEW_AGAIN, reviewExit } from '../src/shared/review-exits'
 import { Coordinator } from '../src/main/core/coordinator'
@@ -795,12 +796,13 @@ it('approval records the reviewer and keeps work without a repository in Review'
   expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
   expect(ctx.projects.task(t.id)?.reviews?.[0]?.state).toBe('approved')
 })
-it('bad verdict leaves the task for the person', async () => {
+it('gives a reviewer one retry before waiting for another eligible reviewer', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   answer = async () => 'Looks fine'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await settled(ctx, t.id)
-  expect(ctx.projects.task(t.id)?.reviewNotice).toContain('invalid verdict')
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('No other eligible reviewer')
+  expect(ctx.projects.taskReviews(t.projectId, t.id).map(review => [review.state, review.round])).toEqual([['failed', 1], ['failed', 1]])
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
   const prompts = asked.map(request => request.messages[0]?.content)
   const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other'
   expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
@@ -1602,7 +1604,7 @@ it.each(['tool', 'approval', 'oversize', 'usage'] as const)('review stream enfor
 })
 it('failed attempts do not consume or exceed the send-back round count', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
-  answer = async () => 'bad verdict'
+  answer = async () => { throw new Error('Review runtime failed.') }
   for (let attempt = 0; attempt < 4; attempt++) {
     ctx.projects.record(t.id, { status: 'Review', result: 'Result', reviewNotice: null })
     await settled(ctx, t.id)
@@ -2175,13 +2177,62 @@ it('retries a timed out reviewer with another reachable reviewer and saves the a
   expect(ctx.projects.reviews(t.projectId).find(record => record.state === 'approved')?.note).toBe('Checked the change and test evidence.')
 })
 
-it('rejects empty approval notes and exhausts three attempts', async () => {
+it('retries the same reviewer once, then prefers a reviewer with a recent valid verdict', async () => {
+  const ctx = await machine()
+  const { task: t, project, author } = task(ctx)
+  const first = reviewer(ctx, 'First')
+  const unknown = reviewer(ctx, 'Unknown')
+  const proven = reviewer(ctx, 'Proven')
+  finishedReviews(ctx, project, author, proven, [600])
+  answer = async request => request.bot.id === first.id ? 'No verdict' : 'Checked the change.\nVERDICT: approve'
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(proven.name)
+  const reviews = ctx.projects.taskReviews(t.projectId, t.id)
+  expect(reviews.map(review => [review.agentId, review.state, review.round])).toEqual([
+    [first.id, 'failed', 1], [first.id, 'failed', 1], [proven.id, 'approved', 1],
+  ])
+  expect(asked.some(request => request.bot.id === unknown.id)).toBe(false)
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
+})
+
+it('pauses a reviewer after three invalid verdicts across projects and reports its identity', async () => {
+  const ctx = await machine()
+  const first = task(ctx).task
+  const r = reviewer(ctx)
+  answer = async () => 'No verdict'
+  ctx.projects.record(first.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(first.id)?.reviewNotice).toContain('No other eligible reviewer')
+  const second = task(ctx).task
+  ctx.projects.record(second.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.pausedReviewers()).toEqual([{
+    agentId: r.id, agentName: r.name, nodeId: ctx.nodes.self().id, nodeName: ctx.nodes.self().name,
+  }])
+  await ctx.plugin(Home)
+  expect((await ctx.home.summary()).pausedReviewers).toEqual(ctx.projects.pausedReviewers())
+  const third = task(ctx)
+  expect(ctx.work.reviewCandidates(third.task, third.project)).toEqual([])
+  expect(ctx.projects.taskReviews(second.projectId, second.id)).toHaveLength(1)
+  expect(ctx.projects.task(second.id)?.reviewRounds).toBeUndefined()
+})
+
+it('uses only reviewers allowed by the project', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  const excluded = reviewer(ctx, 'Excluded')
+  const allowed = reviewer(ctx, 'Allowed')
+  ctx.projects.update(project.id, { excludedReviewAgents: [ctx.nodes.self().id + ':' + excluded.id] })
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBe(allowed.name)
+  expect(asked.map(request => request.bot.id)).toEqual([allowed.id])
+})
+
+it('rejects empty approval notes and pauses after the retry when no other reviewer is available', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
   answer = async () => 'VERDICT: approve'
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
-  await expect.poll(() => ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed').length).toBe(3)
-  await ctx.work.reviewTasks()
-  expect(asked).toHaveLength(6)
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('No other eligible reviewer')
+  expect(ctx.projects.taskReviews(t.projectId, t.id).map(review => review.state)).toEqual(['failed', 'failed'])
+  expect(asked).toHaveLength(4)
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(readVerdict('VERDICT: approve')).toBeUndefined()
   // A long approval note is kept to 600 characters instead of failing the review.
@@ -2282,7 +2333,7 @@ it('when the diff is too large for one reviewer, tries the other reviewer next',
 
 it('gives a review that used up its attempts three more after the app version changes', async () => {
   const ctx = await machine(); const { task: t } = task(ctx); reviewer(ctx)
-  answer = async () => 'VERDICT: approve'
+  answer = async () => { throw new Error('Review runtime failed.') }
   ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
   // Wait for the owner to reconcile the last failed review before changing versions.
   await expect.poll(async () => {
@@ -2291,8 +2342,7 @@ it('gives a review that used up its attempts three more after the app version ch
     return { attempt: current?.reviewAttempt, attempts: current?.reviewRetry?.attempts, failed: current?.reviewRetry?.failed }
   }).toEqual({ attempt: undefined, attempts: 3, failed: true })
   expect(ctx.projects.reviews(t.projectId).filter(record => record.state === 'failed')).toHaveLength(3)
-  // Each attempt asks once more to restate an unreadable verdict.
-  expect(asked).toHaveLength(6)
+  expect(asked).toHaveLength(3)
   answer = async () => 'Checked the change.\nVERDICT: approve'
   const self = ctx.nodes.self.bind(ctx.nodes)
   vi.spyOn(ctx.nodes, 'self').mockImplementation(() => ({ ...self(), version: 'new-version' }))
@@ -2300,7 +2350,7 @@ it('gives a review that used up its attempts three more after the app version ch
     await ctx.work.reviewTasks()
     return ctx.projects.task(t.id)?.reviewedBy
   }).toBeDefined()
-  expect(asked).toHaveLength(7)
+  expect(asked).toHaveLength(4)
   expect(ctx.projects.task(t.id)?.reviewRetry).toMatchObject({ attempts: 1, version: 'new-version' })
 })
 
@@ -2964,6 +3014,23 @@ it('retries a failed part once with another reviewer and retains the attempts', 
   expect(records).toHaveLength(4)
   expect(records.filter(record => record.part?.retry)).toEqual([expect.objectContaining({ agentName: 'Alternate', state: 'approved', part: expect.objectContaining({ index: 2 }) })])
   expect(records.filter(record => record.state === 'failed')).toHaveLength(1)
+})
+
+it('retries an invalid part with the same reviewer before switching reviewers', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  const first = reviewer(ctx, 'First')
+  const alternate = reviewer(ctx, 'Alternate')
+  answer = async request => request.bot.id === first.id && /"index":2|previousAnswer/.test(request.messages[0]!.content)
+    ? 'No verdict' : 'Checked.\nVERDICT: approve'
+  vi.spyOn(git, 'gitWorkDiff').mockResolvedValue(largeReviewDiff())
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result', worktree: machines.at(-1)!.dir })
+  await expect.poll(() => ctx.projects.task(t.id)?.reviewedBy).toBeDefined()
+  expect(ctx.projects.taskReviews(t.projectId, t.id).filter(record => record.part?.index === 2)
+    .map(record => [record.agentId, record.state, record.round])).toEqual([
+    [first.id, 'failed', 1], [first.id, 'failed', 1], [alternate.id, 'approved', 1],
+  ])
+  expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
 })
 
 it('hands a failed part to the person after its alternate fails', async () => {
