@@ -252,13 +252,13 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown } {
+function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
-  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedReviewAgents: field(value, 'excludedReviewAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -310,6 +310,7 @@ function projectSettings(project: Project) {
     router: router === undefined ? null : { nodeId: router.nodeId, name: router.name },
     routerMoves: router?.moves === true,
     excludedBuildAgents: project.excludedBuildAgents ?? [],
+    excludedReviewAgents: project.excludedReviewAgents ?? [],
     merger: project.merger ?? null,
     mergeAfterApproval: project.mergeAfterApproval === true,
     autoRun: project.autoRun === true,

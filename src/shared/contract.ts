@@ -209,6 +209,7 @@ export interface Project {
   excludedBuildNodes?: string[]
   /** Computer and agent IDs joined by a colon. Applies only to build work. */
   excludedBuildAgents?: string[]
+  excludedReviewAgents?: string[]
   autoRun?: boolean
   /**
    * Commands the person lets the project's agents run in Ask first besides
@@ -738,7 +739,7 @@ export interface Task {
   healthCause?: string
   uncountedReviews?: string[]
   /** Why a person is needed. */
-  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
+  reviewRetry?: { source: string; attempts: number; version: string; reviewer: string; invalidReviewers?: string[]; timeoutReviewers?: string[]; timeoutRuntimes?: string[]; model?: string; contextWindow?: number; failed?: boolean }
   /** What Sparky did to move the task when it was stuck, written by the owner computer. */
   repair?: TaskRepair
   firstStartedAt?: number
@@ -1167,6 +1168,7 @@ export interface AgentLoad {
 
 /** What Home shows: where to pick up, and the system as a graph. */
 export interface HomeSummary {
+  pausedReviewers?: { nodeId: string; agentId: string; nodeName: string; agentName: string }[]
   chats: RecentChat[]
   /** Every project, the most recently active first. */
   projects: ProjectProgress[]
@@ -2012,7 +2014,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */

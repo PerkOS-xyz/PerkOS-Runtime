@@ -489,7 +489,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   expect(calls).toContainEqual(expect.objectContaining({ method: 'proof.image', args: [task.id, image.id, task.projectId] }))
   expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['project_settings', 'project_set_setting', 'cycle_close']))
   expect(listed.find(t => t.name === 'project_set_setting')).toMatchObject({
-    description: expect.stringContaining('excludedBuildAgents takes a list of computerId:agentId strings'),
+    description: expect.stringContaining('excludedBuildAgents and excludedReviewAgents take a list of computerId:agentId strings'),
     inputSchema: { properties: { value: { type: expect.arrayContaining(['array']), items: { type: 'string' } } } },
   })
   expect(listed.find(t => t.name === 'wait_for')?.description).toContain('wait for merged, done, needs-you, question and digest')

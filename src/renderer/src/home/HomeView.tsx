@@ -310,6 +310,9 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
       <div className="home-dashboard" ref={dashboard}>
         {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
         {mergeUpdateNotice}
+        {summary?.pausedReviewers?.map(({ agentId, nodeId, agentName, nodeName }) =>
+          <p className="notice" role="status" key={nodeId + ':' + agentId}>{agentName} on {nodeName} is paused after three invalid review verdicts.</p>
+        )}
         {!knowledge && (
           <aside className="home-map-rail" aria-label="What this computer knows">
             <button type="button" className="ghost" aria-expanded="false" aria-label="Show the knowledge graph and notes" title="Show the knowledge graph and notes" onClick={() => showKnowledge(true)}>

@@ -1756,7 +1756,8 @@ describe('Sparky proposals', () => {
       await first.decide(true)
       const second = await offer(ctx, project.id, [latest])
       await second.decide(false)
-      contextWindow = 6_650
+      // Leave room for the compact record alongside the current proposal and computer status.
+      contextWindow = 7_200
       answer = 'I found both proposals.'
       ctx.sparkyDesk.send(project.id, 'Compare my recent proposals.')
       await until(() => requests.length === 3)

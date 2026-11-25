@@ -7,13 +7,13 @@ export const personOnlySettings = 'Only you can change access, allowed commands,
 
 export const settingFields = [
   'review', 'reviewLimit', 'reviewRoundLimit', 'router', 'routerMoves', 'merger', 'mergeAfterApproval',
-  'autoRun', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes', 'selfRepair', 'rebalanceWaiting', 'learnAlone', 'excludedBuildAgents',
+  'autoRun', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes', 'selfRepair', 'rebalanceWaiting', 'learnAlone', 'excludedBuildAgents', 'excludedReviewAgents',
 ] as const satisfies readonly SettingAction['field'][]
 
 export const settingsBrief = [
   'For a project setting, use {"kind":"setting","field":"...","value":...}. Use one action per field.',
   'Allowed fields and values: review ("person" or "reviewer"), reviewLimit (review queue limit), reviewRoundLimit (rounds per task), router ("here" or "nobody"), routerMoves (boolean), merger (null for the person or {"nodeId":"...","agentId":"..."}), mergeAfterApproval, autoRun, selfRepair, rebalanceWaiting and learnAlone (booleans), mergeMaxLines, mergeMaxDiff (characters) and checkMinutes (minutes).',
-  'For excludedBuildAgents, give the full list of "computerId:agentId" strings for agents kept out of builds. Use [] to clear it.',
+  'For excludedBuildAgents or excludedReviewAgents, give the full list of "computerId:agentId" strings for agents kept out of builds or reviews. Use [] to clear it.',
   'For theme, use a built-in ID (' + Object.keys(builtInThemes).join(', ') + '), null to clear, or {"name":"...","scheme":"dark","version":1,"tokens":{"--bg-rgb":"#141022","--surface-rgb":"#251E37","--bg-raised-rgb":"#302644","--text":"#FAF4FF","--ember-rgb":"#D99CFF"}} for a custom palette. Scheme can be dark or light. Use supported theme tokens and CSS hex colors.',
   'The card shows current and proposed values. Ask for clarification if the requested value or assignment is unclear. When proposing to enable automation, propose related assignments and limits first.',
 ].join('\n')
@@ -27,7 +27,7 @@ export type SettingAction = { kind: 'setting' } & (
   | { field: NumberField; value: number }
   | { field: 'review'; value: 'person' | 'reviewer' }
   | { field: 'router'; value: 'here' | 'nobody' }
-  | { field: 'excludedBuildAgents'; value: string[] }
+  | { field: 'excludedBuildAgents' | 'excludedReviewAgents'; value: string[] }
   | { field: 'merger'; value: Merger | null }
   | { field: 'theme'; value: ProjectTheme | null }
 )
@@ -47,6 +47,7 @@ export function parseSetting(field: unknown, value: unknown): SettingAction {
       if (value === 'here' || value === 'nobody') return { kind, field, value }
       break
     case 'excludedBuildAgents':
+    case 'excludedReviewAgents':
       if (Array.isArray(value) && value.every(id => typeof id === 'string' && /^[^:\s]+:[^:\s]+$/.test(id))) return { kind, field, value }
       break
     case 'merger':
