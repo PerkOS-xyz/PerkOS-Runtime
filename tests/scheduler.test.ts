@@ -690,7 +690,7 @@ it('assigns a build to the next agent when the last access check failed for edit
     ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true, passed: { ...passed, edit: false } })
     ctx.bots.saveAccessCheck(commandBlocked.id, { at: Date.now(), folderReady: true, passed: { ...passed, run: false } })
     ctx.bots.saveAccessCheck(available.id, { at: Date.now(), folderReady: true, passed })
-    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Build access' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build access' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', ownerNode: ctx.nodes.self().id })
     ctx.projects.setAutoRun(project.id, true)
     expect(await ctx.scheduler.look()).toEqual([task.id])
