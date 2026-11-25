@@ -183,3 +183,11 @@ try {
 ```
 
 </details>
+
+## Affected-test pilot
+
+The Runtime merger starts in shadow mode by default. On a fresh local solo merge check, an edit limited to the existing standalone files in `src/main/core/affected-tests.ts` runs the full suite first and then the selected files. Docs-only changes continue through full checks and are excluded from the timing and miss comparison. Source, shared configuration, dependencies, tooling, additions, deletions and unknown paths also retain full checks.
+
+Summarize `merge.affected_tests` by candidate tree and attempt. Count a shadow miss when the selection passes and the full suite fails, and report selected wall times separately. Treat timeouts and interrupted full suites as incomplete pairs. The two-file selection took 0.43s locally including npm and runner startup. Production shadow comparisons and the observed miss count are pending. At 60s for selection, the November 23 baseline implies approximately 211s saved per eligible fresh run before scheduled-run cost.
+
+The GitHub Actions workflow runs typecheck and the full suite on main every six hours. Failed jobs show an error in Actions and use GitHub's workflow failure notifications. After reviewing paired shadow samples, opt in on the Runtime merger with `PERKOS_AFFECTED_TESTS=enforce`. Typecheck still gates the run. Selection requires the latest scheduled run to have completed successfully on the exact main base within eight hours. Missing, stale, mismatched, red or in-progress results retain the full suite. A failing or timed-out selection also runs the full suite. Selected passes are separate journal evidence and never populate the full-suite cache. Set `PERKOS_AFFECTED_TESTS=off` to stop the pilot.

@@ -58,6 +58,7 @@ export const journalEvents = {
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
   'merge.phase': ['phase', 'durationMs', 'status', 'base', 'head', 'tree', 'scope', 'approvalAt', 'proofSource', 'worktreeReused', 'worktreeRetained', 'loadavg', 'processors'],
   'merge.temp_removed': ['path', 'bytes'],
+  'merge.affected_tests': ['base', 'tree', 'mode', 'files', 'selectedMs', 'selectedStatus', 'fullStatus', 'miss'],
   'merge.again': ['reason', 'attempt', 'stuckMs'],
   'merge.base_moved': ['attempt'],
   'merge.attempt_finished': ['attempt', 'head', 'durationMs', 'outcome', 'reason', 'permanent', 'retryAt'],

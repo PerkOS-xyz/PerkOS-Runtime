@@ -29,6 +29,34 @@ afterEach(() => {
 const write = (path: string, value: unknown): void => writeFileSync(join(dir, path), typeof value === 'string' ? value : JSON.stringify(value))
 
 describe('the checks a task goes through', () => {
+  it.each([
+    { mode: 'shadow', selectedCode: 0, fullCode: 1, expected: 'failed', commands: ['npm run typecheck', 'npm test', 'npm test -- tests/account-name.test.ts'] },
+    { mode: 'enforce', selectedCode: 0, fullCode: 1, expected: 'passed', commands: ['npm run typecheck', 'npm test -- tests/account-name.test.ts'] },
+    { mode: 'enforce', selectedCode: 1, fullCode: 0, expected: 'passed', commands: ['npm run typecheck', 'npm test -- tests/account-name.test.ts', 'npm test'] },
+  ] as const)('uses $mode selection with selected exit $selectedCode and full exit $fullCode', async ({ mode, selectedCode, fullCode, expected, commands }) => {
+    write('package.json', { name: 'perkos-runtime', scripts: { typecheck: 'tsc', test: 'vitest run' } })
+    const runner = vi.spyOn(shell, 'runShell').mockImplementation(async ({ command }) => ({
+      code: command.startsWith('npm test --') ? selectedCode : command === 'npm test' ? fullCode : 0,
+      signal: null, timedOut: false, output: '',
+    }))
+    const files = ['tests/account-name.test.ts']
+    const report = vi.fn()
+    try {
+      const proof = await runChecks({
+        folder: dir, full: true, base: 'base', checks: await readChecks(dir), retryUntouchedInPlace: false,
+        affectedTests: { plan: async () => ({ mode, files }), report },
+      })
+      expect(proof.map(line => line.status)).toEqual(['passed', expected])
+      expect(runner.mock.calls.map(([options]) => options.command)).toEqual(commands)
+      expect(report).toHaveBeenCalledExactlyOnceWith({
+        mode, files, selectedMs: expect.any(Number), selectedStatus: selectedCode ? 'failed' : 'passed',
+        ...(commands.some(command => command === 'npm test') ? { fullStatus: fullCode ? 'failed' : 'passed' } : {}),
+      })
+    } finally {
+      runner.mockRestore()
+    }
+  })
+
   it('replaces a stopped local suite with finished proof from the linked computer', async () => {
     const runner = vi.spyOn(shell, 'runShell').mockResolvedValue({
       code: 0, signal: null, timedOut: true, output: '',
