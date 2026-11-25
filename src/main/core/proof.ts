@@ -35,7 +35,7 @@ interface FailedFiles { own: string[]; untouched: string[] }
 export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
 interface CheckMetrics {
-  setupMode?: 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
+  setupMode?: 'warm' | 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
   proofProducer?: CheckProofProducer | 'unknown'
   workerCap?: number
   effectiveWorkers?: number | null

@@ -36,6 +36,8 @@ The historical baseline covers 1,620 merge check completion events across projec
 
 For solo candidate reuse, measure checkout and cleanup separately from the skipped setup and command time. A full local-cache hit has passing command events with `reused: true` and no setup event for that candidate. App-run fresh checks requested in Review appear as `proofProducer: manual`. A linked check computer can use its own cache after reconstructing and validating the requested tree.
 
+For fresh solo checks, compare `checkout`, `dependency-preparation` and `cleanup` durations by `worktreeReused` and `worktreeRetained`. Only `setupMode: warm` indicates that dependency validation passed and installation or cloning was skipped. The preparation phase includes runtime validation and the dependency scan so the warm and cold durations can be compared directly. Filesystem and scanning savings still need matched samples on the merger.
+
 For untouched-file retries, use `merge.again.stuckMs` for scheduler delay, then join the retry check and merge outcome by task and approval. Compare the elapsed time from the first failed suite to the next passing proof. On a failed idle retry, recognized runners can run the attributed untouched files for up to 60 seconds. The failed check reports `diagnosticMs` and `diagnosticStatus` when it ran that diagnostic. Subtract `diagnosticMs` from the event duration when comparing full runs. The November 23 baseline has one visible completed retry at 26m 07s and no targeted diagnostic runs. Keep the existing retry schedule until post-change samples show how much time is spent waiting and how often the targeted result differs from the full suite.
 
 ## Ordered plan

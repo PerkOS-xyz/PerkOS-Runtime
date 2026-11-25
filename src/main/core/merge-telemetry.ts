@@ -7,6 +7,8 @@ export interface Candidate {
   tree?: string | undefined
   approvalAt?: number | undefined
   scope?: 'solo' | 'group' | 'peer' | 'comparison' | 'base-recheck' | 'approved-head'
+  worktreeReused?: boolean
+  worktreeRetained?: boolean
   proofSource?: 'group' | 'local-group' | 'peer'
 }
 

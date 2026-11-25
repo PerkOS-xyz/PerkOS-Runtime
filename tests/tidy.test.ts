@@ -170,7 +170,7 @@ it('measures finished merge copies and sweeps abandoned copies without touching 
   const ctx = new Context()
   await ctx.plugin(Log, { dataDir })
   try {
-    const names = ['perkos-merge-ABC123', 'perkos-merge-peer-ABC123', 'perkos-merge-group-ABC123', 'perkos-base-recheck-ABC123', 'perkos-merge-base-ABC123']
+    const names = ['perkos-merge-ABC123', 'perkos-merge-peer-ABC123', 'perkos-merge-group-ABC123', 'perkos-base-recheck-ABC123', 'perkos-merge-base-ABC123', 'perkos-merge-2147483647-ABC123']
     const paths = names.map(name => join(dataDir, name))
     for (const path of paths) {
       mkdirSync(path)

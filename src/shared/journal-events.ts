@@ -56,7 +56,7 @@ export const journalEvents = {
   'knowledge.sent': ['titles'],
   'log.capped': [],
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],
-  'merge.phase': ['phase', 'durationMs', 'status', 'base', 'head', 'tree', 'scope', 'approvalAt', 'proofSource', 'loadavg', 'processors'],
+  'merge.phase': ['phase', 'durationMs', 'status', 'base', 'head', 'tree', 'scope', 'approvalAt', 'proofSource', 'worktreeReused', 'worktreeRetained', 'loadavg', 'processors'],
   'merge.temp_removed': ['path', 'bytes'],
   'merge.again': ['reason', 'attempt', 'stuckMs'],
   'merge.base_moved': ['attempt'],

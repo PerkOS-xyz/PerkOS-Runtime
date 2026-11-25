@@ -48,7 +48,7 @@ const LOCKFILES: Record<string, readonly string[]> = {
   yarn: ['yarn.lock'],
   bun: ['bun.lock', 'bun.lockb'],
 }
-const IMPLICIT_NPM_SETUP = 'npm ci --include=dev --ignore-scripts --no-audit --no-fund'
+export const IMPLICIT_NPM_SETUP = 'npm ci --include=dev --ignore-scripts --no-audit --no-fund'
 const REUSE_NOTE = 'Reused shared dependencies (same lockfile).'
 const pendingInstalls = new Map<string, Promise<void>>()
 
@@ -145,7 +145,7 @@ export async function readSetupCommand(worktreePath: string, projectRoot: string
  * The command comes from the repository, so `allow` decides whether it may run here.
  * @returns `done` when it ran (now or before), `none` when there is nothing to run, `skipped` when `allow` refused it.
  */
-export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished, implicitNpm, reportMode }: {
+export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allow, onFinished, implicitNpm, reportMode, dependencyProfile }: {
   projectRoot: string
   worktreePath: string
   signal?: AbortSignal
@@ -153,6 +153,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
   onFinished?: CheckFinished
   implicitNpm?: boolean
   reportMode?: boolean
+  dependencyProfile?: string
 }): Promise<'done' | 'none' | 'skipped'> {
   const started = performance.now()
   const startLoad = onFinished && loadavg()
@@ -207,7 +208,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     let reused = false
     if (share) {
       await gitExclude(worktreePath, '/node_modules')
-      const profile = createHash('sha256').update(command.trim()).digest('hex')
+      const profile = dependencyProfile ?? createHash('sha256').update(command.trim()).digest('hex')
       reused = await prepareSharedModules(worktreePath, `${hash}-${profile}`, signal, install)
     } else {
       await install()
