@@ -18,7 +18,7 @@ vi.mock('../src/main/core/git', () => {
 vi.mock('../src/main/core/shell', () => ({ runShell: vi.fn() }))
 vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof import('node:fs')>(), existsSync: vi.fn(() => false) }))
 vi.mock('../src/main/core/worktree-setup', () => ({ runWorktreeSetup: vi.fn(async () => 'ready') }))
-afterEach(() => { vi.useRealTimers(); vi.resetAllMocks() })
+afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); vi.unstubAllEnvs() })
 
 function setup(output: string, changed = '', added = '') {
   vi.mocked(git).mockImplementation(async (_folder, args) => ({ code: 0, stderr: '', stdout:
@@ -41,8 +41,10 @@ it('retries untouched failures alone once, keeps their names and reports a pass'
   expect(git).toHaveBeenCalledWith('/task', ['diff', '--no-renames', '--name-only', '-z', 'ancestor'])
 })
 
-it('passes the worker budget to the test suite and its untouched-file retry', async () => {
-  setup('FAIL tests/quiet.test.ts\nTest Files 1 failed')
+it.each(['untouched', 'own'])('passes the worker budget to the test suite and its %s-file retry', async kind => {
+  vi.stubEnv('PERKOS_TEST_MAX_WORKERS', undefined)
+  setup('FAIL tests/quiet.test.ts\nTest Files 1 failed', kind === 'own' ? 'tests/quiet.test.ts\0' : '')
+  vi.mocked(existsSync).mockReturnValue(kind === 'own')
   vi.mocked(runShell).mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
   await runChecks({ folder: '/task', full: false, workers: 2, checks: [{ label: 'Tests', command: 'npx vitest run' }] })
   for (const call of [1, 2]) {

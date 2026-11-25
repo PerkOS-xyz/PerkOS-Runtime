@@ -70,7 +70,7 @@ function notice(send: () => void): void {
  */
 export class CheckLine {
   setting: CheckSlotSetting = 'auto'
-  private active: CheckTurn[] = []
+  private active: { turn: CheckTurn; slot: CheckSlot }[] = []
   private holdBuilders = false
 
   holdForUpdate(hold: boolean): void {
@@ -86,16 +86,19 @@ export class CheckLine {
     return () => { this.finished.delete(listener) }
   }
 
-  runningCodes(): string[] { return this.active.map(turn => turn.code) }
+  runningCodes(): string[] { return this.active.map(({ turn }) => turn.code) }
 
   get running(): number { return this.active.length }
   get depth(): number { return this.pending.length }
 
   get mergeWaitingOrRunning(): boolean {
-    return this.active.some(turn => turn.kind === 'merge') || this.pending.some(entry => entry.turn.kind === 'merge')
+    return this.active.some(({ turn }) => turn.kind === 'merge') || this.pending.some(entry => entry.turn.kind === 'merge')
   }
 
-  constructor(private readonly machine: CheckMachine = thisComputer) {}
+  constructor(
+    private readonly machine: CheckMachine = thisComputer,
+    private readonly workerBudget = 4,
+  ) {}
 
   /** The slots this computer has now. Auto reads the load each time. */
   slots(): number {
@@ -104,11 +107,13 @@ export class CheckLine {
     return autoSlots(cores, this.machine.load() / cores)
   }
 
-  private workers(cores: number): number {
+  private workers(cores: number, active: readonly { slot: CheckSlot }[] = []): number {
     const slots = this.setting === 'auto' ? autoSlots(cores, 0) : this.setting
     // A check can still make progress with one worker when the machine is saturated.
     const free = Math.max(1, Math.floor(cores - this.machine.load()))
-    return testWorkers(free, slots)
+    // Reserve these workers until the check exits, even if load or the slot setting changes.
+    const remaining = this.workerBudget - active.reduce((used, { slot }) => used + slot.workers, 0)
+    return Math.min(testWorkers(free, slots), Math.ceil(remaining / Math.max(1, slots - active.length)))
   }
 
   /** What Settings shows: the chosen setting and what it means here now. */
@@ -178,7 +183,7 @@ export class CheckLine {
       turn.signal?.throwIfAborted()
       return await checks(slot)
     } finally {
-      this.active = this.active.filter(item => item !== turn)
+      this.active = this.active.filter(item => item.slot !== slot)
       this.pump()
       this.tell()
       for (const listener of this.finished) notice(listener)
@@ -187,7 +192,7 @@ export class CheckLine {
 
   /** The task whose checks hold the slot a waiting turn waits for: the one running longest. */
   private holder(): string {
-    return this.active[0]?.code ?? ''
+    return this.active[0]?.turn.code ?? ''
   }
 
   /**
@@ -210,6 +215,8 @@ export class CheckLine {
     while (this.pending.length > 0) {
       const slots = this.slots()
       if (this.active.length >= slots) break
+      const workers = this.workers(Math.max(1, this.machine.cores()), this.active)
+      if (workers === 0) break
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
       if (index === -1) {
@@ -225,8 +232,9 @@ export class CheckLine {
         entry.fail(entry.turn.signal.reason)
         continue
       }
-      this.active.push(entry.turn)
-      entry.start({ workers: this.workers(Math.max(1, this.machine.cores())) })
+      const slot = { workers }
+      this.active.push({ turn: entry.turn, slot })
+      entry.start(slot)
     }
   }
 }

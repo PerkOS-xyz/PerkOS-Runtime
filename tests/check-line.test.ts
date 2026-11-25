@@ -154,7 +154,7 @@ it('reads the load each time a slot is handed out', async () => {
   let load = 0
   const line = new CheckLine({ cores: () => 12, load: () => load })
   const first = latch(), order: string[] = []
-  const a = line.run({ code: 'A' }, async ({ workers }) => { expect(workers).toBe(6); order.push('A'); await first.promise })
+  const a = line.run({ code: 'A' }, async ({ workers }) => { expect(workers).toBe(2); order.push('A'); await first.promise })
   load = 12
   expect(line.status()).toMatchObject({ slots: 1, workers: 1 })
   const b = line.run({ code: 'B' }, async ({ workers }) => { expect(workers).toBe(1); order.push('B') })
@@ -186,8 +186,8 @@ it('gives each check a worker limit that follows the slots', async () => {
   await lineOf(2, 12).run({ code: 'A' }, async slot => { seen.push(slot) })
   await lineOf(3, 12).run({ code: 'B' }, async slot => { seen.push(slot) })
   await lineOf('auto', 4).run({ code: 'C' }, async slot => { seen.push(slot) })
-  expect(seen.map(slot => slot.workers)).toEqual([6, 4, 4])
-  expect(lineOf(2, 12).status()).toEqual({ setting: 2, slots: 2, cores: 12, workers: 6 })
+  expect(seen.map(slot => slot.workers)).toEqual([2, 2, 4])
+  expect(lineOf(2, 12).status()).toEqual({ setting: 2, slots: 2, cores: 12, workers: 2 })
 })
 
 it('removes a stopped waiter without running it or blocking the next task', async () => {
@@ -255,8 +255,8 @@ it('tells a waiting turn the task now holding the slot when a check ends and the
   expect(order).toEqual(['C'])
 })
 
-it('starts a waiting check at once when more slots are chosen', async () => {
-  const line = lineOf(1), hold = latch(), next = vi.fn(async () => {})
+it('starts a waiting check when more slots are chosen and workers are available', async () => {
+  const line = lineOf(1, 12, 10), hold = latch(), next = vi.fn(async () => {})
   const a = line.run({ code: 'A' }, () => hold.promise)
   const b = line.run({ code: 'B' }, next)
   await Promise.resolve()
@@ -312,4 +312,49 @@ it('finishes active checks while holding new builder checks for an update', asyn
   line.holdForUpdate(false)
   await line.run({ code: 'AFTER' }, async () => { started() })
   expect(started).toHaveBeenCalledOnce()
+})
+
+it.each([2, 3, 4])('shares a %i-worker budget and queues checks even with slots available', async budget => {
+  const line = new CheckLine({ cores: () => 16, load: () => 0 }, budget)
+  line.choose(4)
+  const hold = latch(), stop = new AbortController()
+  const active = Array.from({ length: budget }, (_, index) =>
+    line.run({ code: String(index), kind: index === 0 ? 'build' : 'merge' }, async ({ workers }) => {
+      expect(workers).toBe(1)
+      await hold.promise
+    }))
+  const skipped = vi.fn(async () => {})
+  const canceled = line.run({ code: 'canceled', kind: 'merge', signal: stop.signal }, skipped)
+  const rejected = expect(canceled).rejects.toThrow('canceled')
+  const write = vi.fn()
+  const next = vi.fn(async ({ workers }: CheckSlot) => workers)
+  const delayed = line.run({ code: 'delayed', kind: 'merge', log: { write } as any }, next)
+  expect(line.running).toBe(budget)
+  expect(line.depth).toBe(2)
+  expect(next).not.toHaveBeenCalled()
+  stop.abort(new Error('canceled'))
+  await rejected
+  expect(line.depth).toBe(1)
+  hold.release()
+  await Promise.all(active)
+  await expect(delayed).resolves.toBe(1)
+  expect(skipped).not.toHaveBeenCalled()
+  expect(write.mock.calls[1]?.[2]).toMatchObject({ data: { waited: true, workerCap: 1 } })
+  expect(line.running).toBe(0)
+})
+
+it('keeps existing worker reservations when the slot setting changes', async () => {
+  const line = lineOf(1, 16), hold = latch()
+  const first = line.run({ code: 'build' }, async ({ workers }) => {
+    expect(workers).toBe(4)
+    await hold.promise
+  })
+  line.choose(4)
+  const merge = vi.fn(async ({ workers }: CheckSlot) => workers)
+  const next = line.run({ code: 'merge', kind: 'merge' }, merge)
+  await Promise.resolve()
+  expect(merge).not.toHaveBeenCalled()
+  hold.release()
+  await first
+  await expect(next).resolves.toBe(1)
 })
