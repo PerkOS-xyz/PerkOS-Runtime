@@ -36,6 +36,8 @@ The historical baseline covers 1,620 merge check completion events across projec
 
 For solo candidate reuse, measure checkout and cleanup separately from the skipped setup and command time. A full local-cache hit has passing command events with `reused: true` and no setup event for that candidate. App-run fresh checks requested in Review appear as `proofProducer: manual`. A linked check computer can use its own cache after reconstructing and validating the requested tree.
 
+For fresh solo checks, compare `checkout`, `dependency-preparation` and `cleanup` durations by `worktreeReused` and `worktreeRetained`. Only `setupMode: warm` indicates that dependency validation passed and installation or cloning was skipped. The preparation phase includes runtime validation and the dependency scan so the warm and cold durations can be compared directly. Filesystem and scanning savings still need matched samples on the merger.
+
 For untouched-file retries, use `merge.again.stuckMs` for scheduler delay, then join the retry check and merge outcome by task and approval. Compare the elapsed time from the first failed suite to the next passing proof. On a failed idle retry, recognized runners can run the attributed untouched files for up to 60 seconds. The failed check reports `diagnosticMs` and `diagnosticStatus` when it ran that diagnostic. Subtract `diagnosticMs` from the event duration when comparing full runs. The November 23 baseline has one visible completed retry at 26m 07s and no targeted diagnostic runs. Keep the existing retry schedule until post-change samples show how much time is spent waiting and how often the targeted result differs from the full suite.
 
 ## Ordered plan
@@ -46,3 +48,138 @@ For untouched-file retries, use `merge.again.stuckMs` for scheduler delay, then 
 4. Bound aggregate Vitest workers on the merger. Compare effective caps of 2, 3 and 4 under overlapping builds using queue wait, suite wall time and desktop responsiveness. Preserve lower project caps. Budget 0s direct savings pending measurement because fewer workers may increase an isolated run's wall time.
 5. Prototype a leased warm check worktree for cache misses. Key the dependency layer on lockfile, runtime and setup identity, validate checkout and clean tracked/untracked state before every job, discard it on failure to reset, and isolate it from task worktrees. Expect roughly 3s of median setup savings per eligible miss, with checkout, deletion and file-scanning savings to measure. Gate rollout on isolation and crash-recovery tests.
 6. Shadow affected-test selection with full runs before enabling any narrower gate. Treat docs-only changes separately, and use full checks for shared configuration, lockfiles, tooling, unclassified paths and uncertain dependencies. Compare against full runs, retain typecheck, and add a scheduled full run on main with alerts and automatic fallback when stale or red. A 60s selected suite would save about 211s per eligible fresh run against the measured median. That is a target, excluding scheduled-run cost, and applies after reuse and grouping.
+
+
+## Merger worker budget results
+
+The focused benchmark ran two check slots with one build and two merge checks per trial. Each check ran six affected Vitest files. Admission used a synthetic load of zero while the harness sampled actual one-minute load every 250 ms. The sample records identify a 14-processor host but omit the hostname and candidate revision. Rows are in collection order, with per-check values listed in submission order (build, merge, merge).
+
+| Budget | Effective workers by check / peak total | Queue waits (s) | Focused check times (s) | Trial wall (s) | One-minute load start / peak |
+| ---: | --- | --- | --- | ---: | --- |
+| 2 | 1/1/1 / 2 | 0.000 / 0.000 / 9.297 | 9.384 / 9.296 / 8.388 | 17.684 | 8.150 / 8.150 |
+| 3 | 2/1/2 / 3 | 0.000 / 0.000 / 5.065 | 5.065 / 9.663 / 5.040 | 10.105 | 7.354 / 7.354 |
+| 4 | 2/2/2 / 4 | 0.000 / 0.000 / 5.648 | 5.663 / 5.648 / 4.743 | 10.391 | 6.918 / 6.918 |
+| 4 | 2/2/2 / 4 | 0.000 / 0.000 / 5.415 | 5.428 / 5.415 / 4.726 | 10.141 | 6.389 / 6.389 |
+| 3 | 2/1/2 / 3 | 0.000 / 0.000 / 5.091 | 5.091 / 9.631 / 5.039 | 10.129 | 6.034 / 6.034 |
+| 2 | 1/1/1 / 2 | 0.000 / 0.000 / 9.215 | 9.215 / 9.315 / 8.417 | 17.631 | 5.820 / 5.820 |
+
+
+Every focused trial peaked at its starting load, and baseline load varied across trials. Focused regression tests cover delayed admission and queued cancellation for budgets 2, 3 and 4, and a standalone cap check observed one effective worker with four reserved.
+
+### Controlled full-suite benchmarks
+
+The coordinator ran one trial per budget on PerkOS with 12 logical cores and Node v24.22.1, using revision `35064688ead52f1ba7d474f9ebaa19a902c05d1d`. Each trial ran two overlapping full suites through CheckLine from separate checkouts with locked dependencies. Checkout and dependency setup were outside the timed portion. Starting one-minute loads differed by less than one point.
+
+| Budget | Effective workers A / B | Queue A / B (ms) | Full suite A / B (s) | Both checks finished (s) | One-minute load start / peak |
+| ---: | --- | --- | --- | ---: | --- |
+| 2 | 1 / 1 | 0 / 0 | 1143.24 / 1141.96 | 1143.25 | 4.73 / 17.10 |
+| 3 | 2 / 1 | 0 / 0 | 588.27 / 1142.38 | 1142.38 | 5.39 / 14.19 |
+| 4 | 2 / 2 | 0 / 0 | 611.23 / 609.95 | 611.23 | 4.67 / 11.13 |
+
+All six suites passed. Budget 4 completed the pair about 531–532 seconds sooner than budgets 2 and 3. Peak one-minute load above baseline was 12.37, 8.81 and 6.46 for budgets 2, 3 and 4, respectively. Expected production savings remain **0 seconds** pending comparison with prior production behavior.
+
+Studio retains `budget-2.json`, `budget-3.json`, `budget-4.json` and the report in `/Users/zknexus/perkos-work/task-714-benchmark.ZV4sRa`. The coordinator retains the runner logs and baseline samples.
+
+### Full-suite benchmark reproduction
+
+1. Reserve one quiet merger node with at least four available CPUs and pause unrelated checks. Record the app-verified candidate revision and, if different, its candidate tree. Have the app provision two fresh isolated candidate directories per budget, using that revision and identical locked dependencies. Each directory needs its own writable checkout, dependencies and test caches. Complete setup before timing and use the same revision for the harness checkout.
+2. Save the harness below as `.perkos/proof/worker-budget-full.mts` in the harness checkout. Run the following from that checkout once per budget in order 2, 3, 4, with the budget's two absolute candidate paths and an existing, empty absolute proof directory. Before each trial, wait for both previous checks to exit and for `node -p "require('node:os').loadavg()[0]"` to settle near the quiet baseline. Record the baseline range. Clearing the inherited cap lets the trial exercise the configured budget while still honoring the checkout's Vitest cap.
+
+   ```sh
+   env -u PERKOS_TEST_MAX_WORKERS node --import tsx .perkos/proof/worker-budget-full.mts \
+     "$REVISION" "$BUDGET" "$CHECK_A" "$CHECK_B" "$PROOF_DIR" \
+     > "$PROOF_DIR/budget-$BUDGET.json"
+   ```
+
+3. Attach the three JSON records and six runner logs to task proof. Report revision, node, starting and peak one-minute load, effective workers per check and in aggregate, queue waits from submission to admission, both full-suite command durations, and pair wall time. Checkout and setup are outside command timing. A failed suite, missing worker report, mismatched effective counts or missing overlap invalidates the trial. Keep its logs and rerun in fresh directories. Compare budgets 2 and 3 against 4 at comparable starting loads, using both the absolute peak and its increase over the starting load. Compare with prior production behavior before revising the production savings estimate.
+
+<details>
+<summary>Full-suite benchmark harness</summary>
+
+```ts
+import { createWriteStream, realpathSync } from 'node:fs'
+import { availableParallelism, hostname, loadavg } from 'node:os'
+import { join } from 'node:path'
+import { finished } from 'node:stream/promises'
+import { CheckLine } from '../../src/main/core/check-line.ts'
+import { runChecks } from '../../src/main/core/proof.ts'
+
+const [revision, budgetArg, first, second, output] = process.argv.slice(2)
+const budget = Number(budgetArg)
+if (!revision || ![2, 3, 4].includes(budget) || !first || !second || !output) {
+  throw new Error('Usage: worker-budget-full.mts REVISION {2|3|4} CHECK_A CHECK_B LOG_DIR')
+}
+
+const folders = [realpathSync(first), realpathSync(second)]
+if (new Set([...folders, realpathSync(process.cwd())]).size !== 3) {
+  throw new Error('Use two isolated candidate directories separate from the harness checkout')
+}
+
+const cores = availableParallelism()
+// Keep admission comparable; measure actual OS load independently.
+const line = new CheckLine({ cores: () => cores, load: () => 0 }, budget)
+line.choose(2)
+const loadStart = loadavg()[0]!
+let loadPeak = loadStart
+const sampleLoad = () => { loadPeak = Math.max(loadPeak, loadavg()[0]!) }
+const monitor = setInterval(sampleLoad, 1000)
+const began = performance.now()
+
+try {
+  const jobs = await Promise.allSettled(folders.map(async (folder, index) => {
+    const code = String(index + 1)
+    const log = createWriteStream(join(output, `budget-${budget}-check-${code}.log`), { flags: 'wx' })
+    const logDone = finished(log)
+    // Surface file errors when the command completes.
+    void logDone.catch(() => {})
+    const queued = performance.now()
+    try {
+      return await line.run({ code, kind: 'merge' }, async ({ workers }) => {
+        const admitted = performance.now()
+        let commandStart = admitted
+        let commandEnd = admitted
+        let fullSuiteMs: number | undefined
+        let effectiveWorkers: number | null | undefined
+        const [proof] = await runChecks({
+          folder, full: true, checks: [{ label: 'Tests', command: 'npm test' }],
+          workers, measureWorkers: true, suiteMinutes: 30,
+          onCheck: () => { commandStart = performance.now() },
+          onLine: chunk => { log.write(chunk + '\n') },
+          onFinished: (_, duration, _output, _failed, _load, _namespace, metrics) => {
+            commandEnd = performance.now()
+            fullSuiteMs = duration
+            effectiveWorkers = metrics?.effectiveWorkers
+          },
+        })
+        return {
+          code, status: proof?.status, reservedWorkers: workers, effectiveWorkers,
+          queueMs: Math.round(admitted - queued), fullSuiteMs,
+          startMs: Math.round(commandStart - began), endMs: Math.round(commandEnd - began),
+        }
+      })
+    } finally {
+      log.end()
+      await logDone
+    }
+  }))
+  sampleLoad()
+  const checks = jobs.map(job => job.status === 'fulfilled' ? job.value : { error: String(job.reason) })
+  const [a, b] = checks
+  const overlap = a && b && 'startMs' in a && 'startMs' in b && Math.max(a.startMs, b.startMs) < Math.min(a.endMs, b.endMs)
+  const valid = overlap && checks.every(check => 'status' in check && check.status === 'passed' &&
+    check.fullSuiteMs !== undefined && check.effectiveWorkers === check.reservedWorkers)
+  const peakEffectiveWorkers = overlap && a?.effectiveWorkers && b?.effectiveWorkers
+    ? a.effectiveWorkers + b.effectiveWorkers : null
+  const passed = valid && peakEffectiveWorkers === budget
+  console.log(JSON.stringify({
+    revision, node: hostname(), platform: process.platform, nodeVersion: process.version,
+    cores, budget, checkSlots: 2, loadStart, loadPeak, peakEffectiveWorkers,
+    wallMs: Math.round(performance.now() - began), checks, passed,
+  }))
+  if (!passed) process.exitCode = 1
+} finally {
+  clearInterval(monitor)
+}
+```
+
+</details>

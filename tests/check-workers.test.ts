@@ -1,8 +1,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
-import { limitedCommand } from '../src/main/core/proof'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { CheckLine } from '../src/main/core/check-line'
+import { limitedCommand, runChecks } from '../src/main/core/proof'
+import * as shell from '../src/main/core/shell'
 
 let dir = ''
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'check-workers-')) })
@@ -12,6 +14,28 @@ const scripts = (values: Record<string, string>) => writeFileSync(join(dir, 'pac
 
 it('honors this repository’s test worker limit when PerkOS runs npm test', async () => {
   expect(await limitedCommand(process.cwd(), 'npm test', 8)).toBe('npm test')
+})
+
+it('keeps a lower configured Runtime cap when a merger check reserves four workers', async () => {
+  const line = new CheckLine({ cores: () => 16, load: () => 0 })
+  line.choose(1)
+  expect(line.status().workers).toBe(4)
+  vi.stubEnv('PERKOS_TEST_MAX_WORKERS', '1')
+  const runShell = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
+  try {
+    const proof = await line.run({ code: 'merge', kind: 'merge' }, ({ workers }) => runChecks({
+      folder: process.cwd(), full: true, workers, measureWorkers: true,
+      checks: [{ label: 'Tests', command: 'npm test' }],
+    }))
+    expect(proof[0]).toMatchObject({ status: 'passed' })
+    expect(runShell).toHaveBeenCalledWith(expect.objectContaining({
+      command: 'npm test',
+      env: expect.objectContaining({ PERKOS_TEST_MAX_WORKERS: '1' }),
+    }))
+  } finally {
+    runShell.mockRestore()
+    vi.unstubAllEnvs()
+  }
 })
 
 it('passes Vitest and Jest the worker limit of the slot', async () => {

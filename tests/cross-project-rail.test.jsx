@@ -19,7 +19,7 @@ const tasks = projects.map(({ id, orgId }) => ({
   id: orgId + '-task', projectId: id, name: orgId + ' delivery', prompt: '', status: 'Backlog',
   code: orgId === 'north' ? 'TASK-1' : 'TASK-2', createdBy: 'person', createdOn: 'here', updatedAt: 1,
 }))
-const bots = orgs.map(({ id }) => ({ id: id + '-agent', orgId: id, name: id + ' agent', runtime: 'local' }))
+const bots = orgs.map(({ id }) => ({ id: id + '-agent', orgId: id, name: id + ' agent', role: 'builder', runtime: 'local' }))
 const work = tasks.map(({ id, projectId }, index) => ({
   taskId: id, projectId, agentId: bots[index].id, state: 'working', text: '', startedAt: 1,
 }))
@@ -138,9 +138,18 @@ it.each([['2', 'Projects'], ['3', 'Agents'], ['4', 'Nodes']])('keeps shortcut %s
   expect(host.querySelector('.cross-project-view')).toBeNull()
 })
 
+const destination = '/target/PerkOS/Projects/owner/repo'
+const folderJob = { id: 'folder-job', destination, state: 'cloning', phase: 'Receiving objects', percent: 40 }
+const studio = { nodeId: 'studio', orgId: 'north', name: 'Studio', short: 'Studio', state: 'idle', folderProvisioning: true, offline: false }
+const folderRail = (chip = studio, tasks = []) => <RailProjects projects={[{
+  projectId: 'north-project', orgId: 'north', name: 'Delivery', nodes: [chip],
+  threads: [], working: false, waiting: 0, updatedAt: 0,
+}]} tasks={tasks} openProjectId="north-project" nodes={[]} onAllProjects={vi.fn()} onBoard={vi.fn()}
+  onOpenLocal={vi.fn()} onOpenRemote={vi.fn()} onAdopt={vi.fn()} />
+const button = label => [...host.querySelectorAll('button')].find(element => element.textContent.trim() === label)
+const pollFolderJob = () => act(async () => vi.advanceTimersByTimeAsync(1500))
+
 it('previews and confirms a checkout on the target, then shows progress, cancellation and offline status', async () => {
-  const destination = '/target/PerkOS/Projects/owner/repo'
-  const job = { id: 'folder-job', destination, state: 'cloning', phase: 'Receiving objects', percent: 40 }
   let status
   api.nodes.call = vi.fn(async (_node, method) => {
     if (method === 'projects.folderJob') return status
@@ -149,29 +158,64 @@ it('previews and confirms a checkout on the target, then shows progress, cancell
       proposal: { action: 'clone', destination, repository: { owner: 'owner', name: 'repo' } },
       volumes: [{ kind: 'shared', path: '/target', availableBytes: 3 * 1024 ** 3 }],
     }
-    if (method === 'projects.folderStart') return (status = job)
-    if (method === 'projects.folderCancel') status = { ...job, state: 'canceled' }
+    if (method === 'projects.folderStart') return (status = folderJob)
+    if (method === 'projects.folderCancel') status = { ...folderJob, state: 'canceled' }
   })
-  const chip = { nodeId: 'studio', orgId: 'north', name: 'Studio', short: 'Studio', state: 'idle', folderProvisioning: true }
-  const render = offline => act(async () => root.render(<RailProjects projects={[{
-    projectId: 'north-project', orgId: 'north', name: 'Delivery', nodes: [{ ...chip, offline }],
-    threads: [], working: false, waiting: 0, updatedAt: 0,
-  }]} openProjectId="north-project" nodes={[]} onAllProjects={vi.fn()} onBoard={vi.fn()} onOpenLocal={vi.fn()}
-    onOpenRemote={vi.fn()} onAdopt={vi.fn()} />))
-  const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
+  const render = offline => act(async () => root.render(folderRail({ ...studio, offline })))
   await render(false)
   await click(button('Preview checkout'))
   expect(host.textContent).toContain(destination)
   expect(host.textContent).toContain('3.0 GiB free')
   expect(api.nodes.call).not.toHaveBeenCalledWith('studio', 'projects.folderStart', expect.anything())
-  await click(button('Clone here'))
+  await click(button('Clone on Studio'))
   expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderStart', ['north-project', 'target-consent'])
   expect(host.querySelector('progress').value).toBe(40)
   await click(button('Cancel setup'))
   expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderCancel', ['north-project', 'folder-job'])
-  await act(async () => vi.advanceTimersByTimeAsync(1500))
+  await pollFolderJob()
   expect(host.textContent).toContain('Canceled')
   await render(true)
   expect(host.textContent).toContain('Offline · Last reported canceled')
   expect(button('Preview checkout')).toBeUndefined()
+})
+
+it('restores progress when the rail reopens and requires fresh consent to reuse a checkout after GitHub sign-in', async () => {
+  const blocked = 'Studio has no checked folder for this project. Choose it in the project’s Folders.'
+  const heldTask = { ...tasks[0], waitNotice: blocked }
+  const signIn = 'Sign in to GitHub on Studio with access to this repository, then try again.'
+  let status = { ...folderJob, state: 'verifying', phase: undefined, percent: undefined }
+  api.nodes.call = vi.fn(async (_node, method) => {
+    if (method === 'projects.folderJob') return status
+    if (method === 'projects.folderPreview') return {
+      status: 'confirm', consent: 'reuse-consent',
+      proposal: { action: 'reuse', destination, repository: { owner: 'owner', name: 'repo' } },
+    }
+    if (method === 'projects.folderStart') return (status = { ...status, state: 'verifying', error: undefined })
+  })
+  await act(async () => root.render(folderRail(studio, [heldTask])))
+  expect(host.textContent).toContain(blocked)
+  expect(host.textContent).toContain('Verifying')
+  expect(host.querySelector('progress').hasAttribute('value')).toBe(false)
+
+  await act(async () => root.render(null))
+  status = { ...status, state: 'failed', error: signIn }
+  await act(async () => root.render(folderRail(studio, [heldTask])))
+  expect(host.textContent).toContain(signIn)
+
+  await click(button('Retry setup'))
+  expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderPreview', ['north-project', destination])
+  expect(api.nodes.call).not.toHaveBeenCalledWith('studio', 'projects.folderStart', expect.anything())
+  expect(host.textContent).toContain(destination)
+  await click(button('Use existing checkout'))
+  expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderStart', ['north-project', 'reuse-consent'])
+  status = { ...status, state: 'ready' }
+  await act(async () => root.render(folderRail({ ...studio, folderReady: true, folder: destination }, tasks)))
+  await pollFolderJob()
+  expect(host.querySelector('.rail-folder-setup').textContent).toContain('Ready' + destination)
+  expect(host.textContent).not.toContain(blocked)
+  expect(host.textContent).not.toContain(signIn)
+  expect(button('Retry setup')).toBeUndefined()
+
+  await act(async () => root.render(folderRail({ ...studio, offline: true, folderReady: true, folder: destination }, tasks)))
+  expect(host.textContent).toContain('Offline · Last reported ready')
 })

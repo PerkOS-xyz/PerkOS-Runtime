@@ -35,7 +35,7 @@ interface FailedFiles { own: string[]; untouched: string[] }
 export interface OutsideTestError { error: string; file: string }
 export type CheckRetried = (files: string[], passed: boolean) => void
 interface CheckMetrics {
-  setupMode?: 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
+  setupMode?: 'warm' | 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
   proofProducer?: CheckProofProducer | 'unknown'
   workerCap?: number
   effectiveWorkers?: number | null
@@ -389,7 +389,12 @@ export async function reuseChecks(folder: string, expectedTree: string, checks: 
  * @returns one proof line per check, passed, failed or skipped.
  */
 export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried }): Promise<TaskProof[]> {
-  const { folder, projectRoot, base, full, signal, onCheck, workers } = options
+  const { folder, projectRoot, base, full, signal, onCheck } = options
+  // Keep a stricter Runtime test cap when passing the machine's allowance to the runner.
+  const projectWorkerCap = Number(process.env.PERKOS_TEST_MAX_WORKERS)
+  const workers = options.workers !== undefined && Number.isInteger(projectWorkerCap) && projectWorkerCap > 0
+    ? Math.min(options.workers, projectWorkerCap)
+    : options.workers
   const proof: TaskProof[] = []
   const cache = options.cache
   const identity = async () => {
@@ -430,7 +435,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     onCheck?.(check)
     // The output kept is only its end, so the failures are heard from every line while the tests run.
     const found: FailedNames = { files: new Set(), frames: new Set(), mentions: new Map(), heading: undefined }
-    const metrics: CheckMetrics | undefined = options.measureWorkers && tests ? { ...(workers === undefined ? {} : { workerCap: workers }), effectiveWorkers: null } : undefined
+    const metrics: CheckMetrics | undefined = options.measureWorkers && tests ? { ...(options.workers === undefined ? {} : { workerCap: options.workers }), effectiveWorkers: null } : undefined
     const onLine = tests || options.onLine ? (line: string) => {
       const reported = metrics && /^PERKOS_TEST_WORKERS=([1-9]\d*)$/.exec(line.trim())
       if (metrics && reported && Number.isSafeInteger(Number(reported[1]))) metrics.effectiveWorkers = Number(reported[1])
@@ -509,7 +514,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       const own = [...changed ?? []].filter(file => /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.py)$|\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) && existsSync(join(folder, file)))
       let ownLine = "Task's own test files: none changed"
       if (own.length) {
-        const command = await fileCommand(folder, check.command)
+        const runner = await fileCommand(folder, check.command)
+        const command = runner && runner + await workerFlag(folder, check.command, workers)
         const results: string[] = []
         for (const file of own) {
           let output = result.output

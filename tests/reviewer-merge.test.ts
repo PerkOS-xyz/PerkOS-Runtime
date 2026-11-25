@@ -89,7 +89,7 @@ it('correlates candidate phases, both queues and the final outcome', async () =>
   const entries = write.mock.calls.filter(([, event]) => ['merge.phase', 'check.started', 'check.finished'].includes(event))
   expect(entries.every(([, , entry]) => entry.mergeAttemptId === id)).toBe(true)
   const phases = entries.filter(([, event]) => event === 'merge.phase').map(([, , entry]) => entry.data)
-  expect(phases.map(data => data.phase)).toEqual(['preflight', 'checkout', 'cleanup', 'project-queue', 'github-merge', 'finalization'])
+  expect(phases.map(data => data.phase)).toEqual(['preflight', 'checkout', 'dependency-preparation', 'cleanup', 'project-queue', 'github-merge', 'finalization'])
   expect(phases[1]).toMatchObject({ approvalAt: 2, head, base, tree: task.reviewTree, durationMs: expect.any(Number) })
   expect(entries.find(([, event]) => event === 'check.started')?.[2].data)
     .toMatchObject({ waitMs: expect.any(Number), workerCap: expect.any(Number), slots: expect.any(Number) })
@@ -879,6 +879,51 @@ it('reports when the default branch started failing after the task pulled it', a
   advance('break-check', 'yes'); expect(await run()).toMatch(/^Checks fail without this change:/); expect(merged).toBe(false)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
 })
+it('reuses a clean npm checkout across fresh solo checks and installs again when the lock changes', async () => {
+  advance('package.json', '{"name":"warm-fixture","version":"1.0.0"}')
+  const lock = '{"lockfileVersion":3,"packages":{"":{"name":"warm-fixture","version":"1.0.0"}}}'
+  advance('package-lock.json', lock)
+  const paths: string[] = []
+  const installs: string[] = []
+  const runShell = shell.runShell
+  vi.spyOn(shell, 'runShell').mockImplementation(async args => {
+    if (!args.command.startsWith('npm ci ')) {
+      paths.push(args.cwd)
+      return runShell(args)
+    }
+    installs.push(args.cwd)
+    mkdirSync(join(args.cwd, 'node_modules'), { recursive: true })
+    writeFileSync(join(args.cwd, 'node_modules', 'installed'), 'dependency')
+    return { code: 0, signal: null, output: '', timedOut: false }
+  })
+  const writeLog = vi.fn()
+  const merge = async () => {
+    merged = false
+    task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+    expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+      ...options, checkTurn: { code: 'T', log: { write: writeLog } as never },
+    })).toContain('Merged by PerkOS Runtime')
+  }
+  try {
+    await merge()
+    await merge()
+    expect(paths).toEqual([installs[0], installs[0]])
+    expect(installs).toHaveLength(1)
+    expect(writeLog.mock.calls.filter(([, event, entry]) => event === 'merge.phase' && entry.data.phase === 'checkout')
+      .map(([, , entry]) => entry.data.worktreeReused)).toEqual([false, true])
+    expect(writeLog.mock.calls.filter(([, event, entry]) => event === 'merge.phase' && entry.data.phase === 'cleanup')
+      .map(([, , entry]) => entry.data.worktreeRetained)).toEqual([true, true])
+    expect(writeLog.mock.calls.some(([, event, entry]) => event === 'check.finished' && entry.data.setupMode === 'warm')).toBe(true)
+    advance('package-lock.json', lock + '\n')
+    await merge()
+    expect(installs).toEqual([paths[0], paths[0]])
+  } finally {
+    // Remove the retained checkout before removing the test repository.
+    const path = paths[0] ?? installs[0]
+    if (path && existsSync(path)) sh(repo, 'worktree', 'remove', '--force', path)
+  }
+})
+
 it('prepares locked npm dependencies for both merge check copies without a setup command', async () => {
   advance('perkos.json', '{}')
   const dependencies = { 'fixture-dependency': 'file:fixture-dependency' }

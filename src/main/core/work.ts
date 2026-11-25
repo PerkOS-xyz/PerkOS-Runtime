@@ -49,7 +49,7 @@ import { cpus, loadavg } from 'node:os'
 import { BuilderRoom, RAMP_STEP_MS } from './builder-room'
 import { basename, isAbsolute, join, matchesGlob, relative } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
+import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
@@ -2085,15 +2085,15 @@ export class Work extends Service {
     if (stage.kind === 'legacy') {
       const agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
+      const project = this.ctx.projects.project(task.projectId)
+      const accessNotice = project && this.ctx.projects.localAssigneeAccessNotice(project, agent.runtime)
+      if (accessNotice !== undefined) {
+        const waiting = this.waitForAssignedAccess(task, accessNotice)
+        throw new Error(waiting.waitNotice)
+      }
       if (cannotRunCommands(agent)) {
         this.queueCommandRetry(task, agent, by)
         return
-      }
-      // An agent chosen on another computer is checked here, where it works.
-      const project = this.ctx.projects.project(task.projectId)
-      if (project !== undefined && !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) {
-        this.waitForBuilder(task, NO_ACCESS_BUILDER)
-        throw new Error(NO_ACCESS_BUILDER)
       }
       if (project !== undefined && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
       if (!resumed) this.checkDependencies(task, by, true)
@@ -3767,7 +3767,8 @@ export class Work extends Service {
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
       task = current
-      if (!this.ctx.projects.boardColumns(task.projectId) && task.ownerNode !== undefined && this.assignedAgent(task) === undefined) await this.pickAgent(taskId)
+      if (!this.ctx.projects.boardColumns(task.projectId) && task.ownerNode !== undefined && !this.runs.has(taskId)
+        && !this.deferred.has(taskId) && this.assignedAgent(task) === undefined) await this.pickAgent(taskId)
     } catch (error) {
       this.logStartRefused(taskId, error, by)
       throw error
@@ -3791,9 +3792,22 @@ export class Work extends Service {
     return agentId
   }
 
+  assignedAccessNotice(task: Task): string | undefined {
+    if (task.agentId === undefined || !this.ctx.projects.owns(task) || this.ctx.projects.boardColumns(task.projectId)) return undefined
+    const agent = this.ctx.bots.get(task.agentId)
+    const project = this.ctx.projects.project(task.projectId)
+    return agent && project && this.ctx.projects.localAssigneeAccessNotice(project, agent.runtime)
+  }
+
   private waitForBuilder(task: Task, waitNotice: string): Task {
     if (task.waitNotice === waitNotice && task.agentId === undefined && task.dispatchState === undefined) return task
     return this.ctx.projects.record(task.id, { status: 'Backlog', agentId: null, agentName: null, dispatchState: null, error: null, waitNotice })
+  }
+
+  private waitForAssignedAccess(task: Task, reason: string): Task {
+    const waitNotice = `${reason} ${RUNTIME_ACCESS_ACTION}`
+    if (task.status === 'Backlog' && task.waitNotice === waitNotice && task.dispatchState === undefined) return task
+    return this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: null, error: null, waitNotice })
   }
 
   /**
@@ -3819,7 +3833,17 @@ export class Work extends Service {
       if (freeOnly && commandRetry === undefined) return task
       throw new Error(reason)
     }
+    const router = this.ctx.get('router')
+    const previous = commandRetry === undefined && task.agentId !== undefined ? this.ctx.bots.get(task.agentId) : undefined
     const exclusion = buildAgentExclusion(project, task.ownerNode, task.agentId)
+    const accessNotice = previous && this.ctx.projects.localAssigneeAccessNotice(project, previous.runtime)
+    const waitForAccess = (reason: string): Task => {
+      const waiting = this.waitForAssignedAccess(task, reason)
+      if (!freeOnly) throw new Error(waiting.waitNotice)
+      return waiting
+    }
+    if (accessNotice !== undefined && (router === undefined || project.router?.moves !== true || task.status !== 'Backlog'
+      || exclusion !== undefined || buildNodeExclusion(project, task.ownerNode) !== undefined)) return waitForAccess(accessNotice)
     if (exclusion !== undefined) {
       if (freeOnly && commandRetry === undefined) return task
       throw new Error(exclusion)
@@ -3837,16 +3861,21 @@ export class Work extends Service {
       if (!freeOnly) throw new Error(notice)
       return waiting
     }
-    const router = this.ctx.get('router')
     if (router !== undefined) {
       const picked = router.pick(task, eligible)
+      if (accessNotice !== undefined && (picked === undefined || (freeOnly && !picked.builder.free))) return waitForAccess(accessNotice)
       if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
       if (freeOnly && !picked.builder.free) {
         if (commandRetry !== undefined) return noBuilder()
         return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
       }
       const { builder, rule } = picked
-      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null, ...retry })
+      const assigned = accessNotice === undefined
+        ? this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null, ...retry })
+        : this.ctx.projects.reassign(taskId, {
+            ownerNode: task.ownerNode, ownerName: this.ctx.nodes.self().name, agentId: builder.id, agentName: builder.name, pin: null,
+            rebalanceNotice: `${builder.name} took over from ${previous?.name ?? task.agentName ?? 'the assigned agent'}. ${accessNotice}`,
+          })
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }

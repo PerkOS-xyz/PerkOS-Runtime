@@ -7,6 +7,13 @@ it.each([undefined, 'full', 'compact'])('passes board density %s and team option
   expect(result.exitCode).toBe(0)
 })
 
+it('waits for checkout progress in the Folders rail', async () => {
+  const result = await runShot({ view: 'board-folder-setup', chat: 'closed' })
+  expect(result.query).toMatchObject({ shot: 'board', folderSetup: 'true' })
+  expect(result.scripts[0]).toContain('.rail-folder-setup progress')
+  expect(result.exitCode).toBe(0)
+})
+
 it('writes the board chat layout proof', async () => {
   const result = await runShot({ view: 'board' })
   expect(result.scripts[1]).toContain('Only transcript may scroll')

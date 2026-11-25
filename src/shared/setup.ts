@@ -6,7 +6,7 @@ import { SPARKY_AVATAR } from './avatars'
 import type { AccessMode, Bot, Project, RosterNode, RuntimeAction, RuntimeStatus } from './contract'
 
 /** The runtimes Sparky prefers: this computer first, then the person's own subscriptions, then free models online. */
-const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'dsh', 'free']
+const SPARKY_PREFERENCE = ['builtin', 'ollama', 'claude-code', 'codex', 'grok', 'dsh', 'gemini-cli', 'free']
 
 /**
  * @param runtimes - every runtime's status.
@@ -53,6 +53,16 @@ export const NO_ACCESS_REVIEWER = 'No reachable reviewer supports the project’
 /** Older peers only announce a runtime id. Grok has always required Full access for board work. */
 export function runtimeAccess(runtime?: string, levels?: readonly AccessMode[]): readonly AccessMode[] {
   return levels ?? (runtime === 'grok' ? ['full'] : ['ask', 'full'])
+}
+
+export const ACCESS_LABEL: Record<AccessMode, string> = { ask: 'Ask first', full: 'Full access' }
+export const RUNTIME_ACCESS_ACTION = 'Choose a compatible agent or change the assigned agent’s runtime.'
+
+export function runtimeAccessNotice(label: string, levels: readonly AccessMode[], access: AccessMode, computer?: string): string | undefined {
+  if (levels.includes(access)) return undefined
+  const restriction = levels.length === 0 ? `${label} cannot build tasks.` : `${label} works only in projects with ${levels.map(level => ACCESS_LABEL[level]).join(' or ')}.`
+  const project = computer === undefined ? 'This project' : `This project on ${computer}`
+  return `${restriction} ${project} uses ${ACCESS_LABEL[access]}.`
 }
 
 /** A peer must be able to take the task under both computers’ settings. */
@@ -152,7 +162,7 @@ export type ModelAdvice =
   | { kind: 'offline' }
 
 /** The subscriptions Sparky names first, in order. */
-const SUBSCRIPTIONS = ['claude-code', 'codex', 'grok', 'dsh']
+const SUBSCRIPTIONS = ['claude-code', 'codex', 'grok', 'dsh', 'gemini-cli']
 
 /**
  * @param runtimes - every runtime's status.

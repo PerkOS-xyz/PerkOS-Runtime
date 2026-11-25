@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
+import boardViews from '../src/renderer/src/capture-views/board.shot.mjs'
 import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
 const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
@@ -24,6 +25,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', 'full', 'board', false, 'closed'],
   ['closed', undefined, 'task-agent-note', true, 'closed'],
   ['closed', undefined, 'task-review-note', false, 'closed'],
+  ['closed', undefined, 'board-folder-setup', false, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
@@ -35,9 +37,10 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false, active = false) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}${active ? '&active=true' : ''}`)
   const noteView = taskAgentNoteViews.find(candidate => candidate.name === view)
-  if (noteView) {
+  const fixture = noteView ?? boardViews.find(candidate => candidate.name === view && candidate.query)
+  if (fixture) {
     const params = new URLSearchParams(location.search)
-    for (const [name, value] of Object.entries(noteView.query)) params.set(name, value)
+    for (const [name, value] of Object.entries(fixture.query)) params.set(name, value)
     history.replaceState({}, '', `/?${params}`)
   }
   const previousApi = window.perkos
@@ -84,6 +87,13 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'board-folder-setup') {
+      expect(host.querySelector(fixture.ready)?.value).toBe(42)
+      expect(host.querySelector('.rail-folders').textContent).toContain('Linux workstation has no checked folder')
+      expect(host.querySelector('.board-card-waits').textContent).toContain('Linux workstation has no checked folder')
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'task-agent-note') {
       expect(host.querySelector(noteView.ready)?.rows).toBe(3)
       expect(errors).not.toHaveBeenCalled()

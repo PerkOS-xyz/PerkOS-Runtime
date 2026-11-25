@@ -1,0 +1,282 @@
+[
+  {
+    "key": "rail-focus",
+    "name": "Keep keyboard focus inside the open sidebar.",
+    "prompt": "At widths where the sidebar overlays the page, make the covered content inert and keep Tab and Shift+Tab within the open navigation. Close it on successful navigation and return focus to the opener on dismissal or to the destination after navigation. Give compact rail buttons stable accessible names. Preserve number shortcuts and the settings save guard. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, src/renderer/src/styles.css, tests/app-shell-focus.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "The focused interaction test covers Escape, tab wrapping, icon names and a blocked navigation. Exercise both sides of the 1100 px breakpoint in Electron and verify focus stays visible.",
+    "waits": []
+  },
+  {
+    "key": "home-composer",
+    "name": "Keep the Home composer visible in a short window.",
+    "prompt": "Give the conversation on Home a stable composer and let the transcript scroll independently. At short heights reduce space used by the greeting and Sparky artwork so the text field and send control are visible without scrolling the whole pane. Keep the Home review actions, first-day tools, model recovery and accessible voice controls. Compact the Home greeting and prompt chips while a conversation is open. Keep the composer and Send in the viewport at 1024×700 and show the latest actionable proposal when opening the conversation. Align visual and keyboard order in the single-column layout and keep Home status and the composer reachable while streaming. Use existing tokens and reduced-motion rules. Limit shared composer changes to Home behavior. Exact files allowed to change are src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, src/renderer/src/capture-views/home-composer.shot.mjs, src/renderer/src/capture-views/home-composer.test.mjs, src/renderer/src/chat/Conversation.tsx, tests/home-layout.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Home captures at 1440×900 and 1024×700 show the entire composer with a populated transcript. The composer capture check verifies that scrolling the transcript leaves its bounds unchanged and that long content and model recovery still have room. At 1440×900 and 1024×700, capture idle chat, an actionable proposal with its buttons visible, and model recovery with a reachable composer. Check focus after opening history or sending, preserve scroll while reading older messages, and verify tab order and reduced motion.",
+    "waits": ["rail-focus"]
+  },
+  {
+    "key": "chat-layout",
+    "name": "Give the active conversation room in narrow windows.",
+    "prompt": "Keep the directory beside the conversation at wide widths. At narrow widths, let the person return to the agent list with one obvious control and restore focus to the selected agent. Keep search, selection, drafts and offline send behavior. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/chat/ChatsView.tsx, src/renderer/src/styles.css, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Chat tests cover opening the list and restoring focus without losing the selected conversation. Live Chat captures at 1440×900 and 1024×700 and a narrow resize show an unobstructed composer and a reachable agent list.",
+    "waits": ["rail-focus", "home-composer"]
+  },
+  {
+    "key": "notice-placement",
+    "name": "Keep floating notices clear of the controls people are using.",
+    "prompt": "Anchor the notice stack in the shared frame clear of composer controls and scrollable content actions. Bound the stack on short windows and make dismissing a focused notice return focus to a sensible visible control. Preserve task opening, sticky notices, hover and focus pause, the preference and five-second dwell. Exact files allowed to change are src/renderer/src/AppShell.tsx, src/renderer/src/Toasts.tsx, src/renderer/src/styles.css, tests/toasts.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Toast tests cover opening, timed dismissal, pause and dismissing with focus. Live 1024×700 captures show multiple notices with Home, regular chat and project chat composers fully usable.",
+    "waits": ["rail-focus", "home-composer", "chat-layout"]
+  },
+  {
+    "key": "project-status",
+    "name": "Keep the project status strip readable with long waiting labels.",
+    "prompt": "Reserve room for the project title. Let status and its existing waiting filters wrap within a restrained vertical allowance and put lower-priority actions in the existing overflow at narrow sizes. Preserve work counts, filter actions and reset, and leave task columns and cards intact. Group secondary header actions, keep task and attention controls prominent, and make the waiting status and reset accessible without hover. Add keyboard tab navigation and panel labels. Verify small status text and the Light breadcrumb against their rendered backgrounds and correct insufficient contrast using existing theme tokens. Preserve the board layout and all existing shortcuts. Exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/styles.css, tests/shot-board.test.jsx, src/renderer/src/work/project-header.ts, tests/project-header.test.ts, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Board fixture checks and idle builder captures at 1440×900 and 1024×700 show readable labels and a keyboard-reachable filter and reset. Compare the default and maximized board with the editor and chat still taking their assigned space. Test arrow navigation, selected panel semantics and wait filter reset. Capture both sizes in Default, PerkOS Light and Ethereum, including More at the smaller size.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement"]
+  },
+  {
+    "key": "rail-labels",
+    "name": "Make Settings and the active business easy to find.",
+    "prompt": "Label the profile entrance Settings in the expanded rail and keep its accessible name in the compact rail. Clarify which destinations belong to the current business and use Computers consistently for the Nodes destination and heading. Keep link and device settings actions, project shortcuts and business switching. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/AppShell.tsx, src/renderer/src/settings/UserMenu.tsx, src/renderer/src/nav/TopBar.tsx, src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/app-shell-focus.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Rail tests check labels and current state for expanded and compact navigation. Home, Computers and Settings captures show clear entry points and consistent names. Verify numbers still open their original destinations.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status"]
+  },
+  {
+    "key": "shared-controls",
+    "name": "Use one readable control and text scale across the shell.",
+    "prompt": "Align scoped shell, chat-directory and settings styles for headers, search fields, compact labels, buttons and visible focus. Use 14 px for common control and body text and at least 12 px for essential metadata. Keep offline row text readable and preserve theme accents and the existing fonts. Leave board cards and map styles alone. Exact files allowed to change are src/renderer/src/styles.css, tests/shot-settings.test.jsx, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Settings and Chat checks preserve search behavior. Measure actual text and focus contrast on default, PerkOS Light and Ethereum surfaces and verify long labels at both window sizes.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels"]
+  },
+  {
+    "key": "chat-recovery",
+    "name": "Make it possible to recover directly from an empty or unavailable chat.",
+    "prompt": "Offer one permitted action for an empty directory, a search with no results and a missing or unreachable selection. Focus the appropriate list, search or destination control and keep the state copy plain and specific. Preserve the ability to queue messages for linked agents that remain listed but are offline. Exact files allowed to change are src/renderer/src/App.tsx, src/renderer/src/chat/ChatsView.tsx, tests/chat-list.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Interaction tests distinguish empty, no matches and unavailable states and check their recovery actions with local and linked permissions. Verify offline queueing independently in the live app.",
+    "waits": ["rail-focus", "chat-layout", "rail-labels", "shared-controls"]
+  },
+  {
+    "key": "shell-motion",
+    "name": "Keep shell updates steady and honor reduced motion.",
+    "prompt": "Keep notice countdown motion off the layout path and avoid displacement of focused controls during shell transitions. Use brief opacity changes where a transition helps, and stop decorative welcome motion and notice animation under reduced motion. Preserve timing, sticky behavior and task links. Exact files allowed to change are src/renderer/src/Toasts.tsx, src/renderer/src/decorative-motion.ts, src/renderer/src/welcome/Embers.tsx, src/renderer/src/styles.css, tests/toasts.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Toast checks cover normal and reduced motion. In Electron toggle reduced motion and trigger notices and Welcome transitions repeatedly, confirming that controls stay put and focus is visible.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "chat-recovery"]
+  },
+  {
+    "key": "result",
+    "name": "Lead task review with the result and check outcome.",
+    "prompt": "Put result and check outcome ahead of decisions for Review and Done tasks, with secondary detail reachable and one main scroll region at compact size. Keep state transitions and evidence intact. The exact files allowed to change are src/renderer/src/work/Dialogs.tsx, src/renderer/src/styles.css, tests/task-dialog-layout.test.jsx, tests/task-review-rounds-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Tests verify result and check order, focus and unchanged action gating. Capture long and missing results and failing checks at both sizes.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion"]
+  },
+  {
+    "key": "proposal-result",
+    "name": "Keep Home proposal decisions recoverable.",
+    "prompt": "Show a pending decision on the Home card while the request runs and block duplicate clicks. On rejection reconcile with existing chat history, show an error at the card and restore focus if the proposal remains open. Keep spoken confirmations and completed results intact. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/chat/ProposalCard.tsx, tests/home-proposal.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Exercise delayed success, rejected requests, retry, focus return, and already resolved proposals.",
+    "waits": ["home-composer", "shell-motion"]
+  },
+  {
+    "key": "notices",
+    "name": "Connect project merge notices to the affected task and its available action.",
+    "prompt": "Link merge stalls to a task when existing project task state identifies one unambiguously. Otherwise point to the project review queue. Keep the stall payload unchanged. Group merge reason, eligible action and detailed output in task detail, preserving existing eligibility and notice dismissal. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectNotifications.tsx, src/renderer/src/work/Dialogs.tsx, tests/project-desk.test.jsx, tests/task-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test opening a linked task, safe fallback for an unidentified task, focus on return, and the available actions for waiting and failed merges. Capture open notifications and the failed merge detail.",
+    "waits": ["project-status", "shell-motion", "result"]
+  },
+  {
+    "key": "models-recovery",
+    "name": "Make each model connection show its next step and recover from errors.",
+    "prompt": "Render empty runtime/provider groups with a useful state and show action failures on the affected card for Claude Code, Codex, Grok and hosted API-key providers. Return focus from the key form on dismissal or success. Keep vendor handoffs and masked key handling. Allowed files: src/renderer/src/settings/RuntimeSection.tsx, src/renderer/src/settings/FreeProviders.tsx, tests/settings-models.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test missing, signed-out, connecting, ready and failed runtime cards and the key form's rejection, retry, Escape and focus after success. Capture expanded Claude Code, Codex and Grok setup and the open Groq key form at 1024×700 using safe fixture data.",
+    "waits": ["shell-motion"]
+  },
+  {
+    "key": "admin-chat-link",
+    "name": "Show where Sparky Admin proposals are reviewed.",
+    "prompt": "Add an Admin-only Open Sparky Admin on Home control in the Chat stage. Explain where to confirm proposals. Use the existing navigation path and open the Home conversation or focus its composer from that entry. Keep the ordinary agent stage and project chat behavior. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, tests/admin-chat-home.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "A keyboard activation reaches Home chat in one step, including with existing history. The control is absent for other agents. Capture the generic Sparky Admin Stage in an empty state and with history, using the desktop session.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "rail-labels", "chat-recovery", "shell-motion", "proposal-result"]
+  },
+  {
+    "key": "devices-pairing",
+    "name": "Make device pairing and its permissions clear before sharing a code.",
+    "prompt": "Group pairing a phone or browser, inviting a computer and connecting a local agent by what each allows. Put the existing permission explanation next to the relevant action and explain unavailable or expired codes. Move focus between the pairing action and its code or replacement, preserving the QR description and typed code. Keep reach, permissions and code lifecycle intact. Allowed files: src/renderer/src/settings/DevicesSection.tsx, src/renderer/src/settings/InviteComputer.tsx, tests/devices-section.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test access off, no usable address, code expiry, permission copy and focus on code creation and expiry. Capture device pairing and invitation permissions at 1024×700.",
+    "waits": ["shell-motion"]
+  },
+  {
+    "key": "overview-states",
+    "name": "Show which Home information is still being checked.",
+    "prompt": "Pass summary read state to Home and distinguish waiting, unavailable and confirmed empty work. Keep the last good summary on refresh errors. Keep Needs you first and preserve one-step routes to a task, question or pull request. Allowed files: src/renderer/src/App.tsx, src/renderer/src/home/HomeView.tsx, src/renderer/src/home/HomeDataPanel.tsx, tests/home-overview-states.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test initial loading, empty success, initial failure, and refresh failure with retained data. The existing direct links still open the same items.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "rail-labels", "chat-recovery", "shell-motion", "proposal-result", "admin-chat-link"]
+  },
+  {
+    "key": "computer-summary",
+    "name": "Show which computers are online before diagnostics.",
+    "prompt": "Both Nodes captures show “2 linked · 1 online now” but the first viewport gives priority to the router warning, local fingerprint, update control and load gauges. Linux workstation is named only in the board warning. Show computer names and connection states before diagnostics. Preserve router warnings, updates, fingerprints and linking. Allowed files are src/renderer/src/nodes/NodesView.tsx, src/renderer/src/styles.css, tests/nodes-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test local-only and mixed online and offline lists. Capture the summary at both proof sizes and verify update controls and warnings remain available.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result"]
+  },
+  {
+    "key": "settings-menu",
+    "name": "Make the Settings menu usable without a mouse.",
+    "prompt": "Give the menu the rail's section order, include This computer, and manage menu focus on open, arrow navigation and Escape. Keep Health in Activity and preserve existing routes and Voice availability. Allowed files: src/renderer/src/settings/UserMenu.tsx, tests/user-settings-menu.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test opening with Enter and Space, Arrow Up and Down, Escape focus return, This computer activation, Health and hidden Voice. Capture the open menu with a keyboard-focused item at both requested sizes and verify the focus indicator in PerkOS, PerkOS Light and Stellar.",
+    "waits": ["rail-labels", "shell-motion"]
+  },
+  {
+    "key": "new-task",
+    "name": "Put the new-task actions together and make start timing clear.",
+    "prompt": "In the new-task branch put Add task and Add and start beside one another, explain assignment and dependency timing, group optional scheduling fields, and preserve the draft on submission failure. The exact files allowed to change are src/renderer/src/work/Dialogs.tsx, src/renderer/src/styles.css, tests/task-dialog.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test adding, starting, waiting for dependencies, invalid input and rejected submissions. Capture the form and a recoverable error at 1024×700.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "notices", "computer-summary"]
+  },
+  {
+    "key": "plan",
+    "name": "Make focus predictable while drafting and confirming a plan with Sparky.",
+    "prompt": "Move focus to the relevant step or error as the brief becomes a draft, and restore focus when closing. Keep the existing planning and confirmation behavior. The exact files allowed to change are src/renderer/src/work/PlanDialog.tsx, src/renderer/src/work/ProjectBoard.tsx, tests/project-desk.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test keyboard entry, drafting success and failure, Escape and focus return. Capture a populated draft at 1024×700.",
+    "waits": ["project-status", "shell-motion", "notices"]
+  },
+  {
+    "key": "chat",
+    "name": "Keep the project conversation destination and keyboard focus clear.",
+    "prompt": "Clarify the header and rail destinations, show who receives a message at the composer, and keep destination and draft visible through waiting, offline and send errors. Restore focus on collapse and respect reduced motion when scrolling recipient tabs. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectChat.tsx, src/renderer/src/work/SparkyPanel.tsx, src/renderer/src/work/RemoteProjectChat.tsx, src/renderer/src/styles.css, tests/project-chat-tabs.test.jsx, tests/sparky-desk-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test destination after reopen, collapse focus, and draft retention on failure. Capture Sparky, team and offline chat at compact size and verify a streamed reply preserves scroll when reading older messages.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "notices", "computer-summary", "new-task", "plan"]
+  },
+  {
+    "key": "map-detail-layout",
+    "name": "Keep the selected computer identifiable while browsing map details.",
+    "prompt": "The scrolled Nodes map shows Add an agent, Chat and Edit while the selected computer’s heading is out of view. Keep its name visible while details scroll. Preserve the drawing, geometry, centering, animation and selection. Allowed files are src/renderer/src/nodes/NetworkMap.tsx, src/renderer/src/styles.css, tests/nodes-map.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture initial and scrolled agent actions at 1440×900 and verify the heading follows selection and the actions are keyboard accessible.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat"]
+  },
+  {
+    "key": "agent-model-action",
+    "name": "Put model recovery beside the warning in the Agents directory.",
+    "prompt": "Both Agents captures show four counters and weekly totals between Codex 1’s unavailable-model warning and Edit. Put the existing edit action beside the warning where editing is allowed. Preserve Chat, permissions and save behavior. Allowed files are src/renderer/src/agents/AgentsView.tsx, src/renderer/src/styles.css, tests/agents-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the adjacent warning and action at both sizes. Test keyboard activation and preserve restricted and offline behavior.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout"]
+  },
+  {
+    "key": "general-read-state",
+    "name": "Show which General settings were actually loaded.",
+    "prompt": "Group desktop notices separately from in-app notices and shorten duplicate help. Show pending, failed and retry states for notice preferences and the summary hour, preserving confirmed values when possible. Keep notification and update behavior. Allowed files: src/renderer/src/settings/SettingsView.tsx, tests/settings-general.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test delayed and failed reads, retry, saved values, rollback on failed save and the desktop-only count. Capture General at both requested sizes and verify Updates stays reachable.",
+    "waits": ["shell-motion"]
+  },
+  {
+    "key": "voice-controls",
+    "name": "Explain what each Sparky Admin voice control does.",
+    "prompt": "For Home and the Admin Chat stage, show that Dictate adds to the draft, Live conversation can send speech and listen again, and voice replies can be on or off. Use the existing voice state and protect the typed path and keyboard stop action. Keep ordinary agent and project composer behavior. Allowed files: src/renderer/src/App.tsx, src/renderer/src/chat/Conversation.tsx, src/renderer/src/chat/DictationButton.tsx, src/renderer/src/styles.css, tests/live-talk-loop.test.jsx, tests/dictation.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Keyboard tests cover idle, recording and stop, live on and off, mute, and microphone failure. Captures show wrapping and readable statuses at 1024×700 and 1440×900.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "chat-recovery", "shell-motion", "result", "admin-chat-link", "overview-states", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action"]
+  },
+  {
+    "key": "voice-test",
+    "name": "Keep the microphone control, status and result together.",
+    "prompt": "Place the microphone test before the secondary voice-model controls and keep Start the test and Stop and read next to the microphone and readable status. Keep the current action in place across idle, listening and result states. Show a recoverable speech model read failure and provide arrow navigation for the voice model radios. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/VoiceTests.tsx, src/renderer/src/settings/SpeechSetting.tsx, src/renderer/src/styles.css, tests/settings-voice-tab.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test focus during start and stop, silence, denied permission, failed model read, and keyboard model selection. Capture idle and listening at 1024×700 with the microphone action visible before scrolling and verify reduced motion. Scope CSS to Voice.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "general-read-state", "voice-controls"]
+  },
+  {
+    "key": "knowledge-navigation",
+    "name": "Keep Home navigation reachable while browsing knowledge.",
+    "prompt": "Keep an Overview and Map and notes switch in the dashboard shell. Browse knowledge opens Notes and focuses its heading. Restore overview scroll and focus on return. Give the Notes toolbar room to wrap within the Home panel so New note stays visible. Preserve the persisted preference, graph, map, notes and Maximize internals. Allowed files: src/renderer/src/home/HomeView.tsx, src/renderer/src/styles.css, tests/home-knowledge-navigation.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Keyboard checks cover both directions, Browse knowledge, opening and closing Maximize, and retaining overview scroll. Capture the dashboard panels and graph dialog, with New note fully visible at 1024×700.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "proposal-result", "admin-chat-link", "overview-states", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test"]
+  },
+  {
+    "key": "proposal-scope",
+    "name": "Make Home proposal scope clear before confirmation.",
+    "prompt": "Give Home proposal cards a readable heading and a visible count and scope from existing rows. Use Confirm proposal, retain expandable details and add a visible keyboard focus indicator. Keep project card and notification labels and theme comparisons intact. Allowed files: src/renderer/src/chat/ProposalCard.tsx, src/renderer/src/styles.css, tests/home-proposal.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test single and multiple actions, accessible labels and keyboard disclosure. Capture a long proposal in all three themes and verify contrast and focus.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "proposal-result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation"]
+  },
+  {
+    "key": "computer-load",
+    "name": "Distinguish computer load from available build slots.",
+    "prompt": "Label the one-minute load reading and build slots separately. Show reading, offline, no sample and failed states in words. Keep hold reasons and the computer link, and preserve the underlying metrics. Allowed files: src/renderer/src/home/HomeDataPanel.tsx, src/renderer/src/styles.css, tests/home-computer-load.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test missing and zero readings, an offline computer and a builder hold. Capture long computer names at both sizes.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "overview-states", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope"]
+  },
+  {
+    "key": "health-warnings",
+    "name": "Make Health warnings understandable alongside the computer status.",
+    "prompt": "Lead recorded warnings with the time, affected computer and a plain description, keeping original warning details. Present report loading and failure with appropriate status semantics. Preserve alert thresholds and report contents. Allowed files: src/renderer/src/settings/HealthSection.tsx, tests/health-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test a healthy computer with a recorded warning, confirmed empty, loading, read failure and keyboard access to Save a report when supported. Capture Health in Activity at 1024×700.",
+    "waits": ["shell-motion"]
+  },
+  {
+    "key": "computer-capacity",
+    "name": "Show the builder limit alongside the capacity available now.",
+    "prompt": "Display effective capacity next to the builder limit and distinguish waiting for readings from missing metrics in Pressure and load. Keep hold explanations and settings in place during live updates. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/ComputerLoadSettings.tsx, src/renderer/src/settings/BuilderLimitSetting.tsx, tests/computer-load-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test first read, normal load, memory hold and a missing metric without changing routing. Capture This computer normally and while held at both sizes.",
+    "waits": ["shell-motion", "general-read-state", "voice-test"]
+  },
+  {
+    "key": "account-status",
+    "name": "Keep Account focused on identity and make sign-in status recoverable.",
+    "prompt": "Move Checks at once on this computer and its search terms to This computer. Give account status a visible loading, error and retry path and announce cancellation while preserving the existing browser handoff announcement and sign-in flow. Allowed files: src/renderer/src/settings/SettingsView.tsx, src/renderer/src/settings/AccountSection.tsx, tests/account-section.test.jsx, tests/settings-computer-checks.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test delayed status, failed status and retry, signed-in and paired-device behavior, cancellation, and search reaching check concurrency under This computer. Capture Account at 1024×700.",
+    "waits": ["shell-motion", "general-read-state", "voice-test", "computer-capacity"]
+  },
+  {
+    "key": "settings",
+    "name": "Keep project settings save feedback in view and point to failed fields.",
+    "prompt": "Consolidate the duplicate Save and Cancel rows into one reachable action area with stable section and save feedback and expose failed fields from another section while preserving dirty-state behavior and permissions. The exact files allowed to change are src/renderer/src/work/ProjectSettings.tsx, src/renderer/src/styles.css, tests/project-settings.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test dirty and read-only states, successful save and failed save with field focus. Capture a long section and failed save at compact size.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope", "computer-load"]
+  },
+  {
+    "key": "routines",
+    "name": "Make routine loading, retry and form focus explicit.",
+    "prompt": "Distinguish loading, list failure, empty list and no eligible agents. Clear stale list errors after a successful refresh. Offer immediate retry and focus the routine name on form entry, with a stable return target after cancel or confirmed delete. The exact files allowed to change are src/renderer/src/work/ProjectRoutines.tsx, src/renderer/src/styles.css, a new test file at tests/project-routines-view.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test loading, failure and retry, empty and no-agent states, and keyboard focus after opening and closing the form. Capture the empty and creation states.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope", "computer-load", "settings"]
+  },
+  {
+    "key": "content",
+    "name": "Improve file and note recovery around Editor and Knowledge.",
+    "prompt": "Give the Editor's no-folder, no-match and read-error states an explanation or available recovery, and restore focus around the Files toggle. Announce Knowledge list loading and restore focus when returning from a note. Preserve CodeMirror sizing and graph rendering. The exact files allowed to change are src/renderer/src/work/ProjectBoard.tsx, src/renderer/src/work/ProjectFiles.tsx, src/renderer/src/knowledge/KnowledgeView.tsx, tests/project-desk.test.jsx, tests/knowledge-links.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test file-read recovery and focus on file-panel toggle, Knowledge loading and return to a note row. Capture Editor and Knowledge with chat open at both sizes.",
+    "waits": ["project-status", "shell-motion", "notices", "plan", "chat"]
+  },
+  {
+    "key": "desk-picker-status",
+    "name": "Explain which choices work when the desk catalogue is unavailable.",
+    "prompt": "The desk picker reports that PerkOS could not be reached above two saved desk choices and Blank project. Say the displayed desks can still be used. Preserve the saved date, refresh behavior and all choices. Allowed files are src/renderer/src/desks/DeskWizard.tsx, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test selection of saved desks and Blank project and capture the notice and choices at 1440×900.",
+    "waits": ["shell-motion"]
+  },
+  {
+    "key": "startup-status",
+    "name": "Make the startup status easy to read while setup is waiting.",
+    "prompt": "The Welcome screenshot shows the only current status in a small monospace line under the progress bar and above the checklist. Give the status the size and weight of supporting copy. Preserve status announcements, timing, artwork and reduced motion. Allowed files are src/renderer/src/welcome/Welcome.tsx, src/renderer/src/styles.css, tests/welcome.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the checking splash at 1440×900 and verify the status is legible without crowding the checklist. Exercise existing checking and ready states.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope", "computer-load", "settings", "routines"]
+  },
+  {
+    "key": "desk-question-layout",
+    "name": "Keep short desk questions and their previews close together.",
+    "prompt": "The compact wizard leaves about 157 pixels between the project name input and the theme preview label, with Next visible in the footer. Move the preview closer to the question. Preserve its appearance, footer access and final review. Allowed files are src/renderer/src/desks/DeskWizard.tsx, src/renderer/src/styles.css, tests/desk-wizard.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Capture the first question with the preview and Next visible at both sizes. Verify Back, validation and access to Next and Create on later steps.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope", "computer-load", "settings", "routines", "desk-picker-status", "startup-status"]
+  },
+  {
+    "key": "themes-selection",
+    "name": "Keep the selected theme and its available actions easy to find.",
+    "prompt": "Identify the selected theme in words and keep the current card and neighboring controls stable while trademark notices appear on selection or focus. Preserve the existing accessible More button names and Escape focus return. Keep filter feedback and import errors available without changing palette values or the template format. Allowed files: src/renderer/src/settings/ThemesSection.tsx, src/renderer/src/styles.css, tests/themes.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test the visible selected label, existing accessible More names, search with no matches, import failure and Escape focus return. Verify keyboard traversal across Stellar and adjacent tiles without a row jump, with captures at 1440×900 and 1024×700. Verify More stays reachable when the Stellar notice is visible.",
+    "waits": ["rail-focus", "home-composer", "chat-layout", "notice-placement", "project-status", "rail-labels", "shared-controls", "shell-motion", "result", "computer-summary", "new-task", "chat", "map-detail-layout", "agent-model-action", "voice-controls", "voice-test", "knowledge-navigation", "proposal-scope", "computer-load", "settings", "routines", "startup-status", "desk-question-layout"]
+  },
+  {
+    "key": "recent-conversations",
+    "name": "Keep recent conversations easy to resume from Home.",
+    "prompt": "Keep a quiet Conversations section when loaded and empty. Describe the capped number as the number shown. Keep Resume latest conversation as the quick action when available and the other rows in the existing Maximize dialog. Preserve business and agent routing. Allowed files: src/renderer/src/home/HomeView.tsx, tests/home-conversations.test.jsx. If anything else would need to change, stop and report instead of widening.",
+    "acceptance": "Test empty, one and more than three eligible chats, direct resume, and keyboard open, dismiss and focus return for Maximize.",
+    "waits": ["home-composer", "shell-motion", "proposal-result", "admin-chat-link", "overview-states", "knowledge-navigation"]
+  }
+]

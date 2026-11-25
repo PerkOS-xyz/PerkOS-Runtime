@@ -1,8 +1,8 @@
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { ArrowLeft, FolderOpen, MonitorSmartphone } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FolderInfo, NodeView, Org, ProjectFolderJob, ProjectFolderPreview } from '../../../shared/contract'
-import { adoptableNodes, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
+import { adoptableNodes, FOLDER_WAIT_SUFFIX, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 
@@ -122,6 +122,8 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
   const open = focused
   const teamProject = { id: project.projectId, orgId: project.orgId }
   const totals = teamTotals(projectComputers(teamProject, tasks, work, crews))
+  const folderHolds = [...new Set(tasks.filter(task => task.projectId === project.projectId)
+    .flatMap(task => task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX) ? [task.waitNotice] : []))]
   const label = business === undefined ? project.name : `${project.name} · ${business}`
   /** The node being asked to take the project on, and why the last ask failed. */
   const [adopting, setAdopting] = useState<string | undefined>()
@@ -234,7 +236,7 @@ function Row({ tasks, work, crews, project, business, focused, onBoard, nodes, h
 
           <ProjectComputers key={project.projectId} project={teamProject} tasks={tasks} work={work} crews={crews} />
 
-          <Folders project={project} nodes={nodes} here={here} editing={editing} onEdit={setEditing} />
+          <Folders holds={folderHolds} project={project} nodes={nodes} here={here} editing={editing} onEdit={setEditing} />
 
           {canAdoptFrom.length > 0 && (
             <div className="rail-project-adopt" aria-label="Work on this project from another computer">
@@ -270,7 +272,8 @@ const folderName = (folder: string): string => folder.split(/[\\/]/).filter(part
  * here: this computer's picker, or the path typed for another node, which
  * that node checks. A folder chosen here is offered, from ~, to the others.
  */
-function Folders({ project, nodes, here, editing, onEdit }: {
+function Folders({ holds, project, nodes, here, editing, onEdit }: {
+  holds: string[]
   project: JoinedProject
   nodes: NodeView[]
   here: FolderInfo | undefined
@@ -313,6 +316,7 @@ function Folders({ project, nodes, here, editing, onEdit }: {
   return (
     <div className="rail-folders" aria-label="Where its agents work on each computer">
       <span className="rail-project-adopt-head" title="Folders">Folders</span>
+      {holds.map(hold => <span key={hold} className="rail-folder-path" data-none="true" role="status">{hold}</span>)}
       <ul>
         {rows.map(chip => (
           <li key={keyOf(chip)} className="rail-folder" data-set={chip.folderReady === true} data-offline={chip.offline}>
@@ -329,11 +333,13 @@ function Folders({ project, nodes, here, editing, onEdit }: {
             >
               {chip.folder === undefined ? 'Choose' : 'Change'}
             </button>}
-            {chip.folderReady === true && chip.folder !== undefined
+            {!chip.folderProvisioning && chip.folderReady === true && chip.folder !== undefined
               ? <code className="rail-folder-path" title={chip.folder}>{folderName(chip.folder)}</code>
-              : <span className="rail-folder-path" data-none="true" title={chip.folder}>Choose its folder to receive tasks</span>}
-            {!onDevice && chip.folderProvisioning && <CheckoutSetup projectId={project.projectId} chip={chip} />}
-            {editing === keyOf(chip) && (
+              : !chip.folderProvisioning && <span className="rail-folder-path" data-none="true" title={chip.folder ?? 'Automatic setup requires a verified GitHub origin and a computer that supports it.'}>Choose its folder to receive tasks</span>}
+            {chip.folderProvisioning
+              ? <CheckoutSetup projectId={project.projectId} chip={chip} canSetUp={!onDevice} />
+              : chip.offline && <span className="rail-folder-field" role="status">Offline</span>}
+            {!onDevice && !chip.offline && editing === keyOf(chip) && (
               <div className="rail-folder-field">
                 <FolderPathField
                   example={chip.nodeId === undefined ? here?.example ?? '~/Projects' : '~/Projects'}
@@ -353,25 +359,38 @@ function Folders({ project, nodes, here, editing, onEdit }: {
 
 const space = (bytes: number) => (bytes / 1024 ** 3).toFixed(1) + ' GiB'
 
-function CheckoutSetup({ projectId, chip: { nodeId, offline, folderReady } }: { projectId: string; chip: NodeChip }) {
+function CheckoutSetup({ projectId, chip: { nodeId, name, offline, folderReady, folder }, canSetUp }: {
+  projectId: string
+  chip: NodeChip
+  canSetUp: boolean
+}) {
   const [job, setJob] = useState<ProjectFolderJob | undefined>()
   const [preview, setPreview] = useState<ProjectFolderPreview | undefined>()
-  const [path, setPath] = useState('')
+  const [path, setPath] = useState<string>()
   const [checking, setChecking] = useState(false)
   const [problem, setProblem] = useState<string | undefined>()
+  const pending = useRef(false)
+  const revision = useRef(0)
+  const [readProblem, setReadProblem] = useState(false)
   useEffect(() => {
-    if (offline) return
+    revision.current += 1
+    setPreview(undefined)
+    if (offline || !canSetUp) return
     let current = true
     let polling = false
     const read = async () => {
-      if (polling) return
+      if (polling || pending.current) return
       polling = true
+      const before = revision.current
       try {
         const state = nodeId === undefined ? await window.perkos.projects.folderJob(projectId)
           : await window.perkos.nodes.call<ProjectFolderJob | undefined>(nodeId, 'projects.folderJob', [projectId])
-        if (current) setJob(state)
+        if (current && before === revision.current) {
+          setJob(state)
+          setReadProblem(false)
+        }
       } catch {
-        // An older peer may not support provisioning. Manual folder selection is still available.
+        if (current && before === revision.current) setReadProblem(true)
       } finally {
         polling = false
       }
@@ -379,25 +398,30 @@ function CheckoutSetup({ projectId, chip: { nodeId, offline, folderReady } }: { 
     void read()
     const timer = setInterval(() => void read(), 1500)
     return () => { current = false; clearInterval(timer) }
-  }, [nodeId, offline, projectId])
+  }, [canSetUp, nodeId, offline, projectId])
 
   const run = async (work: () => Promise<void>) => {
+    if (pending.current) return
+    pending.current = true
+    revision.current += 1
     setChecking(true)
     setProblem(undefined)
     try { await work() }
     catch (error) { setProblem(error instanceof Error ? error.message : String(error)) }
-    finally { setChecking(false) }
+    finally { pending.current = false; setChecking(false) }
   }
-  const check = () => run(async () => {
+  const check = (input: string) => run(async () => {
     setPreview(undefined)
-    const destination = path.trim() || undefined
-    setPreview(nodeId === undefined ? await window.perkos.projects.folderPreview(projectId, destination)
-      : await window.perkos.nodes.call<ProjectFolderPreview>(nodeId, 'projects.folderPreview', destination === undefined ? [projectId] : [projectId, destination]))
+    const destination = input.trim() || undefined
+    const before = revision.current
+    const result = nodeId === undefined ? await window.perkos.projects.folderPreview(projectId, destination)
+      : await window.perkos.nodes.call<ProjectFolderPreview>(nodeId, 'projects.folderPreview', destination === undefined ? [projectId] : [projectId, destination])
+    if (before === revision.current) setPreview(result)
   })
   const confirm = (consent: string) => run(async () => {
+    setPreview(undefined)
     setJob(nodeId === undefined ? await window.perkos.projects.folderStart(projectId, consent)
       : await window.perkos.nodes.call<ProjectFolderJob>(nodeId, 'projects.folderStart', [projectId, consent]))
-    setPreview(undefined)
   })
   const cancel = (id: string) => run(async () => {
     if (nodeId === undefined) await window.perkos.projects.folderCancel(projectId, id)
@@ -406,34 +430,50 @@ function CheckoutSetup({ projectId, chip: { nodeId, offline, folderReady } }: { 
 
   const active = job?.state === 'checking' || job?.state === 'cloning' || job?.state === 'verifying'
   const states = { checking: 'Checking', cloning: 'Cloning', verifying: 'Verifying', ready: 'Ready', canceled: 'Canceled', failed: 'Failed', interrupted: 'Interrupted' }
+  const retry = job?.state === 'failed' || job?.state === 'canceled' || job?.state === 'interrupted'
+  const input = path ?? (retry ? job.destination : '')
+  const readyPath = folderReady ? folder : preview?.status === 'ready' ? preview.destination : undefined
+  const lastStatus = folderReady ? 'ready' : job !== undefined && job.state !== 'ready' ? states[job.state].toLowerCase() : 'needs setup'
+  const offer = preview?.status === 'confirm' ? preview : undefined
+
   return <div className="rail-folder-field rail-folder-setup">
-    {offline && <p role="status">Offline{job === undefined ? '' : ` · Last reported ${states[job.state].toLowerCase()}`}</p>}
-    {!offline && job !== undefined && (job.state !== 'ready' || folderReady) && <div role="status">
-      {states[job.state]}{active && job.phase ? ` · ${job.phase}` : ''}
-      {job.state === 'ready' && <code title={job.destination}>{job.destination}</code>}
-      {job.state === 'cloning' && <progress aria-label="Checkout progress" max={100} value={job.percent} />}
-      {job.error && <p>{job.error}</p>}
-    </div>}
-    {!offline && active && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void cancel(job.id)}>Cancel setup</button>}
-    {!offline && !folderReady && !active && <>
-      <label>Destination <input value={path} placeholder="Default folder on this computer" onChange={event => {
-        setPath(event.currentTarget.value)
-        setPreview(undefined)
-      }} /></label>
-      <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void check()}>{checking ? 'Checking…' : 'Preview checkout'}</button>
+    {offline ? <p role="status">Offline · Last reported {lastStatus}</p>
+      : readyPath !== undefined ? <div role="status">Ready<code>{readyPath}</code></div>
+      : job !== undefined && job.state !== 'ready' ? <div role="status">
+        {states[job.state]}{active && job.phase ? ` · ${job.phase}` : ''}
+        {active && <>
+          <code>{job.destination}</code>
+          <progress aria-label="Checkout progress" max={100} value={job.percent} />
+        </>}
+        {job.error && <p>{job.error}</p>}
+      </div> : <p role="status">Needs setup</p>}
+    {!offline && canSetUp && <>
+      {readProblem && <p role="status">Couldn’t read checkout progress on {name}. Check that the computer is reachable and up to date.</p>}
+      {active && readyPath === undefined && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void cancel(job.id)}>Cancel setup</button>}
+      {readyPath === undefined && !active && <>
+        <label>Destination <input value={input} disabled={checking} placeholder="Default folder on this computer" onChange={event => {
+          setPath(event.currentTarget.value)
+          setPreview(undefined)
+        }} /></label>
+        {offer === undefined && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void check(input)}>
+          {checking ? 'Checking…' : retry ? 'Retry setup' : 'Preview checkout'}
+        </button>}
+        {offer !== undefined && <div>
+          <p>{offer.proposal.repository.owner}/{offer.proposal.repository.name}</p>
+          <p><code>{offer.proposal.destination}</code></p>
+          {offer.volumes?.map(volume => <p key={volume.kind}>{space(volume.availableBytes)} free on {volume.path}</p>)}
+          {offer.consent === undefined
+            ? <p role="alert">Confirmation is unavailable. Choose the folder manually or preview again.</p>
+            : <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void confirm(offer.consent!)}>
+              {offer.proposal.action === 'clone' ? `Clone on ${nodeId === undefined ? 'this computer' : name}` : 'Use existing checkout'}
+            </button>}
+          <button type="button" className="rail-folder-change" disabled={checking} onClick={() => setPreview(undefined)}>Cancel</button>
+        </div>}
+        {preview?.status === 'blocked' && <p role="alert">{preview.reason === 'occupied'
+          ? `${preview.destination} is occupied. Choose another folder.`
+          : preview.volumes.map(volume => `${space(volume.availableBytes)} free on ${volume.path}. Free up space to reach ${space(volume.requiredBytes)}.`).join(' ')}</p>}
+      </>}
+      {problem !== undefined && <p role="alert">{problem}</p>}
     </>}
-    {!offline && !active && preview?.status === 'confirm' && <div>
-      <p>{preview.proposal.repository.owner}/{preview.proposal.repository.name}</p>
-      <p><code>{preview.proposal.destination}</code></p>
-      {preview.volumes?.map(volume => <p key={volume.kind}>{space(volume.availableBytes)} free on {volume.path}</p>)}
-      {preview.consent !== undefined && <button type="button" className="rail-folder-change" disabled={checking} onClick={() => void confirm(preview.consent!)}>
-        {preview.proposal.action === 'clone' ? 'Clone here' : 'Use existing checkout'}
-      </button>}
-      <button type="button" className="rail-folder-change" disabled={checking} onClick={() => setPreview(undefined)}>Cancel</button>
-    </div>}
-    {!offline && preview?.status === 'blocked' && <p role="status">{preview.reason === 'occupied'
-      ? 'This destination is occupied. Choose another folder.'
-      : preview.volumes.map(volume => `${space(volume.availableBytes)} free on ${volume.path}. Free up space to reach ${space(volume.requiredBytes)}.`).join(' ')}</p>}
-    {problem !== undefined && <p role="alert">{problem}</p>}
   </div>
 }
