@@ -62,11 +62,23 @@ The focused benchmark ran two check slots with one build and two merge checks pe
 | 2 | 1/1/1 / 2 | 0.000 / 0.000 / 9.215 | 9.215 / 9.315 / 8.417 | 17.631 | 5.820 / 5.820 |
 
 
-Every trial peaked at its starting load, and baseline load varied across trials. Lower peak load remains unverified. Focused regression tests cover delayed admission and queued cancellation for budgets 2, 3 and 4, and a standalone cap check observed one effective worker with four reserved. Expected direct time savings remain **0 seconds** pending full-suite measurements.
+Every focused trial peaked at its starting load, and baseline load varied across trials. Focused regression tests cover delayed admission and queued cancellation for budgets 2, 3 and 4, and a standalone cap check observed one effective worker with four reserved.
 
-### Full-suite benchmark handoff
+### Controlled full-suite benchmarks
 
-The builder is authorized to run affected test files only. The coordinator needs to measure the overlapping full-suite runs on an eligible merger node.
+The coordinator ran one trial per budget on PerkOS with 12 logical cores and Node v24.22.1, using revision `35064688ead52f1ba7d474f9ebaa19a902c05d1d`. Each trial ran two overlapping full suites through CheckLine from separate checkouts with locked dependencies. Checkout and dependency setup were outside the timed portion. Starting one-minute loads differed by less than one point.
+
+| Budget | Effective workers A / B | Queue A / B (ms) | Full suite A / B (s) | Both checks finished (s) | One-minute load start / peak |
+| ---: | --- | --- | --- | ---: | --- |
+| 2 | 1 / 1 | 0 / 0 | 1143.24 / 1141.96 | 1143.25 | 4.73 / 17.10 |
+| 3 | 2 / 1 | 0 / 0 | 588.27 / 1142.38 | 1142.38 | 5.39 / 14.19 |
+| 4 | 2 / 2 | 0 / 0 | 611.23 / 609.95 | 611.23 | 4.67 / 11.13 |
+
+All six suites passed. Budget 4 completed the pair about 531–532 seconds sooner than budgets 2 and 3. Peak one-minute load above baseline was 12.37, 8.81 and 6.46 for budgets 2, 3 and 4, respectively. Expected production savings remain **0 seconds** pending comparison with prior production behavior.
+
+Studio retains `budget-2.json`, `budget-3.json`, `budget-4.json` and the report in `/Users/zknexus/perkos-work/task-714-benchmark.ZV4sRa`. The coordinator retains the runner logs and baseline samples.
+
+### Full-suite benchmark reproduction
 
 1. Reserve one quiet merger node with at least four available CPUs and pause unrelated checks. Record the app-verified candidate revision and, if different, its candidate tree. Have the app provision two fresh isolated candidate directories per budget, using that revision and identical locked dependencies. Each directory needs its own writable checkout, dependencies and test caches. Complete setup before timing and use the same revision for the harness checkout.
 2. Save the harness below as `.perkos/proof/worker-budget-full.mts` in the harness checkout. Run the following from that checkout once per budget in order 2, 3, 4, with the budget's two absolute candidate paths and an existing, empty absolute proof directory. Before each trial, wait for both previous checks to exit and for `node -p "require('node:os').loadavg()[0]"` to settle near the quiet baseline. Record the baseline range. Clearing the inherited cap lets the trial exercise the configured budget while still honoring the checkout's Vitest cap.
@@ -77,7 +89,7 @@ The builder is authorized to run affected test files only. The coordinator needs
      > "$PROOF_DIR/budget-$BUDGET.json"
    ```
 
-3. Attach the three JSON records and six runner logs to task proof. Report revision, node, starting and peak one-minute load, effective workers per check and in aggregate, queue waits from submission to admission, both full-suite command durations, and pair wall time. Checkout and setup are outside command timing. A failed suite, missing worker report, mismatched effective counts or missing overlap invalidates the trial. Keep its logs and rerun in fresh directories. Compare budgets 2 and 3 against 4 at comparable starting loads, using both the absolute peak and its increase over the starting load. Keep the savings estimate at 0 seconds unless the full-suite measurements support changing it.
+3. Attach the three JSON records and six runner logs to task proof. Report revision, node, starting and peak one-minute load, effective workers per check and in aggregate, queue waits from submission to admission, both full-suite command durations, and pair wall time. Checkout and setup are outside command timing. A failed suite, missing worker report, mismatched effective counts or missing overlap invalidates the trial. Keep its logs and rerun in fresh directories. Compare budgets 2 and 3 against 4 at comparable starting loads, using both the absolute peak and its increase over the starting load. Compare with prior production behavior before revising the production savings estimate.
 
 <details>
 <summary>Full-suite benchmark harness</summary>
