@@ -29,6 +29,7 @@ beforeEach(() => {
   window.perkos = {
     bots: { create: vi.fn(async draft => ({ id: 'b1', ...draft })), update: vi.fn(async (id, draft) => ({ id, ...draft })) },
     runtimes: { refresh: vi.fn(async () => {}) },
+    onEvent: () => () => {},
   }
   container = document.body.appendChild(document.createElement('div'))
   root = createRoot(container)

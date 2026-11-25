@@ -68,8 +68,11 @@ export function useNodes() {
   const updateBot = (nodeId: string, previous: Bot, bot: Bot): void => {
     setTeams(current => {
       const team = current[nodeId]
-      if (team === undefined || !team.bots.includes(previous)) return current
-      return { ...current, [nodeId]: { ...team, bots: team.bots.map(item => item === previous ? bot : item) } }
+      if (team === undefined) return current
+      return { ...current, [nodeId]: { ...team, bots: team.bots.map(item => {
+        if (item.id !== previous.id) return item
+        return item.accessCheck && item.accessCheck.at > (bot.accessCheck?.at ?? 0) ? { ...bot, accessCheck: item.accessCheck } : bot
+      }) } }
     })
   }
 

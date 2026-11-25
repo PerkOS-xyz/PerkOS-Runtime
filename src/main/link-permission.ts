@@ -15,7 +15,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
   [talk, `tasks.note chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
   [approve, 'tasks.reviewAgain tasks.sendBack projects.setMergeAfterApproval projects.setMerger'],
-  [agents, 'bots.create bots.update bots.remove bots.copy'],
+  [agents, 'bots.create bots.update bots.remove bots.copy bots.checkAccess'],
   [settings, `tasks.writeFile tasks.finishEditing chats.setAccess chats.pickFolder chats.setFolderPath chats.clearFolder
     desks.create desks.pickFolder desks.look orgs.create orgs.rename reports.setDailyHour notices.setPrefs notices.test
     runtimes.act projects.create projects.adopt projects.update projects.remove projects.pickFolder projects.setFolderPath projects.folderPreview
@@ -317,6 +317,10 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     const assigned = method === 'tasks.update' ? field(second, 'agentId')
       : method === 'tasks.moveWaitingBuild' ? third : method === 'router.handover' ? field(second, 'agentId') : undefined
     return allow(assigned === undefined || includesId(permission.agents, assigned))
+  }
+  if (method === 'bots.checkAccess') {
+    return allow(includesId(permission.agents, first)
+      && (second == null || (includesId(permission.projects, second) && !localOnly(ctx, second))))
   }
   if (method.startsWith('bots.')) {
     return allow(method === 'bots.create' || method === 'bots.copy' ? permission.agents === 'all' : includesId(permission.agents, first))

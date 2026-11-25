@@ -28,10 +28,10 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
     const business = byId.get(bot.id)?.business
     return bot.orgId === undefined || business === undefined ? [] : [[bot.orgId, business] as const]
   }))
-  return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil }) => {
+  return bots?.map(({ id, name, role, runtime, orgId, avatar, commandDeniedUntil, accessCheck }) => {
     const agent = byId.get(id)
     return {
-      id, name, role, runtime, commandDeniedUntil,
+      id, name, role, runtime, commandDeniedUntil, accessCheck,
       business: orgId === undefined ? undefined : businessOf(orgId) ?? agent?.business ?? businesses.get(orgId) ?? orgId,
       sparky: avatar === SPARKY_AVATAR,
       accessLevels: (agent?.runtime === undefined || agent.runtime === runtime ? agent?.accessLevels : undefined) ?? byRuntime.get(runtime),

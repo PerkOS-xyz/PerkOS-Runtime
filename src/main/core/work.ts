@@ -56,6 +56,8 @@ import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, Build
 import { buildAgentExclusion, buildNodeExclusion, neverStarted } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
+import { agentAccessBlock } from '../../shared/agent-access'
+import { buildWorkspace, runAgentAccess } from './agent-access'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { leftover, wasMerged } from '../../shared/leftover'
@@ -63,7 +65,7 @@ import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removePublishedWorktree } from './git'
 import { CheckCache } from './check-cache'
-import { checkJournal, isSafeCheck, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
+import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
@@ -494,6 +496,7 @@ export class Work extends Service {
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
+  private readonly accessChecks = new Map<string, { stop: AbortController; project?: Project }>()
   private readonly reconciling = new Map<string, Promise<PullRequestState>>()
 
   constructor(ctx: Context, config: WorkConfig) {
@@ -502,6 +505,7 @@ export class Work extends Service {
       this.disposed = true
       this.activity.dispose()
       this.sizeRetryStop.abort()
+      for (const check of this.accessChecks.values()) check.stop.abort()
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
@@ -532,7 +536,30 @@ export class Work extends Service {
       }
       retryReviews()
     }
+    const changedAccess = (before: Project, after: Project): boolean =>
+      before.folder !== after.folder || before.access !== after.access || JSON.stringify(before.allow) !== JSON.stringify(after.allow)
+    let accessProjects = new Map(ctx.projects.list().map(project => [project.id, project]))
+    ctx.on('bots/accessChanged', agent => {
+      const available = ctx.projects.list().filter(project => project.folder !== undefined && (agent.orgId === undefined || project.orgId === agent.orgId))
+      const previous = this.accessChecks.get(agent.id)
+      const project = available.find(project => project.id === previous?.project?.id) ?? available[0]
+      previous?.stop.abort()
+      if (project) this.checkAgentAccess(agent.id, project)
+    })
+    ctx.on('projects/changed', projects => {
+      const previous = accessProjects
+      accessProjects = new Map(projects.map(project => [project.id, project]))
+      for (const project of projects) {
+        const before = previous.get(project.id)
+        if (!before?.folder || !project.folder || !changedAccess(before, project)) continue
+        for (const agent of ctx.bots.list()) {
+          if (agent.orgId !== undefined && agent.orgId !== project.orgId) continue
+          this.checkAgentAccess(agent.id, project)
+        }
+      }
+    })
     ctx.on('bots/changed', () => {
+      for (const [id, check] of this.accessChecks) if (!ctx.bots.get(id)) check.stop.abort()
       reviewersChanged()
       this.next()
     })
@@ -2142,6 +2169,8 @@ export class Work extends Service {
         && (task.agentId !== seat.agentId || task.ownerNode !== seat.nodeId)) {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
+      const accessBlock = agentAccessBlock(agent.accessCheck)
+      if (accessBlock) throw new Error(accessBlock)
       if (cannotRunCommands(agent)) throw new Error(`${agent.name} cannot run commands.`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
       const exclusion = buildAgentExclusion(project, self, agent.id) ?? (neverStarted(task) ? buildNodeExclusion(project, self) : undefined)
@@ -5789,6 +5818,35 @@ export class Work extends Service {
     }
   }
 
+  checkAgentAccess(id: string, project?: Project): void {
+    const agent = this.ctx.bots.get(id)
+    if (!agent) throw new Error('That agent no longer exists.')
+    if (this.gone()) throw new Error('PerkOS is stopping.')
+    if (project && agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error('Choose a project in this agent’s business.')
+    const previous = this.accessChecks.get(id)
+    if (previous && !previous.stop.signal.aborted && previous.project?.id === project?.id
+      && previous.project?.folder === project?.folder && previous.project?.access === project?.access
+      && JSON.stringify(previous.project?.allow) === JSON.stringify(project?.allow)) return
+    previous?.stop.abort()
+    const stop = new AbortController()
+    this.accessChecks.set(id, { stop, ...(project && { project }) })
+    void runAgentAccess(project, join(this.dataDir, 'access-checks'), stop.signal, async (prompt, workspace, signal, onTool) => {
+      const journal = new RunJournal(this.ctx, 'build', { agentId: id })
+      try {
+        // Agent management can be delegated without granting execution of arbitrary instructions.
+        return await this.askRuntime({ ...agent, name: 'PerkOS access check', instructions: '' }, prompt, signal, journal, undefined, workspace,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, false, undefined, onTool)
+      } finally {
+        journal.finish(signal)
+      }
+    }).then(result => {
+      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result)
+    }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
+    }).finally(() => {
+      if (this.accessChecks.get(id)?.stop === stop) this.accessChecks.delete(id)
+    })
+  }
+
   private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, worktree: string | undefined, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
@@ -5817,9 +5875,7 @@ export class Work extends Service {
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = await readChecks(folder, checkout.path).catch(() => [])
-      const checkCmds = checks.map(c => c.command).filter(isSafeCheck)
-      const extraAllow = [...(project.allow ?? []), ...checkCmds]
-      const workspace = { folder, access: project.access ?? 'ask', taskId, ...(extraAllow.length === 0 ? {} : { allow: extraAllow }) }
+      const workspace = buildWorkspace(project, folder, taskId, checks)
       try {
         const current = this.ctx.projects.project(project.id)
         if (!('error' in picked) && current?.desk?.descriptor?.seats.some(seat => seat.uses?.length)) {
@@ -6396,11 +6452,15 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
     if ('error' in picked) throw new Error(picked.error)
+    if (accessTool && workspace && (picked.runtime.id === 'session' || picked.runtime.id !== agent.runtime
+      || !runtimeAccess(picked.runtime.id, picked.runtime.accessLevels).includes(workspace.access))) {
+      throw new Error('The configured runtime cannot use this workspace.')
+    }
     if (planning && (workspace !== undefined || ['codex', 'session'].includes(picked.runtime.id))) {
       throw new Error('The assigned planner requires a runtime that supports tool-free chat.')
     }
@@ -6413,12 +6473,13 @@ export class Work extends Service {
     let afterTool = false
     const command = (outcome: CommandOutcome): void => {
       if (this.gone()) return
-      if (outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+      if (!accessTool && outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
       onCommand?.(outcome)
     }
     const showTool = (tool: ToolView): void => {
       if (this.gone()) return
       journalRun.tool(tool)
+      accessTool?.(tool)
       if (onProofIssue && tool.name.toLowerCase() === 'bash') {
         const command = tool.command ?? tool.title.match(/^\$ (.{1,159})$/)?.[1]
         if (command) {
@@ -6455,7 +6516,7 @@ export class Work extends Service {
       if (this.gone()) return
       identity = resolveRuntimeIdentity(selection, identity, update)
       journalRun.identity = identity
-      if (picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
+      if (!accessTool && picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
       onIdentity?.(identity)
     }
     observe()
