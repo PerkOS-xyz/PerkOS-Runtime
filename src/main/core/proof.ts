@@ -237,6 +237,7 @@ export async function limitedCommand(folder: string, command: string, workers: n
 }
 
 async function supportsAffectedTests(folder: string): Promise<boolean> {
+  // Silent: an unreadable package manifest leaves the full check in place.
   const pkg = await readJsonFile(join(folder, 'package.json')).catch(() => undefined) as
     { name?: string; scripts?: Record<string, string> } | undefined
   return pkg?.name === 'perkos-runtime' && pkg.scripts?.test === 'vitest run' &&
@@ -469,6 +470,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const select = async (selection: AffectedTestPlan): Promise<AffectedTestResult> => {
       const began = performance.now()
       const command = `npm test --${await workerFlag(folder, check.command, workers)} ${selection.files.join(' ')}`
+      // Silent: a runner error counts as a failed selection, requiring the full check.
       const run = await runShell({ command, cwd: folder, timeoutMs: Math.min(timeoutMs, 60_000), env, signal, onLine: options.onLine })
         .catch(() => undefined)
       signal?.throwIfAborted()

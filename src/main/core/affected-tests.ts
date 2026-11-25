@@ -60,6 +60,7 @@ export async function planAffectedTests(options: {
     if (!(age >= 0 && age < freshnessMs)) return undefined
     return { mode, files }
   } catch {
+    // Silent: if the diff or scheduled result cannot be verified, use full checks.
     return undefined
   }
 }
