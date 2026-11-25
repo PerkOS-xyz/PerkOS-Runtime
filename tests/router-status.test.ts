@@ -62,6 +62,32 @@ it('reports only builders compatible with each project’s access', async () => 
   expect(status.projects[full.id]?.builders).toEqual([bot.id])
 })
 
+it.each([false, true])('explains an incompatible existing assignment when router moves are %s', async moves => {
+  await core()
+  const self = ctx.nodes.self()
+  const grok = ctx.bots.create({ ...agent, name: 'Grok 2', runtime: 'grok' })
+  const sol = ctx.bots.create({ ...agent, name: 'Sol' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Social Video desk' })
+  ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves })
+  ctx.projects.setAccess(project.id, 'full')
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Build a video desk', agentId: grok.id }, { kind: 'person' })
+  ctx.projects.setAccess(project.id, 'ask')
+  const reason = 'Grok works only in projects with Full access. This project uses Ask first.'
+
+  if (moves) {
+    await ctx.work.assignAndStart(task.id, { kind: 'person' })
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      agentId: sol.id, agentName: sol.name, rebalanceNotice: `Sol took over from Grok 2. ${reason}`,
+    })
+  } else {
+    const waitNotice = `${reason} Choose a compatible agent or change the assigned agent’s runtime.`
+    await expect(ctx.work.assignAndStart(task.id, { kind: 'person' })).rejects.toThrow(waitNotice)
+    expect(ctx.projects.task(task.id)).toMatchObject({ agentId: grok.id, agentName: grok.name, status: 'Backlog', waitNotice, pin: task.pin })
+    expect(ctx.work.states()).toEqual([])
+  }
+  expect(ctx.projects.project(project.id)?.access ?? 'ask').toBe('ask')
+})
+
 it('reports the builder slots, queue, availability and last finish across businesses', async () => {
   await core()
   let finish: (() => void) | undefined

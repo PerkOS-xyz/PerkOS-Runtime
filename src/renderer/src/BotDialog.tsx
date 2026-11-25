@@ -5,7 +5,8 @@ import { agentModel, modelEffort } from '../../shared/model'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
 import { type AgentAvatar, AVATAR_ARCHETYPES, defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
-import type { Bot, BotDraft, RuntimeStatus } from '../../shared/contract'
+import type { Bot, BotDraft, Project, RuntimeStatus } from '../../shared/contract'
+import { ACCESS_LABEL, runtimeAccess } from '../../shared/setup'
 import { reviewerModelWarning } from '../../shared/review'
 import { AgentOrb, avatarImage } from './avatars/AgentOrb'
 import sparkyHead from './avatars/sparky-head.webp'
@@ -69,6 +70,23 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const [saving, setSaving] = useState(false)
   const computerId = computer?.id
   const editing = bot !== undefined
+  const [projects, setProjects] = useState<Project[]>()
+  const [projectAccessError, setProjectAccessError] = useState(false)
+  const runtime = runtimes.find(item => item.id === draft.runtime)
+  const accessLevels = runtimeAccess(draft.runtime, runtime?.accessLevels)
+  const restrictedAccess = accessLevels.length < Object.keys(ACCESS_LABEL).length
+  useEffect(() => {
+    if (!editing || !restrictedAccess) return
+    let active = true
+    setProjects(undefined)
+    setProjectAccessError(false)
+    void (computerId === undefined ? window.perkos.projects.list() : window.perkos.nodes.call<Project[]>(computerId, 'projects.list')).then(items => {
+      if (active) setProjects(items)
+    }, () => {
+      if (active) setProjectAccessError(true)
+    })
+    return () => { active = false }
+  }, [computerId, editing, restrictedAccess])
   useEffect(() => {
     if (computerId === undefined) {
       void window.perkos.runtimes.refresh().catch(console.error)
@@ -94,7 +112,8 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   // Until the person picks a face, a new agent wears its role's; an existing agent keeps its own.
   const [picked, setPicked] = useState<AgentAvatar | undefined>(bot?.avatar)
   const upload = useRef<HTMLInputElement>(null)
-  const runtime = runtimes.find(item => item.id === draft.runtime)
+  const blockedProjects = projects?.filter(project => (draft.orgId === undefined || project.orgId === draft.orgId)
+    && !accessLevels.includes(project.access ?? 'ask'))
   const effortLevels = runtime?.modelCatalog?.find(each => each.slug === (draft.model || runtime.defaultModel))?.effortLevels ?? runtime?.effortLevels
   const cannotReview = reviewerModelWarning(draft.role, draft.runtime, runtime?.label ?? draft.runtime)
   const set = (patch: Partial<BotDraft>): void => setDraft(current => ({ ...current, ...patch }))
@@ -193,6 +212,11 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
             {runtimes.map(item => <option key={item.id} value={item.id}>{item.label} · {item.where}</option>)}
           </select>
           {runtime !== undefined && runtime.state !== 'ready' && <span className="hint">{runtime.detail}</span>}
+          {draft.runtime !== '' && <span className="hint">{accessLevels.length === 0 ? 'This runtime cannot build tasks.' : `Builds with ${accessLevels.map(level => ACCESS_LABEL[level]).join(' or ')}.`}</span>}
+          {restrictedAccess && projectAccessError && <span className="hint" role="status">Could not check project access on this computer.</span>}
+          {restrictedAccess && blockedProjects !== undefined && blockedProjects.length > 0 && (
+            <span className="hint">Cannot build in {blockedProjects.map(project => `${project.name} (${ACCESS_LABEL[project.access ?? 'ask']})`).join(', ')}.</span>
+          )}
           {cannotReview !== undefined && <span className="field-hint field-warn" role="status">{cannotReview}</span>}
         </div>
         <div className="field">

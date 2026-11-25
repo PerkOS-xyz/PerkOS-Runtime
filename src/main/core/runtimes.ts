@@ -79,7 +79,8 @@ export class Runtimes extends Service {
   }
 
   async read(runtime: BotRuntime, force = false): Promise<RuntimeStatus> {
-    const current = await runtime.status(force)
+    const report = await runtime.status(force)
+    const current = runtime.accessLevels === undefined ? report : { ...report, accessLevels: runtime.accessLevels }
     const until = this.connectionRestUntil(runtime.id)
     const reason = 'The model service dropped the connection.'
     const status: RuntimeStatus = until === undefined ? current : {

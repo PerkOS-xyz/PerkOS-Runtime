@@ -3297,7 +3297,9 @@ describe('Sparky proposals', () => {
       const grok = ctx.bots.create({ name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '' })
       const builder = ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const named = ctx.bots.create({ name: 'Named builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      ctx.projects.setAccess(project.id, 'full')
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout', agentId: grok.id })
+      ctx.projects.setAccess(project.id, 'ask')
       ctx.projects.record(task.id, { dispatchState: 'failed', failures: 3, error: 'Full access required', waitNotice: 'Old notice' })
       const proposal = await offer(ctx, project.id, [
         { kind: 'create', name: 'Menu', agent: grok.id },
