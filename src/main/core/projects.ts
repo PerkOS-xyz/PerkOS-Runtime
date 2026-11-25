@@ -47,7 +47,9 @@ import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
 import { ProjectFolderJobs } from './project-folder-jobs'
 import { previewNewProjectFolder } from './project-folder-preview'
 
-export const FOLDER_WAIT_SUFFIX = ' Choose it in the project’s Folders.'
+import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
+
+export { FOLDER_WAIT_SUFFIX }
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
