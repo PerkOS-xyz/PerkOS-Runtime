@@ -1132,6 +1132,8 @@ it('review approvals are not reviewed again', async () => {
 it('bounds the diff and tells the reviewer in words when cut', async () => {
   const ctx = await machine(); const { task: t } = task(ctx)
   expect(REVIEW_INSTRUCTIONS).toContain("do not send a task back only because the builder’s own logs or screenshots are missing")
+  expect(REVIEW_INSTRUCTIONS).toContain('missing evidence for optional claims in the builder’s summary is not a reason to send it back')
+  expect(REVIEW_INSTRUCTIONS).toContain('Judge the final submission')
   expect(reviewPrompt(t, "diff")).toContain("send back for a defect, a failing own test, or a missing part of the task")
   const plain = reviewPrompt(t, 'x'.repeat(40_000))
   expect(JSON.parse(plain.split('\n\n').find(line => line.startsWith('{'))!).diff.length).toBe(30_000)
@@ -2516,7 +2518,8 @@ it('reviews an open pull request once main is merged into it', async () => {
 it('tells builders where proof goes and how to bring in main', async () => {
   const ctx = await machine(); const { task: t, author, project } = task(ctx)
   const prompt = workPrompt({ project, business: 'Cafe', task: t, agent: author, folder: '/work' })
-  expect(prompt).toContain('Keep logs, screenshots and other proof in .perkos/proof/')
+  expect(prompt).toContain('Keep any proof files in .perkos/proof/')
+  expect(prompt).toContain('If the task limits edits to specific files, put evidence in your reply unless the task or the app explicitly asks for a proof file.')
   expect(prompt).toContain('Never copy files from main and do not merge it yourself')
   // The builder's own test run is not the proof: the app's run is, and a sandbox fails some tests.
   expect(prompt).toContain('the app runs the project\'s checks itself and attaches their output as the proof')

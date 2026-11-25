@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cliLines, runCli } from '../src/main/core/cli'
 
@@ -47,6 +47,33 @@ it('reports a terminal reconnect message from CLI stdout', async () => {
     }
     await expect(read()).rejects.toThrow(message)
   }
+})
+
+it.skipIf(process.platform !== 'win32')('runs the Windows DeepSeek npm launcher without a shell', async () => {
+  const prefix = join(dir, 'npm prefix')
+  const moduleBin = join(prefix, 'node_modules', '@deepseek-ai', 'dsh', 'lib')
+  mkdirSync(moduleBin, { recursive: true })
+  const shim = join(prefix, 'dsh.cmd')
+  writeFileSync(shim, '@exit /b 99\r\n')
+  writeFileSync(join(moduleBin, 'bin.js'), `
+    const { readFileSync } = require('node:fs')
+    const args = process.argv.slice(2)
+    if (args[0] === '--version') console.log('0.2.2')
+    else console.log(JSON.stringify({ args, input: readFileSync(0, 'utf8') }))
+  `)
+  vi.stubEnv('PATH', [prefix, dirname(process.execPath)].join(delimiter))
+
+  const version = await runCli(shim, ['--version'])
+  expect(version.code).toBe(0)
+  expect(version.stdout.trim()).toBe('0.2.2')
+
+  const args = ['--profile', 'headless', 'spaces & "quotes"', '-']
+  const input = 'Change qa.txt.\nKeep the final newline.'
+  const lines = []
+  for await (const line of cliLines(shim, args, {
+    cwd: dir, input, signal: new AbortController().signal,
+  })) lines.push(line)
+  expect(lines).toEqual([{ args, input }])
 })
 
 describe.skipIf(process.platform === 'win32')('CLI Node precedence', () => {

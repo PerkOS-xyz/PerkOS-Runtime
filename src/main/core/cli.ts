@@ -11,7 +11,7 @@ import { launchCli } from './perf'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { closeSync, existsSync, openSync, readSync, fstatSync, constants, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { rcompare, satisfies, valid } from 'semver'
 
 /**
@@ -53,7 +53,9 @@ export function binaryDirs(home = homedir(), platform: NodeJS.Platform = process
  * @returns the binary's path, or undefined when it is not installed.
  */
 export function findCli(name: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const exe = process.platform === 'win32' ? [`${name}.cmd`, `${name}.exe`] : [name]
+  const exe = process.platform === 'win32'
+    ? name === 'dsh' ? ['dsh.exe', 'dsh.cmd'] : [`${name}.cmd`, `${name}.exe`]
+    : [name]
   // npm puts every parent folder's `node_modules/.bin` on PATH for its scripts; those hold project tools, not the person's CLI.
   const fromPath = (env['PATH'] ?? '').split(delimiter).filter(dir => dir !== '' && !/node_modules[\\/]\.bin[\\/]?$/.test(dir))
   const dirs = [...fromPath, ...binaryDirs()]
@@ -130,6 +132,17 @@ function envFor(binary: string, cwd?: string): NodeJS.ProcessEnv {
 /** Use a Node script's sibling runtime without putting it first on child commands' PATH. */
 function commandFor(binary: string, args: readonly string[]): { command: string; args: readonly string[] } {
   const node = join(dirname(binary), process.platform === 'win32' ? 'node.exe' : 'node')
+  if (process.platform === 'win32' && basename(binary).toLowerCase() === 'dsh.cmd') {
+    // npm's global batch shim cannot be spawned directly. Run its JavaScript entry point without cmd.exe.
+    const entry = join(dirname(binary), 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
+    const nodeExe = [dirname(binary), ...(process.env['PATH'] ?? '').split(delimiter)]
+      .filter(isAbsolute)
+      .map(folder => join(folder, 'node.exe'))
+      .find(existsSync)
+    if (nodeExe !== undefined && isAbsolute(entry) && existsSync(entry)) {
+      return { command: nodeExe, args: [entry, ...args] }
+    }
+  }
   if (existsSync(node)) {
     let fd: number | undefined
     try {
