@@ -13,6 +13,7 @@ import { type JournalEvent } from '../shared/journal-events'
  */
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import type { MessageBoxOptions } from 'electron'
 import { readJson, writeJson } from './core/store'
 import { watchdogEvents } from './watchdog'
 import type { LogFields, LogLevel } from './core/log'
@@ -180,42 +181,69 @@ export interface WindowLike {
   }
 }
 
-/**
- * Keep a window going: journal when its process goes or it stops answering,
- * and reload it with a plain notice, or show the Reload page once it went too often.
- * @param appUrl - the window's own page, without a hash.
- */
-export function guardWindow(keeper: CrashKeeper, window: WindowLike, appUrl: string, allow = reloadLimit()): void {
-  const page = appUrl.split('#')[0]!
-  let timer: ReturnType<typeof setTimeout> | undefined
+interface WindowGuardOptions {
+  showHangNotice(options: MessageBoxOptions): Promise<unknown>
+  recoveryUrl?: string
+  allowReload?: () => boolean
+}
+
+/** Warn from the main process when a window stops answering, and reload windows with a recovery URL. */
+export function guardWindow(keeper: CrashKeeper, window: WindowLike, options: WindowGuardOptions): void {
+  const page = options.recoveryUrl?.split('#')[0]
+  const allow = options.allowReload ?? reloadLimit()
+  let hang: { notice: AbortController | undefined; timer?: ReturnType<typeof setTimeout> } | undefined
   let recovering = false
   const cancel = (): void => {
-    clearTimeout(timer)
-    timer = undefined
+    const previous = hang
+    hang = undefined
+    clearTimeout(previous?.timer)
+    previous?.notice?.abort()
+  }
+  const showHangNotice = async (notice: AbortController): Promise<void> => {
+    try {
+      await options.showHangNotice({
+        type: 'warning',
+        title: 'PerkOS Runtime',
+        message: 'This PerkOS window isn’t responding.',
+        detail: page === undefined
+          ? 'The warning will close when the window responds again.'
+          : 'PerkOS will reload this window if it stays unresponsive.',
+        buttons: ['OK'],
+        signal: notice.signal,
+      })
+    } catch (error) {
+      keeper.record('warn', 'error.caught', 'Could not show the window hang notice', { code: 'app.notify', where: 'guardWindow', message: String(error) })
+    } finally {
+      if (hang?.notice === notice) hang.notice = undefined
+    }
   }
   window.webContents.on('render-process-gone', (_event, details) => {
     cancel()
     const hung = recovering
     recovering = false
     // The window closing on purpose is no crash.
-    if (details.reason === 'clean-exit' || window.isDestroyed()) return
+    if (page === undefined || details.reason === 'clean-exit' || window.isDestroyed()) return
     const reload = allow()
     keeper.record('error', 'crash.window_gone', hung ? 'The window stopped answering' : `The window stopped: ${details.reason}`, { kind: 'window_gone', reason: hung ? 'unresponsive' : details.reason, exitCode: details.exitCode, action: reload ? 'reloaded' : 'reload_page' })
     void window.webContents.loadURL(`${page}#${reload ? RELOADED_HASH : CRASHED_HASH}`).catch(() => { /* Silent: a window that cannot load stays as it is; the crash is already recorded above. */ })
   })
   window.on('unresponsive', () => {
-    if (timer !== undefined || recovering || window.isDestroyed()) return
+    if (hang !== undefined || recovering || window.isDestroyed()) return
     keeper.record('warn', 'window.unresponsive', 'The window stopped answering', {})
-    timer = setTimeout(() => {
-      timer = undefined
-      if (window.isDestroyed()) return
-      recovering = true
-      // A navigation can stall in the hung process. End it so the existing recovery loads in a fresh one.
-      window.webContents.forcefullyCrashRenderer()
-    }, WINDOW_RECOVERY_MS)
+    const notice = new AbortController()
+    hang = { notice }
+    if (page !== undefined) {
+      hang.timer = setTimeout(() => {
+        if (window.isDestroyed()) return
+        recovering = true
+        // A navigation can stall in the hung process. End it so the existing recovery loads in a fresh one.
+        window.webContents.forcefullyCrashRenderer()
+      }, WINDOW_RECOVERY_MS)
+    }
+    void showHangNotice(notice)
   })
   window.on('responsive', () => {
-    if (recovering) return
+    if (hang === undefined || recovering) return
     cancel()
     keeper.record('info', 'window.responsive', 'The window answers again', {})
   })
