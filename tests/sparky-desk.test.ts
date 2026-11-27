@@ -3861,7 +3861,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('cancels or rechecks every action before any call and reports the first runtime failure', async () => {
+  it('cancels or rechecks every action before any call and continues after a failed create', async () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
@@ -3875,16 +3875,59 @@ describe('Sparky proposals', () => {
       await expect(stale.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
 
-      const failing = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Changed' }, { kind: 'create', name: 'Blocked' }, { kind: 'goal', goal: 'Skipped' }])
+      const failing = await offer(ctx, project.id, [{ kind: 'goal', goal: 'Changed' }, { kind: 'create', name: 'Blocked' }, { kind: 'goal', goal: 'Still changed' }])
       const attempted: unknown[][] = []
       await ctx.sparkyDesk.decideProposal(project.id, failing.id, true, 'button', { kind: 'person' }, (...call) => {
         attempted.push(call)
         if (call[0] === 'tasks.create') throw new Error('Computer unavailable')
       })
-      expect(attempted.map(call => call[0])).toEqual(['projects.update', 'tasks.create'])
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Change the project goal.\nCould not create Blocked: Computer unavailable\n1 remaining action was skipped.')
+      expect(attempted.map(call => call[0])).toEqual(['projects.update', 'tasks.create', 'projects.update'])
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('Done: Change the project goal.\nCould not create Blocked: Computer unavailable\nDone: Change the project goal.')
       expect(ctx.sparkyDesk.history(project.id).at(-1)?.sparkyProposalResult)
-        .toEqual({ proposalId: failing.id, outcomes: ['done', 'failed', 'skipped'] })
+        .toEqual({ proposalId: failing.id, outcomes: ['done', 'failed', 'done'] })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('skips later actions on a task whose start failed and still retries an independent review', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Log, { dataDir })
+      const { project, task: reviewing } = stuck(ctx)
+      const parent = ctx.projects.createTask({ projectId: project.id, name: 'Prepare assets', status: 'Done' })
+      const waiting = ctx.projects.createTask({
+        projectId: project.id, name: 'Use assets', ownerNode: ctx.nodes.self().id, parents: [parent.id],
+      })
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'goal', goal: 'Publish the shop' },
+        { kind: 'start', task: waiting.code },
+        { kind: 'note', task: waiting.id, note: 'Build started.' },
+        { kind: 'review-again', task: reviewing.code },
+      ])
+      const invoke = vi.fn((method: string, ..._args: unknown[]) => {
+        if (method === 'projects.update') ctx.projects.record(parent.id, { status: 'Backlog' })
+      })
+      await ctx.sparkyDesk.decideProposal(project.id, proposal.id, true, 'button', { kind: 'person' }, invoke)
+
+      expect(invoke.mock.calls).toEqual([
+        ['projects.update', project.id, { goal: 'Publish the shop' }],
+        ['tasks.reviewAgain', reviewing.id],
+      ])
+      expect(ctx.sparkyDesk.history(project.id).at(-1)).toMatchObject({
+        content: [
+          'Done: Change the project goal.',
+          `Could not start ${waiting.code} ${waiting.name}: Action 1: ${waiting.code} ${waiting.name} still waits for another task.`,
+          `Skipped: Send a note to ${waiting.code} ${waiting.name}. An earlier action on the same task failed.`,
+          `Done: Review ${reviewing.code} ${reviewing.name} again.`,
+        ].join('\n'),
+        sparkyProposalResult: { proposalId: proposal.id, outcomes: ['done', 'failed', 'skipped', 'done'] },
+      })
+      const { entries } = await ctx.log.query({ projectId: project.id, eventPrefix: 'sparky.action' })
+      expect(entries.reverse()).toMatchObject([
+        { taskId: null, data: { action: 'projects.update', outcome: 'done' } },
+        { taskId: waiting.id, data: { action: 'tasks.start', outcome: 'failed' } },
+        { taskId: waiting.id, data: { action: 'tasks.note', outcome: 'skipped' } },
+        { taskId: reviewing.id, data: { action: 'tasks.reviewAgain', outcome: 'done' } },
+      ])
     } finally { await ctx.fiber.dispose() }
   })
 })
