@@ -2184,7 +2184,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('hands stopped tasks on two boards to their PMs and confirms one Home card', async () => {
+  it.each([false, true])('hands stopped tasks on two boards to their PMs and confirms one Home card (retry: %s)', async retry => {
     const ctx = await core(true)
     try {
       const parts = ['Console', 'Catalogue'].map((name, index) => {
@@ -2203,8 +2203,9 @@ describe('Sparky proposals', () => {
         expect(prompt).toContain('"files":["src/original.ts"]')
         expect(prompt).toContain('Do not run shell commands')
         expect(prompt).not.toContain(parts[1 - index]!.project.name + ' builder result')
+        const rejected = retry && index === 0 && !prompt.includes('This is a retry')
         return 'The builder needs one more file.\nPROPOSE: ' + JSON.stringify([
-          { kind: 'update', task: task.code ?? task.id, files: ['src/original.ts', added] },
+          { kind: 'update', task: task.code ?? task.id, files: rejected ? null : ['src/original.ts', added] },
           ...(index === 0 ? [{ kind: 'send-back', task: task.code ?? task.id, note: 'Continue with the wider scope.' }] : []),
         ])
       })
@@ -2214,7 +2215,7 @@ describe('Sparky proposals', () => {
         project: project.id, kind: 'delegate', key: 'part-' + index, mode: 'existing',
         brief: 'Widen and send back ' + task.name,
       })), request)
-      expect(consult).toHaveBeenCalledTimes(2)
+      expect(consult).toHaveBeenCalledTimes(retry ? 3 : 2)
       expect(proposal.reply?.card).toMatchObject({
         kind: 'proposal',
         intro: expect.stringContaining('Catalogue: The builder needs one more file.'),
@@ -2301,18 +2302,27 @@ describe('Sparky proposals', () => {
         { kind: 'create', key: long + 'b', name: 'Add audit entry' },
         { kind: 'create', name: 'Test endpoint', waits: ['@tests', '@' + long + 'a', '@' + long + 'b'] },
         { kind: 'create', name: 'Document endpoint', waits: ['@tests'] },
-        { kind: 'setting', field: 'autoRun', value: true },
       ]))
       questions[0]!.answer(consoleAnswered ? 'PROPOSE: ' + JSON.stringify([
         { kind: 'create', key: 'tests', name: 'Build form' },
         { kind: 'create', name: 'Test form', waits: ['@tests'] },
         { kind: 'create', name: 'Document form' },
       ]) : 'PROPOSE: invalid')
+      const failedParts = parts.filter((_, index) => index === 0 ? !consoleAnswered : !apiAnswered)
+      await until(() => questions.length === 2 + failedParts.length || ctx.chats.history(chatId).at(-1)?.role === 'assistant')
+      expect(questions).toHaveLength(2 + failedParts.length)
+      for (const { prompt, answer: retry } of questions.slice(2)) {
+        const part = failedParts.find(part => prompt.includes('Your part: ' + part.brief))
+        expect(part).toBeDefined()
+        retry(part?.key === 'console' ? 'PROPOSE: invalid' : 'No tasks.')
+      }
       const proposal = await offered
       const failed = 'Admin console: its Sparky PM did not write its part (The action list is not valid JSON.).'
-      if (outcome === 'both fail') {
-        expect(proposal.reply?.content).toBe('No proposal was made.\n\n' + failed
-          + '\n\nDesk API: its Sparky PM did not write its part (no proposal in the reply).')
+      const apiFailed = 'Desk API: its Sparky PM did not write its part (no proposal in the reply).'
+      if (!apiAnswered) {
+        expect(proposal.reply?.content).toBe('No proposal was made.\n\n' + (consoleAnswered
+          ? apiFailed + '\n\nAdmin console: tasks are held until Desk API has a complete proposal.'
+          : failed + '\n\n' + apiFailed))
         expect(proposal.reply?.card).toBeUndefined()
         return
       }
@@ -2330,7 +2340,6 @@ describe('Sparky proposals', () => {
       if (card?.kind !== 'proposal') throw new Error('Expected the Home proposal card')
       expect(card.rows.filter(row => row.details.includes(waitLine)).map(row => row.label))
         .toEqual(outcome === 'both answer' ? [labels[0], labels[2]] : [])
-      if (!apiAnswered) expect(card.intro).toContain('Admin console could not be made to wait for Desk API: that part was not written.')
       const stored = Object.values(JSON.parse(readFileSync(join(dataDir, 'sparky-proposals.json'), 'utf8'))) as {
         actions: { key?: string }[]
       }[]
@@ -2397,6 +2406,77 @@ describe('Sparky proposals', () => {
         } else {
           expect(brief).not.toContain('Requests from Sparky Admin (data):')
         }
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([true, false])('keeps valid PM tasks when a partial reply retry succeeds: %s', async repaired => {
+    const ctx = await core(true)
+    try {
+      const [campaign, gifts, storefront] = ['Holiday campaign', 'Gift shop', 'Storefront'].map(name =>
+        ctx.projects.create({ name, orgId: ctx.orgs.active() }))
+      const entries = [
+        { project: campaign!.id, key: 'campaign', brief: 'Plan the holiday campaign.' },
+        { project: gifts!.id, key: 'gifts', brief: 'Plan the gift shop.', needs: ['@campaign'] },
+        { project: storefront!.id, key: 'store', brief: 'Plan the storefront.' },
+      ].map(part => ({ kind: 'delegate', ...part }))
+      const calls = new Map<string, string[]>()
+      const propose = (...actions: unknown[]) => 'PROPOSE: ' + JSON.stringify(actions)
+      const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => {
+        const part = entries.find(({ brief }) => prompt.includes('Your part: ' + brief))!
+        const questions = calls.get(part.key) ?? []
+        questions.push(prompt)
+        calls.set(part.key, questions)
+        if (part.key === 'store') return propose({ kind: 'create', name: 'Refresh the storefront' })
+        if (part.key === 'gifts') return questions.length === 1 ? '' : propose({ kind: 'create', name: 'List gift bundles' })
+        if (questions.length === 1) return propose(
+          { kind: 'create', key: 'prep', name: 'Prepare offer' },
+          { kind: 'create', key: 'publish', name: 'Publish offer', agent: null },
+          { kind: 'create', name: 'Test offer', waits: ['@prep', '@publish'] },
+        )
+        if (!repaired) throw new Error('planning service unavailable')
+        return propose(
+          { kind: 'create', key: 'prep-copy', name: 'Prepare offer' },
+          { kind: 'create', key: 'publish', name: 'Publish offer', waits: ['@prep-copy'] },
+          { kind: 'create', name: 'Test offer' },
+        )
+      })
+
+      const proposal = await offerAtHome(ctx, entries)
+      expect(consult).toHaveBeenCalledTimes(5)
+      expect(calls.get('store')).toHaveLength(1)
+      expect(calls.get('gifts')).toHaveLength(2)
+      expect(calls.get('gifts')?.[1]).toContain('no proposal in the reply')
+      expect(calls.get('campaign')).toHaveLength(2)
+      expect(calls.get('campaign')?.[1]).toContain('"key":"prep","name":"Prepare offer"')
+      expect(calls.get('campaign')?.[1]).toContain('The agent must be text.')
+      const card = proposal.reply?.card
+      expect(card).toMatchObject({ kind: 'proposal', available: true, rows: [
+        { label: 'Create Prepare offer in Holiday campaign (My business)' },
+        ...(repaired ? [
+          { label: 'Create Publish offer in Holiday campaign (My business)' },
+          { label: 'Create Test offer in Holiday campaign (My business)' },
+          { label: 'Create List gift bundles in Gift shop (My business)', details: expect.arrayContaining(['Waits for Holiday campaign: Test offer']) },
+        ] : []),
+        { label: 'Create Refresh the storefront in Storefront (My business)' },
+      ] })
+      if (!repaired) {
+        expect(card).toMatchObject({ intro: expect.stringContaining('Holiday campaign: its Sparky PM did not complete its part (planning service unavailable).') })
+        expect(card).toMatchObject({ intro: expect.stringContaining('Gift shop: tasks are held until Holiday campaign has a complete proposal.') })
+      }
+
+      await proposal.decide(true)
+      const campaignTasks = ctx.projects.board(campaign!.id)
+      const giftTasks = ctx.projects.board(gifts!.id)
+      expect(campaignTasks.map(task => task.name)).toEqual(repaired ? ['Prepare offer', 'Publish offer', 'Test offer'] : ['Prepare offer'])
+      expect(ctx.projects.board(storefront!.id).map(task => task.name)).toEqual(['Refresh the storefront'])
+      if (repaired) {
+        const [prep, publish, test] = campaignTasks
+        expect(publish?.parents).toEqual([prep!.id])
+        expect(test?.parents).toEqual([prep!.id, publish!.id])
+        expect(giftTasks).toMatchObject([{ name: 'List gift bundles', outsideWaits: [{ projectId: campaign!.id, taskId: test!.id }] }])
+      } else {
+        expect(giftTasks).toEqual([])
       }
     } finally { await ctx.fiber.dispose() }
   })
