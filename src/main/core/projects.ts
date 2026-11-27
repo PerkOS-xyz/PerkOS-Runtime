@@ -47,7 +47,7 @@ import { timed } from './perf'
 import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
 import { ProjectFolderJobs } from './project-folder-jobs'
 import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
-import { localRuntimeAccess } from './runtime'
+import { localRuntimeAccess, projectBuilders } from './runtime'
 import { previewNewProjectFolder } from './project-folder-preview'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
@@ -900,6 +900,22 @@ export class Projects extends Service {
     if (project === undefined) throw new Error('That project no longer exists.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { autoRun: on })
     return this.withBoard(project)
+  }
+
+  /** Set routing defaults once the new project's builders and access are known. */
+  initializeTaskRouting(id: string, autoRun?: boolean): Project {
+    const project = this.project(id)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const moves = !this.isLocalOnly(id) && this.ctx.get('router') !== undefined
+      && projectBuilders(this.ctx, project).candidates.length > 0
+    const starts = autoRun ?? moves
+    if (!moves && !starts) return project
+    const { id: nodeId, name } = this.ctx.nodes.self()
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+      ...(moves ? { router: { nodeId, name, moves } } : {}),
+      ...(starts ? { autoRun: true } : {}),
+    })
+    return this.project(id)!
   }
 
   /**

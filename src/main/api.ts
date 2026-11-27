@@ -874,11 +874,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'routines.remove': (id, routineId) => ctx.projects.removeRoutine(text(id, 'project'), text(routineId, 'routine')),
     'projects.list': () => ctx.projects.list().filter(project => visibleToCaller(project.id)),
-    'projects.create': value => ctx.projects.create({
-      orgId: text(field(value, 'orgId'), 'business'),
-      name: text(field(value, 'name'), 'name'),
-      ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
-    }),
+    'projects.create': value => {
+      const project = ctx.projects.create({
+        orgId: text(field(value, 'orgId'), 'business'),
+        name: text(field(value, 'name'), 'name'),
+        ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
+      })
+      return ctx.projects.initializeTaskRouting(project.id)
+    },
     'projects.update': updateProject,
     'projects.remove': id => {
       if (coordinate) {

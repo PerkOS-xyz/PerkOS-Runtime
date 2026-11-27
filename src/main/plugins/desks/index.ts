@@ -4,8 +4,8 @@
  * from a desk and the person's answers.
  *
  * Everything that can refuse is checked before anything is made, and what was made is taken back if a later
- * step fails, so a desk never leaves half a team behind. A desk decides nothing here: what the team may do comes
- * only from the person's answers, and an answer the person did not give keeps the value a project made by hand has.
+ * step fails, so a desk never leaves half a team behind. The team's permissions come from the person's answers
+ * and the defaults for a new project.
  */
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -349,13 +349,12 @@ export class Desks extends Service {
       if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
       this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name, descriptor: desk }, team)
       // Last: a board that runs on its own starts as soon as it has work.
-      if (power['project.autoRun'] === true) this.ctx.projects.setAutoRun(project.id, true)
+      return { project: this.ctx.projects.initializeTaskRouting(project.id, power['project.autoRun']), agents: made }
     } catch (error) {
       // Nothing is left half made: the project and the agents made for it go.
       for (const bot of made) this.ctx.bots.remove(bot.id)
       this.ctx.projects.remove(project.id)
       throw error
     }
-    return { project: this.ctx.projects.project(project.id) ?? project, agents: made }
   }
 }

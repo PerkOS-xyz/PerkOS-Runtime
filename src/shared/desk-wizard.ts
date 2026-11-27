@@ -24,7 +24,7 @@ export type SeatChoice =
   | { kind: 'agent'; agentId: string }
   | { kind: 'new'; name: string; runtime: string; model: string; instructions: string; dailyTokens: number }
 
-/** What the person chose for the team's power, each one always with a value so the screen shows it. */
+/** What the person chose for the team's power. */
 export interface PowerChoices {
   access: 'ask' | 'full'
   /** One command per line, as typed. */
@@ -34,7 +34,7 @@ export interface PowerChoices {
   merger: string
   mergeAfterApproval: boolean
   selfRepair: boolean
-  autoRun: boolean
+  autoRun?: boolean | undefined
 }
 
 export interface WizardState {
@@ -67,12 +67,12 @@ export function seatCandidates(seat: DeskSeat, bots: readonly Bot[], orgId: stri
 }
 
 /**
- * What the wizard starts with. Nothing here gives the team power: those start at what a project made by hand has,
+ * What the wizard starts with. These start at what a project made by hand has,
  * except who reviews, which starts at the person until someone sits in a reviewer's seat.
  * @param seed - a name and a goal already talked through, for example with Sparky.
  */
 export function startState(desk: Desk, bots: readonly Bot[], runtimes: readonly RuntimeStatus[], orgId: string, seed: { name?: string; goal?: string } = {}): WizardState {
-  const state: WizardState = { values: {}, seats: {}, power: { access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false } }
+  const state: WizardState = { values: {}, seats: {}, power: { access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, ...(desk.columns === undefined ? {} : { autoRun: false }) } }
   for (const question of questionsOf(desk)) {
     if (question.kind !== 'text' && question.kind !== 'long-text') continue
     const seeded = question.fills === 'project.name' ? seed.name : question.fills === 'project.goal' ? seed.goal : undefined
@@ -181,7 +181,7 @@ export function answersOf(desk: Desk, state: WizardState, atTheWindow: boolean):
     ...(asked.has('project.access') && state.power.access === 'full' ? { 'project.access': 'full' as const } : {}),
     ...(asked.has('project.allow') && state.power.access === 'ask' && allow.length > 0 ? { 'project.allow': allow } : {}),
     ...(asked.has('project.review') ? { 'project.review': state.power.review } : {}),
-    ...(asked.has('project.autoRun') && state.power.autoRun ? { 'project.autoRun': true } : {}),
+    ...(asked.has('project.autoRun') && state.power.autoRun !== undefined ? { 'project.autoRun': state.power.autoRun } : {}),
     ...(atTheWindow && asked.has('project.merger') && state.power.merger !== '' ? { 'project.merger': { seat: state.power.merger } } : {}),
     ...(atTheWindow && asked.has('project.mergeAfterApproval') && state.power.mergeAfterApproval ? { 'project.mergeAfterApproval': true } : {}),
     ...(atTheWindow && asked.has('project.selfRepair') && !state.power.selfRepair ? { 'project.selfRepair': false } : {}),
@@ -232,7 +232,7 @@ export function summary(desk: Desk, state: WizardState, bots: readonly Bot[], ru
     ...(has('project.merger') ? [{ label: POWER_WORDS['project.merger'].label, value: power.merger === '' ? 'You, on GitHub' : seatName(power.merger), ...(power.merger === '' ? {} : { more: true }) }] : []),
     ...(has('project.mergeAfterApproval') ? [{ label: POWER_WORDS['project.mergeAfterApproval'].label, value: power.mergeAfterApproval ? 'Merge on its own' : 'Ask me to merge', ...(power.mergeAfterApproval ? { more: true } : {}) }] : []),
     ...(has('project.selfRepair') ? [{ label: POWER_WORDS['project.selfRepair'].label, value: power.selfRepair ? 'Sparky moves it' : 'Ask me' }] : []),
-    ...(has('project.autoRun') ? [{ label: POWER_WORDS['project.autoRun'].label, value: power.autoRun ? 'Yes' : 'No', ...(power.autoRun ? { more: true } : {}) }] : []),
+    ...(has('project.autoRun') ? [{ label: POWER_WORDS['project.autoRun'].label, value: power.autoRun === undefined ? 'Yes if the project starts with an eligible builder' : power.autoRun ? 'Yes' : 'No', ...(power.autoRun ? { more: true } : {}) }] : []),
   ]
   const made = Object.values(state.seats).filter(choice => choice.kind === 'new').length
   const warnings = [
