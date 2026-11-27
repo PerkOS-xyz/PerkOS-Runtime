@@ -136,6 +136,7 @@ const online: RuntimeStatus = {
 export function ShotHome() {
   const params = new URLSearchParams(location.search)
   const composer = params.has('composerWidth')
+  const missingProject = params.has('missingProject')
   const speaker = recovery ? { ...sparky, runtime: signedOutModel.id } : sparky
   const timeoutHistory: ChatMessage[] = [
     { id: 'request-timeout-demo', role: 'user', at: Date.now() - 120_000, content: 'Check the checkout task and suggest a follow-up.' },
@@ -148,12 +149,18 @@ export function ShotHome() {
       role: 'assistant' as const, content: 'Customer research finished its part of "Review customer feedback".',
       at: Date.now() - 120_000, source: 'PerkOS Runtime', sparkyProjectName: research.name,
     }] : []),
-    { role: 'user', content: 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
+    { role: 'user', content: missingProject
+      ? 'Check local model context limits in Runtime changes and plan feedback interviews in Customer research.'
+      : 'Add a task to check local model context limits in Runtime changes.', at: Date.now() - 60_000 },
     composer
       ? { role: 'assistant', content: 'I can help check the local model limits.', at: Date.now() }
       : { id: 'home-proposal', role: 'assistant', source: 'Sparky', content: '', at: Date.now(), card: {
         kind: 'proposal', available: true, intro: '',
         rows: [{ label: 'Create Check local model context limits in Runtime changes', details: ['Done when: A local turn stays inside the model’s context window.'] }],
+        ...(missingProject && {
+          intro: 'Customer research: its Sparky PM did not write its part (no proposal in the reply).',
+          missingProjects: [{ projectId: research.projectId, name: research.name }],
+        }),
       } },
   ] : []
   return (

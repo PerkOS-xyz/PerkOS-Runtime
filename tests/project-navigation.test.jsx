@@ -28,7 +28,7 @@ vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, Top
   {onProjectSettings && <button data-project-menu-settings onClick={onProjectSettings}>Project settings</button>}
 </> }))
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, modelProblem, sparkyRecovery }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button>{modelProblem && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}</> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, modelProblem, sparkyRecovery, history }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button>{modelProblem && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}<output data-home-history>{history.map(message => message.content).join(' | ')}</output></> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
 vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting, open }) => {
   boardRenders++
@@ -108,6 +108,20 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
   if (welcomeVersion === undefined) await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; liveOf = async () => []; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('replaces a revised Home card in its original transcript position', async () => {
+  team = [{ id: 'sparky', name: 'Sparky', avatar: 'sparky', runtime: 'test', model: 'model' }]
+  const original = { id: 'proposal', role: 'assistant', at: 1, content: 'Gift shop did not reply.' }
+  historyOf = async () => [original, { id: 'later', role: 'assistant', at: 2, content: 'Later answer.' }]
+  await start()
+  const history = () => container.querySelector('[data-home-history]').textContent
+  expect(history()).toBe('Gift shop did not reply. | Later answer.')
+  await act(async () => {
+    const message = { ...original, content: 'Retry for Gift shop completed.' }
+    listeners.forEach(fn => fn({ type: 'turn/revised', botId: 'sparky', chatId: 'sparky', turnId: original.id, message }))
+  })
+  expect(history()).toBe('Retry for Gift shop completed. | Later answer.')
+})
+
 it('reads Home again after the cache window when the last change may have shared an old summary', async () => {
   await start()
   const summary = window.perkos.home.summary
