@@ -337,7 +337,11 @@ class BuiltinRuntime implements BotRuntime {
     const response = await fetch(`${server.baseURL}/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${server.apiKey}` },
-      body: JSON.stringify({ model: model.id, messages, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: false } }),
+      body: JSON.stringify({
+        model: model.id, messages, stream: true, stream_options: { include_usage: true },
+        chat_template_kwargs: { enable_thinking: false },
+        ...(request.responseSchema === undefined ? {} : { response_format: { type: 'json_object', schema: request.responseSchema } }),
+      }),
       signal: request.signal,
     })
     if (!response.ok || response.body === null) throw new Error(`The built-in model could not answer (HTTP ${response.status}).`)
