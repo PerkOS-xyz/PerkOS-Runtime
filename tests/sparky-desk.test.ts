@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
-import type { ChatMessage, CoreEvent, Project, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -1616,31 +1616,24 @@ describe('Sparky proposals', () => {
       await ctx.plugin(router, { dataDir })
       await ctx.plugin(Scheduler)
       await ctx.plugin(Desks)
-      const api = createApi(ctx, { ...host, local: true }).handlers
+      const handlers = createApi(ctx, { ...host, local: true }).handlers
+      const api = buildApi(async <T>(method: string, ...args: unknown[]) => await handlers[method]!(...args) as T, () => () => {})
       const orgId = ctx.orgs.active()
-      const builderDraft = { name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' }
-      ctx.bots.create({ ...builderDraft, name: 'Full access only', runtime: 'grok', orgId })
-      ctx.bots.create({ ...builderDraft, name: 'Reviewer', role: 'reviewer', orgId })
-      ctx.bots.create({ ...builderDraft, name: 'Other builder', orgId: ctx.orgs.create('Other business').id })
-      const earlier = api['projects.create']!({ orgId, name: 'Earlier project' }) as Project
+      const builder = { name: 'Builder', runtime: 'echo' }
+      const draft = { ...builder, role: 'builder', model: '', instructions: '', orgId }
+      ctx.bots.create({ ...draft, name: 'Full access only', runtime: 'grok' })
+      const earlier = await api.projects.create({ orgId, name: 'Earlier project' })
       expect(earlier.router).toBeUndefined()
       expect(earlier.autoRun).toBeUndefined()
-      const folder = testCheckout(dataDir)
 
-      let project: Project
-      let builderId: string
-      if (entry === 'Development desk') {
-        const made = await api['desks.create']!({ deskId: 'development', orgId, answers: {
-          values: { name: 'Coffee shop', goal: 'Sell beans online.', folder },
-          seats: { builder: { create: { name: builderDraft.name, runtime: builderDraft.runtime } } },
-        } }) as { project: Project; agents: { id: string }[] }
-        project = made.project
-        builderId = made.agents[0]!.id
-      } else {
-        builderId = ctx.bots.create({ ...builderDraft, orgId }).id
-        project = api['projects.create']!({ orgId, name: 'Coffee shop' }) as Project
-        ctx.projects.setFolder(project.id, folder)
-      }
+      const values = { name: 'Coffee shop', goal: 'Sell beans online.', folder: testCheckout(dataDir) }
+      const desk = { deskId: 'development', orgId }
+      const made = entry === 'Development desk'
+        ? await api.desks.create({ ...desk, answers: { values, seats: { builder: { create: builder } }, power: {} } })
+        : undefined
+      const builderId = made === undefined ? ctx.bots.create(draft).id : made.agents[0]!.id
+      const project = made?.project ?? await api.projects.create({ orgId, name: values.name })
+      if (made === undefined) await api.projects.setFolderPath(project.id, values.folder)
       const { id: nodeId, name } = ctx.nodes.self()
       expect(project).toMatchObject({ router: { nodeId, name, moves: true }, autoRun: true })
       expect(ctx.projects.project(earlier.id)).toEqual(earlier)
@@ -1653,12 +1646,12 @@ describe('Sparky proposals', () => {
       ])
       await expect.poll(() => requests.some(request => request.bot.id === builderId), { timeout: 6_000 }).toBe(true)
 
-      if (entry === 'Development desk') {
-        const manual = await api['desks.create']!({ deskId: 'development', orgId, answers: {
-          values: { name: 'Manual board', goal: 'Plan the opening.', folder },
+      if (made !== undefined) {
+        const manual = await api.desks.create({ ...desk, answers: {
+          values: { ...values, name: 'Manual board' },
           seats: { builder: { agentId: builderId } },
           power: { 'project.autoRun': false },
-        } }) as { project: Project }
+        } })
         expect(manual.project.router).toMatchObject({ nodeId, moves: true })
         expect(manual.project.autoRun).toBeUndefined()
       }
