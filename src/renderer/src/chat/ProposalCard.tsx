@@ -1,4 +1,3 @@
-import { useEffect, useState } from 'react'
 import { agoText } from '../../../shared/recap'
 import type { SparkyCard } from '../../../shared/sparky-status'
 import type { ProjectTheme } from '../../../shared/themes'
@@ -56,11 +55,6 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
   blockedReason: string | undefined
   onDecision: (accept: boolean) => void
 }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
-  }, [])
   const introduction = intro !== '' && <div className="sparky-proposal-text">{intro}</div>
   const actions = <ul className="sparky-block">
     {rows.map((row, index) => <li className="sparky-proposal-row" key={index}>
@@ -74,10 +68,12 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
   </ul>
   const label = project ? 'Proposed project' : pinned ? 'Pinned proposal' : 'Proposed actions'
   const reason = active ? blockedReason : unavailableReason
+  // Calculate the age when the card renders so saved proposals stay idle between updates.
+  const age = agoText(at, Date.now())
   return <>
     {!pinned && introduction}
     <section className={pinned ? 'sparky-card sparky-pinned-proposal' : 'sparky-card'} aria-label={label}>
-      <div className="sparky-card-head">{label}<time dateTime={new Date(at).toISOString()}>{agoText(at, now)}</time></div>
+      <div className="sparky-card-head">{label}<time dateTime={new Date(at).toISOString()}>{age}</time></div>
       {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
       {reason !== undefined && <p className="sparky-proposal-blocked" role="status">{reason}</p>}
       {active && <div className="sparky-proposal-buttons">

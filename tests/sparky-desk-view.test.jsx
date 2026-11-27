@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React, { act } from 'react'
+import React, { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import sparkyHead from '../src/renderer/src/avatars/sparky-head.webp'
@@ -10,6 +10,7 @@ import * as cards from '../src/renderer/src/work/SparkyCards'
 import * as timestamps from '../src/renderer/src/chat/message-time'
 import { HomeView } from '../src/renderer/src/home/HomeView'
 import { SparkyUpdate } from '../src/renderer/src/nodes/LocalUpdate'
+import * as recap from '../src/shared/recap'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
@@ -59,6 +60,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   act(() => root?.unmount())
+  vi.useRealTimers()
   document.body.replaceChildren()
   delete window.runtimeLifecycle
   vi.restoreAllMocks()
@@ -527,6 +529,55 @@ it('lists stopped-task investigations with their age in notifications and dismis
   expect(api.projects.sparky.decideProposal.mock.calls).toEqual(
     ['task-stop-3', requested.id, 'task-stop-2', 'task-stop-1'].map(id => ['p', id, false, 'button']),
   )
+})
+
+it('keeps an open Sparky chat with saved proposals idle until a new reply arrives', async () => {
+  vi.useFakeTimers({ now: NOW })
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  window.runtimeLifecycle = {}
+  const listeners = new Set()
+  api.onEvent = listener => { listeners.add(listener); return () => listeners.delete(listener) }
+  const history = Array.from({ length: 120 }, (_, i) => ({
+    id: `proposal-${i}`, role: 'assistant', at: NOW - (120 - i) * 60_000, content: `Review task ${i}.`,
+    card: { kind: 'proposal', available: i === 119, intro: '', rows: [{ label: `Review task ${i}`, details: [] }] },
+  }))
+  api.projects.sparky.history.mockResolvedValue(history)
+  const formatAge = vi.spyOn(recap, 'agoText')
+  const commit = vi.fn()
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => root.render(
+    <Profiler id="Sparky PM" onRender={commit}>
+      <SparkyPanel project={project} sparky={sparky} tasks={[]} computers={1} onNotice={() => {}} onRead={() => {}} />
+    </Profiler>,
+  ))
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+  const transcript = container.querySelector('.transcript')
+  expect(transcript.querySelectorAll('.msg-row')).toHaveLength(history.length)
+  expect(container.querySelectorAll('.sparky-proposal-row')).toHaveLength(history.length + 1)
+  expect(container.querySelector('[aria-label="Pinned proposal"]')).not.toBeNull()
+  expect(commit).toHaveBeenCalled()
+  commit.mockClear()
+  formatAge.mockClear()
+  api.projects.sparky.history.mockClear()
+
+  for (let tick = 0; tick < 12; tick++) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+  }
+  expect(formatAge.mock.calls.length).toBe(0)
+  expect(commit).not.toHaveBeenCalled()
+  expect(vi.getTimerCount()).toBe(0)
+  expect(api.projects.sparky.history).not.toHaveBeenCalled()
+  expect(transcript.querySelectorAll('.msg-row')).toHaveLength(history.length)
+  expect(container.querySelectorAll('.sparky-proposal-row')).toHaveLength(history.length + 1)
+
+  const reply = { id: 'reply', role: 'assistant', at: Date.now(), content: 'The release checks passed.' }
+  await act(async () => {
+    for (const listener of listeners) listener({ type: 'turn/done', chatId: 'sparky-p', turnId: reply.id, botId: sparky.id, message: reply })
+  })
+  expect(transcript.querySelectorAll('.msg-row')).toHaveLength(history.length + 1)
+  expect(transcript.lastElementChild.textContent).toContain(reply.content)
 })
 
 it.each(['Do it', 'Cancel', 'stale'])('keeps a proposal just above the composer after news arrives, until %s', async outcome => {
