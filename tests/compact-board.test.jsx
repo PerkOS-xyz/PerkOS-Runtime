@@ -91,8 +91,8 @@ function routingReport(whyNot, { router = 'local', at = Date.now(), projectId = 
 
 it.each([
   ['no router', project, undefined, 'No router is set for this project. Choose a builder on this card or set up routing in Project settings → Routing.'],
-  ['moves off', { ...routedProject, router: { ...routedProject.router, moves: false } }, undefined,
-    'Automatic routing is off. Choose a builder on this card or turn on Move tasks in Project settings → Routing.'],
+  ['watch-only routing', { ...routedProject, router: { ...routedProject.router, moves: false } }, undefined,
+    'Routing only watches. In Project settings → Routing, use “Who routes” to choose a computer that moves tasks.'],
   ['another version', routedProject, () => routingReport({ local: 'no free slot', away: 'other version' }),
     'Build workstation is running an incompatible version. Update it in Nodes.'],
   ['reserved for merges', { ...routedProject, merger: { nodeId: 'local' }, router: { ...routedProject.router, settings: { mergerBuilds: 'never' } } },

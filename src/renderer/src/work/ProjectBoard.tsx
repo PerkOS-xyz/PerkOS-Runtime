@@ -136,7 +136,7 @@ function builderAssignmentLine(project: Project, overview: RouterOverview | unde
   const router = project.router
   const routing = 'Project settings → Routing'
   if (router === undefined) return `No router is set for this project. Choose a builder on this card or set up routing in ${routing}.`
-  if (router.moves !== true) return `Automatic routing is off. Choose a builder on this card or turn on Move tasks in ${routing}.`
+  if (router.moves !== true) return `Routing only watches. In ${routing}, use “Who routes” to choose a computer that moves tasks.`
 
   const unknown = 'The reason this task has no builder is unknown. Check Nodes or choose a builder on this card.'
   const report = overview?.projects.find(entry => entry.id === project.id && entry.moves)
