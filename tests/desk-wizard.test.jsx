@@ -24,7 +24,7 @@ const look = { folder: '/Users/me/cafe', name: 'cafe', repo: true, github: 'exam
 describe('what the wizard starts with', () => {
   it('gives the team no power the person did not choose, and seats who is already here', () => {
     const empty = startState(desk, [sparky], runtimes, 'o1')
-    expect(empty.power).toEqual({ access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true, autoRun: false })
+    expect(empty.power).toEqual({ access: 'ask', allow: '', review: 'person', merger: '', mergeAfterApproval: false, selfRepair: true })
     // Nobody here yet: the one seat that must be filled proposes a new agent on something that is ready; the others stay empty.
     expect(empty.seats).toEqual({ builder: { kind: 'new', name: 'Builder', runtime: 'codex', model: '', instructions: '', dailyTokens: 0 }, reviewer: { kind: 'empty' }, 'second-builder': { kind: 'empty' } })
 
@@ -99,6 +99,8 @@ describe('what stops a step, and what is sent', () => {
     expect(plain).toEqual({ values: { folder: '/Users/me/cafe', name: 'cafe-site', goal: 'Guests can book a table.' }, seats: { builder: { create: { name: 'Builder', runtime: 'codex' } } }, power: { 'project.review': 'person' } })
     // The core takes exactly this: the same check it runs before making anything.
     expect(checkAnswers(desk, plain)).toEqual(plain)
+    const manual = answersOf(desk, { ...state, power: { ...state.power, autoRun: false } }, true)
+    expect(checkAnswers(desk, manual).power['project.autoRun']).toBe(false)
 
     const moved = { ...state, seats: { ...state.seats, reviewer: { kind: 'new', name: 'Reviewer', runtime: 'claude-code', model: 'm2', instructions: '', dailyTokens: 200000 } }, power: { access: 'ask', allow: 'npm run e2e\n\n  npm run lint  ', review: 'reviewer', merger: 'reviewer', mergeAfterApproval: true, selfRepair: false, autoRun: true } }
     const sent = answersOf(desk, moved, true)
@@ -122,7 +124,7 @@ describe('what stops a step, and what is sent', () => {
     const lines = summary(desk, state, [sparky], runtimes, 'Two-Table Cafe')
     expect(lines.project.map(line => line.value)).toEqual(['cafe-site, in Two-Table Cafe', 'Guests can book a table.', '/Users/me/cafe on this computer', 'example/cafe-site on GitHub'])
     expect(lines.team.map(line => line.value)).toEqual(['Builder, a new agent on Codex, with no daily limit', 'Nobody', 'Nobody'])
-    expect(lines.reach.map(line => [line.label, line.value, line.more === true])).toEqual([['Access', 'Ask first', false], ['Review', 'You', false], ['Who merges', 'You, on GitHub', false], ['After you approve', 'Ask me to merge', false], ['Stuck work', 'Sparky moves it', false], ['The board runs on its own', 'No', false]])
+    expect(lines.reach.map(line => [line.label, line.value, line.more === true])).toEqual([['Access', 'Ask first', false], ['Review', 'You', false], ['Who merges', 'You, on GitHub', false], ['After you approve', 'Ask me to merge', false], ['Stuck work', 'Sparky moves it', false], ['The board runs on its own', 'Yes if the project starts with an eligible builder', false]])
     expect(lines.makes).toBe('Creating makes 1 project and 1 new agent. No task starts: the board is empty until you add work.')
     // The check with something chained to it is said before the person creates anything.
     expect(lines.warnings).toEqual(['With Ask first this will not run: npm run e2e && ./deploy.sh'])
@@ -281,7 +283,7 @@ describe('the wizard in the window', () => {
     expect(container.querySelector('#desk-power-project-merger').value).toBe('')
     expect(container.querySelector('#desk-power-project-mergeAfterApproval').value).toBe('ask')
     expect(container.querySelector('#desk-power-project-selfRepair').value).toBe('sparky')
-    expect(container.querySelector('#desk-power-project-autoRun').value).toBe('no')
+    expect(container.querySelector('#desk-power-project-autoRun').value).toBe('default')
     expect(container.querySelector('.desk-power .hint').textContent).toBe('With Ask first these will not run: npm run e2e && ./deploy.sh')
     await click('Next')
 

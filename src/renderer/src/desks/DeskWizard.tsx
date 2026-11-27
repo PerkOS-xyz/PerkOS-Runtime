@@ -477,7 +477,14 @@ function Power({ asks, desk, state, bots, onDevice, onChange }: { asks: keyof ty
       {asks === 'project.merger' && (onDevice ? atComputer : <select id={id} value={power.merger} onChange={event => onChange({ merger: event.target.value })}><option value="">You, on GitHub</option>{seated.map(seat => <option key={seat.id} value={seat.id}>{nameOf(seat)}</option>)}</select>)}
       {asks === 'project.mergeAfterApproval' && (onDevice ? atComputer : <select id={id} value={power.mergeAfterApproval ? 'auto' : 'ask'} onChange={event => onChange({ mergeAfterApproval: event.target.value === 'auto' })}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>)}
       {asks === 'project.selfRepair' && (onDevice ? atComputer : <select id={id} value={power.selfRepair ? 'sparky' : 'ask'} onChange={event => onChange({ selfRepair: event.target.value === 'sparky' })}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>)}
-      {asks === 'project.autoRun' && <select id={id} value={power.autoRun ? 'yes' : 'no'} onChange={event => onChange({ autoRun: event.target.value === 'yes' })}><option value="no">No, I start the work</option><option value="yes">Yes, start ready tasks without me</option></select>}
+      {asks === 'project.autoRun' && <select id={id} value={power.autoRun === undefined ? 'default' : power.autoRun ? 'yes' : 'no'} onChange={event => {
+        const value = event.target.value
+        onChange({ autoRun: value === 'default' ? undefined : value === 'yes' })
+      }}>
+        {desk.columns === undefined && <option value="default">Yes if the project starts with an eligible builder</option>}
+        <option value="no">No, I start the work</option>
+        <option value="yes">Yes, start ready tasks without me</option>
+      </select>}
       <span className="field-hint">{words.hint}</span>
     </div>
   )

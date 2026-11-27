@@ -22,6 +22,7 @@ import { type ApiHost, COORDINATOR_NOT_THE_PERSON, createApi, NOT_AT_THE_WINDOW,
 import { activeMergeStalls, MergeStallWatch } from '../src/main/merge-stall'
 import { overview } from '../src/coordinator/overview'
 import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { LiveTurns } from '../src/main/core/live'
 import { Log } from '../src/main/core/log'
@@ -33,12 +34,15 @@ import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler } from '../src/main/core/scheduler'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { assignments, checkActions } from '../src/main/core/sparky-proposals'
 import { SparkyRequests } from '../src/main/core/sparky-requests'
 import { retrySource, taskStop } from '../src/main/core/task-stop'
 import { reviewSource, Work } from '../src/main/core/work'
 import * as git from '../src/main/core/git'
+import { Desks } from '../src/main/plugins/desks'
+import * as router from '../src/main/plugins/router'
 import type { PullRequests } from '../src/main/core/ship'
 import { setDailyHour, watchDigest } from '../src/main/digest'
 import { Milestones, watchMilestones } from '../src/main/milestones'
@@ -1604,6 +1608,55 @@ describe('Sparky proposals', () => {
     expect(ctx.sparkyDesk.history(projectId).find(message => message.id === turnId)).toMatchObject({ card: { kind: 'proposal' } })
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
+
+  it.each(['New Project', 'Development desk'])('routes and starts the first Sparky PM task after creating through %s', async entry => {
+    const ctx = await core(true)
+    try {
+      await ctx.plugin(Brakes)
+      await ctx.plugin(router, { dataDir })
+      await ctx.plugin(Scheduler)
+      await ctx.plugin(Desks)
+      const handlers = createApi(ctx, { ...host, local: true }).handlers
+      const api = buildApi(async <T>(method: string, ...args: unknown[]) => await handlers[method]!(...args) as T, () => () => {})
+      const orgId = ctx.orgs.active()
+      const builder = { name: 'Builder', runtime: 'echo' }
+      const draft = { ...builder, role: 'builder', model: '', instructions: '', orgId }
+      ctx.bots.create({ ...draft, name: 'Full access only', runtime: 'grok' })
+      const earlier = await api.projects.create({ orgId, name: 'Earlier project' })
+      expect(earlier.router).toBeUndefined()
+      expect(earlier.autoRun).toBeUndefined()
+
+      const values = { name: 'Coffee shop', goal: 'Sell beans online.', folder: testCheckout(dataDir) }
+      const desk = { deskId: 'development', orgId }
+      const made = entry === 'Development desk'
+        ? await api.desks.create({ ...desk, answers: { values, seats: { builder: { create: builder } }, power: {} } })
+        : undefined
+      const builderId = made === undefined ? ctx.bots.create(draft).id : made.agents[0]!.id
+      const project = made?.project ?? await api.projects.create({ orgId, name: values.name })
+      if (made === undefined) await api.projects.setFolderPath(project.id, values.folder)
+      const { id: nodeId, name } = ctx.nodes.self()
+      expect(project).toMatchObject({ router: { nodeId, name, moves: true }, autoRun: true })
+      expect(ctx.projects.project(earlier.id)).toEqual(earlier)
+
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', prompt: 'Write the menu.', router: true }])
+      answer = 'Built the menu.'
+      await proposal.decide(true)
+      await expect.poll(() => ctx.projects.board(project.id), { timeout: 6_000 }).toEqual([
+        expect.objectContaining({ name: 'Menu', ownerNode: nodeId, agentId: builderId, firstStartedAt: expect.any(Number) }),
+      ])
+      await expect.poll(() => requests.some(request => request.bot.id === builderId), { timeout: 6_000 }).toBe(true)
+
+      if (made !== undefined) {
+        const manual = await api.desks.create({ ...desk, answers: {
+          values: { ...values, name: 'Manual board' },
+          seats: { builder: { agentId: builderId } },
+          power: { 'project.autoRun': false },
+        } })
+        expect(manual.project.router).toMatchObject({ nodeId, moves: true })
+        expect(manual.project.autoRun).toBeUndefined()
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
 
   it('lists routines and applies their proposed changes only after confirmation', async () => {
     const ctx = await core()
