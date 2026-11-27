@@ -346,6 +346,30 @@ it('sets the router only at the computer’s own window and uses its identity', 
   expect(ctx.projects.router(project.id)).toBeUndefined()
 })
 
+it('selects this computer and enables task moves in one router write', async () => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+  const { handlers } = createApi(ctx, windowHost(site))
+  const api = buildApi(async <T>(name: string, ...args: unknown[]) => handlers[name]!(...args) as T, () => () => {})
+  const self = ctx.nodes.self()
+  const localRouter = { nodeId: self.id, name: self.name, moves: true }
+
+  await expect(api.projects.setRouter(project.id, { here: true, moves: true })).resolves.toMatchObject({ router: localRouter })
+  expect(ctx.projects.project(project.id)?.router).toEqual(localRouter)
+
+  const remoteRouter = { nodeId: 'other', name: 'Another computer', moves: false, settings: { excluded: ['spare'] } }
+  ctx.projects.setRouter(project.id, remoteRouter)
+  await expect(call(handlers, 'projects.setRouter', project.id, { here: true, moves: true, settings: { builders: ['invalid'] } }))
+    .rejects.toThrow('Choose builders')
+  expect(ctx.projects.project(project.id)?.router).toEqual(remoteRouter)
+
+  const settings = { ...remoteRouter.settings, mergerBuilds: 'never' }
+  await api.projects.setRouter(project.id, { here: true, moves: true, settings: { mergerBuilds: 'never' } })
+  expect(ctx.projects.project(project.id)?.router).toEqual({ ...localRouter, settings })
+
+  await api.projects.setRouter(project.id, null)
+  expect(ctx.projects.project(project.id)?.router).toBeUndefined()
+})
+
 it('saves the diff and check time limits only from the computer’s own window', async () => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
   const args = [project.id, project.mergeSensitivePaths, project.mergeMaxLines, 80_000]
