@@ -44,7 +44,7 @@ function ThemeSwatches({ label, theme, personalTheme }: { label: string; theme: 
   </div>
 }
 
-export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at, active, blockedReason, onDecision, pinned = false, notification = false, project = false, busy = false }: {
+export function ProposalCard({ proposal: { intro, rows, unavailableReason, missingProjects, retryResult }, at, active, blockedReason, onDecision, onRetryProject, retryingProject, pinned = false, notification = false, project = false, busy = false }: {
   proposal: Extract<SparkyCard, { kind: 'proposal' }>
   at: number
   active: boolean
@@ -54,6 +54,8 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
   busy?: boolean
   blockedReason: string | undefined
   onDecision: (accept: boolean) => void
+  onRetryProject?: ((projectId: string) => void) | undefined
+  retryingProject?: string | undefined
 }) {
   const introduction = intro !== '' && <div className="sparky-proposal-text">{intro}</div>
   const actions = <ul className="sparky-block">
@@ -75,6 +77,13 @@ export function ProposalCard({ proposal: { intro, rows, unavailableReason }, at,
     <section className={pinned ? 'sparky-card sparky-pinned-proposal' : 'sparky-card'} aria-label={label}>
       <div className="sparky-card-head">{label}<time dateTime={new Date(at).toISOString()}>{age}</time></div>
       {pinned ? <div className="sparky-pinned-details" tabIndex={0}>{introduction}{actions}</div> : actions}
+      {retryResult !== undefined && <p className="sparky-proposal-blocked" role="status">{retryResult}</p>}
+      {active && onRetryProject !== undefined && missingProjects?.map(({ projectId, name }) =>
+        <div className="sparky-proposal-buttons" key={projectId}>
+          <button type="button" className="ghost" disabled={blockedReason !== undefined} onClick={() => onRetryProject(projectId)}>
+            {retryingProject === projectId ? `Retrying ${name}…` : `Retry ${name}`}
+          </button>
+        </div>)}
       {reason !== undefined && <p className="sparky-proposal-blocked" role="status">{reason}</p>}
       {active && <div className="sparky-proposal-buttons">
         {(!project || blockedReason === undefined) && <button type="button" className="primary" disabled={busy || blockedReason !== undefined} onClick={() => onDecision(true)}>{project ? busy ? 'Creating…' : 'Create' : 'Do it'}</button>}

@@ -122,6 +122,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
   const deciding = useRef(false)
   const [pendingDecision, setPendingDecision] = useState<string>()
+  const [pendingRetry, setPendingRetry] = useState<{ id: string; projectId: string }>()
   const [decisionError, setDecisionError] = useState<string>()
   const [unavailable, setUnavailable] = useState<ReadonlyMap<string, string>>(new Map())
   const chatId = sparky?.id
@@ -171,6 +172,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   const activeIds = new Set(history.flatMap(message => message.card?.kind === 'proposal' && message.id !== undefined
     && unavailableReason(message) === undefined ? [message.id] : []))
   const blockedReason = live !== undefined ? 'Wait for Sparky to finish answering.'
+    : pendingRetry !== undefined ? 'Wait for the project retry to finish.'
     : pendingDecision !== undefined ? 'Wait for the proposal decision to finish.' : undefined
   const decide = (id: string, accept: boolean): boolean => {
     if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return false
@@ -182,13 +184,23 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
       .finally(() => { deciding.current = false; setPendingDecision(undefined) })
     return true
   }
+  const retryProject = (id: string, projectId: string): void => {
+    if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return
+    deciding.current = true
+    setPendingRetry({ id, projectId })
+    setDecisionError(undefined)
+    void window.perkos.home.retryProject(id, projectId)
+      .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
+      .finally(() => { deciding.current = false; setPendingRetry(undefined) })
+  }
   const spokenSend = (text: string, id: string): string | undefined => {
     if (!activeIds.has(id) || blockedReason !== undefined || deciding.current) return undefined
     void say(text, id)
     return 'result-' + id
   }
   const lastReply = shown.findLast(message => message.role === 'assistant')
-  const reply = completed?.role === 'assistant' && (lastReply === undefined || completed.at >= lastReply.at)
+  const reply = completed?.role === 'assistant' && (lastReply === undefined ||
+    (completed.id === undefined || completed.id !== lastReply.id) && completed.at >= lastReply.at)
     ? { ...completed, content: readAction(completed.content, known, desks).text }
     : lastReply
   const lastSaid = shown.findLast(message => message.role === 'user')?.content
@@ -424,7 +436,9 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
                 const reason = unavailableReason(message)
                 return <ProposalCard proposal={reason === undefined ? message.card : { ...message.card, unavailableReason: reason }}
                   at={message.at} active={id !== undefined && activeIds.has(id)}
-                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
+                  blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }}
+                  retryingProject={pendingRetry?.id === id ? pendingRetry?.projectId : undefined}
+                  onRetryProject={id === undefined ? undefined : projectId => retryProject(id, projectId)} />
               }}
               onSend={say}
               {...(onDevice ? {} : { onSpokenSend: spokenSend })}

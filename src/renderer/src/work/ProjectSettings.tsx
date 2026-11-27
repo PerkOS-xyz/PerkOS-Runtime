@@ -502,15 +502,26 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         hint={field === 'excludedBuildAgents' ? 'Turn off new builds for an agent.' : 'Turn off new reviews for an agent.'}>{id =>
         <div id={id} className="routing-choices" role="group" aria-label={labels[field]} aria-describedby={id + '-hint'}>
           {Array.from(new Map([
-            ...baseline[field].map(key => [key, key] as const),
-            ...crews.flatMap(crew => crew.agents.filter(agent => field === 'excludedBuildAgents' || agent.role.trim().toLowerCase() === 'reviewer')
-              .map(agent => [crew.nodeId + ':' + agent.id, agent.name + ' · ' + crew.short] as const)),
-          ]), ([key, name]) => <label key={key}>
-            <input type="checkbox" checked={!values[field].includes(key)} disabled={disabled || readOnly} onChange={event => {
-              const ids = values[field]
-              edit(field, event.target.checked ? ids.filter(id => id !== key) : [...ids, key])
-            }} /> {name}
-          </label>)}
+            ...baseline[field].map(key => [key, undefined] as const),
+            ...crews.flatMap(crew => crew.agents.flatMap(agent => {
+              const key = crew.nodeId + ':' + agent.id
+              if (field === 'excludedReviewAgents' && agent.role.trim().toLowerCase() !== 'reviewer' && !baseline[field].includes(key)) return []
+              return [[key, agent.name + ' · ' + crew.short] as const]
+            })),
+          ]), ([key, name]) => {
+            const excluded = values[field].includes(key)
+            if (name === undefined) return excluded && <div key={key}>
+              <span>Removed agent</span>{' '}
+              <button type="button" className="ghost" aria-label="Clear removed agent" disabled={disabled || readOnly}
+                onClick={() => edit(field, values[field].filter(id => id !== key))}>Clear</button>
+            </div>
+            return <label key={key}>
+              <input type="checkbox" checked={!excluded} disabled={disabled || readOnly} onChange={event => {
+                const ids = values[field]
+                edit(field, event.target.checked ? ids.filter(id => id !== key) : [...ids, key])
+              }} /> {name}
+            </label>
+          })}
         </div>
       }</Setting>)}
       {values.router !== 'nobody' && <>

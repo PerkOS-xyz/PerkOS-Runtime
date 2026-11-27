@@ -671,22 +671,24 @@ export async function runProposal(
 ): Promise<{ content: string; outcomes: ProposalOutcome[] }> {
   const results: string[] = []
   const outcomes: ProposalOutcome[] = []
-  const createdByProject = new Map<string, Map<string, string>>()
-  let skipped = 0
-  let stopped = false
+  const projects = new Map<string, { created: Map<string, string>; failedTasks: Set<string> }>()
+  let preflightFailed = false
   try {
     preflight()
   } catch (error) {
-    stopped = true
+    preflightFailed = true
     results.push('The proposal could not run. ' + errorText(error).replace(/\s+/g, ' '))
   }
   for (const [index, action] of actions.entries()) {
     const projectId = projectFor(index)
-    const created = createdByProject.get(projectId) ?? new Map<string, string>()
-    createdByProject.set(projectId, created)
+    const state = projects.get(projectId) ?? { created: new Map<string, string>(), failedTasks: new Set<string>() }
+    projects.set(projectId, state)
+    const { created, failedTasks } = state
+    const taskRef = action.taskId ?? action.creates
+    const skipTask = taskRef !== undefined && failedTasks.has(taskRef)
     let taskId = action.taskId?.startsWith('@') === true ? created.get(action.taskId) : action.taskId
     let outcome: ProposalOutcome = 'skipped'
-    if (!stopped) {
+    if (!preflightFailed && !skipTask) {
       try {
         let call = check(index, created)
         if (call[0] === 'routines.save' && !('name' in call[2])) {
@@ -718,13 +720,13 @@ export async function runProposal(
       } catch (error) {
         results.push('Could not ' + action.label.charAt(0).toLowerCase() + action.label.slice(1) + ': ' + errorText(error))
         outcome = 'failed'
-        stopped = true
+        if (taskRef !== undefined) failedTasks.add(taskRef)
       }
+    } else if (skipTask) {
+      results.push('Skipped: ' + action.label + '. An earlier action on the same task failed.')
     }
-    if (outcome === 'skipped') skipped++
     outcomes.push(outcome)
     journalProposalAction(ctx, projectId, proposalId, action, outcome, by, via, taskId)
   }
-  if (skipped > 0 && skipped < actions.length) results.push(skipped + (skipped === 1 ? ' remaining action was' : ' remaining actions were') + ' skipped.')
-  return { content: results.join('\n'), outcomes: skipped === actions.length ? outcomes.map(() => 'failed') : outcomes }
+  return { content: results.join('\n'), outcomes: preflightFailed ? outcomes.map(() => 'failed') : outcomes }
 }

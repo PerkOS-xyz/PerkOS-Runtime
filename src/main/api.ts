@@ -1396,6 +1396,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (host.peer !== undefined) throw new Error(NO_CHAINS)
       ctx.sparkyDesk.retry(text(chatId, 'conversation'), text(requestId, 'request'), proposalWindow)
     },
+    'home.retryProject': (proposalId, projectId) => {
+      if (proposalWindow === undefined) throw new Error('Retry the project in the PerkOS Runtime window.')
+      return ctx.sparkyDesk.retryHomeProject(text(proposalId, 'proposal'), text(projectId, 'project'))
+    },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')

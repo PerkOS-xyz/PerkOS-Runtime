@@ -4,7 +4,7 @@ import { readInbox, type InboxReadApi, type InboxSnapshot } from './readInbox'
 
 const REFRESH_EVENTS = new Set<CoreEvent['type']>([
   'projects', 'tasks', 'tasks/delta', 'coordination', 'plan', 'oplog',
-  'turn/start', 'turn/approval', 'turn/message', 'turn/done', 'turn/error',
+  'turn/start', 'turn/approval', 'turn/message', 'turn/done', 'turn/revised', 'turn/error',
   'computer-name', 'activity/link',
 ])
 const EMPTY: InboxSnapshot = { rows: [], unavailableComputers: [], unavailableNodeIds: [] }
