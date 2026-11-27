@@ -623,25 +623,24 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'projects.setRouter': (id, value) => {
       const projectId = text(id, 'project')
+      if (value == null) return ctx.projects.setRouter(projectId, null)
+
       const current = ctx.projects.router(projectId)
       const moves = field(value, 'moves')
       const settings = field(value, 'settings')
-      if (moves !== undefined || settings !== undefined) {
-        if (current === undefined) throw new Error('Choose a routing computer first.')
-        if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
-        if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
-          throw new Error('Choose valid routing settings.')
-        }
-        return ctx.projects.setRouter(projectId, {
-          ...current,
-          ...(typeof moves === 'boolean' ? { moves } : {}),
-          ...(settings === undefined ? {} : { settings: { ...current.settings, ...settings } }),
-        })
+      const keepComputer = field(value, 'here') !== true && (moves !== undefined || settings !== undefined)
+      const self = keepComputer ? undefined : ctx.nodes.self()
+      const computer = self === undefined ? current : { nodeId: self.id, name: self.name }
+      if (computer === undefined) throw new Error('Choose a routing computer first.')
+      if (moves !== undefined && typeof moves !== 'boolean') throw new Error('Choose whether to move tasks.')
+      if (settings !== undefined && (settings === null || typeof settings !== 'object' || Array.isArray(settings))) {
+        throw new Error('Choose valid routing settings.')
       }
-      const self = ctx.nodes.self()
-      return ctx.projects.setRouter(projectId, value == null ? null : {
-        nodeId: self.id, name: self.name, moves: current?.nodeId === self.id && current.moves === true,
-        ...(current?.settings === undefined ? {} : { settings: current.settings }),
+      const routing = settings === undefined ? current?.settings : { ...current?.settings, ...settings }
+      return ctx.projects.setRouter(projectId, {
+        ...computer,
+        moves: moves ?? (current?.nodeId === computer.nodeId && current.moves === true),
+        ...(routing === undefined ? {} : { settings: routing }),
       })
     },
     'projects.setReview': (id, review) => ctx.projects.setReview(text(id, 'project'), review === 'reviewer' ? 'reviewer' : 'person'),

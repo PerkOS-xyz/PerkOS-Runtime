@@ -24,7 +24,7 @@ export function reviewMergeSummary(review: Project['review'], automatic: boolean
 
 const labels = {
   folder: 'Folder', access: 'Access', allow: 'Commands agents may run', review: 'Review', merger: 'Who merges',
-  router: 'Who routes', moves: 'Move tasks', excluded: 'Computers that take moved tasks',
+  router: 'Who routes', excluded: 'Computers that take moved tasks',
   excludedBuildAgents: 'Builds tasks',
   excludedReviewAgents: 'Reviews tasks',
   excludedBuildNodes: 'Computers left out of new tasks',
@@ -35,6 +35,14 @@ const labels = {
   theme: 'Project theme', limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
 } as const
 
+type RoutingChoice = 'nobody' | 'here' | 'elsewhere' | 'watch-here' | 'watch-elsewhere'
+
+function routingChoice(router: Project['router'], localId: string): RoutingChoice {
+  if (router === undefined) return 'nobody'
+  if (router.nodeId === localId) return router.moves === true ? 'here' : 'watch-here'
+  return router.moves === true ? 'elsewhere' : 'watch-elsewhere'
+}
+
 function readSettings(project: Project, localId: string) {
   return {
     folder: project.folder ?? null,
@@ -42,8 +50,7 @@ function readSettings(project: Project, localId: string) {
     allow: project.allow ?? [],
     review: project.review ?? 'person',
     merger: project.merger ? project.merger.nodeId + ':' + project.merger.agentId : '',
-    router: project.router === undefined ? 'nobody' : project.router.nodeId === localId ? 'here' : 'elsewhere',
-    moves: project.router?.moves === true,
+    router: routingChoice(project.router, localId),
     excluded: project.router?.settings?.excluded ?? [],
     excludedBuildNodes: project.excludedBuildNodes ?? [],
     excludedBuildAgents: project.excludedBuildAgents ?? [],
@@ -71,7 +78,8 @@ type Field = keyof Values
 type Errors = Partial<Record<Field, string>>
 const fields = Object.keys(labels) as Field[]
 const mergeFields = ['paths', 'lines', 'diff', 'checkMinutes'] as const
-const routerOptions = ['moves', 'excluded', 'builders', 'mergerBuilds'] as const
+const routerDefaults = { excluded: [], builders: undefined, mergerBuilds: 'last' } satisfies Pick<Values, 'excluded' | 'builders' | 'mergerBuilds'>
+const routerOptions = ['excluded', 'builders', 'mergerBuilds'] as const
 
 function equal(a: Values[Field], b: Values[Field]): boolean {
   return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every(value => b.includes(value)) : a === b
@@ -99,7 +107,7 @@ const sectionForField: Record<Field, Section> = {
   review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
   selfRepair: 'Review and merge', learnAlone: 'Review and merge', fixStoppedTasks: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
-  router: 'Routing', moves: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
+  router: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
   excludedBuildNodes: 'Routing', excludedBuildAgents: 'Routing', excludedReviewAgents: 'Routing', rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
 }
 
@@ -142,12 +150,9 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       return Object.keys(next).length === Object.keys(previous).length ? previous : next
     })
   }, [project, localId, confirmed])
-  // Taking over routing starts with task moves off, as setRouter does.
-  const switchingRouter = draft.router === 'here' && baseline.router === 'elsewhere'
-  const editBaseline = switchingRouter ? { ...baseline, moves: false } : baseline
-  const values = { ...editBaseline, ...draft }
+  const values = { ...baseline, ...draft }
   const changed = (field: Field): boolean =>
-    !equal(values[field], editBaseline[field]) || (field === 'allow' && Boolean(command?.trim()))
+    !equal(values[field], baseline[field]) || (field === 'allow' && Boolean(command?.trim()))
   const dirty = fields.some(changed)
   const feedback = (field: Field) => ({ label: labels[field], changed: changed(field), error: errors[field] })
   const clearFeedback = (field: Field): void => {
@@ -158,11 +163,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const edit = <K extends Field>(field: K, value: Values[K]): void => {
     setDraft(previous => {
       const next = { ...previous }
-      if (equal(value, editBaseline[field])) delete next[field]
+      if (equal(value, baseline[field])) delete next[field]
       else next[field] = value
-      if (field === 'router') {
-        if (value === 'nobody') for (const option of routerOptions) delete next[option]
-        else delete next.moves
+      if (field === 'router' && value === 'nobody') {
+        for (const option of routerOptions) delete next[option]
       }
       return next
     })
@@ -195,7 +199,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
   const merger = candidates.find(item => item.nodeId + ':' + item.agentId === values.merger)
   const mergerName = merger?.name ?? (values.merger ? project.merger?.name?.split(' · ')[0] : undefined)
-  const routingHere = values.router === 'here'
+  const routingHere = values.router === 'here' || values.router === 'watch-here'
+  const watching = values.router === 'watch-here' || values.router === 'watch-elsewhere'
   const unlinkedOwners = new Map<string, string>()
   if (routingHere) {
     const linkedIds = new Set(linkedNodes.map(node => node.id))
@@ -277,17 +282,16 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     queue(['excludedBuildNodes'], () => api.update(id, { excludedBuildNodes: values.excludedBuildNodes }))
     queue(['excludedBuildAgents'], () => api.update(id, { excludedBuildAgents: values.excludedBuildAgents }))
     queue(['excludedReviewAgents'], () => api.update(id, { excludedReviewAgents: values.excludedReviewAgents }))
-    queue(['router'], () => api.setRouter(id, values.router === 'here' ? true : null))
     const routing: RouterSettings = {
       ...(changed('excluded') ? { excluded: values.excluded } : {}),
       ...(changed('builders') && values.builders !== undefined ? { builders: values.builders } : {}),
       ...(changed('mergerBuilds') ? { mergerBuilds: values.mergerBuilds } : {}),
     }
-    const failed: Field[] = []
-    queue(routerOptions, async () => {
-      if (failed.includes('router')) throw new Error('Save the routing computer first.')
+    queue(['router', ...routerOptions], () => {
+      if (values.router === 'nobody') return api.setRouter(id, null)
       return api.setRouter(id, {
-        ...(changed('moves') ? { moves: values.moves } : {}),
+        ...(changed('router') && values.router === 'here' ? { here: true } : {}),
+        ...(changed('router') ? { moves: true } : {}),
         ...(Object.keys(routing).length ? { settings: routing } : {}),
       })
     })
@@ -307,6 +311,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
 
     setSaving(true)
     const succeeded: Field[] = []
+    const failed: Field[] = []
     for (const operation of operations) {
       try {
         await operation.run()
@@ -318,11 +323,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     }
     setConfirmed(previous => {
       const next = { ...previous }
-      if (succeeded.includes('router')) {
-        if (values.router === 'nobody') {
-          const defaults: Pick<Values, typeof routerOptions[number]> = { moves: false, excluded: [], builders: undefined, mergerBuilds: 'last' }
-          for (const field of routerOptions) next[field] = { previous: source[field], value: defaults[field] }
-        } else if (switchingRouter) next.moves = { previous: source.moves, value: false }
+      if (succeeded.includes('router') && values.router === 'nobody') {
+        for (const field of routerOptions) next[field] = { previous: source[field], value: routerDefaults[field] }
       }
       for (const field of succeeded) next[field] = { previous: source[field], value: applied[field] }
       return next
@@ -470,11 +472,16 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       </details>
     </section>
     <section hidden={section !== 'Routing'} className="project-settings-section"><h2>Routing</h2>
-      <Setting {...feedback('router')} hint="The routing computer looks at every computer's free builders. Choose the computer you control the others from.">{id => <>
+      <Setting {...feedback('router')} hint={watching
+        ? 'The routing computer only records potential task moves in the journal.'
+        : 'The routing computer looks for free builders and moves ready tasks between computers.'}>{id => <>
         <select id={id} aria-describedby={id + '-hint'} value={values.router} disabled={disabled} onChange={event => edit('router', event.target.value as Values['router'])}>
           <option value="nobody">Nobody</option>
-          <option value="here">This computer</option>
-          {baseline.router === 'elsewhere' && <option value="elsewhere">{project.router?.name}</option>}
+          <option value="here">This computer (moves tasks)</option>
+          {(baseline.router === 'elsewhere' || baseline.router === 'watch-elsewhere') &&
+            <option value="elsewhere">{project.router?.name} (moves tasks)</option>}
+          {baseline.router === 'watch-here' && <option value="watch-here" disabled>This computer (watches only)</option>}
+          {baseline.router === 'watch-elsewhere' && <option value="watch-elsewhere" disabled>{project.router?.name} (watches only)</option>}
         </select>
         {Array.from(unlinkedOwners, ([owner, name]) => <p key={owner}>{name} is not linked to this computer, so its tasks are not routed.</p>)}
       </>}</Setting>
@@ -506,12 +513,6 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           </label>)}
         </div>
       }</Setting>)}
-      {values.router !== 'nobody' && <Setting {...feedback('moves')} hint="Off: the router only writes in the journal what it would move.">{id =>
-        <input id={id} type="checkbox" role="switch" aria-describedby={`${id}-hint`} checked={values.moves} disabled={disabled} onChange={event => {
-          const moves = event.target.checked
-          edit('moves', moves)
-        }} />
-      }</Setting>}
       {values.router !== 'nobody' && <>
         <Setting {...feedback('excluded')} hint="Each computer can also turn off incoming tasks in its own Settings.">{id =>
           <div id={id} className="routing-choices" role="group" aria-label={labels.excluded} aria-describedby={id + '-hint'}>

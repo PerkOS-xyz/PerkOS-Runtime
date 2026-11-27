@@ -2075,7 +2075,8 @@ export interface PerkosApi {
     setReviewLimit(id: string, limit: number): Promise<Project>
     setReviewRoundLimit(id: string, limit: number): Promise<Project>
     setMerger(id: string, merger: Project['merger']): Promise<Project>
-    setRouter(id: string, router: true | { moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
+    /** With here, select this computer. Otherwise an options object updates the current router. */
+    setRouter(id: string, router: true | { here?: true; moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
     /**

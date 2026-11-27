@@ -255,34 +255,64 @@ it('enables moving waiting tasks by default and saves the switch', async () => {
   expect(field('Move waiting tasks to free agents').checked).toBe(false)
 })
 
-it('saves this computer or nobody as the project router', async () => {
-  await render({ localId: 'mac' })
-  expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
-  await change(field('Who routes'), 'here')
-  await click('Save')
-  expect(api.setRouter).toHaveBeenCalledWith('p', true)
+it('saves the routing computer and task moves together and shows the saved choice when reopened', async () => {
+  let savedProject = project
+  api.setRouter.mockImplementation(async (_id, choice) => {
+    savedProject = choice === null ? project : {
+      ...project, router: { nodeId: 'mac', name: 'Mac Studio', moves: choice.moves },
+    }
+    return savedProject
+  })
+  const open = async () => {
+    await render({ localId: 'mac', project: savedProject })
+    await click('Routing')
+  }
+  const reopen = async () => {
+    await act(async () => root.render(null))
+    await open()
+  }
 
-  await render({ localId: 'mac', project: { ...project, router: { nodeId: 'mac', name: 'Mac Studio' } } })
-  expect(field('Who routes').selectedOptions[0].text).toBe('This computer')
+  await open()
+  expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
+  expect(container.querySelector('[role="switch"]')).toBeNull()
+  await change(field('Who routes'), 'here')
+  expectNoWrites()
+  await click('Save')
+  expect(api.setRouter).toHaveBeenCalledExactlyOnceWith('p', { here: true, moves: true })
+  await reopen()
+  expect(field('Who routes').selectedOptions[0].text).toBe('This computer (moves tasks)')
+  expect(buttons('Save').every(button => button.disabled)).toBe(true)
+
   await change(field('Who routes'), 'nobody')
   await click('Save')
-  expect(api.setRouter).toHaveBeenLastCalledWith('p', null)
+  expect(api.setRouter.mock.calls).toEqual([['p', { here: true, moves: true }], ['p', null]])
+  await reopen()
+  expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
 })
 
-it('shows Move tasks only with a router and saves both switch positions', async () => {
-  await render({ localId: 'mac' })
-  expect(container.querySelector('[role="switch"]')).toBeNull()
-  const router = { nodeId: 'studio', name: 'Studio' }
+it.each([
+  [{ nodeId: 'mac', name: 'Mac Studio', moves: false }, 'This computer', 'here', { here: true, moves: true }],
+  [{ nodeId: 'studio', name: 'Studio' }, 'Studio', 'elsewhere', { moves: true }],
+])('keeps a saved watch-only router until an active routing choice is saved', async (router, name, choice, update) => {
   await render({ localId: 'mac', project: { ...project, router } })
-  expect(field('Move tasks').checked).toBe(false)
-  await act(async () => field('Move tasks').click())
+  await click('Routing')
+  const picker = field('Who routes')
+  expect(picker.selectedOptions[0].text).toBe(name + ' (watches only)')
+  expect(picker.selectedOptions[0].disabled).toBe(true)
+  expect(picker.closest('.project-setting').textContent).toContain('only records potential task moves in the journal')
+  expect(buttons('Save').every(button => button.disabled)).toBe(true)
+  await change(field('The merging computer builds'), 'any')
   await click('Save')
-  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: true })
-  await render({ localId: 'mac', project: { ...project, router: { ...router, moves: true } } })
-  expect(field('Move tasks').checked).toBe(true)
-  await act(async () => field('Move tasks').click())
+  expect(api.setRouter).toHaveBeenCalledExactlyOnceWith('p', { settings: { mergerBuilds: 'any' } })
+  expect(picker.selectedOptions[0].text).toBe(name + ' (watches only)')
+
+  await change(picker, choice)
+  await click('Cancel')
+  expect(picker.selectedOptions[0].text).toBe(name + ' (watches only)')
+  await change(picker, choice)
   await click('Save')
-  expect(api.setRouter).toHaveBeenLastCalledWith('p', { moves: false })
+  expect(api.setRouter.mock.calls[1]).toEqual(['p', update])
+  expect(picker.selectedOptions[0].text).toBe(name + ' (moves tasks)')
 })
 
 it('shows the selected remote router on a paired device with the control disabled', async () => {
@@ -290,7 +320,7 @@ it('shows the selected remote router on a paired device with the control disable
   await act(async () => root.render(<OnDevice.Provider value>
     <ProjectSettings project={shared} crews={crews} localId="mac" readOnly={false} onCloseCycle={close} />
   </OnDevice.Provider>))
-  expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac')
+  expect(field('Who routes').selectedOptions[0].text).toBe('Kitchen Mac (watches only)')
   expect(field('Who routes').disabled).toBe(true)
   expect(field('Longest time for one check').disabled).toBe(true)
   expect(buttons('Save')).toHaveLength(0)
@@ -400,15 +430,15 @@ it('shows and saves the three routing choices only when a router is set', async 
   expect(api.setRouter).toHaveBeenLastCalledWith('p', { settings: { mergerBuilds: 'any' } })
 })
 
-it('saves a new routing computer before changing its task moves', async () => {
+it('saves a takeover with task moves enabled and any edited routing preferences', async () => {
   await render({ localId: 'mac', project: { ...project, router: { nodeId: 'studio', name: 'Studio', moves: true } } })
+  await click('Routing')
   await change(field('Who routes'), 'here')
-  expect(field('Move tasks').checked).toBe(false)
-  await act(async () => field('Move tasks').click())
+  await change(field('The merging computer builds'), 'never')
   expectNoWrites()
   await click('Save')
-  expect(api.setRouter.mock.calls).toEqual([['p', true], ['p', { moves: true }]])
-  expect(field('Move tasks').checked).toBe(true)
+  expect(api.setRouter).toHaveBeenCalledExactlyOnceWith('p', { here: true, moves: true, settings: { mergerBuilds: 'never' } })
+  expect(field('Who routes').selectedOptions[0].text).toBe('This computer (moves tasks)')
   expect(buttons('Save').every(button => button.disabled)).toBe(true)
 })
 
