@@ -675,6 +675,62 @@ it.each([
   expect(lines('router.moved')).toEqual([])
 })
 
+it('assigns an ownerless ready task once to an eligible builder and leaves a silent owner in place', async () => {
+  const self = ctx.nodes.self()
+  const eligible = ctx.bots.create({ name: 'Eligible builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  const excluded = ctx.bots.create({ name: 'Excluded builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  ctx.projects.update(projectId, { excludedBuildAgents: [self.id + ':' + excluded.id] })
+  vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 1, limit: 1, running: 0, queued: 0 })
+  const silent = task(remote)
+  const first = ctx.projects.createTask({ projectId, name: 'No computer' })
+  const second = ctx.projects.createTask({ projectId, name: 'Also no computer' })
+  expect(first.ownerNode).toBeUndefined()
+  expect(second.ownerNode).toBeUndefined()
+  chooseRouter(true)
+  await ctx.roster.announce()
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
+  await advance(300)
+
+  const assigned = [first, second].filter(each => ctx.projects.task(each.id)?.ownerNode === self.id)
+  expect(assigned).toHaveLength(1)
+  const chosen = ctx.projects.task(assigned[0]!.id)!
+  const waiting = [first, second].find(each => each.id !== chosen.id)!
+  expect(chosen).toMatchObject({
+    agentId: eligible.id, agentName: eligible.name, ownerNode: self.id,
+    rebalanceNotice: expect.stringContaining(`Assigned to ${self.name}, ${eligible.name}`),
+    route: { moves: 1, last: [expect.objectContaining({ fromName: 'no computer', text: 'The task had no computer.' })] },
+  })
+  expect(ctx.projects.task(waiting.id)?.ownerNode).toBeUndefined()
+  expect(ctx.projects.task(silent.id)?.ownerNode).toBe(remote)
+  expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
+  expect(lines('router.moved')).toMatchObject([{
+    taskId: chosen.id, data: { from: 'no computer', to: { nodeId: self.id, agentId: eligible.id }, text: 'The task had no computer.' },
+  }])
+
+  await advance(15_000)
+  expect(ctx.projects.task(chosen.id)).toMatchObject({ ownerNode: self.id, agentId: eligible.id })
+  expect(ctx.projects.task(waiting.id)?.ownerNode).toBeUndefined()
+  expect(ctx.projects.task(silent.id)?.ownerNode).toBe(remote)
+  expect(lines('router.moved')).toHaveLength(1)
+  expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
+
+  const entered = vi.fn()
+  ctx.effect(() => ctx.runtimes.add({
+    id: 'fake',
+    status: async () => ({ id: 'fake', label: 'Fake', where: 'Test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) {
+      entered()
+      await new Promise<void>(resolve => request.signal?.addEventListener('abort', () => resolve(), { once: true }))
+    },
+  }))
+  await ctx.plugin(Scheduler)
+  expect(await ctx.scheduler.look()).toEqual([chosen.id])
+  await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { timeout: 5_000 })
+  expect(ctx.work.states()).toMatchObject([{ taskId: chosen.id, agentId: eligible.id, state: 'working' }])
+  expect(ctx.projects.task(waiting.id)?.ownerNode).toBeUndefined()
+  ctx.work.stop(chosen.id)
+})
+
 it('drops decisions from a slow look', async () => {
   chooseRouter()
   task()
