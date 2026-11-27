@@ -33,6 +33,9 @@ import { reviewArgs, CLAUDE_CODE, GROK } from '../src/main/plugins/runtime-subsc
 import { Scheduler } from '../src/main/core/scheduler'
 import { createApi } from '../src/main/api'
 import type { ReviewRecord } from '../src/shared/contract'
+import * as builtin from '../src/main/plugins/runtime-builtin'
+import { SMALLEST_MODEL } from '../src/main/plugins/runtime-builtin/catalog'
+import { BuiltinEngine } from '../src/main/plugins/runtime-builtin/engine'
 import { sharedData, testCheckout } from './shared-data'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { RemoteAccess } from '../src/main/remote'
@@ -111,7 +114,7 @@ afterEach(async () => {
     answer = async () => 'Checked the diff and tests.\nVERDICT: approve'
   }
 })
-async function machine(existing = false, useReviewCooldown = false): Promise<Context> {
+async function machine(existing = false, useReviewCooldown = false, realBuiltin = false): Promise<Context> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-review-'))
   if (existing) writeFileSync(join(dir, 'projects.json'), JSON.stringify([{ id: 'old', orgId: 'org', name: 'Old', goal: '', createdAt: 1, updatedAt: 1 }]))
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
@@ -125,7 +128,7 @@ async function machine(existing = false, useReviewCooldown = false): Promise<Con
   await ctx.plugin(Projects, { dataDir: dir })
   await ctx.plugin(Work, { builderSpacingMs: 0, reviewSpacingMs: useReviewCooldown ? undefined : 0, dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
-  for (const id of ['ollama', 'builtin']) {
+  for (const id of realBuiltin ? ['ollama'] : ['ollama', 'builtin']) {
     const runtime: BotRuntime = {
       id, worksInFolders: true, reportsCommandDenials: true,
       route: async () => ({ id: 'test', label: 'test', baseURL: '', apiKey: '', model: 'm', contextWindow: 60000, maxTokens: 1000 }),
@@ -803,10 +806,9 @@ it('gives a reviewer one retry before waiting for another eligible reviewer', as
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toContain('No other eligible reviewer')
   expect(ctx.projects.taskReviews(t.projectId, t.id).map(review => [review.state, review.round])).toEqual([['failed', 1], ['failed', 1]])
   expect(ctx.projects.task(t.id)?.reviewRounds).toBeUndefined()
-  const prompts = asked.map(request => request.messages[0]?.content)
-  const reasonRule = 'REASON: defect | own-tests | evidence | untouched-tests | suite-limit | commit-pr | no-work | other'
-  expect(prompts.find(prompt => prompt?.includes('Review whether the change'))).toContain(reasonRule)
-  expect(prompts.find(prompt => prompt?.includes('Restate your review'))).toContain(reasonRule)
+  const reasons = ['defect', 'own-tests', 'evidence', 'untouched-tests', 'suite-limit', 'commit-pr', 'no-work', 'other']
+  expect(asked[0]?.messages[0]?.content).toContain('REASON: ' + reasons.join(' | '))
+  expect(asked[1]?.responseSchema).toMatchObject({ properties: { reasons: { items: { enum: reasons } } } })
   expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   expect(ctx.projects.task(t.id)?.status).toBe('Review')
 })
@@ -2442,6 +2444,45 @@ it('asks the same reviewer once to repair an unreadable verdict', async () => {
   expect(asked[1]?.messages[0]?.content).toContain('Checked the diff and tests. Looks fine.')
   expect(ctx.projects.reviews(t.projectId)).toHaveLength(1)
   expect(ctx.projects.reviews(t.projectId)[0]).toMatchObject({ state: 'approved', note: 'Checked the diff and tests.' })
+})
+
+it('recovers a built-in review when free-text formatting fails twice', async () => {
+  const ctx = await machine(false, false, true)
+  vi.spyOn(BuiltinEngine.prototype, 'installed').mockReturnValue(true)
+  vi.spyOn(BuiltinEngine.prototype, 'start').mockResolvedValue({
+    baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', context: 60_000, model: SMALLEST_MODEL,
+  })
+  const note = 'Checked the diff and tests.'
+  const malformed = note + '\n**Verdict:** **Approve**'
+  const requests: Array<{ response_format?: unknown; messages: Array<{ content: string }> }> = []
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const request: typeof requests[number] = JSON.parse(String(init?.body))
+    requests.push(request)
+    const content = request.response_format === undefined ? malformed : JSON.stringify({ verdict: 'approve', note })
+    return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\ndata: [DONE]\n\n')
+  })
+  await ctx.plugin(builtin, {
+    dataDir: machines.at(-1)!.dir, models: [SMALLEST_MODEL],
+    computer: () => ({ platform: 'darwin', arch: 'arm64', memory: 16 * 1024 ** 3 }),
+  })
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Result' })
+
+  await expect.poll(() => ctx.projects.taskReviews(t.projectId, t.id).find(review => review.finishedAt !== undefined)).toMatchObject({
+    state: 'approved', note,
+  })
+  expect(requests).toHaveLength(2)
+  expect(requests[0]?.response_format).toBeUndefined()
+  expect(requests[1]?.response_format).toMatchObject({
+    type: 'json_object',
+    schema: {
+      required: ['verdict', 'note'],
+      properties: { verdict: { enum: ['approve', 'send back', 'ask the person', 'unclear'] } },
+    },
+  })
+  expect(requests[1]?.messages.at(-1)?.content).toContain(JSON.stringify({ previousAnswer: malformed }))
+  expect(readVerdict(JSON.stringify({ verdict: 'unclear', note: 'No clear conclusion.' }))).toBeUndefined()
 })
 
 it('reviews a full 90 KB diff through the Claude Code context window without a route', async () => {

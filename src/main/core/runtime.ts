@@ -31,6 +31,8 @@ export interface RuntimeChatRequest {
   bot: Bot
   /** A review disables writes and restricts tools to read-only access. */
   reviewOnly?: boolean
+  /** When provided, constrain the built-in runtime's reply to this JSON schema. */
+  responseSchema?: Record<string, unknown>
   /** The model to use, already resolved from the bot or the runtime default. */
   model: string
   /** CLI version already known for this turn. */
