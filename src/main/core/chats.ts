@@ -315,6 +315,16 @@ export class Chats extends Service {
     this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
 
+  /** Update an existing message in place and send the revised card to open windows. */
+  updateMessage(chatId: string, message: ChatMessage & { id: string }): void {
+    const history = this.history(chatId)
+    const index = history.findIndex(previous => previous.id === message.id)
+    if (index === -1) throw new Error('That proposal is no longer available. Ask Sparky again.')
+    history[index] = message
+    this.saveHistory(chatId, history)
+    this.ctx.emit('turn/event', { type: 'turn/revised', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
+  }
+
   /**
    * @param chatId - an agent's id, or another conversation's id.
    * @returns the stored conversation, oldest first.

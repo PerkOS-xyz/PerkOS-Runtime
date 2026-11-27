@@ -128,7 +128,8 @@ export type SparkyCard =
   | { kind: 'proposal'; intro: string; rows: Array<{
     label: string; details: string[]; setting?: true
     theme?: { current: ProjectTheme | null; proposed: ProjectTheme | null }
-  }>; available: boolean; buttonOnly?: true; folderProjectId?: string; unavailableReason?: string; replaces?: string[] }
+  }>; available: boolean; buttonOnly?: true; folderProjectId?: string; unavailableReason?: string; replaces?: string[]
+    missingProjects?: { projectId: string; name: string }[]; retryResult?: string }
 
 /** Whether a message completes the running turn. */
 export function isSparkyAnswer(card: SparkyCard | undefined): boolean {

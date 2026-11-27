@@ -281,7 +281,18 @@ function approved(task: Task | undefined): boolean {
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart; outsideWaits?: number[] }
-type PendingProposal = { folder?: { projectId: string; consent: string }; id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; retryPullRequest?: true; stop?: StopProposal }
+type DelegateEntries = ReturnType<typeof parseHomeProposal>
+type DelegateRejection = { reason: string; label?: string }
+type DelegateResult = {
+  actions: ProposedAction[]
+  missing: DelegateRejection[]
+  held?: ProposedAction[]
+  answer?: string
+  note?: string
+}
+type DelegatePlan = { entries: DelegateEntries; results: DelegateResult[]; request: string; intro: string }
+type DelegateRetry = { index: number; plan: DelegatePlan; previous: ChatMessage }
+type PendingProposal = { folder?: { projectId: string; consent: string }; id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; delegatePlan?: DelegatePlan; retryPullRequest?: true; stop?: StopProposal }
 
 const DELEGATE_ACTION_LIMIT = 12
 
@@ -295,7 +306,7 @@ function delegateActionLabel(raw: unknown): string {
 function readDelegateReply(reply: string, existing: boolean) {
   const { text, json } = splitProposal(reply)
   const actions: ProposedAction[] = []
-  const rejected: { reason: string; label?: string }[] = []
+  const rejected: DelegateRejection[] = []
   if (json === undefined) {
     if (!existing || text.trim() === '') rejected.push({ reason: existing ? 'empty reply' : 'no proposal in the reply' })
     return { text, actions, rejected }
@@ -1357,6 +1368,44 @@ export class SparkyDesk extends Service {
     await this.decide('home:' + sparky.id, sparky.id, id, accept, via, by, invoke, true)
   }
 
+  async retryHomeProject(id: string, projectId: string): Promise<void> {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    if (sparky === undefined) throw new Error('Sparky is no longer available.')
+    const scope = 'home:' + sparky.id
+    if (this.executing.has(scope) || this.ctx.chats.answeringIn(chat => chat === sparky.id)) {
+      throw new Error('Wait for Sparky to finish.')
+    }
+    const history = this.ctx.chats.history(sparky.id)
+    const state = this.homeProposals(scope, history).get(id)
+    const previous = history.find(message => message.id === id)
+    if (state?.proposal === undefined || previous?.card?.kind !== 'proposal') {
+      throw new Error(state?.reason ?? 'That proposal is no longer available. Ask Sparky again.')
+    }
+    const plan = state.proposal.delegatePlan
+    const index = plan?.entries.findIndex((entry, index) => entry.projectId === projectId
+      && entry.delegate !== undefined && plan.results[index]!.missing.length > 0) ?? -1
+    if (plan === undefined || index === -1) throw new Error('That project has no missing part to retry.')
+
+    this.executing.add(scope)
+    try {
+      const peers = await this.peerStatus(AT_THE_WINDOW, { routing: true })
+      const { card: _card, ...message } = previous
+      const updated = await this.propose(scope, message, id, true, peers, plan.request, new AbortController().signal,
+        undefined, true, AT_THE_WINDOW, undefined, { index, plan, previous })
+      if (updated.card?.kind !== 'proposal') throw new Error(updated.content)
+      try {
+        this.ctx.chats.updateMessage(sparky.id, { ...updated, id })
+      } catch (error) {
+        // Confirmation must use the actions on the saved card if its revision could not be written.
+        const saved = this.ctx.chats.history(sparky.id).find(message => message.id === id)
+        if (JSON.stringify(saved) !== JSON.stringify(updated)) this.saveProposal(scope + ':' + id, state.proposal)
+        throw error
+      }
+    } finally {
+      this.executing.delete(scope)
+    }
+  }
+
   private async peerStatus(asking: Asking | null, { memory, routing }: { memory?: boolean; routing?: boolean } = {}): Promise<Map<string, PeerStatus>> {
     if (asking === null) return new Map()
     const { nodes } = this.ctx
@@ -1656,28 +1705,33 @@ export class SparkyDesk extends Service {
   }
 
   private async expandDelegates(
-    entries: ReturnType<typeof parseHomeProposal>, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal, asking: Asking | null,
+    entries: DelegateEntries, request: string, peers: ReadonlyMap<string, PeerStatus>, signal: AbortSignal, asking: Asking | null,
+    retry?: DelegateRetry,
   ) {
     const parts = entries.flatMap(({ projectId, delegate }, index) => delegate === undefined ? [] : [{
       ...delegate, name: this.requestProjectName(projectId), index,
     }])
-    const results = await Promise.all(entries.map(async ({ projectId, action, delegate }) => {
-      if (action !== undefined) return { rows: [{ projectId, action, delegate: undefined }], incomplete: false }
+    const results = await Promise.all(entries.map(async ({ projectId, action, delegate }, index): Promise<DelegateResult> => {
+      if (retry !== undefined && retry.index !== index) return retry.plan.results[index]!
+      if (action !== undefined) return { actions: [action], missing: [] }
+      const previous = retry?.plan.results[index]
       const existing = delegate.mode === 'existing'
       const waitMs = Math.min(180_000, 60_000 + 30 * (request.length + delegate.brief.length))
       const deadline = AbortSignal.timeout(waitMs)
       const questionSignal = AbortSignal.any([signal, deadline])
-      const name = parts.find(part => part.key === delegate.key)!.name
-      let accepted: ProposedAction[] = []
-      let retrying = false
-      let answer = ''
-      const result = (reason?: string) => {
+      const name = parts.find(part => part.index === index)!.name
+      let accepted = structuredClone(previous?.actions ?? [])
+      let held = structuredClone(previous?.held ?? [])
+      let missing = previous?.missing ?? []
+      let retrying = previous !== undefined
+      let answer = previous?.answer ?? ''
+      const result = (reason?: string): DelegateResult => {
         const status = accepted.length > 0 ? 'did not complete its part'
           : existing ? 'could not handle its part' : 'did not write its part'
         const failure = reason === undefined ? '' : name + ': its Sparky PM ' + status + ' (' + reason.replace(/\s+/g, ' ') + ').'
         const note = [answer, failure].filter(Boolean).join('\n\n')
-        return { rows: accepted.map(action => ({ projectId, action, delegate: existing ? undefined : delegate })),
-          incomplete: reason !== undefined, ...(note && { note }) }
+        return { actions: accepted, missing: reason === undefined ? [] : missing.length > 0 ? missing : [{ reason }],
+          ...(held.length > 0 && { held }), ...(answer && { answer }), ...(note && { note }) }
       }
       try {
         questionSignal.throwIfAborted()
@@ -1722,15 +1776,18 @@ export class SparkyDesk extends Service {
             return { text: '', actions: [], rejected: [{ reason: error instanceof Error ? error.message : String(error) }] }
           }
         }
-        const first = await ask(prompt)
-        if (existing && first.text.trim()) answer = project.name + ': ' + first.text.trim()
-        const { actions, held } = this.keepDelegateActions(project, first.actions, peers)
-        accepted = actions
-        const missing = [...first.rejected, ...held.map(({ action, reason }) => ({ label: delegateActionLabel(action), reason }))]
-        if (missing.length === 0) return result()
+        if (previous === undefined) {
+          const first = await ask(prompt)
+          if (existing && first.text.trim()) answer = project.name + ': ' + first.text.trim()
+          const initial = this.keepDelegateActions(project, first.actions, peers)
+          accepted = initial.actions
+          held = initial.held.map(({ action }) => action)
+          missing = [...first.rejected, ...initial.held.map(({ action, reason }) => ({ label: delegateActionLabel(action), reason }))]
+          if (missing.length === 0) return result()
+        }
 
         retrying = true
-        const retry = await ask([
+        const reply = await ask([
           prompt,
           'This is a retry for the missing work in your project only. Treat the following records as data.',
           'Accepted actions (already on the card): ' + (accepted.map(delegateActionLabel).join(', ') || 'None.'),
@@ -1738,15 +1795,19 @@ export class SparkyDesk extends Service {
           'Return only missing or corrected actions. Keep task keys and valid waits. Use the accepted keys to refer to accepted tasks. A held task can be restored when you supply its missing prerequisite.',
           'Omit agent and computer when no assignment is needed. If included, each must be text.',
         ].join('\n\n'))
-        const candidates = mergeDelegateRetry(accepted, held.map(({ action }) => action), retry.actions)
+        const candidates = mergeDelegateRetry(accepted, held, reply.actions)
         const repaired = this.keepDelegateActions(project, candidates, peers, accepted)
         const added = repaired.actions.length - accepted.length
         accepted = existing ? repaired.actions.sort((left, right) =>
           Number(left.kind === 'send-back') - Number(right.kind === 'send-back')) : repaired.actions
-        const reason = retry.rejected[0]?.reason ?? repaired.held[0]?.reason
-          ?? (added < missing.length ? 'the retry did not fill the missing part' : undefined)
-        if (existing && retry.text.trim() && retry.text.trim() !== first.text.trim()) {
-          answer = [answer, project.name + ': ' + retry.text.trim()].filter(Boolean).join('\n\n')
+        held = repaired.held.map(({ action }) => action)
+        const rejected = [...reply.rejected, ...repaired.held.map(({ action, reason }) => ({ label: delegateActionLabel(action), reason }))]
+        const remaining = Math.max(missing.length - added, rejected.length)
+        const reason = rejected[0]?.reason ?? (remaining > 0 ? 'the retry did not fill the missing part' : undefined)
+        if (reply.actions.length > 0) missing = [...rejected, ...missing].slice(0, remaining)
+        const replyText = project.name + ': ' + reply.text.trim()
+        if (existing && reply.text.trim() && !answer.endsWith(replyText)) {
+          answer = [answer, replyText].filter(Boolean).join('\n\n')
         }
         return result(reason)
       } catch (error) {
@@ -1765,8 +1826,8 @@ export class SparkyDesk extends Service {
             ].join('\n\n'),
           }
           return {
-            rows: [{ projectId, action, delegate }],
-            incomplete: false,
+            actions: [action],
+            missing: [],
             note: name + ' — Sparky Admin wrote the planning task for “' + delegate.brief + '” because its Sparky PM did not answer in time.',
           }
         }
@@ -1776,22 +1837,26 @@ export class SparkyDesk extends Service {
     }))
     const used = new Set(entries.flatMap(({ action }) =>
       action?.kind === 'create' && action.key !== undefined ? [action.key] : []))
-    for (const { rows } of results) {
-      const delegate = rows[0]?.delegate
-      if (delegate !== undefined) namespaceDelegateKeys(rows.map(({ action }) => action), delegate.key, used)
-    }
+    const partRows = entries.map(({ projectId, delegate }, index) => {
+      const original = results[index]!.actions
+      const actions = structuredClone(original)
+      if (delegate !== undefined && delegate.mode !== 'existing') namespaceDelegateKeys(actions, delegate.key, used)
+      return actions.map((action, index) => ({ projectId, action, original: original[index]!,
+        delegate: delegate?.mode === 'existing' ? undefined : delegate }))
+    })
     const notes = results.flatMap(result => result.note ?? [])
-    const rows: ((typeof results)[number]['rows'][number] & { outsideWaits?: number[] })[] = []
+    const rows: ((typeof partRows)[number][number] & { outsideWaits?: number[] })[] = []
     const lastTasks = new Map<number, number[]>()
     const append = (index: number): number[] => {
       const existing = lastTasks.get(index)
       if (existing !== undefined) return existing
-      const { rows: partRows, incomplete } = results[index]!
+      const actions = partRows[index]!
+      const incomplete = results[index]!.missing.length > 0
       const last: number[] = []
       lastTasks.set(index, last)
       const part = parts.find(part => part.index === index)
       let blocked = false
-      const outsideWaits = partRows.length === 0 ? [] : (part?.needs ?? []).flatMap(need => {
+      const outsideWaits = actions.length === 0 ? [] : (part?.needs ?? []).flatMap(need => {
         const needed = parts.find(part => '@' + part.key === need)!
         const tasks = append(needed.index)
         if (tasks.length === 0) {
@@ -1801,9 +1866,9 @@ export class SparkyDesk extends Service {
         return tasks
       })
       if (blocked) return last
-      const keys = new Set(partRows.flatMap(({ action }) => action.kind === 'create' && action.key !== undefined ? ['@' + action.key] : []))
-      const waitedFor = new Set(partRows.flatMap(({ action }) => action.kind === 'create' ? action.waits ?? [] : []))
-      for (const row of partRows) {
+      const keys = new Set(actions.flatMap(({ action }) => action.kind === 'create' && action.key !== undefined ? ['@' + action.key] : []))
+      const waitedFor = new Set(actions.flatMap(({ action }) => action.kind === 'create' ? action.waits ?? [] : []))
+      for (const row of actions) {
         const { action } = row
         if (!incomplete && action.kind === 'create' && (action.key === undefined || !waitedFor.has('@' + action.key))) last.push(rows.length)
         const first = action.kind === 'create' && !action.waits?.some(wait => keys.has(wait))
@@ -1815,22 +1880,25 @@ export class SparkyDesk extends Service {
       return last
     }
     entries.forEach((_, index) => append(index))
-    return { rows, notes }
+    const missingProjects = parts.filter(({ index }) => results[index]!.missing.length > 0)
+      .map(({ index, name }) => ({ projectId: entries[index]!.projectId, name }))
+    return { rows, notes, results, missingProjects }
   }
 
-  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null, fix?: ProposalWindow['fix']): Promise<ChatMessage> {
+  private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null, fix?: ProposalWindow['fix'], retry?: DelegateRetry): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
-    if (json === undefined || message.partial === true || !allowed) return { ...message, content: text }
+    if (retry === undefined && (json === undefined || message.partial === true || !allowed)) return { ...message, content: text }
     const parse = (json: string) => home ? { entries: parseHomeProposal(json) } : { actions: parseProposal(json) }
     let firstReason: string | undefined
     try {
       const parsed = await (async () => {
+        if (retry !== undefined) return { entries: retry.plan.entries }
         try {
-          return parse(json)
+          return parse(json!)
         } catch (error) {
           if (!(error instanceof InvalidTaskName) || followUp === undefined) throw error
           firstReason = error.message
-          const raw = JSON.parse(json) as Record<string, unknown>[]
+          const raw = JSON.parse(json!) as Record<string, unknown>[]
           const action = raw[error.index]!
           const reply = await followUp(
             'Rewrite the rejected task name, preserving its meaning. ' + taskNameRule
@@ -1846,7 +1914,7 @@ export class SparkyDesk extends Service {
           return parse(JSON.stringify(raw))
         }
       })()
-      const expanded = parsed.entries === undefined ? undefined : await this.expandDelegates(parsed.entries, request, held, signal, asking)
+      const expanded = parsed.entries === undefined ? undefined : await this.expandDelegates(parsed.entries, request, held, signal, asking, retry)
       signal.throwIfAborted()
       const homeActions = expanded?.rows
       const actions = parsed.actions ?? homeActions!.map(({ action }) => action)
@@ -1858,6 +1926,8 @@ export class SparkyDesk extends Service {
       const [action] = actions
       if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
         action.acceptance = restoreApprovalSentence(request, action.acceptance)
+        const original = homeActions?.[0]?.original
+        if (original?.kind === 'create') original.acceptance = action.acceptance
       }
       const plan: { actions: ProposedAction[]; cycleId?: string | undefined; targets?: ProposalTarget[]; request?: string } = homeActions === undefined
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
@@ -1931,16 +2001,27 @@ export class SparkyDesk extends Service {
       const { cycleId, ...rest } = plan
       const tasks = checked.map(({ taskId }, index) => taskId === undefined || taskId.startsWith('@') ? undefined
         : this.ctx.projects.task(taskId, plan.targets?.[index]?.projectId ?? scope))
+      const nameNote = firstReason === undefined ? '' : firstReason + ' Sparky revised the name.'
+      const modelIntro = retry?.plan.intro ?? [nameNote, text].filter(Boolean).join('\n\n')
+      const missingProjects = expanded?.missingProjects ?? []
       const pending: PendingProposal = { ...rest, id, checked, taskSnapshots: tasks.map(taskSnapshot),
-        ...(cycleId === undefined ? {} : { cycleId }) }
+        ...(cycleId === undefined ? {} : { cycleId }),
+        ...(missingProjects.length > 0 && { delegatePlan: { entries: parsed.entries!, results: expanded!.results, request, intro: modelIntro } }) }
       let replaces: string[] = []
       let slot = scope
       if (home && scope.startsWith('home:')) {
         slot = scope + ':' + id
         const history = this.ctx.chats.history(scope.slice('home:'.length))
-        const targets = homeActionTargets(pending)
-        replaces = [...this.homeProposals(scope, history)].flatMap(([earlier, { proposal }]) =>
-          proposal !== undefined && homeActionTargets(proposal) === targets ? [earlier] : [])
+        const active = this.homeProposals(scope, history)
+        if (retry === undefined) {
+          const targets = homeActionTargets(pending)
+          replaces = [...active].flatMap(([earlier, { proposal }]) =>
+            proposal !== undefined && homeActionTargets(proposal) === targets ? [earlier] : [])
+        } else {
+          const state = active.get(id)
+          if (state?.proposal === undefined) throw new Error(state?.reason ?? 'That proposal is no longer available. Ask Sparky again.')
+          if (retry.previous.card?.kind === 'proposal') replaces = retry.previous.card.replaces ?? []
+        }
         pending.taskCodes = tasks.map(task => task?.code ?? null)
       }
       this.saveProposal(slot, pending)
@@ -1949,20 +2030,28 @@ export class SparkyDesk extends Service {
       const confirmation = buttonOnly ? 'Choose Do it to confirm.' : 'Say yes or choose Do it to confirm.'
       const summary = rows.flatMap(row => row.setting || copyDetails.has(row.label) ? [row.label, ...row.details] : [row.label]).join('. ') + '. ' + confirmation
       const reasons = checked.flatMap(action => action.assignmentReason === undefined ? [] : [action.assignmentReason])
+      const retryResult = retry === undefined ? undefined : (() => {
+        const { projectId } = retry.plan.entries[retry.index]!
+        const name = this.requestProjectName(projectId)
+        return missingProjects.some(project => project.projectId === projectId)
+          ? 'Retry for ' + name + ' left work missing.' : 'Retry for ' + name + ' completed.'
+      })()
       const intro = [
-        ...(firstReason === undefined ? [] : [firstReason + ' Sparky revised the name.']),
-        ...(reasons.length === 0 ? [text] : new Set(reasons)), ...notes,
+        ...(reasons.length === 0 ? [modelIntro] : [nameNote, ...new Set(reasons)]),
+        ...notes,
       ].filter(Boolean).join('\n\n')
       return {
-        ...message, id, content: [intro, summary].filter(Boolean).join('\n\n'),
-        card: { kind: 'proposal', intro, rows, available: true, ...(replaces.length === 0 ? {} : { replaces }), ...(buttonOnly ? { buttonOnly: true } : {}) },
+        ...message, id, content: [intro, retryResult, summary].filter(Boolean).join('\n\n'),
+        card: { kind: 'proposal', intro, rows, available: true, ...(replaces.length === 0 ? {} : { replaces }),
+          ...(buttonOnly ? { buttonOnly: true } : {}), ...(missingProjects.length > 0 && { missingProjects }),
+          ...(retryResult !== undefined && { retryResult }) },
         ...(!home && { sparkyProposal: rememberActions(actions, checked) }),
       }
     } catch (error) {
       if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
       const reason = error instanceof Error ? error.message : String(error)
       const content = firstReason === undefined ? reason : 'First attempt. ' + firstReason + '\n\nSecond attempt. ' + reason
-      return { ...message, content: 'No proposal was made. ' + content }
+      return { ...message, content: (retry === undefined ? 'No proposal was made. ' : 'Could not update the proposal. ') + content }
     }
   }
 

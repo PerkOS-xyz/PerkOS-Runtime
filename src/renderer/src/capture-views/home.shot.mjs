@@ -25,6 +25,7 @@ async function prepare({ contents, view }) {
 
 export default [
   { name: 'home', component: 'ShotHome' },
+  { name: 'home-retry-project', component: 'ShotHome', query: { shot: 'home', missingProject: '1' } },
   { name: 'home-rules', component: 'ShotHome', query: { shot: 'home-rules' }, async prepare({ contents }) {
     await contents.executeJavaScript(`(async () => {
       const rules = document.querySelector('.home-rules details')

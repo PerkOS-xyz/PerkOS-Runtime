@@ -1922,6 +1922,7 @@ export type CoreEvent =
   | { type: 'turn/status'; botId: string; chatId: string; turnId: string; text: string }
   | { type: 'turn/message'; botId: string; chatId: string; turnId: string; message: ChatMessage }
   | { type: 'turn/done'; botId: string; chatId: string; turnId: string; message: ChatMessage }
+  | { type: 'turn/revised'; botId: string; chatId: string; turnId: string; message: ChatMessage & { id: string } }
   | { type: 'turn/error'; botId: string; chatId: string; turnId: string; error: string }
   // A tool started or finished; the same id comes again with its result.
   | { type: 'turn/tool'; botId: string; chatId: string; turnId: string; tool: ToolView }
@@ -2211,6 +2212,7 @@ export interface PerkosApi {
   }
   home: {
     retrySparky(chatId: string, requestId: string): Promise<void>
+    retryProject(proposalId: string, projectId: string): Promise<void>
     send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
     decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
     summary(): Promise<HomeSummary>

@@ -408,6 +408,11 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
         case 'checks':
           setChecks(event.checks)
           return
+        case 'turn/revised':
+          if (event.chatId === selectedRef.current) {
+            setHistory(messages => messages.map(message => message.id === event.message.id ? event.message : message))
+          }
+          return
         case 'turn/start':
         case 'turn/text':
         case 'turn/status':
