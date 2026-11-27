@@ -583,7 +583,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const now = Date.now()
   const holder = tasks.reduce<Task | undefined>((current, task) => {
     const turn = task.mergeTurn
-    if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge' || !turn || turn.expiresAt <= now) return current
+    if (task.projectId !== project.id || task.status !== 'Review' || task.dispatchState !== 'awaiting_merge' || !turn || turn.expiresAt <= now) return current
     return !current?.mergeTurn || turn.startedAt > current.mergeTurn.startedAt ? task : current
   }, undefined)
   const held = holder?.mergeTurn
@@ -975,6 +975,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           initiallyShowTerminal={dialog.terminal === true}
           projectFolder={project.folder}
           projectId={project.id}
+          mergeProject={project}
+          mergeHolder={holder}
           sparky={project.selfRepair !== false}
           router={project.router}
           crews={crews}
