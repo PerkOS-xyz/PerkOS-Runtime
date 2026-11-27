@@ -31,6 +31,11 @@ const crews = [{ nodeId: 'demo', name: 'Mac Studio', short: 'Mac Studio', local:
 const tasks: Task[] = ['Plan the next release', 'Connect the team’s computers', 'Attach screenshots as task proof', 'Keep project knowledge in sync', 'Review the board layout', 'Ship the runtime'].map((name, i) => ({ id: `demo-${i}`, projectId: 'demo', code: `TASK-${65 + i}`, name, prompt: name, status: (['Backlog', 'In progress', 'Review', 'Done'] as const)[i % 4]!, priority: 'Medium', agentId: agents[i % 3]!.id, ownerNode: 'demo', createdAt: 0, updatedAt: 0 }))
 const now = Date.now()
 const shotOptions = new URLSearchParams(location.search)
+const noBuilderShot = shotOptions.has('noBuilder')
+if (noBuilderShot) {
+  delete tasks[0]!.ownerNode
+  delete tasks[0]!.agentId
+}
 const folderShot = shotOptions.get('folderSetup') === 'true'
 const shotFolder = '/home/ana/PerkOS/Projects/perkos/runtime'
 if (folderShot) {
@@ -342,7 +347,7 @@ const editorShot = shot === 'editor' && new URLSearchParams(location.search).get
 const knowledgeShot = shot === 'knowledge'
 const deskShot = activeBoard || notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
 // The isolated screenshot page has no connection to real data or agents.
-if (shot === 'board' || deskShot) {
+if (shot === 'board' || noBuilderShot || deskShot) {
   if (chatToneShot) document.documentElement.dataset.theme = shot === 'sparky-chat-light' ? 'ember-day' : 'perkos'
   if (shot === 'sparky-workload-light') document.documentElement.dataset.theme = 'ember-day'
   const narrow = window.matchMedia('(max-width: 1279px)').matches

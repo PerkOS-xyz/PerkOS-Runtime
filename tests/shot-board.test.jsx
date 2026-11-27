@@ -26,6 +26,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'task-agent-note', true, 'closed'],
   ['closed', undefined, 'task-review-note', false, 'closed'],
   ['closed', undefined, 'board-folder-setup', false, 'closed'],
+  ['closed', undefined, 'board-no-builder', false, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
@@ -87,6 +88,11 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'board-no-builder') {
+      expect(host.querySelector(fixture.ready)?.textContent).toContain('No router is set for this project. Choose a builder on this card')
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'board-folder-setup') {
       expect(host.querySelector(fixture.ready)?.value).toBe(42)
       expect(host.querySelector('.rail-folders').textContent).toContain('Linux workstation has no checked folder')

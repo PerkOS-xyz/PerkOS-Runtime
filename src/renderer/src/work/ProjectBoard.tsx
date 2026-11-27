@@ -1,6 +1,6 @@
 import { ThemeLogo, ThemeNetworkHeader, useActiveTemplate } from '../ThemeBranding'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
-import { buildAgentExclusion } from '../../../shared/routing'
+import { buildAgentExclusion, ROUTER_STATUS_MAX_AGE_MS, type RouterOverview } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { boardStatusLine } from '../../../shared/board-status-line'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
@@ -125,6 +125,64 @@ function BatchedCards({ rows, batchSize, showAll, renderCard }: {
     </ul>
     {showAll && hasMore && <button type="button" className="board-add" onClick={() => setLimit(Infinity)}>Show all {rows.length}</button>}
   </>
+}
+
+function needsBuilderAssignment(task: Task): boolean {
+  return task.status === 'Backlog' && task.agentId === undefined
+    && (task.ownerNode === undefined || task.placement !== undefined)
+}
+
+function builderAssignmentLine(project: Project, overview: RouterOverview | undefined, now: number): string {
+  const router = project.router
+  const routing = 'Project settings → Routing'
+  if (router === undefined) return `No router is set for this project. Choose a builder on this card or set up routing in ${routing}.`
+  if (router.moves !== true) return `Routing only watches. In ${routing}, use “Who routes” to choose a computer that moves tasks.`
+
+  const unknown = 'The reason this task has no builder is unknown. Check Nodes or choose a builder on this card.'
+  const report = overview?.projects.find(entry => entry.id === project.id && entry.moves)
+  if (overview?.computer?.id !== router.nodeId || report === undefined || !Object.hasOwn(report.whyNot, router.nodeId)) return unknown
+  const reasons = Object.entries(report.whyNot)
+  if (reasons.some(([id, reason]) => {
+    const status = overview.statuses[id]
+    if (status?.nodeId !== id || now - status.at > ROUTER_STATUS_MAX_AGE_MS) return true
+    if (reason === 'merger never builds') return id !== project.merger?.nodeId || router.settings?.mergerBuilds !== 'never'
+    return reason !== 'other version' && reason !== 'no builder' && reason !== 'no free builder' && reason !== 'no free slot'
+  })) return unknown
+
+  const version = reasons.find(([, reason]) => reason === 'other version')
+  const merger = reasons.find(([, reason]) => reason === 'merger never builds')
+  const lines = []
+  if (version !== undefined) lines.push(`${overview.statuses[version[0]]!.name} is running an incompatible version. Update it in Nodes.`)
+  if (merger !== undefined) lines.push(`${overview.statuses[merger[0]]!.name} is reserved for merges. Choose a builder on another computer or change “The merging computer builds” in ${routing}.`)
+  if (lines.length > 0) return lines.join(' ')
+  return reasons.every(([, reason]) => reason === 'no builder')
+    ? `No builder meets this project’s requirements. Check allowed builders in ${routing} and the project’s access level.`
+    : 'No eligible builder is free. Wait for a builder to free up or choose one on this card.'
+}
+
+function useBuilderRouting(projectId: string, routerNode: string | undefined, localNode: string | undefined) {
+  const [snapshot, setSnapshot] = useState<{ projectId: string; overview: RouterOverview }>()
+  useEffect(() => {
+    if (routerNode === undefined) { setSnapshot(undefined); return }
+    let active = true
+    let reading = false
+    const refresh = async () => {
+      if (reading) return
+      reading = true
+      try {
+        const overview = localNode === undefined || routerNode === localNode
+          ? await window.perkos?.router?.overview?.()
+          : await window.perkos?.nodes?.call?.<RouterOverview>(routerNode, 'router.overview')
+        if (active) setSnapshot(overview?.computer?.id === routerNode ? { projectId, overview } : undefined)
+      } catch {
+        if (active) setSnapshot(undefined)
+      } finally { reading = false }
+    }
+    void refresh()
+    const timer = setInterval(() => void refresh(), 15_000)
+    return () => { active = false; clearInterval(timer) }
+  }, [projectId, routerNode, localNode])
+  return snapshot?.projectId === projectId && snapshot.overview.computer?.id === routerNode ? snapshot.overview : undefined
 }
 
 /**
@@ -538,6 +596,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const columns = project.boardColumns
   const cardStage = (task: Task) => resolveBoardColumn(task, columns)
   const visible = cycleTasks(project, tasks, shown)
+  const showBuilderAssignments = !readOnly && columns === undefined && visible.some(needsBuilderAssignment)
+  const routerNode = drawColumns && showBuilderAssignments && project.router?.moves === true ? project.router.nodeId : undefined
+  const routing = useBuilderRouting(project.id, routerNode, localId || crews.find(crew => crew.local)?.nodeId)
+  const builderAssignment = showBuilderAssignments ? builderAssignmentLine(project, routing, now) : undefined
   const projectTasks = tasks.filter(task => task.projectId === project.id)
   const workload = useBuilderIdle(project.id, tasks)
   const [waitingFilter, setWaitingFilter] = useState<{ projectId: string; taskId: string }>()
@@ -817,6 +879,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                           && (mergeTurnLine(task) !== undefined || task.mergeRequest?.state === 'ready'
                             || task.reviewNotice?.startsWith('Waiting for checks on ')) ? turnStatus : undefined}
                         buildWait={buildWaits?.projectId === project.id ? buildWaits.waits[task.id] : undefined}
+                        builderAssignment={needsBuilderAssignment(task) && (task.cycleId ?? cycleId(project.id, 1)) === current ? builderAssignment : undefined}
                         run={suppliedRun(task.id)} stateKind={kind} stateLabel={label}
                         slowLine={compact ? slowCardLine(task, status === 'Backlog' ? undefined : typicalMs, now) : stillCardLine(task, typicalMs, now)}
                         lit={!readOnly && pointed === task.id}
@@ -996,7 +1059,7 @@ function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: Build
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
-  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, stage, mergeHolder,
+  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, builderAssignment, stage, mergeHolder,
 }: {
   task: Task
   index: number
@@ -1018,6 +1081,7 @@ const TaskCard = memo(function TaskCard({
   slowLine?: string
   mergeHolder?: string | undefined
   buildWait?: BuildWait | undefined
+  builderAssignment?: string | undefined
   today: number
   lit: boolean
   approve: (task: Task) => Promise<void>
@@ -1103,7 +1167,9 @@ const TaskCard = memo(function TaskCard({
       {(crews.length > 1 || (task.ownerNode !== undefined && crewOf(crews, task)?.local !== true)) && <ComputerChip crews={crews} task={task} />}
       {task.pin !== undefined && <small className="muted">Pinned</small>}
       {agentName === undefined
-        ? <span className="board-card-agent muted">{task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks'}</span>
+        ? <span className={builderAssignment === undefined ? 'board-card-agent muted' : 'board-card-agent'} data-unassigned={builderAssignment === undefined ? undefined : true}>
+            {builderAssignment ?? (task.ownerNode === undefined ? 'Nobody yet' : 'Sparky picks')}
+          </span>
         : (
           <span className="board-card-agent">
             <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />

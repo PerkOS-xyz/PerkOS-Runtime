@@ -9,6 +9,7 @@ import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 import { MERGE_CARD_CONFLICT, REVIEW_AGAIN } from '../src/shared/review-exits'
+import { ROUTER_STATUS_MAX_AGE_MS } from '../src/shared/routing'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 const renderActivity = vi.hoisted(() => vi.fn())
@@ -74,6 +75,76 @@ it('shows the assigned agent exclusion on full and compact cards', async () => {
   expect(host.querySelector('.board-card-waits')?.textContent).toBe(line)
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-compact-task .board-card-waits')?.textContent).toBe(line)
+})
+
+const routedProject = { ...project, router: { nodeId: 'local', name: 'Mac Studio', moves: true } }
+const unknownBuilder = 'The reason this task has no builder is unknown. Check Nodes or choose a builder on this card.'
+const busyBuilders = 'No eligible builder is free. Wait for a builder to free up or choose one on this card.'
+
+function routingReport(whyNot, { router = 'local', at = Date.now(), projectId = project.id } = {}) {
+  return {
+    computer: { id: router },
+    projects: [{ id: projectId, moves: true, whyNot }],
+    statuses: Object.fromEntries(Object.keys(whyNot).map(id => [id, { nodeId: id, name: id === 'local' ? 'Mac Studio' : 'Build workstation', at }])),
+  }
+}
+
+it.each([
+  ['no router', project, undefined, 'No router is set for this project. Choose a builder on this card or set up routing in Project settings → Routing.'],
+  ['watch-only routing', { ...routedProject, router: { ...routedProject.router, moves: false } }, undefined,
+    'Routing only watches. In Project settings → Routing, use “Who routes” to choose a computer that moves tasks.'],
+  ['another version', routedProject, () => routingReport({ local: 'no free slot', away: 'other version' }),
+    'Build workstation is running an incompatible version. Update it in Nodes.'],
+  ['reserved for merges', { ...routedProject, merger: { nodeId: 'local' }, router: { ...routedProject.router, settings: { mergerBuilds: 'never' } } },
+    () => routingReport({ local: 'merger never builds', away: 'no free builder' }),
+    'Mac Studio is reserved for merges. Choose a builder on another computer or change “The merging computer builds” in Project settings → Routing.'],
+  ['an outdated merge reservation', routedProject, () => routingReport({ local: 'merger never builds' }), unknownBuilder],
+  ['no free eligible builder', routedProject, () => routingReport({ local: 'no free slot', away: 'no free builder' }), busyBuilders],
+  ['no eligible builder', routedProject, () => routingReport({ local: 'no builder' }),
+    'No builder meets this project’s requirements. Check allowed builders in Project settings → Routing and the project’s access level.'],
+  ['unavailable status', routedProject, async () => { throw new Error('Router unavailable') }, unknownBuilder],
+  ['outdated status', routedProject, () => routingReport({ local: 'no free builder' }, { at: Date.now() - ROUTER_STATUS_MAX_AGE_MS - 1000 }), unknownBuilder],
+  ['unanswered computer', routedProject, () => routingReport({ local: 'no free builder', away: 'not answering' }), unknownBuilder],
+  ['one eligible computer', routedProject, () => routingReport({ local: 'no free builder', away: null }), unknownBuilder],
+  ['another project', routedProject, () => routingReport({ local: 'no free slot' }, { projectId: 'other' }), unknownBuilder],
+])('explains %s in the assignment status on both board views', async (_, settings, report, line) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const overview = vi.fn(report)
+  window.perkos = { router: { overview }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  await act(async () => root.render(<ProjectBoard project={settings} tasks={[task]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(host.querySelector('.board-card .board-card-agent').textContent).toBe(line)
+  expect(overview).toHaveBeenCalledTimes(settings.router?.moves === true ? 1 : 0)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(host.querySelector('.board-compact-task .board-card-agent').textContent).toBe(line)
+})
+
+it('refreshes pending placement from its linked router and clears the reason after placement', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  try {
+    const localOverview = vi.fn()
+    const call = vi.fn().mockImplementationOnce(() => routingReport({ local: 'no free slot', away: 'no free builder' }, { router: 'away' }))
+      .mockImplementation(() => routingReport({ local: null, away: 'no free builder' }, { router: 'away' }))
+    window.perkos = { router: { overview: localOverview }, nodes: { call }, coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+    host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+    const settings = { ...routedProject, router: { nodeId: 'away', name: 'Build workstation', moves: true } }
+    const pending = { ...task, ownerNode: 'local', placement: { at: Date.now() } }
+    const render = task => act(async () => root.render(<ProjectBoard project={settings} tasks={[task]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+    const assignment = () => host.querySelector('.board-card-agent').textContent
+    await render(pending)
+    expect(call).toHaveBeenCalledWith('away', 'router.overview')
+    expect(localOverview).not.toHaveBeenCalled()
+    expect(assignment()).toBe(busyBuilders)
+    await act(async () => vi.advanceTimersByTimeAsync(15_000))
+    expect(assignment()).toBe(unknownBuilder)
+    await render({ ...pending, placement: undefined })
+    expect(assignment()).toBe('Sparky picks')
+    await render({ ...pending, placement: undefined, agentId: 'a' })
+    expect(assignment()).toBe('Codex Four')
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('shows the assigned model on queued and starting cards', async () => {
