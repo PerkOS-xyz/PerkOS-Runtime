@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
+import type { ChatMessage, CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
 import {
   createInboxActionHandler, InboxFollowUpError, messageDecisionRevision, planDecisionRevision,
   taskDecisionRevision, type InboxDecision,
@@ -11,7 +11,10 @@ const message: CoordinationMessage = {
   id: 'm', kind: 'question', to: 'person', from: 'peer', fromName: 'Peer', ts: 2, text: 'Question',
   action: { kind: 'review-again', label: 'Review again' },
 }
-const card = { id: 'proposal', role: 'assistant', card: { kind: 'proposal', available: true } }
+const card = {
+  id: 'proposal', role: 'assistant', at: 1, content: 'Proposal',
+  card: { kind: 'proposal', intro: '', rows: [], available: true },
+} satisfies ChatMessage
 const turn = { chatId: 'chat', turnId: 'turn', approvals: [{ id: 'approval', state: 'asking' }] }
 
 function setup(atWindow = true) {
@@ -26,7 +29,7 @@ function setup(atWindow = true) {
     },
     plans: { get: vi.fn(async () => plan), approve: vi.fn() },
     coordination: { get: vi.fn(async () => ({ messages: [message] })), act: vi.fn(), done: vi.fn() },
-    chats: { history: vi.fn(async () => [card]), live: vi.fn(async () => [turn]), answer: vi.fn() },
+    chats: { history: vi.fn(async (): Promise<ChatMessage[]> => [card]), live: vi.fn(async () => [turn]), answer: vi.fn() },
     home: { decideProposal: vi.fn() },
     bots: { list: vi.fn(async () => [{ id: 'admin', name: 'Sparky' }]) },
   }
@@ -172,6 +175,21 @@ describe('Inbox decisions', () => {
     api.chats.history.mockResolvedValue([{ ...card, card: { ...card.card, available: false } }])
     await expect(submit(proposal)).rejects.toThrow('decision changed')
     expect(api.home.decideProposal).toHaveBeenCalledOnce()
+  })
+
+  it('cancels the displayed proposal after a newer proposal has been cancelled', async () => {
+    const { api, submit } = setup()
+    const newer = { ...card, id: 'newer', at: 2 }
+    const unavailable = { ...card, id: 'unavailable', at: 3, card: { ...card.card, available: false } }
+    api.chats.history.mockResolvedValue([
+      card, newer, unavailable, { id: 'result-newer', role: 'assistant', at: 4, content: 'Cancelled' },
+    ])
+
+    const cancel = { ...proposal, accept: false }
+    await submit(cancel)
+    await expect(submit({ ...cancel, proposalId: newer.id })).rejects.toThrow('decision changed')
+    await expect(submit({ ...cancel, proposalId: unavailable.id })).rejects.toThrow('decision changed')
+    expect(api.home.decideProposal).toHaveBeenCalledExactlyOnceWith(card.id, false, 'button')
   })
 
   it('refreshes after a lost task response and rejects retrying the old review', async () => {

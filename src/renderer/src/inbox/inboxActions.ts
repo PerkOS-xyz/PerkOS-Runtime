@@ -190,9 +190,9 @@ export function createInboxActionHandler({
           projectId === undefined ? api.chats.history(chatId) : api.projects.sparky.history(projectId),
           api.chats.live(),
         ])
-        const latest = history.findLast(message => message.role === 'assistant' && (projectId === undefined
-          || (isSparkyAnswer(message.card) && !isTaskStopProposal(message.id?.replace(/^result-/, '')))))
-        requireCurrent(latest?.id === proposalId && latest.card?.kind === 'proposal' && latest.card.available
+        const shown = history.find(message => message.id === proposalId && message.role === 'assistant'
+          && (projectId === undefined || (isSparkyAnswer(message.card) && !isTaskStopProposal(message.id.replace(/^result-/, '')))))
+        requireCurrent(shown?.card?.kind === 'proposal' && shown.card.available
           && !history.some(message => message.id === 'result-' + proposalId))
         if (turns.some(turn => turn.chatId === chatId)) throw new Error('Wait for Sparky to finish answering.')
         if (projectId === undefined) await api.home.decideProposal(proposalId, accept, 'button')
