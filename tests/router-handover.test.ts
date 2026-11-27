@@ -91,6 +91,22 @@ it('refuses a linked destination without a ready folder', async () => {
   expect(ctx.projects.task(task.id)?.agentId).toBe(builderId)
 })
 
+it('assigns an ownerless task to this computer and still will not hand an owned task to itself', () => {
+  const self = ctx.nodes.self()
+  const here = { ownerNode: self.id, ownerName: self.name, agentId: builderId, agentName: 'Local builder' }
+  expect(ctx.router.handover(task.id, here, why)).toEqual({ moved: false, reason: 'same computer' })
+  patch({ ownerNode: null, ownerName: null, agentId: null, agentName: null })
+  expect(ctx.projects.task(task.id)?.ownerNode).toBeUndefined()
+  expect(ctx.router.handover(task.id, here, why)).toEqual({ moved: true })
+  const assigned = ctx.projects.task(task.id)
+  expect(assigned).toMatchObject({
+    ownerNode: self.id, agentId: builderId, agentName: 'Local builder',
+    rebalanceNotice: `Assigned to ${self.name}, Local builder: ${why.text}`,
+    route: { moves: 1, last: [expect.objectContaining({ from: '', fromName: 'no computer', to: self.id, text: why.text })] },
+  })
+  expect(ctx.router.handover(task.id, target, why)).toEqual({ moved: false, reason: 'moved lately' })
+})
+
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()
   const parent = ctx.projects.createTask({ projectId, name: 'Parent' })
