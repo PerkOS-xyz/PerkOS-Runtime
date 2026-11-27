@@ -87,7 +87,9 @@ export class RouterHand extends Service {
     }
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
-    if (task.ownerNode !== self.id) return refuse('not the owner')
+    // A task with no computer has nobody to ask. This computer assigns it.
+    const ownerless = task.ownerNode === undefined
+    if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
@@ -116,7 +118,7 @@ export class RouterHand extends Service {
     const route = task.route
     if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
     if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
-    if (to.ownerNode === self.id) return refuse('same computer')
+    if (!ownerless && to.ownerNode === self.id) return refuse('same computer')
     if (to.agentId !== undefined) {
       const node = this.ctx.get('roster')?.list().find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
@@ -133,13 +135,14 @@ export class RouterHand extends Service {
       ? (task.agentId === undefined ? undefined : bots.get(task.agentId)?.runtime)
       : route.runtime
     const agentName = to.agentId === undefined ? undefined : to.agentName
+    const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
     const move = {
-      at, from: self.id, fromName: self.name, to: to.ownerNode, toName: to.ownerName,
+      at, from: ownerless ? '' : self.id, fromName: ownerless ? 'no computer' : self.name, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
     }
     projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
-      rebalanceNotice: `Moved from ${self.name} to ${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}: ${why.text}`,
+      rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${self.name} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
