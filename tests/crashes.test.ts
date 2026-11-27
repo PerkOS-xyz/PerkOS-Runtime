@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
+import type { MessageBoxOptions } from 'electron'
 import { createApi } from '../src/main/api'
 import { CrashKeeper, guardConsoleWrite, guardProcess, guardWindow, recordStartFailure, reloadLimit, reportWatchdogEvents, startCrashReporter } from '../src/main/crashes'
 
@@ -24,6 +25,12 @@ function fakeWindow() {
     forcefullyCrashRenderer: vi.fn(),
   })
   return Object.assign(new EventEmitter(), { webContents, isDestroyed: () => false })
+}
+
+function fakeHangNotice() {
+  return vi.fn(({ signal }: MessageBoxOptions) => new Promise<void>(resolve => {
+    signal?.addEventListener('abort', () => resolve(), { once: true })
+  }))
 }
 
 const build = { version: '0.0.1-abc1234', commit: 'abc1234def' }
@@ -67,8 +74,9 @@ it('reloads a window whose process went, with a journal line, and shows the Relo
   const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
   const window = fakeWindow()
   let now = 1_000_000
-  guardWindow(keeper, window, 'file:///app/index.html#old', () => allow(now))
   const allow = reloadLimit()
+  const showHangNotice = fakeHangNotice()
+  guardWindow(keeper, window, { showHangNotice, recoveryUrl: 'file:///app/index.html#old', allowReload: () => allow(now) })
   for (let n = 0; n < 4; n++) { window.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 }); now += 5_000 }
   expect(window.webContents.loadURL.mock.calls.map(call => call[0])).toEqual([
     'file:///app/index.html#reloaded', 'file:///app/index.html#reloaded', 'file:///app/index.html#reloaded', 'file:///app/index.html#crashed',
@@ -78,24 +86,65 @@ it('reloads a window whose process went, with a journal line, and shows the Relo
   ])
   expect(log.lines[0]!.fields.data).toEqual(expect.objectContaining({ kind: 'window_gone', reason: 'killed', version: build.version, commit: build.commit }))
   expect(log.flush).toHaveBeenCalled()
+  expect(showHangNotice).not.toHaveBeenCalled()
   // A minute later it reloads by itself again.
   now += 60_000
   window.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
   expect(window.webContents.loadURL).toHaveBeenLastCalledWith('file:///app/index.html#reloaded')
 })
 
-it('leaves a window that closed on purpose alone, and journals one that stops answering', () => {
+it('leaves a responsive window and a clean renderer exit alone', () => {
   vi.useFakeTimers()
   const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
   const window = fakeWindow()
-  guardWindow(keeper, window, 'file:///app/index.html')
-  window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit', exitCode: 0 })
-  window.emit('unresponsive')
+  const showHangNotice = fakeHangNotice()
+  guardWindow(keeper, window, { showHangNotice, recoveryUrl: 'file:///app/index.html' })
   window.emit('responsive')
+  window.webContents.emit('render-process-gone', {}, { reason: 'clean-exit', exitCode: 0 })
+  vi.advanceTimersByTime(5_000)
+  expect(showHangNotice).not.toHaveBeenCalled()
+  expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
+  expect(window.webContents.loadURL).not.toHaveBeenCalled()
+  expect(log.lines).toEqual([])
+})
+
+it('shows one native warning for a hang and closes it when the window responds', () => {
+  vi.useFakeTimers()
+  const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
+  const window = fakeWindow()
+  const showHangNotice = fakeHangNotice()
+  guardWindow(keeper, window, { showHangNotice, recoveryUrl: 'file:///app/index.html' })
+  window.emit('unresponsive')
+  window.emit('unresponsive')
+  expect(showHangNotice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    type: 'warning', message: 'This PerkOS window isn’t responding.',
+  }))
+  const signal = showHangNotice.mock.calls[0]![0].signal
+  expect(signal?.aborted).toBe(false)
+  window.emit('responsive')
+  expect(signal?.aborted).toBe(true)
   vi.advanceTimersByTime(5_000)
   expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
   expect(window.webContents.loadURL).not.toHaveBeenCalled()
   expect(log.lines.map(line => line.event)).toEqual(['window.unresponsive', 'window.responsive'])
+})
+
+it('keeps a project window warning open until recovery without forcing a reload', () => {
+  vi.useFakeTimers()
+  const window = fakeWindow()
+  const showHangNotice = fakeHangNotice()
+  guardWindow(new CrashKeeper(build), window, { showHangNotice })
+  window.emit('unresponsive')
+  const signal = showHangNotice.mock.calls[0]![0].signal
+  vi.advanceTimersByTime(10_000)
+  expect(signal?.aborted).toBe(false)
+  expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
+  window.emit('responsive')
+  expect(signal?.aborted).toBe(true)
+  window.emit('unresponsive')
+  expect(showHangNotice).toHaveBeenCalledTimes(2)
+  expect(showHangNotice.mock.calls[1]![0].signal?.aborted).toBe(false)
+  window.emit('closed')
 })
 
 it('ends a still-hung renderer after five seconds and reloads it through the crash guard', () => {
@@ -103,7 +152,8 @@ it('ends a still-hung renderer after five seconds and reloads it through the cra
   const keeper = new CrashKeeper(build); const log = journal(); keeper.attach(log)
   const window = fakeWindow()
   const { forcefullyCrashRenderer, loadURL } = window.webContents
-  guardWindow(keeper, window, 'file:///app/index.html')
+  const showHangNotice = fakeHangNotice()
+  guardWindow(keeper, window, { showHangNotice, recoveryUrl: 'file:///app/index.html' })
   for (let i = 1; i <= 4; i++) {
     window.emit('unresponsive')
     vi.advanceTimersByTime(4_999)
@@ -111,7 +161,10 @@ it('ends a still-hung renderer after five seconds and reloads it through the cra
     expect(forcefullyCrashRenderer).toHaveBeenCalledTimes(i - 1)
     vi.advanceTimersByTime(1)
     expect(forcefullyCrashRenderer).toHaveBeenCalledTimes(i)
+    const signal = showHangNotice.mock.calls[i - 1]![0].signal
+    expect(signal?.aborted).toBe(false)
     window.webContents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 9 })
+    expect(signal?.aborted).toBe(true)
     expect(loadURL).toHaveBeenCalledTimes(i)
     expect(loadURL).toHaveBeenLastCalledWith(`file:///app/index.html#${i < 4 ? 'reloaded' : 'crashed'}`)
   }
@@ -119,13 +172,15 @@ it('ends a still-hung renderer after five seconds and reloads it through the cra
   expect(log.lines.at(-1)?.fields.data).toMatchObject({ reason: 'unresponsive', action: 'reload_page' })
 })
 
-it.each(['closed', 'render-process-gone'])('cancels hang recovery on %s', event => {
+it.each(['closed', 'render-process-gone'])('closes the warning and cancels hang recovery on %s', event => {
   vi.useFakeTimers()
   const window = fakeWindow()
-  guardWindow(new CrashKeeper(build), window, 'file:///app/index.html')
+  const showHangNotice = fakeHangNotice()
+  guardWindow(new CrashKeeper(build), window, { showHangNotice, recoveryUrl: 'file:///app/index.html' })
   window.emit('unresponsive')
   if (event === 'closed') window.emit('closed')
   else window.webContents.emit(event, {}, { reason: 'crashed', exitCode: 1 })
+  expect(showHangNotice.mock.calls[0]![0].signal?.aborted).toBe(true)
   vi.advanceTimersByTime(5_000)
   expect(window.webContents.forcefullyCrashRenderer).not.toHaveBeenCalled()
 })

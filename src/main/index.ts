@@ -172,8 +172,9 @@ async function main(): Promise<void> {
     if (owner === undefined || frame == null || frame !== owner.webContents.mainFrame) return false
     return frame.url.split('#')[0] === pageForWindow(owner)
   }
-  // A window whose process went comes back by itself, three times a minute at most.
-  guardWindow(crashes, window, appUrl)
+  // The native dialog can open and close while the renderer is stalled.
+  const showHangNotice = (owner: BrowserWindow) => (options: Electron.MessageBoxOptions) => dialog.showMessageBox(owner, options)
+  guardWindow(crashes, window, { showHangNotice: showHangNotice(window), recoveryUrl: appUrl })
   // In system mode Electron follows macOS and updates the renderer's media query.
   const setAppearance = (event: Electron.IpcMainEvent, source: unknown): void => timed('window.call.appearance', () => {
     if (!fromAppWindow(event)) return
@@ -218,6 +219,7 @@ async function main(): Promise<void> {
     setNavigationRules(target)
     windows.add(target)
     projectUrls.set(target, url.href.split('#')[0] ?? '')
+    guardWindow(crashes, target, { showHangNotice: showHangNotice(target) })
     const loading = process.env['ELECTRON_RENDERER_URL'] !== undefined
       ? target.loadURL(url.href)
       : target.loadFile(join(import.meta.dirname, '../renderer/index.html'), { search: url.search })
