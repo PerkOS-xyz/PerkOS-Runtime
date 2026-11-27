@@ -35,6 +35,7 @@ import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import * as session from '../src/main/plugins/runtime-session'
+import * as ollama from '../src/main/plugins/runtime-ollama'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
 
@@ -1287,6 +1288,76 @@ it('gives a builder the largest reachable reviewer budget', async () => {
     await until(() => prompt?.includes('The largest reviewer reads 65,536 characters.') === true)
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt overflows, with a %i-token alternate', async alternateWindow => {
+  const ctx = await core()
+  const model = 'kimi-k3.1-pro:cloud'
+  const fetchOllama = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.pathname === '/api/tags') return Response.json({ models: [{ name: model }] })
+    if (url.pathname === '/api/show') return Response.json({ model_info: { 'kimi.context_length': 262_144 } })
+    throw new Error('Unexpected request: ' + url)
+  })
+  const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
+  const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
+  try {
+    await ctx.plugin(ollama, { baseUrl: 'http://ollama.test' })
+    const small = ctx.bots.create({ name: 'Kimi reviewer', role: 'reviewer', runtime: 'ollama', model, instructions: '' })
+    const smallChat = vi.spyOn(ctx.runtimes.get('ollama')!, 'chat')
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'claude-code', contextWindow: () => alternateWindow,
+      status: async () => ({ ...await fake.status(), id: 'claude-code' }),
+    }))
+    const alternate = ctx.bots.create({ name: 'Claude reviewer', role: 'reviewer', runtime: 'claude-code', model: 'm', instructions: '' })
+    const { task } = setup(ctx)
+    const item = task('Change one line', '界'.repeat(7000))
+    const history = '界'.repeat(4500)
+    const worktree = ctx.projects.project(item.projectId)!.folder!
+    const approve = vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.task(item.id)!)
+    const requests: RuntimeChatRequest[] = []
+    reply = async function* (request) {
+      requests.push(request)
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    ctx.projects.record(item.id, { status: 'Review', result: 'Updated one line.', worktree,
+      notes: [{ id: 'earlier-note', text: history, author: 'person:window', at: Date.now(), state: 'recorded' }] })
+
+    const current = () => ctx.projects.task(item.id)!
+    const reviews = () => ctx.projects.reviews(item.projectId)
+    if (alternateWindow > 32_768) {
+      await until(() => current().reviewedBy === alternate.name)
+      expect(reviews().map(({ agentId, state }) => ({ agentId, state }))).toEqual([
+        { agentId: small.id, state: 'failed' },
+        { agentId: alternate.id, state: 'approved' },
+      ])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.messages[0]?.content).toContain(history)
+      expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(diff).slice(1, -1))
+      expect(current().reviewNotice).toBeUndefined()
+      expect(current().reviewRetry?.attempts).toBe(1)
+    } else {
+      await until(() => current().reviewNotice?.includes('the complete review prompt is too large for every eligible reviewer') === true)
+      await ctx.work.reviewTasks()
+      expect(reviews()).toHaveLength(1)
+      expect(requests).toEqual([])
+      expect(approve).not.toHaveBeenCalled()
+      expect(needsYou(ctx.projects.project(item.projectId)!, [current()])).toMatchObject([{
+        taskId: item.id, reason: 'the complete review prompt is too large for every eligible reviewer',
+      }])
+    }
+    expect(reviews()[0]).toMatchObject({
+      agentId: small.id, state: 'failed', changedLines: 2,
+      note: expect.stringContaining(`${model}'s 32768-token context window`),
+    })
+    expect(smallChat).toHaveBeenCalledOnce()
+    expect(fetchOllama.mock.calls.some(([input]) => String(input).endsWith('/api/chat'))).toBe(false)
+  } finally {
+    await ctx.fiber.dispose()
+    readDiff.mockRestore()
+    fetchOllama.mockRestore()
   }
 })
 

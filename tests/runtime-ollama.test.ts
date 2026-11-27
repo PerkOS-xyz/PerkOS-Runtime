@@ -126,16 +126,22 @@ describe('runtime-ollama', () => {
     expect(calls.show).toEqual(['test', 'another'])
   })
 
-  it.each([8192, 262144])('rejects oversized review prompts including instructions with model window %i before sending chat', async contextLength => {
+  it.each([8192, 262144])('rejects a small diff when the complete review exceeds model window %i', async contextLength => {
     const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
     ctx = await boot(await fakeOllama(['test'], contextLength, calls))
     const runtime = ctx.runtimes.get('ollama')!
     const numCtx = Math.min(contextLength, 32768)
-    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'x'.repeat(numCtx), createdAt: 0 }
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'x'.repeat(200), createdAt: 0 }
+    const diff = '-old\n+new'
     const collect = async () => {
-      for await (const chunk of runtime.chat({ bot, model: 'test', reviewOnly: true, messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal })) void chunk
+      for await (const chunk of runtime.chat({ bot, model: 'test', reviewOnly: true, messages: [
+        { role: 'user', content: 'x'.repeat(numCtx - 1550), at: 0 },
+        { role: 'user', content: diff, at: 1 },
+      ], signal: new AbortController().signal })) void chunk
     }
-    await expect(collect()).rejects.toThrow(`The prompt is too large for test's ${numCtx}-token context window. Shorten the conversation or review diff and try again.`)
+    const failure = await collect().catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(ollama.PromptContextSizeError)
+    expect(ollama.PromptContextSizeError.windowFromMessage((failure as Error).message)).toBe(numCtx)
     expect(calls.chat).toEqual([])
   })
 

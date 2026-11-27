@@ -30,6 +30,18 @@ const PROBE_TIMEOUT_MS = 1_500
 const POLL_MS = 15_000
 const CONTEXT_CAP = 32768
 
+export class PromptContextSizeError extends Error {
+  constructor(model: string, window: number) {
+    super(`The prompt is too large for ${model}'s ${window}-token context window. Shorten the conversation or review diff and try again.`)
+  }
+
+  /** Review results carry the error message across computers. */
+  static windowFromMessage(message: string): number | undefined {
+    const window = Number(/^The prompt is too large for [^\r\n]+'s ([1-9]\d*)-token context window\. Shorten the conversation or review diff and try again\.$/.exec(message)?.[1])
+    return Number.isSafeInteger(window) ? window : undefined
+  }
+}
+
 /**
  * Where an Ollama binary usually lives on this platform, then every PATH entry.
  * @returns the first existing binary, or undefined.
@@ -203,7 +215,7 @@ class OllamaRuntime implements BotRuntime {
     // Never discard history to make a request fit.
     const promptBound = messages.reduce((total, message) => total + Buffer.byteLength(message.content, 'utf8') + 32, 256)
     if (promptBound + 1024 > numCtx) {
-      throw new Error(`The prompt is too large for ${request.model}'s ${numCtx}-token context window. Shorten the conversation or review diff and try again.`)
+      throw new PromptContextSizeError(request.model, numCtx)
     }
     this.log(`Ollama chat model=${request.model} num_ctx=${numCtx}`)
     const response = await fetch(`${this.baseUrl}/api/chat`, {
