@@ -56,6 +56,14 @@ it('filters stale project builder lists by the destination runtime’s access le
   expect(placeNew({ ...placing, project: { id: 'p', access: 'full' } })).toMatchObject([{ to: { nodeId: 'dest' } }])
 })
 
+it.each(['editing files', 'running the project check'])('skips a destination whose only builder cannot perform %s', capability => {
+  const dest = status('dest')
+  const plan = input({ statuses: { ...input().statuses, dest } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
+  dest.builders[0]!.buildAccessNotice = 'Access check failed for ' + capability + '.'
+  expect(routeMoves(plan).moves).toEqual([])
+})
+
 it('places behind the first parent even when its computer is full and its builder is busy', () => {
   const pending = task('new', { agentId: undefined, placement: { at: now }, parents: ['first', 'second'] })
   const parent = status('dest', { working: 3, builders: [{ ...status('dest').builders[0]!, free: false }] })

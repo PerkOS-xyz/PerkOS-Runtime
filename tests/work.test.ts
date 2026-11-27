@@ -551,10 +551,11 @@ it('moves a build with denied commands to a proven local builder before review',
       expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
       const unassigned = ctx.projects.createTask({ projectId: blocked.projectId, name: 'Pick a builder', ownerNode: ctx.nodes.self().id })
       expect((await ctx.work.pickAgent(unassigned.id)).agentId).toBe(ready.id)
-      const next = task('Another build')
+      expect(() => task('Another build')).toThrow('Permission to run commands was denied.')
       commandReports = () => [{ type: 'command', outcome: 'ran' }]
       ctx.chats.send(scout, 'Can you run a command?')
       await until(() => ctx.bots.get(scout)?.commandOutcome === 'ran')
+      const next = task('Another build')
       ctx.work.start(next.id)
       await until(() => ctx.projects.task(next.id)?.status === 'Review')
     } finally { unblock() }

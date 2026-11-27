@@ -3,6 +3,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
+import { buildAccessNotice } from '../../../shared/command-status'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
@@ -365,6 +366,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
   const chosen = { ownerNode, agentId }
   const agent = agentOf(crews, chosen)
+  const builderAccess = buildAccessNotice(agent)
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
   // A computer without an agent: Sparky there picks one when the task starts.
@@ -743,7 +745,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {agentName === undefined
                     ? <span className="task-agent-empty" aria-hidden="true">?</span>
                     : <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={34} />}
-                  <select id="task-agent" value={choice} onChange={event => setChoice(event.target.value)}>
+                  <select id="task-agent" value={choice} aria-describedby={builderAccess === undefined ? undefined : 'task-agent-access'} onChange={event => setChoice(event.target.value)}>
                     <option value="">{routed ? 'Router decides' : 'Nobody yet'}</option>
                     {crews.length === 1
                       ? (
@@ -766,6 +768,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     )}
                   </select>
                 </div>
+                {builderAccess !== undefined && <p id="task-agent-access" className="field-hint" role="status">{builderAccess}</p>}
                 {task?.pin !== undefined && <p className="field-hint">
                   Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>

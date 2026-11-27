@@ -9,7 +9,7 @@ import type { SparkyCard } from '../../shared/sparky-status'
 import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
-import { cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice } from '../../shared/command-status'
 import { buildAgentExclusion, buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { fileWaits } from '../../shared/file-waits'
@@ -17,7 +17,7 @@ import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
-type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string>; free?: boolean }
+type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string>; free?: boolean; buildAccessNotice?: string }
 type Assignment = { id: string; name: string; pressure?: boolean; thermalPressure?: true; reason?: DestinationReason; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
@@ -145,7 +145,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
         ...node, agents, agentNames: allAgents.map(bot => bot.name), canCopy: node.state === 'online',
         candidates: node.state === 'online' && !node.thermalPressure && !node.updateDraining && !node.updatingTo
           ? buildCandidates(candidates, node.pressure).filter(agent =>
-            !cannotRunCommands(agent) && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+            buildAccessNotice(agent) === undefined && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
     }),
   ]
@@ -472,9 +472,11 @@ export function checkActions(
               details.push('Assignment: router (' + router.name + ')')
             }
             const exclusion = buildNodeExclusion(project, chosen.id) ?? buildAgentExclusion(project, chosen.id, bot?.id)
+            const blocked = bot !== undefined && eligible === undefined ? bot.buildAccessNotice ?? buildAccessNotice(bot) : undefined
             const reason = exclusion !== undefined ? chosen.name + ': ' + exclusion
               : merging ? chosen.name + ' is reserved for merges and merge checks'
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
+              : blocked !== undefined ? `${bot?.name}: ${blocked.replace(/\.$/, '')}`
               : chosen.reason === 'old status' ? 'I cannot see yet which builders are free on ' + chosen.name
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)

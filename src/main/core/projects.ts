@@ -23,6 +23,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
 import { readRuntimeIdentity } from '../../shared/model'
+import { buildAccessNotice } from '../../shared/command-status'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
@@ -2157,6 +2158,8 @@ export class Projects extends Service {
       const agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
+      const blocked = buildAccessNotice(agent)
+      if (blocked !== undefined) throw new Error(blocked)
       const notice = this.localAssigneeAccessNotice(project, agent.runtime)
       if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
       return { agentId, agentName: agent.name, ownerNode: self.id, ownerName: self.name }
@@ -2164,24 +2167,30 @@ export class Projects extends Service {
     const node = this.ctx.nodes.list().find(each => each.id === ownerNode)
     if (node === undefined) throw new Error('That computer is not linked to this one.')
     const notice = this.remoteAssigneeAccessNotice(project, agentId, ownerNode, routerStatus)
-    if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
+    if (notice !== undefined) throw new Error(notice)
     return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
   }
 
-  remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
+  private remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
     const fresh = status?.nodeId === ownerNode && status.version === ROUTING_VERSION && Date.now() - status.at <= ROUTER_STATUS_MAX_AGE_MS
     const builder = fresh ? status.builders.find(each => each.id === agentId) : undefined
+    if (builder?.buildAccessNotice !== undefined) return builder.buildAccessNotice
     if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
-      return runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
+      const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
+      return notice === undefined ? undefined : `${notice} ${RUNTIME_ACCESS_ACTION}`
     }
     const peer = this.ctx.get('roster')?.list().find(each => each.nodeId === ownerNode)
     const announced = peer?.agents.find(each => each.id === agentId)
-    const runtime = announced?.runtime ?? this.ctx.nodes.knownBots(ownerNode)?.find(each => each.id === agentId)?.runtime
+    const known = this.ctx.nodes.knownBots(ownerNode)?.find(each => each.id === agentId)
+    const blocked = buildAccessNotice(announced ?? known)
+    if (blocked !== undefined) return blocked
+    const runtime = announced?.runtime ?? known?.runtime
     if (runtime === undefined) return undefined
     const levels = runtimeAccess(runtime, announced?.accessLevels)
     const label = this.runtimeLabel(runtime)
-    return runtimeAccessNotice(label, levels, project.access ?? 'ask')
+    const notice = runtimeAccessNotice(label, levels, project.access ?? 'ask')
       ?? (peer === undefined ? undefined : runtimeAccessNotice(label, levels, peer.fullAccessProjects?.includes(project.id) ? 'full' : 'ask', peer.name))
+    return notice === undefined ? undefined : `${notice} ${RUNTIME_ACCESS_ACTION}`
   }
 
   localAssigneeAccessNotice(project: Project, runtime: string): string | undefined {

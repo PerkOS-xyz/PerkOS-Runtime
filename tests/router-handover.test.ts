@@ -85,6 +85,26 @@ it('refuses an incompatible destination and accepts it under Full access', async
   expect(ctx.projects.task(task.id)?.agentId).toBe(target.agentId)
 })
 
+it.each([
+  ['edit', 'Access check failed for editing files.'],
+  ['run', 'Access check failed for running the project check.'],
+] as const)('refuses handover when %s is denied and accepts once both checks pass', async (capability, reason) => {
+  const passed = { read: true, edit: true, run: true, commit: false, github: false }
+  const announce = (checks: typeof passed) => ctx.oplog.write('global', 'node', target.ownerNode, {
+    agents: [{
+      id: target.agentId, name: target.agentName, role: 'builder', runtime: 'claude-code',
+      accessCheck: { at: Date.now(), folderReady: true, passed: checks },
+    }],
+  })
+  announce({ ...passed, [capability]: false })
+  expect(await request()).toEqual({ moved: false, reason })
+  expect(ctx.projects.task(task.id)?.agentId).toBe(builderId)
+
+  announce(passed)
+  expect(await request()).toEqual({ moved: true })
+  expect(ctx.projects.task(task.id)?.agentId).toBe(target.agentId)
+})
+
 it('refuses a linked destination without a ready folder', async () => {
   vi.mocked(ctx.nodes.call).mockResolvedValue(false)
   expect(await request()).toEqual({ moved: false, reason: 'no folder' })
