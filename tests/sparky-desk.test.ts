@@ -2175,6 +2175,7 @@ describe('Sparky proposals', () => {
   async function offerAtHome(ctx: Context, actions: unknown[], message = 'Please make these changes.', intro = 'Here is what I suggest.') {
     answer = intro + '\nPROPOSE: ' + JSON.stringify(actions)
     const api = createApi(ctx, { ...host, local: true }).handlers
+    const client = buildApi(async <T>(method: string, ...args: unknown[]) => await api[method]!(...args) as T, () => () => {})
     const sparky = sparkyOf(ctx.bots.list())!
     const { turnId } = api['home.send']!(message) as { turnId: string }
     const history = () => ctx.chats.history(sparky.id)
@@ -2182,6 +2183,7 @@ describe('Sparky proposals', () => {
     return {
       reply: history().at(-1), history,
       decide: async (accept: boolean, via = 'button') => api['home.decideProposal']!(turnId, accept, via),
+      retryProject: (projectId: string) => client.home.retryProject(turnId, projectId),
     }
   }
 
@@ -2463,9 +2465,12 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each([true, false])('keeps valid PM tasks when a partial reply retry succeeds: %s', async repaired => {
+  it.each(['automatic retry', 'successful card retry', 'failed card retry', 'failed card save'])('keeps valid PM tasks and waits after a partial reply and %s', async outcome => {
     const ctx = await core(true)
     try {
+      const automatic = outcome === 'automatic retry'
+      const saveFailed = outcome === 'failed card save'
+      const repaired = automatic || outcome === 'successful card retry'
       const [campaign, gifts, storefront] = ['Holiday campaign', 'Gift shop', 'Storefront'].map(name =>
         ctx.projects.create({ name, orgId: ctx.orgs.active() }))
       const entries = [
@@ -2475,6 +2480,7 @@ describe('Sparky proposals', () => {
       ].map(part => ({ kind: 'delegate', ...part }))
       const calls = new Map<string, string[]>()
       const propose = (...actions: unknown[]) => 'PROPOSE: ' + JSON.stringify(actions)
+      let finishRetry: (() => void) | undefined
       const consult = vi.spyOn(ctx.work, 'consult').mockImplementation(async prompt => {
         const part = entries.find(({ brief }) => prompt.includes('Your part: ' + brief))!
         const questions = calls.get(part.key) ?? []
@@ -2487,7 +2493,9 @@ describe('Sparky proposals', () => {
           { kind: 'create', key: 'publish', name: 'Publish offer', agent: null },
           { kind: 'create', name: 'Test offer', waits: ['@prep', '@publish'] },
         )
-        if (!repaired) throw new Error('planning service unavailable')
+        if (!automatic && questions.length === 2) throw new Error('planning service unavailable')
+        if (questions.length === 3) await new Promise<void>(resolve => { finishRetry = resolve })
+        if (outcome === 'failed card retry') throw new Error('the planning model is busy')
         return propose(
           { kind: 'create', key: 'prep-copy', name: 'Prepare offer' },
           { kind: 'create', key: 'publish', name: 'Publish offer', waits: ['@prep-copy'] },
@@ -2503,7 +2511,45 @@ describe('Sparky proposals', () => {
       expect(calls.get('campaign')).toHaveLength(2)
       expect(calls.get('campaign')?.[1]).toContain('"key":"prep","name":"Prepare offer"')
       expect(calls.get('campaign')?.[1]).toContain('The agent must be text.')
-      const card = proposal.reply?.card
+      const initial = proposal.reply?.card
+      if (!automatic) {
+        expect(initial).toMatchObject({ available: true, missingProjects: [{ projectId: campaign!.id, name: 'Holiday campaign' }], rows: [
+          { label: 'Create Prepare offer in Holiday campaign (My business)' },
+          { label: 'Create Refresh the storefront in Storefront (My business)' },
+        ], intro: expect.stringContaining('Gift shop: tasks are held until Holiday campaign has a complete proposal.') })
+        await expect(proposal.retryProject(storefront!.id)).rejects.toThrow('no missing part')
+        const before = proposal.history()
+        const publish = vi.fn()
+        ctx.on('turn/event', publish)
+        const create = vi.spyOn(ctx.projects, 'createTask')
+        if (saveFailed) vi.spyOn(ctx.chats, 'updateMessage').mockImplementationOnce(() => { throw new Error('Could not save the card.') })
+        const retry = proposal.retryProject(campaign!.id).catch(error => error)
+        await until(() => finishRetry !== undefined)
+        const duplicate = await proposal.retryProject(campaign!.id).catch(error => error)
+        const earlyDecision = await proposal.decide(true).catch(error => error)
+        finishRetry!()
+        const result = await retry
+        expect(duplicate).toBeInstanceOf(Error)
+        expect(earlyDecision).toBeInstanceOf(Error)
+        expect(consult).toHaveBeenCalledTimes(6)
+        expect(calls.get('campaign')?.[2]).toContain('Your part: Plan the holiday campaign.')
+        expect(calls.get('campaign')?.[2]).toContain('"key":"prep","name":"Prepare offer"')
+        expect(calls.get('campaign')?.[2]).toContain('The agent must be text.')
+        expect(create).not.toHaveBeenCalled()
+        expect(proposal.history().map(message => message.id)).toEqual(before.map(message => message.id))
+        if (saveFailed) {
+          expect(result).toEqual(new Error('Could not save the card.'))
+          expect(proposal.history()).toEqual(before)
+          expect(publish).not.toHaveBeenCalled()
+        } else {
+          expect(result).toBeUndefined()
+          expect(publish).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'turn/revised', message: expect.objectContaining({ id: proposal.reply!.id }),
+          }))
+        }
+      }
+
+      const card = proposal.history().at(-1)?.card
       expect(card).toMatchObject({ kind: 'proposal', available: true, rows: [
         { label: 'Create Prepare offer in Holiday campaign (My business)' },
         ...(repaired ? [
@@ -2513,9 +2559,16 @@ describe('Sparky proposals', () => {
         ] : []),
         { label: 'Create Refresh the storefront in Storefront (My business)' },
       ] })
-      if (!repaired) {
-        expect(card).toMatchObject({ intro: expect.stringContaining('Holiday campaign: its Sparky PM did not complete its part (planning service unavailable).') })
+      if (outcome === 'failed card retry') {
+        expect(card).toMatchObject({ retryResult: 'Retry for Holiday campaign left work missing.',
+          intro: expect.stringContaining('Holiday campaign: its Sparky PM did not complete its part (the planning model is busy).'),
+          missingProjects: [{ projectId: campaign!.id, name: 'Holiday campaign' }],
+        })
         expect(card).toMatchObject({ intro: expect.stringContaining('Gift shop: tasks are held until Holiday campaign has a complete proposal.') })
+      } else if (outcome === 'successful card retry') {
+        expect(card).toMatchObject({ retryResult: 'Retry for Holiday campaign completed.' })
+        expect(card).not.toHaveProperty('missingProjects')
+        await expect(proposal.retryProject(campaign!.id)).rejects.toThrow('no missing part')
       }
 
       await proposal.decide(true)
@@ -2531,6 +2584,7 @@ describe('Sparky proposals', () => {
       } else {
         expect(giftTasks).toEqual([])
       }
+      await expect(proposal.retryProject(campaign!.id)).rejects.toThrow('no longer available')
     } finally { await ctx.fiber.dispose() }
   })
 

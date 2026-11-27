@@ -166,6 +166,41 @@ it.each(['yes', 'no', 'maybe'])('sends the Home card’s spoken reply %s through
   }
 })
 
+it.each([true, false])('retries the selected project and keeps the card open when the retry succeeds: %s', async recovered => {
+  let finishRetry
+  const retryProject = vi.fn(() => new Promise(resolve => { finishRetry = resolve }))
+  const decideProposal = vi.fn()
+  window.perkos.home = { retryProject, decideProposal }
+  const missingProjects = [{ projectId: 'campaign', name: 'Holiday campaign' }, { projectId: 'gifts', name: 'Gift shop' }]
+  const card = { kind: 'proposal', intro: '', available: true, missingProjects,
+    rows: [{ label: 'Cafe site · Create Menu', details: ['Waits for Cafe site: Update prices'] }] }
+  const message = { id: 'proposal', role: 'assistant', content: 'Create Menu in Cafe site.', at: 2, card }
+  const button = label => [...container.querySelectorAll('.sparky-card button')].find(button => button.textContent.trim() === label)
+  await talk([message])
+  expect(button('Retry Holiday campaign')).toBeDefined()
+  await act(async () => { button('Retry Gift shop').click() })
+  expect(retryProject).toHaveBeenCalledExactlyOnceWith('proposal', 'gifts')
+  expect(button('Retrying Gift shop…').disabled).toBe(true)
+  expect(button('Do it').disabled).toBe(true)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Cafe site · Create Menu')
+
+  const retryResult = recovered ? 'Retry for Gift shop completed.' : 'Retry for Gift shop left work missing.'
+  await act(async () => { finishRetry() })
+  await home([{ ...message, card: { ...card, retryResult,
+    missingProjects: recovered ? missingProjects.slice(0, 1) : missingProjects,
+    rows: recovered ? [...card.rows, { label: 'Gift shop · List gift bundles', details: [] }] : card.rows,
+  } }])
+  expect(container.querySelector('.sparky-card [role="status"]').textContent).toBe(retryResult)
+  expect(Boolean(button('Retry Gift shop'))).toBe(!recovered)
+  expect(button('Retry Holiday campaign').disabled).toBe(false)
+  expect(button('Do it').disabled).toBe(false)
+  expect(container.querySelector('.sparky-card').textContent).toContain('Waits for Cafe site: Update prices')
+  expect(decideProposal).not.toHaveBeenCalled()
+  expect(sent).not.toHaveBeenCalled()
+  await home([message], undefined, { onDevice: true })
+  expect(button('Retry Gift shop')).toBeUndefined()
+})
+
 it('starts a desk with the name and goal that were talked through', async () => {
   await talk(said('Let us set it up.\nACTION: start Development | Table booking | Guests can book a table online.'))
   expect(buttons()[0]).toBe('Start Table booking on a Development desk')

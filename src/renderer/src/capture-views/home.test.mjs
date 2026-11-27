@@ -13,3 +13,9 @@ it.each(['home', 'home-knowledge', 'home-knowledge-maximized'])('captures %s fro
   }
   expect(result.exitCode).toBe(0)
 })
+
+it('opens the Home card with a missing project for layout proof', async () => {
+  const result = await runShot({ view: 'home-retry-project', chat: 'open' })
+  expect(result.query).toMatchObject({ shot: 'home', chat: 'open', missingProject: '1' })
+  expect(result.exitCode).toBe(0)
+})
