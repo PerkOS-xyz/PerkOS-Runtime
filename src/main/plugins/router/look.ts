@@ -17,6 +17,30 @@ const REFUSAL_MS = 300_000
 const BETWEEN_MS = 3_000
 const SLOW_MS = 5_000
 const HOUR_MS = 3_600_000
+/** A routing stand-in. It is not a computer, so it never appears in a stored status. */
+const NO_COMPUTER = 'router:no-computer'
+const NO_COMPUTER_TEXT = 'The task had no computer.'
+
+/**
+ * Ready tasks saved before a project had a routing computer have no owner.
+ * The routing rule keeps those as "owner not answering" because there is
+ * nobody to ask. A stopped stand-in lets the same eligibility and move limits
+ * choose a builder. The look then assigns the task on this computer.
+ */
+function withOwner(board: Task[], statuses: Record<string, RouterStatus>, selfId: string): { board: Task[]; statuses: Record<string, RouterStatus> } {
+  const local = statuses[selfId]
+  if (local === undefined || board.every(task => task.ownerNode !== undefined)) return { board, statuses }
+  return {
+    board: board.map(task => task.ownerNode === undefined ? { ...task, ownerNode: NO_COMPUTER } : task),
+    statuses: {
+      ...statuses,
+      [NO_COMPUTER]: {
+        ...local, nodeId: NO_COMPUTER, name: 'No computer', stopped: true, updating: false, takes: false,
+        working: 0, queued: 0, builders: [], projects: {},
+      },
+    },
+  }
+}
 
 interface LookSnapshot extends NonNullable<RouterOverview['lastLook']> {
   statuses: Record<string, RouterStatus>
@@ -221,13 +245,15 @@ export class RouterLook {
     const usedDestinations = new Set<string>()
     const plans = active.map(({ project, board }) => {
       const moving = project.router?.moves === true
+      const claimed = withOwner(board, statuses, self)
       const plan = routeMoves({
-        project, board, statuses, agents, now, settings: project.router?.settings,
+        project, board: claimed.board, statuses: claimed.statuses, agents, now, settings: project.router?.settings,
         ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
           : { promised: {}, refused: new Set<string>() }),
       })
-      if (moving) for (const move of plan.moves) usedDestinations.add(move.to.nodeId)
-      return { project, board, ...plan }
+      const moves = plan.moves.map(move => move.from === NO_COMPUTER ? { ...move, from: self, text: NO_COMPUTER_TEXT } : move)
+      if (moving) for (const move of moves) usedDestinations.add(move.to.nodeId)
+      return { project, board, ...plan, moves }
     })
     const durationMs = Date.now() - at
     if (durationMs > SLOW_MS) {
@@ -310,7 +336,8 @@ export class RouterLook {
         const reason = await this.handover(project.id, move, self, before.agentId)
         const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
         // The winner also appears in candidates. Keep both in the journal.
-        const data = { ...move, to: { ...move.to } }
+        const ownerless = before.ownerNode === undefined
+        const data = { ...move, ...(ownerless ? { from: 'no computer' } : {}), to: { ...move.to } }
         this.decisions.push(Date.now())
         if (reason !== undefined) {
           this.refused.set(task.id, Date.now() + REFUSAL_MS)
@@ -319,7 +346,7 @@ export class RouterLook {
         }
         this.promises.push({ nodeId: move.to.nodeId, agentId: move.to.agentId, until: Date.now() + PROMISE_MS })
         this.write('router.moved', { ...fields, msg: move.text, data })
-        const from = statuses[move.from]?.name ?? task.ownerName ?? move.from
+        const from = ownerless ? 'no computer' : (statuses[move.from]?.name ?? task.ownerName ?? move.from)
         this.ctx.get('projectChat')?.note(project.id,
           `${task.code ?? task.name} moved from ${from} to ${move.to.agentName} on ${move.to.name}: ${move.text}`)
       }
@@ -366,7 +393,8 @@ export class RouterLook {
       if (!shadow || !this.remember(this.moved, move.taskId, JSON.stringify([move.to.nodeId, move.to.agentId]))) continue
       // The winning destination is also a candidate. Give the journal separate
       // objects so its circular-reference guard retains both.
-      this.write('router.would_move', { ...fields(move.taskId), msg: move.text, data: { ...move, to: { ...move.to } } })
+      const recorded = byId.get(move.taskId)?.ownerNode === undefined ? { ...move, from: 'no computer' } : move
+      this.write('router.would_move', { ...fields(move.taskId), msg: recorded.text, data: { ...recorded, to: { ...recorded.to } } })
       this.decisions.push(now)
     }
     for (const kept of plan.kept) {
