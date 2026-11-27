@@ -392,6 +392,44 @@ it('saves reviewer exclusions independently of builder exclusions', async () => 
   expect(api.update).toHaveBeenCalledExactlyOnceWith('p', { excludedReviewAgents: ['mac:review'] })
 })
 
+it.each([
+  ['Builds tasks', 'excludedBuildAgents', 'developer'],
+  ['Reviews tasks', 'excludedReviewAgents', 'reviewer'],
+])('clears just the selected removed agent from %s when saved', async (label, key, role) => {
+  const missing = ['mac:old-first', 'away:old-second', 'mac:old-third']
+  const current = 'mac:codex'
+  let stored = { ...project, [key]: [missing[0], current, missing[1], missing[2]] }
+  api.update.mockImplementation(async (_, patch) => (stored = { ...stored, ...patch }))
+  const roster = [{ ...crews[0], agents: [{ ...crews[0].agents[0], role }] }]
+  const open = async () => {
+    await render({ project: stored, crews: roster })
+    await click('Routing')
+    return field(label)
+  }
+  const removed = choices => [...choices.querySelectorAll('span')].filter(span => span.textContent === 'Removed agent')
+  const expectCurrent = choices => {
+    expect(choices.querySelectorAll('input')).toHaveLength(1)
+    expect(choices.querySelector('label').textContent).toContain('Codex')
+    expect(choices.querySelector('input').checked).toBe(false)
+  }
+
+  const choices = await open()
+  expect(removed(choices)).toHaveLength(3)
+  for (const id of missing) expect(choices.closest('section').textContent).not.toContain(id)
+  expectCurrent(choices)
+  await click('Clear', 1)
+  expect(removed(choices)).toHaveLength(2)
+  expectNoWrites()
+  await click('Save')
+  expect(api.update).toHaveBeenCalledExactlyOnceWith('p', { [key]: [missing[0], current, missing[2]] })
+
+  await act(async () => root.render(null))
+  const reopened = await open()
+  expect(removed(reopened)).toHaveLength(2)
+  expectCurrent(reopened)
+  expect(buttons('Save')[0].disabled).toBe(true)
+})
+
 it('shows and saves the three routing choices only when a router is set', async () => {
   const linkedCrew = { nodeId: 'studio', short: 'Studio', agents: [
     { id: 'codex', name: 'Codex', role: 'developer' },
