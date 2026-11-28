@@ -24,7 +24,7 @@ import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, Health
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
-import { computerProblems, cpuWindow, type WatchedComputer } from '../../shared/computer-watch'
+import { computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
 import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
@@ -58,6 +58,7 @@ export interface HealthConfig {
 }
 
 const RECORD = 'health'
+const UPDATE_WARNINGS = new Set(['update-failed', 'low-disk'])
 const REVIEWER_PROPOSED = 'reviewer_proposed'
 const REVIEWER_CAUSE = 'no reviewer reachable'
 const REVIEWER_PROPOSAL_MS = 10 * 60_000
@@ -269,8 +270,17 @@ export class Health extends Service {
         if (!this.answering.has(node.id)) this.answering.set(node.id, now)
         if (now - this.answering.get(node.id)! >= 5 * 60_000) this.over('offline', `${node.id}:offline`, node.id)
       }
-      if (!newer) for (const cause of ['off', 'failed', 'blocked', 'overdue']) this.over('behind', `${self.id}:${cause}`)
-      for (const node of [self, ...nodes]) if (cpuWindow(samples[node.id] ?? [], now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
+      this.over('behind', `${self.id}:failed`)
+      if (!newer) for (const cause of ['off', 'blocked', 'overdue']) this.over('behind', `${self.id}:${cause}`)
+      for (const node of [{ ...self, state: 'online' }, ...nodes]) {
+        if (!node.updateError && node.state === 'online') {
+          this.over('update-failed', `${node.id}:update-failed`, node.id, 'The update failure cleared.')
+        }
+        const series = samples[node.id] ?? []
+        const free = series.at(-1)?.diskFreeBytes
+        if (free !== undefined && free >= UPDATE_DISK_MIN_BYTES) this.over('low-disk', `${node.id}:low-disk`, node.id, 'There is free space for an update again.')
+        if (cpuWindow(series, now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
+      }
     } finally { this.watching = false }
   }
 
@@ -444,7 +454,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED
+        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED || UPDATE_WARNINGS.has(rule.id)
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
@@ -690,7 +700,8 @@ export class Health extends Service {
     const flaky = rule.id === 'flaky-test'
     const originalEvidence = flaky ? this.checkEvidence(recent) : ''
     const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + originalEvidence
-    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? this.worksOn(project, self.id) : project.id === projectId)
+    const updateWarning = UPDATE_WARNINGS.has(rule.id)
+    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? updateWarning || this.worksOn(project, self.id) : project.id === projectId)
     let reported: string | undefined
     for (const project of projects) {
       const scope = projectScope(project.id)
@@ -723,10 +734,14 @@ export class Health extends Service {
         const now = Date.now()
         const stillHappening = now - last >= STILL_MS
         const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
-        if (metadataChanged || stillHappening) {
+        const textChanged = updateWarning && before['text'] !== text
+        if (metadataChanged || stillHappening || textChanged) {
+          const messageId = textChanged ? this.ctx.get('coordinator')?.notify(project.id, text, action, signature) : undefined
           this.ctx.oplog.write(scope, RECORD, signature, {
             ...(metadataChanged ? { versions, version, cause, node: self.id } : {}),
             ...(stillHappening ? { seenAt: now } : {}),
+            ...(textChanged ? { text } : {}),
+            ...(messageId !== undefined && messageId !== before['messageId'] ? { messageId } : {}),
           })
         }
         continue
@@ -796,7 +811,7 @@ export class Health extends Service {
         this.noteFixWaiting(task, project)
       } else {
         const coordinator = this.ctx.get('coordinator')
-        const messageId = coordinator?.notify(project.id, text, action)
+        const messageId = coordinator?.notify(project.id, text, action, updateWarning ? signature : undefined)
         if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
       }
     }

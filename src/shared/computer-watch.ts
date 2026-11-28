@@ -3,7 +3,7 @@ import { NODE_LOAD_CPU_UNIT } from './logs'
 
 export interface WatchedComputer extends ComputerVersion { id: string; name: string; behindSince?: number }
 export interface ComputerProblem {
-  kind: 'offline' | 'behind' | 'busy'
+  kind: 'offline' | 'behind' | 'busy' | 'update-failed' | 'low-disk'
   nodeId: string
   cause: string
   text: string
@@ -11,6 +11,8 @@ export interface ComputerProblem {
 }
 export type ComputerBoards = ReadonlyArray<ReadonlyArray<Task>>
 export const COMPUTER_OFFLINE_MS = 10 * 60_000
+const BYTES_PER_GB = 1_000_000_000
+export const UPDATE_DISK_MIN_BYTES = 5 * BYTES_PER_GB
 
 export function computerWork(boards: ComputerBoards, nodeId: string): Task[] {
   return boards.flatMap(board => board.filter(task => task.ownerNode === nodeId && (task.status === 'In progress' || task.status === 'Review' || (task.status === 'Backlog' && (task.parents ?? []).every(id => board.some(parent => parent.id === id && parent.status === 'Done'))))))
@@ -41,10 +43,20 @@ export function computerProblems(self: WatchedComputer, nodes: readonly NodeView
     }
   }
   if (nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))) {
-    const reason = self.keepLatest === false ? 'off' : self.updateError ? 'failed' : self.updateBlocked ? 'blocked' : self.behindSince !== undefined && now - self.behindSince >= 90 * 60_000 ? 'overdue' : undefined
+    const reason = self.keepLatest === false ? 'off' : self.updateError ? undefined : self.updateBlocked ? 'blocked' : self.behindSince !== undefined && now - self.behindSince >= 90 * 60_000 ? 'overdue' : undefined
     if (reason) {
-      const why = reason === 'off' ? 'keeping the latest main is off' : reason === 'failed' ? `the last update failed: ${self.updateError}` : reason === 'blocked' ? `the update cannot run: ${self.updateBlocked}` : 'it has been older for 90 minutes'
+      const why = reason === 'off' ? 'keeping the latest main is off' : reason === 'blocked' ? `the update cannot run: ${self.updateBlocked}` : 'it has been older for 90 minutes'
       problems.push({ kind: 'behind', nodeId: self.id, cause: reason, text: `${self.name} runs an older version because ${why}.`, ...(reason === 'off' ? { action: { kind: 'keep-latest' as const, label: 'Keep it updated', nodeId: self.id } } : {}) })
+    }
+  }
+  for (const node of [self, ...nodes]) {
+    if (node.updateError) {
+      const reason = node.updateError.split(/\r?\n/, 1)[0]!
+      problems.push({ kind: 'update-failed', nodeId: node.id, cause: 'update-failed', text: `The last update on ${node.name} failed: ${reason}. Open Nodes on that computer and update it there.` })
+    }
+    const free = samples[node.id]?.at(-1)?.diskFreeBytes
+    if (free !== undefined && free < UPDATE_DISK_MIN_BYTES) {
+      problems.push({ kind: 'low-disk', nodeId: node.id, cause: 'low-disk', text: `${node.name} has ${(free / BYTES_PER_GB).toFixed(1)} GB of free disk space. An update needs more free space.` })
     }
   }
   for (const node of [self, ...nodes.filter(node => node.state === 'online')]) {

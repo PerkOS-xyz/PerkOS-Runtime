@@ -20,7 +20,8 @@ import { Log } from '../src/main/core/log'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
+import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
+import { contextSize } from '../src/main/core/context-budget'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { cannotRunCommands } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
@@ -35,6 +36,9 @@ import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import * as session from '../src/main/plugins/runtime-session'
+import * as ollama from '../src/main/plugins/runtime-ollama'
+import { Desks } from '../src/main/plugins/desks'
+import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
 
@@ -551,10 +555,11 @@ it('moves a build with denied commands to a proven local builder before review',
       expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
       const unassigned = ctx.projects.createTask({ projectId: blocked.projectId, name: 'Pick a builder', ownerNode: ctx.nodes.self().id })
       expect((await ctx.work.pickAgent(unassigned.id)).agentId).toBe(ready.id)
-      const next = task('Another build')
+      expect(() => task('Another build')).toThrow('Permission to run commands was denied.')
       commandReports = () => [{ type: 'command', outcome: 'ran' }]
       ctx.chats.send(scout, 'Can you run a command?')
       await until(() => ctx.bots.get(scout)?.commandOutcome === 'ran')
+      const next = task('Another build')
       ctx.work.start(next.id)
       await until(() => ctx.projects.task(next.id)?.status === 'Review')
     } finally { unblock() }
@@ -1285,6 +1290,121 @@ it('gives a builder the largest reachable reviewer budget', async () => {
     }
     ctx.work.start(item.id)
     await until(() => prompt?.includes('The largest reviewer reads 65,536 characters.') === true)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt overflows, with a %i-token alternate', async alternateWindow => {
+  const ctx = await core()
+  const model = 'kimi-k3.1-pro:cloud'
+  const fetchOllama = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = new URL(input instanceof Request ? input.url : input)
+    if (url.pathname === '/api/tags') return Response.json({ models: [{ name: model }] })
+    if (url.pathname === '/api/show') return Response.json({ model_info: { 'kimi.context_length': 262_144 } })
+    throw new Error('Unexpected request: ' + url)
+  })
+  const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
+  const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
+  try {
+    await ctx.plugin(ollama, { baseUrl: 'http://ollama.test' })
+    const small = ctx.bots.create({ name: 'Kimi reviewer', role: 'reviewer', runtime: 'ollama', model, instructions: '' })
+    const smallChat = vi.spyOn(ctx.runtimes.get('ollama')!, 'chat')
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'claude-code', contextWindow: () => alternateWindow,
+      status: async () => ({ ...await fake.status(), id: 'claude-code' }),
+    }))
+    const alternate = ctx.bots.create({ name: 'Claude reviewer', role: 'reviewer', runtime: 'claude-code', model: 'm', instructions: '' })
+    const { task } = setup(ctx)
+    const item = task('Change one line', '界'.repeat(7000))
+    const history = '界'.repeat(4500)
+    const worktree = ctx.projects.project(item.projectId)!.folder!
+    const approve = vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.task(item.id)!)
+    const requests: RuntimeChatRequest[] = []
+    reply = async function* (request) {
+      requests.push(request)
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    ctx.projects.record(item.id, { status: 'Review', result: 'Updated one line.', worktree,
+      notes: [{ id: 'earlier-note', text: history, author: 'person:window', at: Date.now(), state: 'recorded' }] })
+
+    const current = () => ctx.projects.task(item.id)!
+    const reviews = () => ctx.projects.reviews(item.projectId)
+    if (alternateWindow > 32_768) {
+      await until(() => current().reviewedBy === alternate.name)
+      expect(reviews().map(({ agentId, state }) => ({ agentId, state }))).toEqual([
+        { agentId: small.id, state: 'failed' },
+        { agentId: alternate.id, state: 'approved' },
+      ])
+      expect(requests).toHaveLength(1)
+      expect(requests[0]?.messages[0]?.content).toContain(history)
+      expect(requests[0]?.messages[0]?.content).toContain(JSON.stringify(diff).slice(1, -1))
+      expect(current().reviewNotice).toBeUndefined()
+      expect(current().reviewRetry?.attempts).toBe(1)
+    } else {
+      await until(() => current().reviewNotice?.includes('the complete review prompt is too large for every eligible reviewer') === true)
+      await ctx.work.reviewTasks()
+      expect(reviews()).toHaveLength(1)
+      expect(requests).toEqual([])
+      expect(approve).not.toHaveBeenCalled()
+      expect(needsYou(ctx.projects.project(item.projectId)!, [current()])).toMatchObject([{
+        taskId: item.id, reason: 'the complete review prompt is too large for every eligible reviewer',
+      }])
+    }
+    expect(reviews()[0]).toMatchObject({
+      agentId: small.id, state: 'failed', changedLines: 2,
+      note: expect.stringContaining(`${model}'s 32768-token context window`),
+    })
+    expect(smallChat).toHaveBeenCalledOnce()
+    expect(fetchOllama.mock.calls.some(([input]) => String(input).endsWith('/api/chat'))).toBe(false)
+  } finally {
+    await ctx.fiber.dispose()
+    readDiff.mockRestore()
+    fetchOllama.mockRestore()
+  }
+})
+
+it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
+  const ctx = await core()
+  try {
+    const window = 12_000
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'claude-code', contextWindow: () => window,
+      status: async () => ({ ...await fake.status(), id: 'claude-code' }),
+    }))
+    const reviewer = ctx.bots.create({ name: 'Claude reviewer', role: 'reviewer', runtime: 'claude-code', model: 'm', instructions: '' })
+    const { task } = setup(ctx, false)
+    const item = task('Change one line', 'Update the greeting.')
+    const skill = join(dataDir, 'review-skill.md')
+    const guidance = 'Review the project conventions. '.repeat(500)
+    writeFileSync(skill, guidance)
+    await ctx.plugin(Desks)
+    vi.spyOn(ctx.desks, 'seatTools').mockImplementation(async (_project, _seat, _agent, _runtime, _workspace, signal) => {
+      const tools = new SeatToolScope(signal)
+      tools.skills.push(skill)
+      return tools
+    })
+    const diff = '-old\n+new\n'
+    const result = 'Builder evidence. '.repeat(400)
+    const prompt = reviewPrompt({ ...item, result }, diff, window, 'claude-code')
+    const requests: RuntimeChatRequest[] = []
+    reply = async function* (request) {
+      requests.push(request)
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+
+    await expect(ctx.work.reviewAnswer(reviewer.id, prompt, undefined, undefined, false, diff, undefined, undefined, undefined,
+      { projectId: item.projectId, taskId: item.id })).resolves.toContain('VERDICT: approve')
+    expect(requests).toHaveLength(1)
+    const { bot, messages } = requests[0]!
+    const delivered = messages[0]!.content
+    expect(bot.instructions).toContain(guidance)
+    expect(prompt).toContain(result)
+    expect(delivered).not.toContain(result)
+    expect(delivered).toContain(item.prompt)
+    expect(delivered).toContain(JSON.stringify(diff).slice(1, -1))
+    expect(contextSize(bot.instructions + '\n\n' + delivered)).toBeLessThanOrEqual(window / 2)
   } finally {
     await ctx.fiber.dispose()
   }

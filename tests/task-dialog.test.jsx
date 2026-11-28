@@ -44,7 +44,7 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
 
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
-async function mount(task, tasks = board) {
+async function mount(task, tasks = board, crews = []) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
   const update = vi.fn(async (id, fields) => ({ id, ...fields }))
@@ -52,7 +52,7 @@ async function mount(task, tasks = board) {
   window.perkos = { tasks: { create, update } }
   const node = document.createElement('div')
   root = createRoot(node)
-  await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={[]} onClose={onClose} />))
+  await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
 
@@ -218,6 +218,28 @@ it('lists the latest route moves under the agent, newest first', async () => {
     'Moved from Studio to Laptop, Builder B: Studio was updating.',
     'Moved from Office to Studio, Builder A: Office was full.',
   ])
+})
+
+it('shows the specific missing builder capability under the manual assignment picker', async () => {
+  const passed = { read: true, edit: true, run: true, commit: false, github: false }
+  const agents = ['edit', 'run', 'ready'].map(id => ({
+    id, name: id, role: 'builder', accessCheck: { at: 1, folderReady: true, passed: id === 'ready' ? passed : { ...passed, [id]: false } },
+  }))
+  const crews = [{ nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false, agents }]
+  const { node } = await mount(undefined, board, crews)
+  const select = node.querySelector('#task-agent')
+  const notice = () => select.closest('.field').querySelector('[role="status"]')?.textContent
+  for (const [id, expected] of [
+    ['edit', 'Access check failed for editing files.'],
+    ['run', 'Access check failed for running the project check.'],
+    ['ready', undefined],
+  ]) {
+    await act(async () => {
+      select.value = 'here|' + id
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(notice()).toBe(expected)
+  }
 })
 
 async function type(node, selector, text) {

@@ -62,6 +62,27 @@ it('reports only builders compatible with each project’s access', async () => 
   expect(status.projects[full.id]?.builders).toEqual([bot.id])
 })
 
+it('reports builder capability failures and only picks builders that can edit and run commands', async () => {
+  await core()
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build access' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting', ownerNode: ctx.nodes.self().id })
+  const passed = { read: true, edit: true, run: true, commit: false, github: false }
+  const builder = ctx.bots.create({ ...agent, name: 'Claude', runtime: 'claude-code' })
+  for (const [capability, reason] of [
+    ['edit', 'Access check failed for editing files.'],
+    ['run', 'Access check failed for running the project check.'],
+  ] as const) {
+    ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), folderReady: true, passed: { ...passed, [capability]: false } })
+    const status = ctx.router.status()
+    expect(status.builders).toMatchObject([{ id: builder.id, free: false, buildAccessNotice: reason }])
+    expect(status.projects[project.id]?.builders).toEqual([])
+    expect(ctx.router.pick(task)).toBeUndefined()
+  }
+  ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), folderReady: true, passed })
+  expect(ctx.router.status().projects[project.id]?.builders).toEqual([builder.id])
+  expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
+})
+
 it.each([false, true])('explains an incompatible existing assignment when router moves are %s', async moves => {
   await core()
   const self = ctx.nodes.self()
