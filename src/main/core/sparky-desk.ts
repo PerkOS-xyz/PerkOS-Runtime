@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleReason } from '../../shared/builder-idle'
+import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleComputer, type BuilderIdleReason } from '../../shared/builder-idle'
 import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
 import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
@@ -1154,7 +1154,7 @@ export class SparkyDesk extends Service {
         if (builders) {
           const current = await this.currentPeers(peers, asking)
           signal.throwIfAborted()
-          content = [this.liveBuilderAnswer(this.projectOf(projectId), current), idle].filter(Boolean).join('\n')
+          content = this.liveBuilderAnswer(this.projectOf(projectId), current)
         }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
@@ -1410,10 +1410,10 @@ export class SparkyDesk extends Service {
     }
   }
 
-  private async peerStatus(asking: Asking | null, { memory, routing }: { memory?: boolean; routing?: boolean } = {}): Promise<Map<string, PeerStatus>> {
+  private async peerStatus(asking: Asking | null, { memory, routing }: { memory?: boolean; routing?: boolean } = {}, computers = this.ctx.nodes.list()): Promise<Map<string, PeerStatus>> {
     if (asking === null) return new Map()
     const { nodes } = this.ctx
-    return new Map(await Promise.all(nodes.list().filter(node => node.state === 'online').map(async node => {
+    return new Map(await Promise.all(computers.filter(node => node.state === 'online').map(async node => {
       const unavailable: string[] = []
       const read = (label: string, method: string, args: unknown[] = []) =>
         // Silent: A missing peer reply is shown under that computer in the brief; other replies can still be used.
@@ -1492,14 +1492,17 @@ export class SparkyDesk extends Service {
         used: slots?.running ?? routing?.working ?? null, allowed: slots?.limit ?? routing?.limit ?? null,
         queued: work?.some(run => run.state === 'queued' && run.phase === undefined) ? 1 : slots?.queued ?? routing?.queued })
     }
-    const idle = capacity.some(computer => freeBuilderSlots(computer) > 0) ? explainBuilderIdle(
+    return { ...(since === undefined ? {} : { since }), freeComputers, builderIdle: this.builderIdle(project, capacity) }
+  }
+
+  private builderIdle(project: Project, capacity: BuilderIdleComputer[]): BuilderIdleReason | undefined {
+    if (!capacity.some(computer => freeBuilderSlots(computer) > 0)) return undefined
+    return explainBuilderIdle(
       [project, ...this.ctx.projects.list().filter(each => each.id !== project.id)].map(each => ({
         project: each, tasks: this.ctx.projects.board(each.id),
         ...(each.id === project.id ? { messages: this.messages(project.id) } : {}),
-      })), capacity, local, project.id,
-    ) : undefined
-    const builderIdle: BuilderIdleReason | undefined = idle && { idleReason: idle.idleReason, waitingGroups: idle.waitingGroups }
-    return { ...(since === undefined ? {} : { since }), freeComputers, builderIdle }
+      })), capacity, this.ctx.nodes.self().id, project.id,
+    )
   }
 
   private actionContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
@@ -1512,13 +1515,13 @@ export class SparkyDesk extends Service {
       this.buildContext(project, peers)].join('\n')
   }
 
-  private liveBuilders(project: Project, peers: ReadonlyMap<string, PeerStatus>) {
+  private liveBuilders(project: Project, peers: ReadonlyMap<string, PeerStatus>, now = Date.now()) {
     const self = this.ctx.nodes.self()
     const local = this.ctx.get('router')?.status()
     const statuses = Object.fromEntries([...peers].flatMap(([id, peer]) =>
       peer.routing === undefined ? [] : [[id, peer.routing]]))
     if (local !== undefined) statuses[self.id] = local
-    const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: this.ctx.projects.board(project.id), promised: {} }
+    const input = { project, settings: project.router?.settings, statuses, now, board: this.ctx.projects.board(project.id), promised: {} }
     return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
       if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
@@ -1532,21 +1535,30 @@ export class SparkyDesk extends Service {
   }
 
   private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    return this.liveBuilders(project, peers).map(({ node, status, builders, reason }) => {
+    const now = Date.now()
+    const capacity: BuilderIdleComputer[] = []
+    const lines = this.liveBuilders(project, peers, now).map(({ node, status, builders, reason }) => {
       if (node.state === 'offline') {
         return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
       }
-      if (status !== undefined && Date.now() - status.at > ROUTER_STATUS_MAX_AGE_MS) {
+      if (status !== undefined && now - status.at > ROUTER_STATUS_MAX_AGE_MS) {
         return 'Sparky cannot see ' + node.name + ' yet (slots unknown).'
       }
       if (status === undefined || status.version !== ROUTING_VERSION) {
         return node.name + ': slots unknown (' + reason + ').'
       }
+      capacity.push({
+        id: node.id, online: status.hold === undefined && !status.stopped && !status.updating,
+        used: status.working, allowed: status.limit, queued: status.queued,
+      })
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
       return node.name + ': ' + slots + (builders === undefined
         ? ' (' + reason + ').'
         : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + this.skippedBuilderLine(project, status)
-    }).join('\n')
+    })
+    const idle = this.builderIdle(project, capacity)
+    if (idle !== undefined) lines.push(builderIdleText(idle))
+    return lines.join('\n')
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
@@ -1653,15 +1665,19 @@ export class SparkyDesk extends Service {
   private async currentPeers(peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<ReadonlyMap<string, PeerStatus>> {
     if (asking === null) return peers
     const now = Date.now()
-    const needed = this.ctx.nodes.list().some(node => {
+    const needed = this.ctx.nodes.list().filter(node => {
       if (node.state !== 'online') return false
       const routing = peers.get(node.id)?.routing
       return routing === undefined || now - routing.at > ROUTER_STATUS_MAX_AGE_MS
     })
-    if (!needed) return peers
-    const fresh = await this.peerStatus(asking, { routing: true })
-    return new Map([...peers, ...[...fresh].filter(([id, peer]) => peer.routing !== undefined || !peers.has(id))
-      .map(([id, peer]) => [id, { ...peers.get(id), ...peer, routing: peer.routing ?? peers.get(id)?.routing }] as const)])
+    if (needed.length === 0) return peers
+    const refreshed = await this.peerStatus(asking, { routing: true }, needed)
+    const current = new Map(peers)
+    for (const [id, peer] of refreshed) {
+      // Keep an expired report when the computer does not reply so the answer can show that its status is unknown.
+      if (peer.routing !== undefined || !current.has(id)) current.set(id, peer)
+    }
+    return current
   }
 
   private projectKnowledge(projectId: string, text: string): string {

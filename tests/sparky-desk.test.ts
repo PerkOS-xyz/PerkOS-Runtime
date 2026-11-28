@@ -2084,6 +2084,7 @@ describe('Sparky proposals', () => {
     const ctx = await core(true)
     try {
       const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
       const builder = { id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['ask' as const], free: false }
       const full: RouterStatus = {
         version: ROUTING_VERSION, at: Date.now(), nodeId: peer.id, name: peer.name,
@@ -2096,9 +2097,12 @@ describe('Sparky proposals', () => {
       if (scenario === 'refresh returns a free slot') {
         readStatus.mockImplementationOnce(async () => ({ ...full, at: Date.now(), working: 0, builders: [{ ...builder, free: true }] }))
       }
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
-      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
-        if (method === 'router.status') return readStatus()
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 1, running: 1, queued: 0 })
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer, studio])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+        if (method === 'router.status') {
+          return id === peer.id ? readStatus() : { ...full, nodeId: studio.id, name: studio.name }
+        }
         if (method === 'bots.list') return peerBots
         if (method === 'tasks.work') return []
         throw new Error('Unavailable in test')
@@ -2108,8 +2112,12 @@ describe('Sparky proposals', () => {
       const { turnId } = ctx.sparkyDesk.send(project.id, 'Which builders are free right now?', false)
       const reply = () => ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
       await until(() => reply() !== undefined)
+      const lines = reply()!.content.split('\n')
       expect(readStatus).toHaveBeenCalledTimes(statusReads)
-      expect(reply()?.content.split('\n').filter(line => line.includes(peer.name))).toEqual([expected])
+      expect(call.mock.calls.filter(([id, method]) => id === studio.id && method === 'router.status')).toHaveLength(1)
+      expect(lines.filter(line => line.includes(peer.name))).toEqual([expected])
+      expect(lines).toContain('Mac Studio: 1 of 1 slots in use (no free slot).')
+      expect(lines.includes('Nothing is ready to build.')).toBe(scenario === 'refresh returns a free slot')
     } finally { await ctx.fiber.dispose() }
   })
 
