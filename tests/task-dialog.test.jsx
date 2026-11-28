@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
+import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -54,6 +55,97 @@ async function mount(task, tasks = board, crews = []) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+const mergePr = 'https://github.com/a/b/pull/1005'
+const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
+
+async function openMergeDialog(task, others = [], mergeSettings = {}) {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const openExternal = vi.fn()
+  const project = { id: task.projectId, name: 'Board', goal: '', review: 'person', mergeAfterApproval: true,
+    merger: { nodeId: 'here', name: 'Merger', agentId: 'merger' }, ...mergeSettings }
+  window.perkos = { openExternal, projects: { list: async () => [project] },
+    coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[task, ...others]} crews={[]} agents={[]} work={[]}
+    open={{ version: 1, taskIds: [task.id] }} onEdit={() => {}} />))
+  const dialog = node.querySelector('.task-dialog')
+  const actions = dialog.querySelector('.task-dialog-actions')
+  return { actions, openExternal, buttons: [...dialog.querySelectorAll('button')] }
+}
+
+it.each([
+  ['Waiting for the project merge turn for 5s (held by TASK-39 for 10s).', 'Waiting for the project merge turn for 5s.'],
+  ['Waiting for checks on TASK-40', 'Waiting for checks on TASK-40.'],
+])('shows the current project holder while a task waits with %s', async (reason, detail) => {
+  const now = Date.now()
+  const holder = { ...board[1], status: 'Review', dispatchState: 'awaiting_merge',
+    mergeTurn: { startedAt: now - 5_000, expiresAt: now + 60_000, computer: 'Mac Studio' } }
+  const otherProject = { ...holder, id: 'other', code: 'TASK-900', projectId: 'elsewhere',
+    mergeTurn: { ...holder.mergeTurn, startedAt: now } }
+  const older = { ...holder, id: 'older', code: 'TASK-38',
+    mergeTurn: { ...holder.mergeTurn, startedAt: now - 10_000 } }
+  const expired = { ...holder, id: 'expired', code: 'TASK-39',
+    mergeTurn: { ...holder.mergeTurn, startedAt: now - 4_000, expiresAt: now - 1_000 } }
+  const done = { ...holder, id: 'done', code: 'TASK-41', status: 'Done',
+    mergeTurn: { ...holder.mergeTurn, startedAt: now } }
+  const reviewing = { ...holder, id: 'reviewing', code: 'TASK-42', dispatchState: undefined,
+    mergeTurn: { ...holder.mergeTurn, startedAt: now } }
+  const { actions, buttons } = await openMergeDialog({ ...approved,
+    mergeRequest: { id: 'request', head: 'head', pr: mergePr, reason, state: 'merging', summary: '' },
+  }, [holder, older, expired, done, reviewing, otherProject])
+  expect(actions.querySelector('[role="status"]').textContent).toBe(
+    `PerkOS will merge this pull request. ${detail} TASK-40 holds the merge turn.`,
+  )
+  expect(buttons.map(button => button.textContent)).not.toContain('Open on GitHub')
+  expect(buttons.map(button => button.textContent)).not.toContain('Open pull request on GitHub')
+})
+
+it('shows the computer merging the task that holds the turn', async () => {
+  const now = Date.now()
+  const { actions, buttons } = await openMergeDialog({ ...approved, approvalBy: 'reviewer',
+    ownerName: 'Mac Studio', ownerNode: 'studio',
+    mergeTurn: { startedAt: now - 5_000, expiresAt: now + 60_000, computer: 'Mac Studio' },
+  })
+  expect(actions.querySelector('[role="status"]').textContent).toBe('PerkOS is merging on Mac Studio. This task holds the merge turn.')
+  expect(buttons.map(button => button.textContent)).not.toContain('Open on GitHub')
+})
+
+it('matches the board when the owner merges a reviewer-approved task without a turn notice yet', async () => {
+  const { actions, buttons } = await openMergeDialog({ ...approved, approvalBy: 'reviewer', ownerName: 'Mac Studio', ownerNode: 'studio' })
+  expect(actions.querySelector('[role="status"]').textContent).toBe('Merging on Mac Studio')
+  expect(buttons.map(button => button.textContent)).not.toContain('Open on GitHub')
+})
+
+it('shows that PerkOS will merge a ready pull request with automatic merging enabled', async () => {
+  const { actions, buttons } = await openMergeDialog({ ...approved, approvedHead: 'head',
+    mergeRequest: { id: 'request', head: 'head', pr: mergePr, reason: '', state: 'ready', summary: '' },
+  })
+  expect(actions.querySelector('[role="status"]').textContent).toBe('PerkOS will merge this pull request. Waiting for the project merge turn.')
+  expect(buttons.map(button => button.textContent)).not.toContain('Open on GitHub')
+})
+
+it('shows the manual merge reason and opens the pull request when the person has to merge', async () => {
+  const reason = 'Needs a manual merge on GitHub: 700 changed lines, over the 600-line limit'
+  const { actions, openExternal, buttons } = await openMergeDialog({ ...approved,
+    mergeRequest: { id: 'request', head: 'head', pr: mergePr, reason, state: 'blocked', summary: '' },
+  })
+  expect(actions.querySelector('[role="status"]').textContent).toContain(reason)
+  const github = buttons.filter(button => /Open.*GitHub/.test(button.textContent))
+  expect(github).toHaveLength(1)
+  await act(async () => github[0].click())
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(mergePr)
+})
+
+it('offers the GitHub merge action when the project has no merger', async () => {
+  const { actions, openExternal, buttons } = await openMergeDialog(approved, [], { merger: undefined, mergeAfterApproval: false })
+  expect(actions.querySelector('[role="status"]').textContent).toBe('PR #1005 waits for your merge.')
+  const github = buttons.find(button => button.textContent === 'Open on GitHub')
+  expect(github).toBeDefined()
+  await act(async () => github.click())
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(mergePr)
+})
 
 it('offers a merge retry in the open task when checks also fail on main', async () => {
   const pr = 'https://github.com/a/b/pull/1'

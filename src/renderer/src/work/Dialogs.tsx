@@ -4,7 +4,7 @@ import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
 import { buildAccessNotice } from '../../../shared/command-status'
-import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput } from '../../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -12,8 +12,8 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { editedSinceReview, isPersonTaskNote, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
-import { BLOCKED_PROOF_NOTICE, repairsToday } from '../../../shared/review-exits'
+import { editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
@@ -313,6 +313,53 @@ function useTopBarBottom(): number {
   return bottom
 }
 
+function useMergeProject(projectId: string | undefined): Project | undefined {
+  const [project, setProject] = useState<Project>()
+  useEffect(() => {
+    if (projectId === undefined) return
+    const api = window.perkos
+    let active = true
+    let receivedUpdate = false
+    const load = (projects: Project[]) => setProject(projects.find(item => item.id === projectId))
+    const off = api?.onEvent?.(event => {
+      if (event.type !== 'projects') return
+      receivedUpdate = true
+      load(event.projects)
+    })
+    void api?.projects?.list?.().then(projects => {
+      if (active && !receivedUpdate) load(projects)
+    }, () => undefined)
+    return () => { active = false; off?.() }
+  }, [projectId])
+  return project?.id === projectId ? project : undefined
+}
+
+function mergeProgressLine(task: Task, project: Project | undefined, tasks: Task[], automatic: boolean): string | undefined {
+  const now = Date.now()
+  const holder = tasks.reduce<Task | undefined>((current, candidate) => {
+    const turn = candidate.mergeTurn
+    if (candidate.projectId !== task.projectId || candidate.status !== 'Review' || candidate.dispatchState !== 'awaiting_merge'
+      || !turn || turn.expiresAt <= now) return current
+    return !current?.mergeTurn || turn.startedAt > current.mergeTurn.startedAt ? candidate : current
+  }, undefined)
+  if (holder?.id === task.id && holder.mergeTurn) {
+    return `PerkOS is merging on ${holder.mergeTurn.computer}. This task holds the merge turn.`
+  }
+  const turn = mergeTurnLine(task)
+  const card = task.mergeRequest
+  const checksWait = [card?.reason, task.reviewNotice].find(notice => notice?.startsWith('Waiting for checks on '))
+  const waiting = isMergeTurnWaiting(turn) ? turn
+    : checksWait ?? (card?.state === 'ready' && automatic ? MERGE_TURN_WAITING : undefined)
+  if (waiting !== undefined) {
+    const detail = holder === undefined ? waiting : waiting.replace(/ \((?:held by .+|holder unknown)\)\.$/, '.')
+    const holding = holder === undefined ? '' : ` ${holder.code ?? holder.name} holds the merge turn.`
+    return `PerkOS will merge this pull request. ${detail.replace(/\.?$/, '.')}${holding}`
+  }
+  if (turn !== undefined) return turn
+  if (card?.state === 'merging' || MERGE_RUNNING.test(task.reviewNotice ?? '')) return 'PerkOS is merging this pull request.'
+  return project && ownerMergeLine(project, task)
+}
+
 /**
  * Create or edit a task on a project's board, have its agent do it, and review
  * the work: approve it to Done, or send it back with a note. The agent can be
@@ -375,8 +422,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
-  // Approved work that is a pull request now, waiting for the person to merge it.
+  // Approved work with an open pull request.
   const merging = run === undefined && task?.dispatchState === 'awaiting_merge' && task.pr !== undefined ? task.pr : undefined
+  const mergeProject = useMergeProject(merging === undefined ? undefined : projectId)
   const baseBlock = canRetryMergeCard(task?.mergeRequest) ? task?.mergeRequest : undefined
   const retryMerge = task && (canRetryOwnerMerge(task) ? task.id : baseBlock?.id)
   const [shipping, setShipping] = useState(false)
@@ -475,9 +523,24 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const mergeOutput = task === undefined ? undefined : mergeFailureOutput(task)
   const today = repairsToday(tasks.filter(each => each.projectId === projectId), Date.now())
+  const request = task?.mergeRequest
+  const automatic = columns === undefined && mergeProject?.merger !== undefined && mergeProject.mergeAfterApproval === true
+    && task?.approvalBy === 'person' && task.approvedHead === request?.head
+  const manualNotice = merging === undefined || task === undefined ? undefined : manualMergeLine(task, sparky, today)
+  const mergeProgress = merging === undefined || task === undefined || (request?.state === 'blocked' && manualNotice !== undefined)
+    ? undefined : mergeProgressLine(task, mergeProject, tasks, automatic)
+  const manualHandoff = mergeProgress === undefined && manualNotice?.startsWith('Needs a manual merge on GitHub:') === true
+  const mergeStatus = mergeProgress ?? manualNotice ?? (request?.state === 'ready' ? 'This pull request is ready to merge from the board.'
+    : request?.state === 'dismissed' ? 'The merge decision is postponed.'
+    : request?.state === 'retry' ? request.reason || 'PerkOS will try the merge again.'
+    : request?.state === 'blocked' ? request.reason || 'The merge is blocked.'
+    : request?.state === 'merged' ? 'This pull request has merged.'
+    : retryMerge ? task?.reviewNotice
+    : mergeProject?.merger && task?.approvalBy === 'person' ? 'PerkOS is getting this pull request ready to merge.' : undefined)
+  const needsGitHubMerge = mergeStatus === undefined && mergeProject !== undefined
   const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
   const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now(), reviewRoundLimit) : undefined
-  const summaryLine = [summary?.line, pace].filter(Boolean).join(' · ')
+  const summaryLine = [mergeProgress === undefined ? summary?.line : undefined, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canApprove = inReview && (columns === undefined || stage?.kind === 'approve')
   const canStart = !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
@@ -517,14 +580,17 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
-              {merging !== undefined && note === undefined && <p className="task-dialog-shipping">{baseBlock?.reason ?? `PR #${pullNumber(merging)} waits for your merge.`}</p>}
+              {merging !== undefined && note === undefined && (manualHandoff && task !== undefined
+                ? <ManualMerge task={task} sparky={sparky} today={today} />
+                : <p className="task-dialog-shipping" role="status">{mergeStatus ?? (needsGitHubMerge
+                  ? `PR #${pullNumber(merging)} waits for your merge.` : `PR #${pullNumber(merging)} is waiting to merge.`)}</p>)}
               {canApprove && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (columns || task!.worktree !== undefined) setShipping(true)
                   act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
                 }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}
-              {merging !== undefined && note === undefined && (
+              {merging !== undefined && needsGitHubMerge && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
               )}
               {merging !== undefined && note === undefined && retryMerge && !onDevice && (
@@ -735,7 +801,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <summary>Failed merge check output</summary>
                 <pre className="proof-output">{mergeOutput}</pre>
               </details>}
-              {task && <ManualMerge task={task} sparky={sparky} today={today} />}
+              {task && merging === undefined && <ManualMerge task={task} sparky={sparky} today={today} />}
             </div>
 
             <div className="task-dialog-side">
