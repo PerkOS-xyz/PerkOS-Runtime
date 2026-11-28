@@ -14,7 +14,7 @@ import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
-import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ASKED_AGAIN } from '../src/shared/sparky-notes'
 import type { WorkloadCharts } from '../src/shared/sparky-workload'
@@ -2073,6 +2073,51 @@ describe('Sparky proposals', () => {
         }
         expect(readWorkload).toHaveBeenCalledTimes(2)
       }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each([
+    ['refresh returns a free slot', 2, 'Omarchy: 0 of 1 slots in use; free: Codex.'],
+    ['refresh gets no reply', 2, 'Sparky cannot see Omarchy yet (slots unknown).'],
+    ['the full report is fresh', 1, 'Omarchy: 1 of 1 slots in use (no free slot).'],
+  ] as const)('reports builder availability after restart when %s', async (scenario, statusReads, expected) => {
+    const ctx = await core(true)
+    try {
+      const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
+      const builder = { id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['ask' as const], free: false }
+      const full: RouterStatus = {
+        version: ROUTING_VERSION, at: Date.now(), nodeId: peer.id, name: peer.name,
+        stopped: false, updating: false, updatePending: false, takes: true,
+        limit: 1, working: 1, queued: 0, builders: [builder],
+        projects: { [project.id]: { folder: true, held: false, builders: [builder.id] } },
+      }
+      const readStatus = vi.fn<() => Promise<RouterStatus>>().mockRejectedValue(new Error('No reply in test'))
+      readStatus.mockResolvedValueOnce(statusReads === 1 ? full : { ...full, at: full.at - ROUTER_STATUS_MAX_AGE_MS - 1 })
+      if (scenario === 'refresh returns a free slot') {
+        readStatus.mockImplementationOnce(async () => ({ ...full, at: Date.now(), working: 0, builders: [{ ...builder, free: true }] }))
+      }
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 1, running: 1, queued: 0 })
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer, studio])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+        if (method === 'router.status') {
+          return id === peer.id ? readStatus() : { ...full, nodeId: studio.id, name: studio.name }
+        }
+        if (method === 'bots.list') return peerBots
+        if (method === 'tasks.work') return []
+        throw new Error('Unavailable in test')
+      })
+
+      answer = 'BUILDERS:'
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Which builders are free right now?', false)
+      const reply = () => ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      const lines = reply()!.content.split('\n')
+      expect(readStatus).toHaveBeenCalledTimes(statusReads)
+      expect(call.mock.calls.filter(([id, method]) => id === studio.id && method === 'router.status')).toHaveLength(1)
+      expect(lines.filter(line => line.includes(peer.name))).toEqual([expected])
+      expect(lines).toContain('Mac Studio: 1 of 1 slots in use (no free slot).')
+      expect(lines.includes('Nothing is ready to build.')).toBe(scenario === 'refresh returns a free slot')
     } finally { await ctx.fiber.dispose() }
   })
 
