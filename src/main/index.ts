@@ -35,6 +35,7 @@ import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
+import { runtimeDataPaths } from './runtime-data-path'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -53,9 +54,9 @@ declare const __PERKOS_DATE__: string
 let startKeeper: CrashKeeper | undefined
 
 async function main(): Promise<void> {
-  const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(app.getPath('userData'), 'data'))
-  mkdirSync(join(dataDir, 'electron'), { recursive: true })
-  app.setPath('userData', join(dataDir, 'electron'))
+  const { dataDir, electronDir } = runtimeDataPaths(app.getPath('appData'), process.env['PERKOS_DATA_DIR'])
+  mkdirSync(electronDir, { recursive: true })
+  app.setPath('userData', electronDir)
   // Before the app is ready: dumps stay in the data folder and nothing is uploaded.
   const crashes = new CrashKeeper({ version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__ })
   try { startCrashReporter(app, crashReporter, dataDir) } catch (error) { crashes.record('warn', 'crash_reporter.failed', 'The crash reporter did not start', { message: String(error) }) }
