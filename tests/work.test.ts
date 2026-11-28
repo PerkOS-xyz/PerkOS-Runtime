@@ -20,7 +20,8 @@ import { Log } from '../src/main/core/log'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, builderCapacity, readPlan, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
+import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
+import { contextSize } from '../src/main/core/context-budget'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { cannotRunCommands } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
@@ -36,6 +37,8 @@ import { journalPerformance } from '../src/main/core/perf'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import * as session from '../src/main/plugins/runtime-session'
 import * as ollama from '../src/main/plugins/runtime-ollama'
+import { Desks } from '../src/main/plugins/desks'
+import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
 
@@ -1358,6 +1361,51 @@ it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt o
     await ctx.fiber.dispose()
     readDiff.mockRestore()
     fetchOllama.mockRestore()
+  }
+})
+
+it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
+  const ctx = await core()
+  try {
+    const window = 12_000
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'claude-code', contextWindow: () => window,
+      status: async () => ({ ...await fake.status(), id: 'claude-code' }),
+    }))
+    const reviewer = ctx.bots.create({ name: 'Claude reviewer', role: 'reviewer', runtime: 'claude-code', model: 'm', instructions: '' })
+    const { task } = setup(ctx, false)
+    const item = task('Change one line', 'Update the greeting.')
+    const skill = join(dataDir, 'review-skill.md')
+    const guidance = 'Review the project conventions. '.repeat(500)
+    writeFileSync(skill, guidance)
+    await ctx.plugin(Desks)
+    vi.spyOn(ctx.desks, 'seatTools').mockImplementation(async (_project, _seat, _agent, _runtime, _workspace, signal) => {
+      const tools = new SeatToolScope(signal)
+      tools.skills.push(skill)
+      return tools
+    })
+    const diff = '-old\n+new\n'
+    const result = 'Builder evidence. '.repeat(400)
+    const prompt = reviewPrompt({ ...item, result }, diff, window, 'claude-code')
+    const requests: RuntimeChatRequest[] = []
+    reply = async function* (request) {
+      requests.push(request)
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+
+    await expect(ctx.work.reviewAnswer(reviewer.id, prompt, undefined, undefined, false, diff, undefined, undefined, undefined,
+      { projectId: item.projectId, taskId: item.id })).resolves.toContain('VERDICT: approve')
+    expect(requests).toHaveLength(1)
+    const { bot, messages } = requests[0]!
+    const delivered = messages[0]!.content
+    expect(bot.instructions).toContain(guidance)
+    expect(prompt).toContain(result)
+    expect(delivered).not.toContain(result)
+    expect(delivered).toContain(item.prompt)
+    expect(delivered).toContain(JSON.stringify(diff).slice(1, -1))
+    expect(contextSize(bot.instructions + '\n\n' + delivered)).toBeLessThanOrEqual(window / 2)
+  } finally {
+    await ctx.fiber.dispose()
   }
 })
 
