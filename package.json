@@ -4,6 +4,7 @@
   "version": "0.0.1",
   "private": true,
   "description": "Local-first desktop home for your bots. Everything is a plugin.",
+  "homepage": "https://perkos.xyz",
   "type": "module",
   "main": "out/main/index.js",
   "engines": {
@@ -14,6 +15,8 @@
     "build": "npm run build:coordinator && electron-vite build",
     "build:desk-snapshot": "node --import tsx scripts/update-desk-snapshot.ts",
     "build:coordinator": "vite build --config coordinator.vite.config.ts",
+    "package:mac": "node --import tsx scripts/package-release.mjs mac",
+    "package:linux": "node --import tsx scripts/package-release.mjs linux",
     "start": "node scripts/name-dev-app.mjs && electron-vite preview",
     "serve": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
@@ -100,6 +103,7 @@
     "@types/yauzl": "3.4.0",
     "@vitejs/plugin-react": "6.1.2",
     "electron": "45.0.0",
+    "electron-builder": "26.18.1",
     "electron-vite": "6.0.0",
     "jsdom": "31.0.0",
     "react": "19.3.1",
@@ -121,16 +125,5 @@
   "overrides": {
     "undici@8": "8.12.4",
     "zod@4": "4.6.7"
-  },
-  "build": {
-    "asarUnpack": [
-      "node_modules/sherpa-onnx-*/**/*",
-      "out/coordinator/index.cjs"
-    ],
-    "mac": {
-      "extendInfo": {
-        "NSMicrophoneUsageDescription": "PerkOS uses the microphone for local dictation. Audio stays on this computer."
-      }
-    }
   }
 }

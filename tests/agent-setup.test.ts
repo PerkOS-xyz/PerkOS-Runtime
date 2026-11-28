@@ -27,6 +27,34 @@ it('maps the installed app and its unpacked entry to an executable and arguments
   expect(agentLaunch(launch.command, 'checkout', 3170).script).toBe(join('checkout', 'out', 'coordinator', 'index.cjs'))
 })
 
+it('launches the AppImage coordinator through a stable executable and resolves its new mount', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'perkos AppImage '))
+  try {
+    const image = join(folder, 'PerkOS Bot.AppImage')
+    const mount = join(folder, 'new-mount')
+    const resources = join(mount, 'resources')
+    const executable = join(mount, 'perkos-runtime')
+    const app = agentLaunch('/old-mount/perkos-runtime', '/old-mount/resources/app.asar', 4812, image)
+    const { command, args } = JSON.parse(agentSetup(app, 'other').config)
+    expect(command).toBe(image)
+    expect(args[0]).not.toContain('/old-mount')
+    await build({
+      configFile: resolve('coordinator.vite.config.ts'),
+      build: { outDir: join(resources, 'app.asar.unpacked', 'out', 'coordinator'), emptyOutDir: true },
+      logLevel: 'silent',
+    })
+    const script = args[0].replace('--eval=', `--eval=process.execPath = ${JSON.stringify(executable)}; `)
+    const input = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n'
+    const run = spawnSync(process.execPath, [script, ...args.slice(1)], {
+      cwd: folder, input, encoding: 'utf8', timeout: 5000, env: { ...process.env, XDG_CONFIG_HOME: folder },
+    })
+    expect(run.status, run.stderr).toBe(0)
+    expect(JSON.parse(run.stdout)).toMatchObject({ id: 1, result: { serverInfo: { name: 'perkos-coordinator' } } })
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+}, 15_000)
+
 it('formats Claude Code user JSON, Codex TOML, OpenClaw JSON and generic stdio', () => {
   const claude = agentSetup(launch, 'claude')
   expect(claude.file).toBe('~/.claude.json')

@@ -2,7 +2,7 @@ import { resolve } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'electron-vite'
 import type { Plugin } from 'vite'
-import { readBuildVersion } from './src/main/build-version'
+import { readBuildVersion, readReleaseBuild } from './src/main/build-version'
 
 /** The dev server injects an inline React Refresh script that the production CSP would block. */
 const devCsp: Plugin = {
@@ -11,7 +11,10 @@ const devCsp: Plugin = {
   transformIndexHtml: html => html.replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/, ''),
 }
 
-const { version, commit: versionCommit, date: versionDate } = readBuildVersion(resolve('.'))
+const release = process.env['PERKOS_RELEASE_BUILD']
+const { version, commit: versionCommit, date: versionDate } = release === undefined
+  ? readBuildVersion(resolve('.'))
+  : readReleaseBuild(resolve('.'), release)
 
 export default defineConfig({
   main: {
