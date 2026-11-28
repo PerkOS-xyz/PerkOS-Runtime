@@ -17,6 +17,7 @@
     "build:coordinator": "vite build --config coordinator.vite.config.ts",
     "package:mac": "node --import tsx scripts/package-release.mjs mac",
     "package:linux": "node --import tsx scripts/package-release.mjs linux",
+    "package:win": "node --import tsx scripts/package-release.mjs win",
     "start": "node scripts/name-dev-app.mjs && electron-vite preview",
     "serve": "tsx src/server/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",

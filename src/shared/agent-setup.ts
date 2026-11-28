@@ -70,7 +70,7 @@ export function agentSetup({ command, script, port }: AgentLaunch, client: Agent
 
 export function agentInvitationPrompt(launch: AgentLaunch, client: AgentClient, invitation: AgentPairing, permission: AgentPermission): string {
   const profile = client + '-' + invitation.id.replaceAll('-', '').slice(0, 24)
-  const windows = /^[A-Za-z]:[\\/]/.test(launch.command)
+  const windows = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(launch.command)
   const quote = (value: string): string => "'" + value.replaceAll("'", windows ? "''" : "'\\''") + "'"
   const args = [launch.script, String(launch.port), profile]
   const command = [launch.command, ...args].map(quote).join(' ')

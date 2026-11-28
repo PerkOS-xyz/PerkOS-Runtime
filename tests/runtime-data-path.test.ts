@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 import { runtimeDataPaths } from '../src/main/runtime-data-path'
 
-it.each(['Library/Application Support', '.config', 'xdg-config'])('preserves the PerkOS Bot storage identity under %s', base => {
+it.each(['Library/Application Support', '.config', 'xdg-config', 'AppData/Roaming'])('preserves the PerkOS Bot storage identity under %s', base => {
   const appData = resolve('home', base)
   const dataDir = join(appData, 'PerkOS Bot', 'data')
   expect(runtimeDataPaths(appData, undefined)).toEqual({ dataDir, electronDir: join(dataDir, 'electron') })
