@@ -1148,10 +1148,14 @@ export class SparkyDesk extends Service {
       finish: async (message, id, signal, followUp) => {
         const reply = splitWorkload(message.content)
         const builders = message.partial !== true && (wantsBuilders || reply.builders)
-        if (builders && !readsRouting) peers = await this.peerStatus(asking, { routing: true })
         const idle = snapshot?.idleReason === undefined || snapshot.waitingGroups === undefined
           ? undefined : builderIdleText({ idleReason: snapshot.idleReason, waitingGroups: snapshot.waitingGroups })
-        const content = builders ? [this.liveBuilderAnswer(this.projectOf(projectId), peers), idle].filter(Boolean).join('\n') : reply.text
+        let content = reply.text
+        if (builders) {
+          const current = await this.currentPeers(peers, asking)
+          signal.throwIfAborted()
+          content = [this.liveBuilderAnswer(this.projectOf(projectId), current), idle].filter(Boolean).join('\n')
+        }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
         if (readWorkload !== undefined && showWorkload && message.partial !== true) {
@@ -1532,7 +1536,10 @@ export class SparkyDesk extends Service {
       if (node.state === 'offline') {
         return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
       }
-      if (status === undefined || Date.now() - status.at > ROUTER_STATUS_MAX_AGE_MS || status.version !== ROUTING_VERSION) {
+      if (status !== undefined && Date.now() - status.at > ROUTER_STATUS_MAX_AGE_MS) {
+        return 'Sparky cannot see ' + node.name + ' yet (slots unknown).'
+      }
+      if (status === undefined || status.version !== ROUTING_VERSION) {
         return node.name + ': slots unknown (' + reason + ').'
       }
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
