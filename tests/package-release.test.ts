@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Configuration } from 'electron-builder'
+import { Arch, type AfterPackContext, type Configuration } from 'electron-builder'
 import { afterEach, expect, it, vi } from 'vitest'
 import { readReleaseBuild } from '../src/main/build-version'
 import { version } from '../package.json'
@@ -25,6 +25,38 @@ it('stages only an unsigned per-user Windows x64 installer and keeps user data o
   expect(config.publish).toBeNull()
   expect(config.win).toMatchObject({ target: [{ target: 'nsis', arch: ['x64'] }], signExecutable: false })
   expect(config.nsis).toMatchObject({ oneClick: true, perMachine: false, deleteAppDataOnUninstall: false })
+})
+
+it('requires the unpacked ripgrep executable when packaging Windows x64', async () => {
+  const { afterPack } = config
+  if (typeof afterPack !== 'function') throw new Error('Expected an afterPack hook')
+
+  const appOutDir = await mkdtemp(join(tmpdir(), 'perkos Windows afterPack '))
+  const unpacked = join(appOutDir, 'resources', 'app.asar.unpacked')
+  const ripgrepBin = join(unpacked, 'node_modules', '@vscode', 'ripgrep-win32-x64', 'bin')
+  const rg = join(ripgrepBin, 'rg.exe')
+  const coordinator = join(unpacked, 'out', 'coordinator')
+  const context: AfterPackContext = {
+    outDir: appOutDir,
+    appOutDir,
+    packager: {} as AfterPackContext['packager'],
+    electronPlatformName: 'win32',
+    arch: Arch.x64,
+    targets: [],
+  }
+
+  try {
+    await mkdir(ripgrepBin, { recursive: true })
+    await mkdir(coordinator, { recursive: true })
+    await writeFile(rg, '')
+    await writeFile(join(coordinator, 'index.cjs'), '')
+    expect(() => afterPack(context)).not.toThrow()
+
+    await rm(rg)
+    expect(() => afterPack(context)).toThrow(expect.objectContaining({ code: 'ENOENT', path: rg }))
+  } finally {
+    await rm(appOutDir, { recursive: true, force: true })
+  }
 })
 
 it.each([['win', 'darwin', 'x64'], ['win', 'linux', 'x64'], ['win', 'win32', 'arm64'], ['mac', 'win32', 'x64']])(
