@@ -27,6 +27,17 @@ it('maps the installed app and its unpacked entry to an executable and arguments
   expect(agentLaunch(launch.command, 'checkout', 3170).script).toBe(join('checkout', 'out', 'coordinator', 'index.cjs'))
 })
 
+it.each([String.raw`C:\Users\O'Brien`, String.raw`\\qa-host\O'Brien`])('quotes Windows paths under %s for PowerShell', root => {
+  const launch = {
+    command: root + String.raw`\PerkOS Bot\PerkOS Bot.exe`,
+    script: root + String.raw`\PerkOS Bot\resources\app.asar.unpacked\out\coordinator\index.cjs`,
+    port: 4812,
+  }
+  const prompt = agentInvitationPrompt(launch, 'codex', { id: 'example', code: 'example', expiresAt: 0 }, 'view')
+  expect(prompt).toContain('Run this command in PowerShell')
+  expect(prompt).toContain(`-- '${launch.command.replace("'", "''")}' '${launch.script.replace("'", "''")}' '4812' 'codex-example'`)
+})
+
 it('launches the AppImage coordinator through a stable executable and resolves its new mount', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'perkos AppImage '))
   try {

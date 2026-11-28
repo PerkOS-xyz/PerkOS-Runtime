@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, open, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Arch, build, Platform } from 'electron-builder'
@@ -13,13 +13,37 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const targets = {
   darwin: { platform: Platform.MAC, os: 'mac', extensions: ['dmg', 'zip'] },
   linux: { platform: Platform.LINUX, os: 'linux', extensions: ['AppImage', 'deb'] },
+  win32: { platform: Platform.WINDOWS, os: 'win', extensions: ['exe'] },
+}
+
+export function releaseTarget(targetName, platform, arch) {
+  const target = targets[platform]
+  const supportedArch = arch === 'x64' || (arch === 'arm64' && platform !== 'win32')
+  if (!target || targetName !== target.os || !supportedArch) {
+    throw new Error('Run package:mac on macOS, package:linux on Linux, or package:win with x64 Node on Windows.')
+  }
+  return target
+}
+
+export async function checkWindowsX64(path) {
+  const file = await open(path, 'r')
+  try {
+    const dos = Buffer.alloc(64)
+    const pe = Buffer.alloc(6)
+    if ((await file.read(dos, 0, dos.length, 0)).bytesRead === dos.length && dos.toString('ascii', 0, 2) === 'MZ'
+      && (await file.read(pe, 0, pe.length, dos.readUInt32LE(0x3c))).bytesRead === pe.length
+      && pe.readUInt32LE(0) === 0x4550 && pe.readUInt16LE(4) === 0x8664) return
+    throw new Error(`Expected a Windows x64 executable: ${path}`)
+  } finally { await file.close() }
 }
 
 export async function checkPackagedApp({ appOutDir, packager, electronPlatformName }, buildInfo, tmp) {
   const { productFilename } = packager.appInfo
   const mac = electronPlatformName === 'darwin'
+  const windows = electronPlatformName === 'win32'
   const bundle = join(appOutDir, `${productFilename}.app`)
-  const executable = mac ? join(bundle, 'Contents', 'MacOS', productFilename) : join(appOutDir, config.linux.executableName)
+  const executable = mac ? join(bundle, 'Contents', 'MacOS', productFilename)
+    : join(appOutDir, windows ? `${productFilename}.exe` : config.linux.executableName)
   const archive = join(mac ? join(bundle, 'Contents', 'Resources') : join(appOutDir, 'resources'), 'app.asar')
 
   if (mac) {
@@ -29,16 +53,22 @@ export async function checkPackagedApp({ appOutDir, packager, electronPlatformNa
       if (version !== buildInfo.version) throw new Error(`${key} does not match the release version.`)
     }
   }
+  if (windows) await checkWindowsX64(executable)
 
   const dataDir = await mkdtemp(join(tmp, 'smoke-data-'))
   const env = {
     ...process.env,
     HOME: dataDir, PERKOS_DATA_DIR: join(dataDir, 'runtime'), XDG_CONFIG_HOME: join(dataDir, 'config'),
     XDG_DATA_HOME: join(dataDir, 'data'), XDG_CACHE_HOME: join(dataDir, 'cache'),
+    ...(windows ? { USERPROFILE: dataDir } : {}),
     ELECTRON_RUN_AS_NODE: '1', NODE_PATH: undefined, NODE_OPTIONS: undefined,
     APPIMAGE: undefined, APPDIR: undefined,
   }
-  const options = { cwd: dataDir, env, encoding: 'utf8', timeout: 15_000 }
+  const options = { cwd: dataDir, env, encoding: 'utf8', timeout: 15_000, windowsHide: true }
+  if (windows) {
+    const rg = join(archive + '.unpacked', 'node_modules', '@vscode', 'ripgrep-win32-x64', 'bin', 'rg.exe')
+    execFileSync(rg, ['--version'], options)
+  }
   execFileSync(executable, ['-e', `
     const assert = require('node:assert/strict');
     const { readdirSync } = require('node:fs');
@@ -58,14 +88,19 @@ export async function checkPackagedApp({ appOutDir, packager, electronPlatformNa
     db.close();
     assert.equal(typeof fromApp('sherpa-onnx-node').Vad, 'function');
     assert.equal(typeof fromApp('koffi').load, 'function');
-    const tty = fromApp('node-pty').spawn('/bin/sh', ['-c', 'printf perkos-pty-smoke'], { cwd: process.cwd() });
+    const windows = process.platform === 'win32';
+    const pty = fromApp('node-pty');
+    const tty = windows
+      ? pty.spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'echo perkos-pty-smoke'], { cwd: process.cwd() })
+      : pty.spawn('/bin/sh', ['-c', 'printf perkos-pty-smoke'], { cwd: process.cwd() });
     const timer = setTimeout(() => { tty.kill(); throw Error('PTY smoke timed out'); }, 5000);
     let output = '';
     tty.onData(data => { output += data; });
     tty.onExit(({ exitCode }) => {
       clearTimeout(timer);
       assert.equal(exitCode, 0);
-      assert.equal(output, 'perkos-pty-smoke');
+      if (windows) assert.match(output, /perkos-pty-smoke/);
+      else assert.equal(output, 'perkos-pty-smoke');
     });
     const chunks = join(process.argv[1], 'out', 'main', 'chunks');
     const workerFile = readdirSync(chunks).find(name => name.startsWith('stats-worker-'));
@@ -99,13 +134,12 @@ async function artifactInfo(path, name) {
 }
 
 async function packageRelease(targetName) {
-  const target = targets[process.platform]
-  if (!target || targetName !== target.os || !['x64', 'arm64'].includes(process.arch)) {
-    throw new Error('Run package:mac on macOS or package:linux on Linux with matching x64 or arm64 dependencies.')
-  }
+  const { platform, arch } = process
+  const target = releaseTarget(targetName, platform, arch)
+  const npm = platform === 'win32' ? process.env.npm_execpath : undefined
+  if (platform === 'win32' && !npm) throw new Error('Start Windows packaging with npm run package:win.')
   const buildInfo = readReleaseBuild(root)
   const expected = JSON.stringify(buildInfo)
-  const { platform, arch } = process
   const artifactBase = `perkos-runtime-${buildInfo.version}-${target.os}-${arch}`
   const releases = join(root, 'release', buildInfo.version)
   const destination = join(releases, `${platform}-${arch}`)
@@ -113,7 +147,7 @@ async function packageRelease(targetName) {
   const staging = await mkdtemp(join(releases, '.staging-'))
   const output = join(staging, 'build')
   try {
-    execFileSync('npm', ['run', 'build'], {
+    execFileSync(npm ? process.execPath : 'npm', [...(npm ? [npm] : []), 'run', 'build'], {
       cwd: root, stdio: 'inherit', env: { ...process.env, PERKOS_RELEASE_BUILD: expected },
     })
     readReleaseBuild(root, expected)

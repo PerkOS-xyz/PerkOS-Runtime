@@ -25,7 +25,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** The person's shell, as their terminal app would start it. */
 function shell(): { file: string; args: string[] } {
-  if (process.platform === 'win32') return { file: process.env['COMSPEC'] ?? 'powershell.exe', args: [] }
+  if (process.platform === 'win32') return { file: process.env['ComSpec'] || 'cmd.exe', args: [] }
   return { file: process.env['SHELL'] ?? '/bin/zsh', args: ['-l'] }
 }
 
@@ -36,7 +36,8 @@ function shell(): { file: string; args: string[] } {
 export function environment(): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(projectEnvironment())) {
-    if (value === undefined || key.startsWith('ELECTRON_') || key.startsWith('VITE_') || key === 'NODE_OPTIONS') continue
+    const name = process.platform === 'win32' ? key.toUpperCase() : key
+    if (value === undefined || name.startsWith('ELECTRON_') || name.startsWith('VITE_') || name === 'NODE_OPTIONS') continue
     env[key] = value
   }
   return { ...env, TERM: 'xterm-256color', COLORTERM: 'truecolor' }

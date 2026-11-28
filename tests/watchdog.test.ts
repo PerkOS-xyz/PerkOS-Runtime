@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { startWatchdog, watch, type WatchdogEvent } from '../src/main/watchdog'
 
-vi.mock('node:child_process', () => ({ spawn: vi.fn(() => ({ once: vi.fn(), unref: vi.fn() })) }))
+vi.mock('node:child_process', () => ({ spawn: vi.fn(() => ({ once: vi.fn(), unref: vi.fn(), kill: vi.fn() })) }))
 
 const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const
 
@@ -22,12 +22,14 @@ it.each(signals)('writes a stopping heartbeat before quitting on %s', signal => 
   try {
     expect(failed).not.toHaveBeenCalled()
     expect(spawn).toHaveBeenCalledOnce()
+    expect(spawn).toHaveBeenCalledWith('node', expect.any(Array), expect.objectContaining({ windowsHide: true }))
     expect(readHeartbeat().stopping).toBeUndefined()
     const listener = process.rawListeners(signal).find(candidate => !existing.get(signal)?.includes(candidate))
     expect(listener).toBeDefined()
     listener?.call(process, signal)
     expect(quit).toHaveBeenCalledOnce()
     expect(kill).not.toHaveBeenCalled()
+    if (process.platform === 'win32') expect(vi.mocked(spawn).mock.results[0]?.value.kill).toHaveBeenCalledOnce()
   } finally {
     watchdog.stop()
     for (const name of signals) {

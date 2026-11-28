@@ -149,6 +149,16 @@ afterEach(async () => {
   await new Promise<void>(resolve => server.close(() => resolve()))
   await rm(directory, { recursive: true, force: true })
 })
+
+it('does not open a socket when stdio closes while the pairing file is being read', async () => {
+  await client.pair('123456')
+  const input = new PassThrough()
+  startMcp(client, input, new PassThrough())
+  const connecting = client.connect()
+  input.emit('end')
+  await expect(connecting).rejects.toThrow('Coordinator stopped')
+  expect(connections).toEqual([])
+})
 it('reports send-back counts for the requested project’s rules and lessons', async () => {
   await client.pair('123456')
   expect(await callTool(client, 'learning', { project: 'learning-project' })).toEqual([

@@ -60,6 +60,7 @@ export class Coordinator {
   private async open(): Promise<void> {
     let token: string
     try { token = (JSON.parse(await readFile(this.file, 'utf8')) as { token: string }).token } catch { throw new Error(PAIR) }
+    if (this.stopped) throw new Error('Coordinator stopped. Start it again.')
     await new Promise<void>((resolve, reject) => {
       const cursor = this.boot ? `?since=${this.seq}&boot=${encodeURIComponent(this.boot)}` : ''
       const socket = new WebSocket(`ws://127.0.0.1:${this.port}/ws${cursor}`, { headers: { Authorization: `Bearer ${token}` }, handshakeTimeout: 10000 })

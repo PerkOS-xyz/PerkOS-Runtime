@@ -37,14 +37,28 @@ module.exports = {
     category: 'Utility',
     maintainer: 'PerkOS',
   },
+  win: {
+    target: [{ target: 'nsis', arch: ['x64'] }],
+    icon: 'resources/icon.png',
+    signExecutable: false,
+    asarUnpack: ['node_modules/node-pty/**'],
+  },
+  nsis: { oneClick: true, perMachine: false, deleteAppDataOnUninstall: false, differentialPackage: false },
+  beforePack({ electronPlatformName, arch }) {
+    if (electronPlatformName === 'win32' && (process.platform !== 'win32' || process.arch !== 'x64' || arch !== Arch.x64)) {
+      throw new Error('The Windows beta installer must be built with x64 Node on Windows.')
+    }
+  },
   afterPack({ appOutDir, packager, electronPlatformName, arch }) {
     const resources = electronPlatformName === 'darwin'
       ? join(appOutDir, `${packager.appInfo.productFilename}.app`, 'Contents', 'Resources')
       : join(appOutDir, 'resources')
     const modules = join(resources, 'app.asar.unpacked', 'node_modules')
     const platformArch = `${electronPlatformName}-${Arch[arch]}`
-    const rg = join(modules, '@vscode', `ripgrep-${platformArch}`, 'bin', 'rg')
-    chmodSync(rg, 0o755)
+    const windows = electronPlatformName === 'win32'
+    const rg = join(modules, '@vscode', `ripgrep-${platformArch}`, 'bin', windows ? 'rg.exe' : 'rg')
+    if (windows) accessSync(rg, constants.R_OK)
+    else chmodSync(rg, 0o755)
     if (electronPlatformName === 'darwin') {
       const pty = join(modules, 'node-pty')
       const helpers = [join(pty, 'build', 'Release'), join(pty, 'build', 'Debug'), join(pty, 'prebuilds', platformArch)]

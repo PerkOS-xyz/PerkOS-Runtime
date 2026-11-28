@@ -29,7 +29,7 @@ export interface SecretsConfig {
 export class Secrets extends Service {
   private readonly file: string
   private readonly box: SecretBox
-  private readonly sealed: Map<string, string>
+  private sealed: Map<string, string>
 
   constructor(ctx: Context, config: SecretsConfig) {
     super(ctx, 'secrets')
@@ -67,16 +67,21 @@ export class Secrets extends Service {
     if (!(await this.box.available())) {
       throw new Error('This computer has no system keychain, so the key cannot be kept safely here.')
     }
-    this.sealed.set(ref, (await this.box.encrypt(value)).toString('base64'))
-    this.save()
+    const encrypted = await this.box.encrypt(value)
+    const next = new Map(this.sealed).set(ref, encrypted.toString('base64'))
+    this.save(next)
   }
 
   /** @param ref - the secret to delete. Deleting a missing secret does nothing. */
   delete(ref: string): void {
-    if (this.sealed.delete(ref)) this.save()
+    if (!this.sealed.has(ref)) return
+    const next = new Map(this.sealed)
+    next.delete(ref)
+    this.save(next)
   }
 
-  private save(): void {
-    writeJson(this.file, Object.fromEntries(this.sealed))
+  private save(next: Map<string, string>): void {
+    writeJson(this.file, Object.fromEntries(next))
+    this.sealed = next
   }
 }

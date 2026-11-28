@@ -3,7 +3,8 @@
  * end of what it prints. Stopping kills the command and everything it started.
  */
 import { agentEnvironment } from './agent-env'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { join } from 'node:path'
 
 export interface ShellResult {
   /** The exit code, or null when a signal ended it. */
@@ -66,17 +67,30 @@ async function runCommand(options: Omit<Parameters<typeof runShell>[0], 'command
         shell,
         cwd,
         detached: process.platform !== 'win32',
+        windowsHide: true,
         env: isolated.env,
         stdio: ['ignore', 'pipe', 'pipe'],
       })
       let timedOut = false
       child.stdout.setEncoding('utf8').on('data', hear('stdout'))
       child.stderr.setEncoding('utf8').on('data', hear('stderr'))
+      let stopping = false
       const kill = (): void => {
-        if (child.pid === undefined) return
+        if (child.pid === undefined || stopping) return
+        stopping = true
+        if (process.platform === 'win32') {
+          const taskkill = join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'taskkill.exe')
+          execFile(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: 5_000 }, error => {
+            if (!error) return
+            child.kill('SIGKILL')
+            // If the parent already exited, its descendants may still hold these pipes open.
+            child.stdout.destroy()
+            child.stderr.destroy()
+          })
+          return
+        }
         try {
-          if (process.platform === 'win32') child.kill('SIGKILL')
-          else process.kill(-child.pid, 'SIGKILL')
+          process.kill(-child.pid, 'SIGKILL')
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') reject(error)
         }
