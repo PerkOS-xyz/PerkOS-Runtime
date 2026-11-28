@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
+import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
 import { buildAgentExclusion, buildNodeExclusion, pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
@@ -64,9 +65,16 @@ export class RouterHand extends Service {
     })
   }
 
-  private builder({ id, name, runtime, role }: Pick<Bot, 'id' | 'name' | 'runtime' | 'role'>): RouterStatus['builders'][number] {
+  private builder(bot: Bot): RouterStatus['builders'][number] {
+    const { id, name, runtime, role } = bot
+    const notice = buildAccessNotice(bot)
     const idleSince = this.lastEnded.get(id)
-    return { id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime), free: this.ctx.get('runtimes')?.connectionRestUntil(runtime) === undefined && !this.ctx.work.busy(id), ...(idleSince === undefined ? {} : { idleSince }) }
+    return {
+      id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime),
+      free: notice === undefined && this.ctx.get('runtimes')?.connectionRestUntil(runtime) === undefined && !this.ctx.work.busy(id),
+      ...(notice === undefined ? {} : { buildAccessNotice: notice }),
+      ...(idleSince === undefined ? {} : { idleSince }),
+    }
   }
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
@@ -122,6 +130,8 @@ export class RouterHand extends Service {
     if (to.agentId !== undefined) {
       const node = this.ctx.get('roster')?.list().find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
+      const blocked = buildAccessNotice((to.ownerNode === self.id ? bots.get(to.agentId) : undefined) ?? agent)
+      if (blocked !== undefined) return refuse(blocked)
       if (agent === undefined || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)) {
         return refuse('The destination agent cannot work at this project’s access level.')
       }

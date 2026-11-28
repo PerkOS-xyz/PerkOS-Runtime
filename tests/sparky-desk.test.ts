@@ -3567,6 +3567,32 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it.each([
+    ['edit', 'editing files'],
+    ['run', 'running the project check'],
+  ] as const)('replaces a proposal builder when %s is denied and keeps it once both checks pass', async (capability, missing) => {
+    const ctx = await core()
+    try {
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Build access' })
+      const claude = ctx.bots.create({ name: 'Claude', role: 'builder', runtime: 'claude-code', model: '', instructions: '' })
+      const fallback = ctx.bots.create({ name: 'Fallback', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const passed = { read: true, edit: true, run: true, commit: false, github: false }
+      const check = { at: Date.now(), folderReady: true, passed }
+      ctx.bots.saveAccessCheck(claude.id, { ...check, passed: { ...passed, [capability]: false } })
+
+      const blocked = await offer(ctx, project.id, [{ kind: 'create', name: 'First build', agent: claude.id }])
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === blocked.id)?.content)
+        .toContain(`Claude: Access check failed for ${missing}, so Sparky chose Fallback.`)
+      await blocked.decide(true)
+      expect(ctx.projects.board(project.id)).toMatchObject([{ name: 'First build', agentId: fallback.id }])
+
+      ctx.bots.saveAccessCheck(claude.id, check)
+      const allowed = await offer(ctx, project.id, [{ kind: 'create', name: 'Second build', agent: claude.id }])
+      await allowed.decide(true)
+      expect(ctx.projects.board(project.id).find(task => task.name === 'Second build')?.agentId).toBe(claude.id)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('checks the receiving computer’s access level when replacing a peer agent', async () => {
     const ctx = await core(true)
     try {

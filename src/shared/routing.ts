@@ -21,7 +21,7 @@ export interface RouterStatus {
   working: number
   queued: number
   load?: { cpuBusy: number; at: number }
-  builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; free: boolean; idleSince?: number }>
+  builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
   projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
 }
 
@@ -137,6 +137,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
+    && builder.buildAccessNotice === undefined
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
