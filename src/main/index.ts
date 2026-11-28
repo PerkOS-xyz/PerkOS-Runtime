@@ -78,6 +78,7 @@ async function main(): Promise<void> {
   }
   app.on('second-instance', showPrimary)
   await app.whenReady()
+  if (process.platform === 'win32') app.setAppUserModelId('com.perkos.runtime')
   // Without this, macOS shows Electron's dock icon while the app runs from source.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(icon)
   // Other devices get the same window, built next to this file.
@@ -144,6 +145,7 @@ async function main(): Promise<void> {
     },
   }
   const window = new BrowserWindow(windowOptions)
+  if (process.platform === 'win32') window.on('session-end', watchdog.stop)
   primaryWindow = window
   const windows = new AppWindows()
   windows.add(window)

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { openSync, closeSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readJson, writeJson } from './core/store'
@@ -136,6 +136,7 @@ export function startWatchdog(options: {
   const path = join(dir, 'heartbeat.json')
   const parent = process.pid
   let stopping = false
+  let helper: ChildProcess | undefined
   const heartbeat = (): void => {
     try { writeJson(path, { pid: parent, port, at: Date.now(), hidden: hidden(), ...(stopping ? { stopping } : {}) }) }
     catch (error) { failed(error) }
@@ -144,9 +145,12 @@ export function startWatchdog(options: {
   const timer = setInterval(heartbeat, 10_000)
   timer.unref()
   const stop = (): void => {
+    if (stopping) return
     stopping = true
     clearInterval(timer)
     heartbeat()
+    // The packaged helper holds the same .exe open on Windows until it exits.
+    if (process.platform === 'win32') helper?.kill()
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.once(signal, () => {
@@ -204,12 +208,12 @@ run(parent, {
   },
 }).catch(error => { console.error(error); process.exitCode = 1; });
 `
-      const child = spawn(executable ?? 'node', ['-e', script], {
-        cwd: root, detached: true, stdio: ['ignore', log, log],
+      helper = spawn(executable ?? 'node', ['-e', script], {
+        cwd: root, detached: true, windowsHide: true, stdio: ['ignore', log, log],
         env: { ...process.env, ELECTRON_RENDERER_URL: undefined, ELECTRON_RUN_AS_NODE: executable === undefined ? undefined : '1' },
       })
-      child.once('error', failed)
-      child.unref()
+      helper.once('error', failed)
+      helper.unref()
     } finally {
       closeSync(log)
     }
