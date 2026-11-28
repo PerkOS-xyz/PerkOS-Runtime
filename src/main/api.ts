@@ -675,9 +675,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
 
   const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task) => {
     if (host.peer !== undefined || !agentId || !ownerNode || ownerNode === ctx.nodes.self().id) return save()
-    const project = ctx.projects.project(projectId)
-    if (project === undefined || !ctx.projects.remoteAssigneeAccessNotice(project, agentId, ownerNode)) return save()
-    // A recent router report can confirm an assignment even if the roster is older.
+    if (ctx.projects.project(projectId) === undefined) return save()
+    // Use current builder access when the linked computer can report it.
     return ctx.nodes.call(ownerNode, 'router.status', [], through()).then(
       status => save(status as RouterStatus | undefined),
       () => save(),

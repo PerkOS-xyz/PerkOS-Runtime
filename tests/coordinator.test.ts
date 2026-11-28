@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { createApi } from '../src/main/api'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
@@ -141,6 +142,51 @@ it('refuses an assignment when a linked agent cannot build under its computer’
     .rejects.toThrow('Grok works only in projects with Full access. This project on Mac Studio uses Ask first.')
   expect(ctx.projects.task(task.id)?.agentId).toBeUndefined()
   expect(ctx.projects.project(project.id)?.access).toBe('full')
+})
+
+it.each([
+  ['edit', 'Access check failed for editing files.'],
+  ['run', 'Access check failed for running the project check.'],
+] as const)('refuses manual assignments when %s is denied locally or on a linked computer', async (capability, notice) => {
+  const { ctx } = await machine()
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Build access' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Unassigned' })
+  const boardBefore = ctx.projects.board(project.id)
+  const builder = ctx.bots.create({ ...agent, name: 'Claude', runtime: 'claude-code' })
+  const app = createApi(ctx, { ...apiHost, local: true }).handlers
+  const passed = { read: true, edit: true, run: true, commit: false, github: false }
+  const check = { at: Date.now(), folderReady: true, passed: { ...passed, [capability]: false } }
+  ctx.bots.saveAccessCheck(builder.id, check)
+  await expect(app['tasks.update']!(task.id, { agentId: builder.id })).rejects.toThrow(notice)
+  await expect(app['tasks.create']!({ projectId: project.id, name: 'Refused', agentId: builder.id })).rejects.toThrow(notice)
+  expect(ctx.projects.board(project.id)).toEqual(boardBefore)
+  ctx.bots.saveAccessCheck(builder.id, { ...check, passed })
+  await expect(app['tasks.update']!(task.id, { agentId: builder.id })).resolves.toMatchObject({ agentId: builder.id })
+
+  const peer = { id: 'mini', name: 'Mac mini', url: 'https://mini.test', state: 'online' as const, linkedAt: 0, queued: [] }
+  const remote = { id: 'remote-claude', name: 'Claude', role: 'builder', runtime: 'claude-code', free: true }
+  const status: RouterStatus = {
+    version: ROUTING_VERSION, at: Date.now(), nodeId: peer.id, name: peer.name,
+    stopped: false, updating: false, updatePending: false, takes: true, limit: 1, working: 0, queued: 0,
+    builders: [{ ...remote, free: false, buildAccessNotice: notice }],
+    projects: { [project.id]: { folder: true, held: false, builders: [] } },
+  }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  const roster = vi.spyOn(ctx.roster, 'list').mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: [remote] }])
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_nodeId, method) =>
+    method === 'projects.folderReady' ? true : method === 'router.status' ? status : undefined)
+  const assign = () => app['tasks.update']!(task.id, { agentId: remote.id, ownerNode: peer.id })
+  await expect(assign()).rejects.toThrow(notice)
+  expect(call).toHaveBeenCalledWith(peer.id, 'router.status', [], expect.anything())
+  roster.mockReturnValue([{ nodeId: peer.id, name: peer.name, busy: 0, agents: [{ ...remote, accessCheck: check }] }])
+  call.mockImplementation(async (_nodeId, method) => method === 'projects.folderReady')
+  await expect(assign()).rejects.toThrow(notice)
+  expect(ctx.projects.task(task.id)?.agentId).toBe(builder.id)
+
+  status.builders = [remote]
+  status.projects[project.id]!.builders = [remote.id]
+  call.mockImplementation(async (_nodeId, method) => method === 'projects.folderReady' ? true : status)
+  await expect(assign()).resolves.toMatchObject({ agentId: remote.id, ownerNode: peer.id })
 })
 
 it('lets a coordinator set, read and clear cross-project waits through the task API', async () => {
