@@ -78,16 +78,32 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
   </Notifications>
 }
 
-export function AllProjectNotifications({ groups, onOpen }: {
+export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpenComputers }: {
   groups: { projectId: string; name: string; alerts: { id: string; text: string }[] }[]
+  computerAlerts: ReadonlySet<string>
   onOpen: (projectId: string) => void
+  onOpenComputers: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const count = groups.reduce((total, group) => total + group.alerts.length, 0)
+  const count = groups.reduce((total, group) => total + group.alerts.length, computerAlerts.size)
   return <Notifications count={count} label="Notifications across projects" open={open} onToggle={setOpen}>
     {open && (count === 0
       ? <p className="sparky-notes-empty">No project alerts need you.</p>
       : <ul className="project-notifications-list">
+        {computerAlerts.size > 0 && <li>
+          <section aria-label="Computers">
+            <div className="project-notifications-row-title project-notifications-computers-title">
+              <strong>Computers</strong><span className="sparky-notes-count">{computerAlerts.size}</span>
+            </div>
+            <ul className="project-notifications-computers-list">
+              {Array.from(computerAlerts, text => <li key={text}>
+                <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpenComputers() }}>
+                  <span className="project-notifications-row-alert">{text}</span>
+                </button>
+              </li>)}
+            </ul>
+          </section>
+        </li>}
         {groups.map(({ projectId, name, alerts }) => <li key={projectId}>
           <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(projectId) }}>
             <span className="project-notifications-row-title"><strong>{name}</strong><span className="sparky-notes-count">{alerts.length}</span></span>
