@@ -40,6 +40,7 @@ import { mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } fro
 import { reviewHoldNotice } from '../../../shared/review-limit'
 import { repairLine } from '../../../shared/sparky-notes'
 import { type CSSProperties, type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Check, LoaderCircle, BookOpen, CalendarClock, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Webhook, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
 import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
@@ -193,9 +194,10 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
+  notificationsHost?: HTMLDivElement | null
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
@@ -461,7 +463,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     element.close()
     setOpenQuestion(undefined)
     if (document.activeElement === document.body || element.contains(document.activeElement)) {
-      boardRef.current?.querySelector<HTMLButtonElement>('.project-notifications-button')?.focus()
+      const host = notificationsHost ?? boardRef.current
+      host?.querySelector<HTMLButtonElement>('.project-notifications-button')?.focus()
     }
   }
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true && message.action?.kind !== 'accept-rule')
@@ -521,6 +524,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [marked, setMarked] = useState<ReadonlySet<string>>(new Set())
   const opened = useRef(0)
   const [notificationsOpen, setNotificationsOpen] = useState(false)
+  const toggleNotifications = useCallback((show: boolean): void => {
+    if (show && settingsOpen) closeSettings(() => setNotificationsOpen(true))
+    else setNotificationsOpen(show)
+  }, [settingsOpen, closeSettings])
   const hasDesk = desk !== undefined
   useEffect(() => {
     if (open === undefined || opened.current === open.version) return
@@ -709,6 +716,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const secondaryControls: HeaderControl[] = maximized
     ? ['maximize', 'newWindow']
     : header.row2.flatMap<HeaderControl>(control => control === 'settings' ? ['newWindow', control] : [control])
+  const notifications = <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={toggleNotifications}
+    projectId={project.id} mergeStall={mergeStall} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
   const controls: Record<HeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <div className="board-progress">
@@ -722,9 +731,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
       {!maximized && <>· {done} of {visible.length} done{readOnly && ' · Read only'}</>}
       {finishedToday > 0 && <span className="done-today">+{finishedToday} today</span>}
     </div>,
-    needsYou: <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
-      <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={setNotificationsOpen}
-        projectId={project.id} mergeStall={mergeStall} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
+    needsYou: oldest === undefined && notificationsHost !== undefined ? undefined : <>{oldest && <button type="button" className="ghost needs-you" onClick={openOldest} title={oldest.reason}>{attention.length} need you <span className="needs-you-age">· oldest {took(Date.now() - oldest.since)}</span>{holding > 0 && <span> · holding {holding}</span>}</button>}
+      {notificationsHost === undefined && notifications}
     </>,
     task: <><button type="button" className="primary" disabled={readOnly} onClick={() => setDialog({})}>+ Task</button><button type="button" className="ghost board-view-toggle" aria-label="Compact view" aria-pressed={compact} onClick={() => {
       setViewChoice({ project: project.id, compact: !compact })
@@ -997,6 +1005,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   )
 
   return <div className="stage project-stage">
+    {notificationsHost && createPortal(notifications, notificationsHost)}
     {board}
     {settingsOpen !== undefined && <main className="stage project-settings" hidden={!settingsOpen} aria-label="Project settings">
       <header className="stage-head project-settings-heading">

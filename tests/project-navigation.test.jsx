@@ -23,17 +23,25 @@ vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/welcome/SetupWizard', () => ({ SetupWizard: ({ onBack }) => <button data-every-way onClick={onBack}>every way</button> }))
 vi.mock('../src/renderer/src/welcome/ModelStep', () => ({ ModelStep: ({ onDone, onOthers, onBack }) => <><button data-model data-first-run={String(onBack !== undefined)} onClick={onDone}>model</button><button data-others onClick={onOthers}>others</button><button data-model-back onClick={onBack}>back</button></> }))
 vi.mock('../src/renderer/src/welcome/NamesStep', () => ({ NamesStep: ({ onDone, start }) => <button data-names data-start={start} onClick={() => onDone({ name: 'Person', introduced: true })}>names</button> }))
-vi.mock('../src/renderer/src/nav/TopBar', () => ({ BusinessTile: () => null, TopBar: ({ onSparky, onProjectSettings }) => <>
-  <button data-open-sparky onClick={onSparky}>Sparky</button>
-  {onProjectSettings && <button data-project-menu-settings onClick={onProjectSettings}>Project settings</button>}
-</> }))
+vi.mock('../src/renderer/src/nav/TopBar', async importOriginal => {
+  const { TopBar } = await importOriginal()
+  return { BusinessTile: () => null, TopBar: props => projectQuestions !== undefined ? <TopBar {...props} /> : <>
+    <button data-open-sparky onClick={props.onSparky}>Sparky</button>
+    {props.onProjectSettings && <button data-project-menu-settings onClick={props.onProjectSettings}>Project settings</button>}
+  </> }
+})
 // Home, as the way in to a project of any business: by the business it is listed under, right or stale.
 vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: ({ onOpenProject, onOpenChat, onNewAgent, onOpenNodes, firstDay, modelProblem, sparkyRecovery, history }) => <><button data-home-node onClick={() => onOpenNodes('studio')}>Mac Studio</button><button type="button" data-home-agent data-first-day={String(firstDay)} onClick={onNewAgent}>agent</button>{modelProblem && <SparkyModelNotice problem={modelProblem} controls={sparkyRecovery} />}{['perkos', 'stale'].map(orgId => <button key={orgId} type="button" data-home-open={orgId} onClick={() => onOpenProject('p', orgId)}>open</button>)}{[['mia', 'perkos'], ['lost', 'closed']].map(([id, orgId]) => <button key={id} type="button" data-home-chat={id} onClick={() => onOpenChat(id, orgId)}>chat</button>)}<output data-home-history>{history.map(message => message.content).join(' | ')}</output></> }))
-vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null }))
-vi.mock('../src/renderer/src/work/ProjectBoard', () => ({ ProjectBoard: ({ project, tasks, chat, desk, focusSetting, open }) => {
-  boardRenders++
-  return <div data-board={project.id} data-notifications={open?.notifications} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
-} }))
+vi.mock('../src/renderer/src/work/Dialogs', () => ({ BusinessDialog: () => null, ProjectDialog: () => null, STATUSES: ['Backlog', 'In progress', 'Review', 'Done'] }))
+vi.mock('../src/renderer/src/work/ProjectBoard', async importOriginal => {
+  const { ProjectBoard } = await importOriginal()
+  return { ProjectBoard: props => {
+    if (projectQuestions !== undefined) return <ProjectBoard {...props} />
+    const { project, tasks, chat, desk, focusSetting } = props
+    boardRenders++
+    return <div data-board={project.id} data-unread={desk?.chatUnread} data-chat-view={desk?.ask?.open ?? "sparky"} data-setting={focusSetting} data-tasks={tasks.map(task => task.name).join(',')}>{project.name}{desk?.ask !== undefined && chat}{desk?.ask?.open === 'sparky' && desk.sparky}</div>
+  } }
+})
 vi.mock('../src/renderer/src/work/ProjectChat', () => ({ ProjectChat: ({ history, live, notice, answering }) => <>
   <div data-project-history data-sparky-answering={answering('sparky')}>{history.map(message => message.content).join(' | ')}</div>
   <output data-live={live?.text} data-status={live?.status} data-tool={live?.tools?.[0]?.state} data-approval={live?.approvals?.[0]?.state} />
@@ -64,6 +72,7 @@ let profileSays = { name: 'Person' }
 let team = []
 /** The projects on this computer, of every business. */
 let ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]
+let projectQuestions
 /** What Home's summary says, a moment after the app shows. */
 let homeSummary = { projects: [] }
 /** What this computer can think with. */
@@ -101,6 +110,13 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
     health: { report: resolved({ computers: [], problems: [] }) },
     logs: { queryAll: resolved({ entries: [], computers: [] }) },
     onEvent: fn => { listeners.push(fn); return () => { listeners = listeners.filter(listener => listener !== fn) } },
+  }
+  if (projectQuestions !== undefined) {
+    window.perkos.projects.sparky = { history: resolved([]) }
+    window.perkos.tasks.list = resolved([])
+    window.perkos.plans = { get: resolved(undefined) }
+    window.perkos.inbox = { proposals: resolved([]) }
+    window.perkos.coordination = { get: async id => ({ messages: projectQuestions.get(id) ?? [] }) }
   }
   container = document.createElement('div')
   root = createRoot(container)
@@ -407,22 +423,61 @@ it('restores and persists the last project business when the startup address has
   expect(setActive).toHaveBeenCalledWith('perkos')
   expect(container.querySelector('[data-board="p"]')).not.toBeNull()
 })
-it('opens notifications from the yellow line for the project on screen', async () => {
-  await start({ id: 'p', orgId: 'perkos' })
-  await act(async () => {
-    for (const receive of listeners) {
-      receive({ type: 'work/notice', projectId: 'other', text: '1 task waits for you in Other' })
-      receive({ type: 'work/notice', projectId: 'p', text: '2 tasks wait for you in Runtime', reason: 'Review' })
-    }
-  })
-  const [other, current] = container.querySelectorAll('.work-notice')
-  expect(other.querySelector('button')).toBeNull()
-  expect(other.textContent).toBe('1 task waits for you in Other')
-  expect(current.textContent).toBe('Review 2 tasks wait for you in Runtime')
-  const board = container.querySelector('[data-board="p"]')
-  expect(board.dataset.notifications).toBeUndefined()
-  await act(async () => current.querySelector('button').click())
-  expect(board.dataset.notifications).toBe('true')
+it('keeps waiting alerts in the top-bar bell and opens the picked project’s notifications', async () => {
+  homeSummary = { projects: [], review: [] }
+  ownProjects = Array.from({ length: 16 }, (_, index) => ({
+    id: 'project-' + index, orgId: index === 15 ? 'perkos' : 'default', name: 'Project ' + index, goal: '',
+  }))
+  const target = ownProjects[15]
+  const question = (id, text) => ({ id, text, to: 'person', from: 'here', fromName: 'Sparky', ts: 1 })
+  projectQuestions = new Map(ownProjects.map(({ id, name }) => [id, [question(id, 'Question for ' + name)]]))
+  try {
+    await start()
+    await publish(...ownProjects.map(({ id, name }) => ({ type: 'work/notice', projectId: id, text: 'Waiting for you in ' + name, announce: true })))
+
+    const bell = () => container.querySelector('.topbar .project-notifications-button')
+    const openPanel = () => container.querySelector('.topbar [role="dialog"]')
+    expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+    expect(container.querySelector('.work-notice')).toBeNull()
+    expect(bell().getAttribute('aria-label')).toBe('16 items need you')
+    expect(bell().textContent).toBe('16')
+
+    const notice = question('new', 'Choose a release')
+    const messages = [...projectQuestions.get(target.id), notice]
+    projectQuestions.set(target.id, messages)
+    await publish(
+      { type: 'coordination', projectId: target.id, messages },
+      { type: 'task/milestone', projectId: target.id, messageId: notice.id, milestone: 'question', reason: notice.text, at: 2 },
+    )
+    expect(container.querySelector('.toast').textContent).toContain(notice.text)
+    await act(async () => vi.advanceTimersByTimeAsync(15_000))
+    await act(async () => vi.advanceTimersByTimeAsync(300))
+    expect(container.querySelector('.toast')).toBeNull()
+    expect(bell().getAttribute('aria-label')).toBe('17 items need you')
+
+    await act(async () => container.querySelector('[aria-label="Inbox, 17 items"]').click())
+    expect(container.querySelector('.inbox-view').textContent).toContain(notice.text)
+    expect(container.querySelector('.work-notice')).toBeNull()
+    await act(async () => bell().click())
+    expect(openPanel().getAttribute('aria-label')).toBe('Notifications across projects')
+    const rows = [...openPanel().querySelectorAll('.project-notifications-row')]
+    expect(rows).toHaveLength(16)
+    const row = rows.find(button => button.querySelector('strong').textContent === target.name)
+    expect(row.querySelector('.sparky-notes-count').textContent).toBe('2')
+    expect(row.textContent).toContain(notice.text)
+
+    await act(async () => row.click())
+    expect(setActive).toHaveBeenCalledWith(target.orgId)
+    expect(container.querySelector('.project-head').textContent).toContain(target.name)
+    expect(container.querySelector('.project-head .project-notifications-button')).toBeNull()
+    expect(container.querySelector('.work-notice')).toBeNull()
+    expect(bell().getAttribute('aria-label')).toBe('2 items need you')
+    expect(bell().getAttribute('aria-expanded')).toBe('true')
+    expect(openPanel().getAttribute('aria-label')).toBe('Project notifications')
+    expect(openPanel().textContent).toContain(notice.text)
+  } finally {
+    projectQuestions = undefined
+  }
 })
 
 it('uses local ownership and shows the board when the business is unknown', async () => {

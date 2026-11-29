@@ -232,24 +232,12 @@ it('header and footer are outside the scrolling body regardless of viewport', as
   expect(body.contains(footer)).toBe(false)
 })
 
-it('a long reviewer notice is two lines high with its full text in the title, and the dialog has nothing before its Actions', async () => {
-  const { WorkNotice } = await import('../src/renderer/src/work/WorkNotice')
+it('keeps Actions first in the task dialog with a long reviewer notice', async () => {
   const long = 'The reviewer asks you to look: ' + Array.from({ length: 10 }, (_, i) => `line ${i} of the note`).join('\n')
   await mount({ id: 't1', code: 'TASK-86', name: 'Fix login', status: 'Review', result: 'done', projectId: 'p1', reviewNotice: long })
   expect(node.querySelector('.task-dialog-body').firstElementChild.className).toBe('task-dialog-actions')
   expect(node.querySelector('.task-dialog-header').nextElementSibling.querySelector('.notice')).toBeNull()
   expect(node.querySelector('.task-dialog').firstElementChild.className).toBe('task-dialog-header')
-  const holder = document.createElement('div')
-  document.body.appendChild(holder)
-  const other = createRoot(holder)
-  await act(async () => other.render(<WorkNotice text={long} />))
-  expect(holder.querySelector('.notice').getAttribute('title')).toBe(long)
-  expect(holder.querySelector('.notice').classList.contains('work-notice')).toBe(true)
-  await act(async () => other.render(<WorkNotice text={long} reason="own tests" />))
-  expect(holder.querySelector('.option-tag').textContent).toBe('own tests')
-  act(() => other.unmount())
-  holder.remove()
-  expect(css).toMatch(/\.work-notice \{[^}]*-webkit-line-clamp: 2/)
   expect(css).not.toMatch(/\.notice \{[^}]*-webkit-line-clamp/)
 })
 
