@@ -143,7 +143,16 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const loadStore = useNodeLoad(loads === undefined)
   const loadPanel = (id?: string, offline?: boolean) => <NodeLoadPanel
     store={loadStore} id={id} offline={offline} fixture={loads} />
-  const computer = useComputer()
+  const computer: ReturnType<typeof useComputer> & {
+    missingOwnedLinks?: Array<{ computers: [{ id: string; name: string }, { id: string; name: string }]; unconfirmed?: true }>
+  } = useComputer()
+  const missingLinks = computer.missingOwnedLinks ?? []
+  const linkReport = missingLinks.length > 0 && <section className="notice" aria-label="Own computer links" role="status">
+    <ul>
+      {missingLinks.map(({ computers: [first, second], unconfirmed }) =>
+        <li key={`${first.id}/${second.id}`}>{first.name} and {second.name} · {unconfirmed ? 'Direct link unconfirmed' : 'Missing direct link'}</li>)}
+    </ul>
+  </section>
   const latestBuild = latestKnownBuild([computer, ...nodes])
   const overview = useRouterOverview()
   const workload = useBuilderIdle()
@@ -280,6 +289,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       {mode === 'map' ? (
         <div className="overview-scroll">
           {updateReport}
+          {linkReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
           {linkPanel}
           <div className="netmap-wrap">
@@ -334,6 +344,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
           </div>
           {local !== undefined && <AgentList stats={statsFor()} team={local} agents={localComputer!.agents} showTaskCounts onChat={onChat} onEdit={onDevice ? undefined : onEditLocal} />}
         </section>
+        {linkReport}
         {linkPanel}
         {nodes.map((node, index) => (
           <section key={node.id} className="computer" data-state={node.state} data-problem={node.problem !== undefined} style={{ animationDelay: `${index * 60}ms` }} aria-label={node.name} id={`node-${node.id}`} tabIndex={-1}>
