@@ -155,31 +155,41 @@ function freeSlots(status: RouterStatus, promised?: Promised): number {
   return status.limit - status.working - status.queued - (promised?.slots ?? 0)
 }
 
-/** Choose one replacement from the local computer and online linked peers eligible for this election. */
+export function hasFreshRouterStatus(status: RouterStatus | undefined, nodeId: string, now: number): status is RouterStatus {
+  // Bound clock skew as well as age so a clock set far ahead cannot keep a report fresh.
+  return status?.nodeId === nodeId && status.version === ROUTING_VERSION && status.projects != null
+    && Math.abs(now - status.at) <= ROUTER_STATUS_MAX_AGE_MS
+}
+
+/** Rank capacity only with reports from every other project computer except the silent router. */
 export function electRouter(
   projectId: string,
-  candidateIds: Iterable<string>,
+  computerIds: Iterable<string>,
   statuses: RouteInput['statuses'],
   now: number,
-): RouterStatus | undefined {
+  { selfId, mergerId }: { selfId: string; mergerId?: string },
+): { winner: RouterStatus | undefined; reachedAll: boolean } {
   let winner: RouterStatus | undefined
+  let local: RouterStatus | undefined
   let mostFree = 0
-  for (const id of candidateIds) {
+  let reachedAll = true
+  for (const id of computerIds) {
     const status = Object.hasOwn(statuses, id) ? statuses[id] : undefined
-    if (status?.nodeId !== id || status.version !== ROUTING_VERSION || status.stopped || status.updating
-      || !Object.hasOwn(status.projects, projectId)) continue
-    // Bound clock skew as well as age so a clock set far ahead cannot keep a report fresh.
-    const age = Math.abs(now - status.at)
-    if (!Number.isFinite(age) || age > ROUTER_STATUS_MAX_AGE_MS) continue
+    if (!hasFreshRouterStatus(status, id, now) || !Object.hasOwn(status.projects, projectId)) {
+      if (id !== selfId) reachedAll = false
+      continue
+    }
+    if (status.stopped || status.updating) continue
     const slots = freeSlots(status)
     if (!Number.isFinite(slots)) continue
+    if (id === selfId) local = status
     const free = status.takes && status.hold === undefined ? Math.max(0, slots) : 0
     if (winner === undefined || free > mostFree || (free === mostFree && byId(id, winner.nodeId) < 0)) {
       winner = status
       mostFree = free
     }
   }
-  return winner
+  return { winner: reachedAll ? winner : selfId === mergerId ? local : undefined, reachedAll }
 }
 
 function freeBuilders(builders: ReturnType<typeof projectBuilders>, promised?: Promised) {

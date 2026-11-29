@@ -21,13 +21,13 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
-import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, Project, Task } from '../../shared/contract'
+import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeView, Project, Task } from '../../shared/contract'
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { AppMemoryWatch, computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
 import { sparkyChatId } from '../../shared/chats'
-import { electRouter, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
+import { electRouter, hasFreshRouterStatus, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
 import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
@@ -67,6 +67,7 @@ export interface HealthConfig {
 const RECORD = 'health'
 const COMPUTER_WARNINGS = new Set(['update-failed', 'low-disk', 'app-memory'])
 const ROUTER_OFFLINE = 'router-offline'
+const ROUTER_NO_MERGER = ' No computer can take over while some project computers are unreachable and no merging computer is set.'
 const ROUTER_TAKEOVER = 'router-takeover'
 export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
 const ROUTER_OFFLINE_MS = 5 * 60_000
@@ -396,28 +397,24 @@ export class Health extends Service {
 
     // The routing choice and connections can change while status requests are in flight.
     const linked = this.ctx.nodes.list()
+    const linkedById = new Map(linked.map(node => [node.id, node]))
     const currentIncoming = new Map((this.config.incomingComputers?.() ?? []).map(node => [node.id, node]))
     const checkedAt = Math.max(now, Date.now())
     for (const project of this.ctx.projects.list()) {
       const routerId = project.router?.nodeId
       const incomingRouter = routerId === undefined ? undefined : currentIncoming.get(routerId)
       if (routerId !== undefined && routerId !== self.id) {
-        const outgoingRouter = linked.find(node => node.id === routerId)
+        const outgoingRouter = linkedById.get(routerId)
         const router = outgoingRouter ?? incomingRouter
         const silentFor = this.routerSilentFor(routerId, incomingRouter, now)
         if (router !== undefined && selectedAtStart.get(project.id) === routerId && silentFor >= ROUTER_OFFLINE_MS
           && (outgoingRouter?.state !== 'online' || Object.hasOwn(statuses, routerId))) {
-          const scope = projectScope(project.id)
-          const candidates = linked.filter(node => {
-            if (node.state !== 'online' || node.id === routerId || statuses[node.id]?.projects == null) return false
-            const grant = linkGrants.get(this.ctx.root)?.(node.id)
-            return this.ctx.nodes.sharingFrom(node.id)?.syncWrites !== false
-              && (grant === undefined || sharesLog(grant, scope))
-          }).map(node => node.id)
-          const winner = this.ctx.get('brakes')?.stopped === true ? undefined
-            : electRouter(project.id, [self.id, ...candidates], statuses, checkedAt)
-          if (winner !== undefined) this.ctx.projects.takeOverRouter(project.id, routerId, winner)
-          else this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for ${Math.floor(silentFor / 60_000)} minutes.`, undefined, routerId, project.id)
+          const { winner, reachedAll } = this.routerElection(project, routerId, self.id, linkedById, currentIncoming.keys(), statuses, checkedAt)
+          if (winner !== undefined && this.ctx.get('brakes')?.stopped !== true) this.ctx.projects.takeOverRouter(project.id, routerId, winner)
+          else {
+            const reason = !reachedAll && project.merger === undefined ? ROUTER_NO_MERGER : ''
+            this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for ${Math.floor(silentFor / 60_000)} minutes.${reason}`, undefined, routerId, project.id)
+          }
         }
       }
 
@@ -434,6 +431,34 @@ export class Health extends Service {
         this.announceRouterTakeover(project.id, linked, currentIncoming, statuses, checkedAt)
       }
     }
+  }
+
+  private routerElection(project: Project, routerId: string, selfId: string, linked: ReadonlyMap<string, NodeView>, incomingIds: Iterable<string>, statuses: Record<string, RouterStatus | undefined>, now: number) {
+    const scope = projectScope(project.id)
+    const mergerId = project.merger?.nodeId
+    const projectComputers = new Set(Object.keys(this.ctx.oplog.vector(scope)))
+    if (mergerId !== undefined) projectComputers.add(mergerId)
+    for (const seat of project.team ?? []) projectComputers.add(seat.nodeId)
+    for (const task of this.ctx.projects.board(project.id)) if (task.ownerNode !== undefined) projectComputers.add(task.ownerNode)
+
+    // The roster can include computers whose only link was through the silent router.
+    const computers = new Set([...projectComputers, ...linked.keys(), ...incomingIds])
+    for (const node of this.ctx.get('roster')?.list() ?? []) computers.add(node.nodeId)
+    computers.delete(routerId)
+    computers.add(selfId)
+    const reports: Record<string, RouterStatus | undefined> = Object.create(null)
+    reports[selfId] = statuses[selfId]
+    for (const id of computers) {
+      if (id === selfId || linked.get(id)?.state !== 'online') continue
+      const status = statuses[id]
+      const grant = linkGrants.get(this.ctx.root)?.(id)
+      if (this.ctx.nodes.sharingFrom(id)?.syncWrites === false || (grant !== undefined && !sharesLog(grant, scope))) continue
+      // A fresh report can rule out a computer with no other evidence of project membership.
+      if (hasFreshRouterStatus(status, id, now) && !Object.hasOwn(status.projects, project.id) && !projectComputers.has(id)) {
+        computers.delete(id)
+      } else reports[id] = status
+    }
+    return electRouter(project.id, computers, reports, now, { selfId, mergerId })
   }
 
   private routerSilentFor(id: string, incoming: IncomingComputer | undefined, now: number): number {
@@ -464,9 +489,7 @@ export class Health extends Service {
     const unreachable: string[] = []
     for (const [id, name] of [...computers].sort((a, b) => a[1].localeCompare(b[1]))) {
       const status = statuses[id]
-      const canReach = online.has(id) && status?.version === ROUTING_VERSION && status.projects != null
-        && Math.abs(now - status.at) <= ROUTER_STATUS_MAX_AGE_MS
-        && Object.hasOwn(status.projects, projectId)
+      const canReach = online.has(id) && hasFreshRouterStatus(status, id, now) && Object.hasOwn(status.projects, projectId)
       if (canReach) reachable.push(name)
       else unreachable.push(name)
     }
@@ -949,7 +972,8 @@ export class Health extends Service {
         const now = Date.now()
         const stillHappening = now - last >= STILL_MS
         const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
-        const textChanged = computerWarning && before['text'] !== text
+        const textChanged = computerWarning && before['text'] !== text || (rule.id === ROUTER_OFFLINE
+          && (typeof before['text'] === 'string' && before['text'].endsWith(ROUTER_NO_MERGER)) !== text.endsWith(ROUTER_NO_MERGER))
         if (metadataChanged || stillHappening || textChanged) {
           const messageId = textChanged ? this.ctx.get('coordinator')?.notify(project.id, text, action, signature) : undefined
           this.ctx.oplog.write(scope, RECORD, signature, {

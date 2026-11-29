@@ -27,7 +27,7 @@ import { RemoteAccess } from '../src/main/remote'
 import { watchMilestones } from '../src/main/milestones'
 import { sparkyChatId } from '../src/shared/chats'
 import type { NodeView } from '../src/shared/contract'
-import { ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { freePort } from './free-port'
 import { legacyComputer, linkComputers } from './link-fixture'
 import { projectWithCheckout, sharedData } from './shared-data'
@@ -200,7 +200,7 @@ it('names the missing project router after five minutes and clears its notice on
   await checkAt(5 * 60_000)
   const [notice] = questions(ctx, made.id)
   expect(questions(ctx, made.id)).toEqual([expect.objectContaining({
-    text: "Laptop, this project's routing computer, hasn't replied to status checks for 5 minutes.",
+    text: "Laptop, this project's routing computer, hasn't replied to status checks for 5 minutes. No computer can take over while some project computers are unreachable and no merging computer is set.",
   })])
   expect(questions(ctx, unrelated.id)).toEqual([])
   expect(ctx.projects.board(made.id)).toEqual([])
@@ -246,6 +246,7 @@ it('takes over using the last heartbeat of an incoming router when there are no 
   const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
   ctx.projects.setRouter(made.id, laptop)
   const self = ctx.nodes.self()
+  ctx.projects.setMerger(made.id, { nodeId: self.id, agentId: 'merger', name: 'Merger' })
   vi.spyOn(ctx.roster, 'list').mockReturnValue([
     { nodeId: 'studio', name: 'Mac Studio', agents: [], busy: 0 },
     { nodeId: 'omarchy', name: 'Omarchy', agents: [], busy: 0 },
@@ -287,6 +288,74 @@ it('takes over using the last heartbeat of an incoming router when there are no 
   } finally { await remote.dispose() }
 })
 
+it.each([true, false])('handles three isolated project computers with merger configured = %s', async hasMerger => {
+  const start = Date.now()
+  const laptop = { id: 'laptop', name: 'Laptop', online: false, lastSeenAt: start }
+  const peers: Awaited<ReturnType<typeof machine>>[] = []
+  for (const name of ['Mac mini', 'Mac Studio', 'Omarchy']) {
+    const peer = await machine({ everyMs: 0, incomingComputers: () => [laptop] })
+    peer.ctx.nodes.rename(name)
+    await peer.ctx.plugin(Brakes)
+    await peer.ctx.plugin(router, { dataDir: peer.dir })
+    await peer.ctx.roster.announce()
+    peers.push(peer)
+  }
+
+  const mini = peers[0]!.ctx
+  const self = mini.nodes.self()
+  const made = mini.projects.create({ orgId: mini.orgs.active(), name: 'Project' })
+  const original = { nodeId: laptop.id, name: laptop.name, moves: true }
+  mini.projects.setRouter(made.id, original)
+  if (hasMerger) mini.projects.setMerger(made.id, { nodeId: self.id, agentId: 'merger', name: 'Merger' })
+  const scope = projectScope(made.id)
+  for (const { ctx } of peers) {
+    if (ctx !== mini) {
+      ctx.projects.adopt(made)
+      ctx.oplog.apply(scope, mini.oplog.since(scope, ctx.oplog.vector(scope)))
+    }
+    for (const { ctx: other } of peers) {
+      if (ctx !== other) ctx.oplog.apply('global', other.oplog.since('global', ctx.oplog.vector('global')))
+    }
+    expect(ctx.nodes.list()).toEqual([])
+    expect(ctx.roster.list().map(entry => entry.name).sort()).toEqual(['Mac Studio', 'Mac mini', 'Omarchy'])
+  }
+
+  const watch = () => Promise.all(peers.map(({ ctx }) => ctx.health.watchComputers()))
+  const takeovers = peers.map(({ ctx }) => vi.spyOn(ctx.projects, 'takeOverRouter'))
+  vi.useFakeTimers({ toFake: ['Date'], now: start + 5 * 60_000 - 1 })
+  await watch()
+  for (const { ctx } of peers) expect(questions(ctx, made.id)).toEqual([])
+  vi.setSystemTime(start + 5 * 60_000)
+  await watch()
+
+  const notices = []
+  for (const [i, { ctx }] of peers.entries()) {
+    const takesOver = hasMerger && ctx === mini
+    expect(takeovers[i]).toHaveBeenCalledTimes(takesOver ? 1 : 0)
+    expect(ctx.projects.router(made.id)).toEqual(takesOver ? { ...original, nodeId: self.id, name: self.name } : original)
+    expect(ctx.router.overview().projects.map(entry => entry.id)).toEqual(takesOver ? [made.id] : [])
+    const text = takesOver ? 'Mac mini took over routing after Laptop stopped answering.'
+      : hasMerger ? "Laptop, this project's routing computer, hasn't replied to status checks for 5 minutes."
+      : 'No computer can take over while some project computers are unreachable and no merging computer is set.'
+    expect(questions(ctx, made.id)).toEqual([expect.objectContaining({ text: expect.stringContaining(text) })])
+    notices.push(questions(ctx, made.id))
+  }
+
+  vi.setSystemTime(start + 6 * 60_000)
+  await watch()
+  for (const [i, { ctx }] of peers.entries()) expect(questions(ctx, made.id)).toEqual(notices[i])
+
+  if (hasMerger) {
+    const { ctx } = peers[1]!
+    ctx.projects.setMerger(made.id, undefined)
+    await ctx.health.watchComputers()
+    expect(questions(ctx, made.id)).toEqual([expect.objectContaining({
+      id: notices[1]![0]!.id,
+      text: expect.stringContaining('no merging computer is set.'),
+    })])
+  }
+})
+
 it('selects the most free capacity from fresh linked reports and announces from the selected router', async () => {
   const { ctx, dir } = await machine()
   const winner = await machine()
@@ -304,38 +373,38 @@ it('selects the most free capacity from fresh linked reports and announces from 
   const laptop = computer('laptop', 'Laptop', 'offline')
   const fastest = winner.ctx.nodes.self()
   const self = ctx.nodes.self()
-  const stale = computer('studio', 'Mac Studio')
-  const reachable = computer('omarchy', 'Omarchy')
-  vi.spyOn(ctx.nodes, 'list').mockReturnValue([laptop, computer(fastest.id, fastest.name), stale])
-  vi.spyOn(winner.ctx.nodes, 'list').mockReturnValue([laptop, reachable])
-  vi.spyOn(winner.ctx.roster, 'list').mockReturnValue([{ nodeId: stale.id, name: stale.name, busy: 0, agents: [] }])
-  const original = { nodeId: laptop.id, name: laptop.name, moves: true, settings: { excluded: [stale.id] } }
+  const unrelated = computer('unrelated', 'Other computer')
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([laptop, computer(fastest.id, fastest.name), unrelated])
+  vi.spyOn(winner.ctx.nodes, 'list').mockReturnValue([laptop, computer(self.id, self.name)])
+  const original = { nodeId: laptop.id, name: laptop.name, moves: true, settings: { excluded: [self.id] } }
   ctx.projects.setRouter(made.id, original)
+  ctx.projects.setMerger(made.id, { nodeId: self.id, agentId: 'merger', name: 'Merger' })
+  const scope = projectScope(made.id)
+  winner.ctx.oplog.apply(scope, ctx.oplog.since(scope, winner.ctx.oplog.vector(scope)))
   const report = (nodeId: string, name: string, limit: number, queued = 0): RouterStatus => ({
     nodeId, name, limit, queued, version: ROUTING_VERSION, at: Date.now(), stopped: false, updating: false, updatePending: false,
     takes: true, working: 1, builders: [], projects: { [made.id]: { folder: true, held: false, builders: [] } },
   })
   vi.spyOn(ctx.router, 'status').mockImplementation(() => report(self.id, self.name, 8, 5))
+  vi.spyOn(winner.ctx.router, 'status').mockImplementation(() => report(fastest.id, fastest.name, 5))
   vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
     if (method === 'nodes.load') return { series: [] }
-    if (id === fastest.id) return report(fastest.id, fastest.name, 5)
-    return { ...report(stale.id, stale.name, 25), at: Date.now() - ROUTER_STATUS_MAX_AGE_MS - 1 }
+    if (id === fastest.id) return winner.ctx.router.status()
+    return { ...report(unrelated.id, unrelated.name, 25), projects: {} }
   })
-  vi.spyOn(winner.ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'nodes.load'
-    ? { series: [] } : report(reachable.id, reachable.name, 1))
+  vi.spyOn(winner.ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'nodes.load' ? { series: [] } : ctx.router.status())
 
-  await ctx.health.watchComputers()
+  const watch = () => Promise.all([ctx.health.watchComputers(), winner.ctx.health.watchComputers()])
+  await watch()
   vi.setSystemTime(start + 5 * 60_000)
-  await ctx.health.watchComputers()
+  await watch()
   const elected = { ...original, nodeId: fastest.id, name: fastest.name }
   expect(ctx.projects.router(made.id)).toEqual(elected)
   expect(questions(ctx, made.id)).toEqual([])
 
-  const scope = projectScope(made.id)
   winner.ctx.oplog.apply(scope, ctx.oplog.since(scope, winner.ctx.oplog.vector(scope)))
   expect(winner.ctx.projects.router(made.id)).toEqual(elected)
-  await winner.ctx.health.watchComputers()
-  const notice = `${fastest.name} took over routing after Laptop stopped answering. It can reach ${fastest.name}, Omarchy for routing. It cannot reach Laptop, Mac Studio for routing.`
+  const notice = `${fastest.name} took over routing after Laptop stopped answering. It can reach ${fastest.name}, ${self.name} for routing. It cannot reach Laptop for routing.`
   expect(questions(winner.ctx, made.id).map(message => message.text)).toEqual([notice])
   expect(winner.ctx.chats.history(sparkyChatId(made.id))).toMatchObject([{ content: notice }])
 })
