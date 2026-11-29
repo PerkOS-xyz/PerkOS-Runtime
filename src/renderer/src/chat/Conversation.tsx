@@ -1,6 +1,6 @@
 import { waitingForSparky } from '../../../shared/sparky-recovery'
 import { SparkyRecoveryAction, type SparkyRecoveryControls } from './SparkyRecovery'
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, AudioLines, ChevronDown, ChevronUp, Square, Volume2, VolumeX, X } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
@@ -25,6 +25,7 @@ export interface LiveTurn {
 }
 
 const TOOL_STATE = { running: 'Running', done: 'Done', failed: 'Failed' } as const
+const HISTORY_PAGE_SIZE = 200
 
 /** The tools an agent used, one line each, with what each returned behind a click. */
 export function ToolTrail({ tools }: { tools: ToolView[] }) {
@@ -154,6 +155,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   multilineComposer?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
+  /** Offer full-history search and page the Sparky transcript. */
   searchable?: boolean
   /** Offer a live conversation: the agent listens, answers out loud and listens again. Only on this computer. */
   liveTalk?: boolean
@@ -169,30 +171,56 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   const scroller = useRef<HTMLDivElement>(null)
   // Keep the end in view while the person is following the latest message.
   const follow = useRef(!startAtTop)
+  const shownWorkload = useRef<Element | null>(null)
+  const beforePrepend = useRef<number | undefined>(undefined)
+  const [visibleCount, setVisibleCount] = useState(HISTORY_PAGE_SIZE)
   const searchInput = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [selection, setSelection] = useState(0)
   const term = query.trim().toLowerCase().replace(/\s+/g, ' ')
   const searching = term !== ''
   const matches = useMemo(() => {
-    const found = new Map<number, number>()
+    const found: number[] = []
     if (term === '') return found
     const taskCode = /^task-\d+$/.test(term) ? new RegExp(`\\b${term}\\b`) : undefined
     history.forEach((message, index) => {
       const content = message.content.toLowerCase()
-      if (taskCode?.test(content) ?? content.replace(/\s+/g, ' ').includes(term)) found.set(index, found.size)
+      if (taskCode?.test(content) ?? content.replace(/\s+/g, ' ').includes(term)) found.push(index)
     })
     return found
   }, [history, term])
-  const selected = Math.min(selection, matches.size - 1)
+  const selected = Math.min(selection, matches.length - 1)
+  const selectedIndex = matches[selected]
   const activeMatch = useRef<HTMLDivElement>(null)
+  const latestStart = searchable ? Math.max(0, history.length - visibleCount) : 0
+  const earlierMatch = selectedIndex !== undefined && selectedIndex < latestStart
+  const firstVisible = earlierMatch ? Math.floor(selectedIndex / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE : latestStart
+  const endVisible = earlierMatch ? firstVisible + HISTORY_PAGE_SIZE : history.length
+
+  const showEarlier = (): void => {
+    const element = scroller.current
+    if (element === null) return
+    follow.current = false
+    beforePrepend.current = element.scrollHeight
+    setVisibleCount(count => count + HISTORY_PAGE_SIZE)
+  }
+  useLayoutEffect(() => {
+    const element = scroller.current
+    if (element === null || beforePrepend.current === undefined) return
+    // Hold the current rows in view when older ones are inserted above them.
+    element.scrollTop += element.scrollHeight - beforePrepend.current
+    beforePrepend.current = undefined
+  }, [firstVisible])
+  useEffect(() => {
+    if (history.length === 0) setVisibleCount(HISTORY_PAGE_SIZE)
+  }, [history.length])
 
   const updateSearch = (value: string): void => {
     setQuery(value)
     setSelection(0)
   }
   const moveMatch = (direction: number): void => {
-    if (matches.size > 0) setSelection((selected + direction + matches.size) % matches.size)
+    if (matches.length > 0) setSelection((selected + direction + matches.length) % matches.length)
   }
 
   const wasSearching = useRef(false)
@@ -208,6 +236,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
       }
     } else if (wasSearching.current) {
       follow.current = true
+      shownWorkload.current = element.lastElementChild
       element.scrollTop = element.scrollHeight
     }
     wasSearching.current = searching
@@ -215,15 +244,16 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   const authorOf = (botId: string | undefined): Bot => team?.find(bot => bot.id === botId) ?? speaker
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
   const liveAuthor = authorOf(live?.botId)
+  const waiting = useMemo(() => waitingForSparky(history), [history])
   const settled = useMemo(() => {
     const days = new Set<string>()
-    const waiting = waitingForSparky(history)
+    const matched = new Set(matches)
     const now = new Date()
-    return history.map((message, index) => {
-      const match = matches.get(index)
-      const active = match !== undefined && match === selected
+    return history.slice(firstVisible, endVisible).map((message, offset) => {
+      const index = firstVisible + offset
+      const active = index === selectedIndex
       const highlight = {
-        'data-search-match': match === undefined ? undefined : active ? 'active' : 'true',
+        'data-search-match': active ? 'active' : matched.has(index) ? 'true' : undefined,
         ref: active ? activeMatch : undefined,
       }
       const when = messageTime(message.at, now)
@@ -258,22 +288,21 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
         </Fragment>
       )
     })
-  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selected, sparkyRecovery])
+  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selectedIndex, sparkyRecovery, firstVisible, endVisible, waiting])
 
   const searchInProgress = useRef(searching)
   searchInProgress.current = searching
   useEffect(() => {
     const element = scroller.current
     if (element === null) return
-    let shownWorkload: Element | undefined
     const toEnd = (): void => {
+      if (searchInProgress.current) return
       const last = element.lastElementChild
-      if (last?.hasAttribute('data-workload') && last !== shownWorkload) {
-        shownWorkload = last
-        if (searchInProgress.current) return
+      if (last?.hasAttribute('data-workload') && last !== shownWorkload.current) {
+        shownWorkload.current = last
         follow.current = false
         element.scrollTop += last.getBoundingClientRect().top - element.getBoundingClientRect().top
-      } else if (follow.current && !searchInProgress.current) element.scrollTop = element.scrollHeight
+      } else if (follow.current) element.scrollTop = element.scrollHeight
     }
     const sizes = new ResizeObserver(toEnd)
     const watch = (): void => {
@@ -320,9 +349,9 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
               }
             }} />
           {searching && <>
-            <span className="chat-search-count" role="status">{matches.size === 0 ? 'No matches' : `${selected + 1} of ${matches.size}`}</span>
-            <button type="button" className="ghost" aria-label="Previous match" title="Previous match" disabled={matches.size < 2} onClick={() => moveMatch(-1)}><ChevronUp aria-hidden="true" /></button>
-            <button type="button" className="ghost" aria-label="Next match" title="Next match" disabled={matches.size < 2} onClick={() => moveMatch(1)}><ChevronDown aria-hidden="true" /></button>
+            <span className="chat-search-count" role="status">{matches.length === 0 ? 'No matches' : `${selected + 1} of ${matches.length}`}</span>
+            <button type="button" className="ghost" aria-label="Previous match" title="Previous match" disabled={matches.length < 2} onClick={() => moveMatch(-1)}><ChevronUp aria-hidden="true" /></button>
+            <button type="button" className="ghost" aria-label="Next match" title="Next match" disabled={matches.length < 2} onClick={() => moveMatch(1)}><ChevronDown aria-hidden="true" /></button>
           </>}
           {query !== '' && <button type="button" className="ghost" aria-label="Clear search" title="Clear search" onClick={() => {
             updateSearch('')
@@ -335,6 +364,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
         className="transcript"
         data-compact={compact}
         data-message-bubbles={messageBubbles || undefined}
+        data-earlier-match={earlierMatch || undefined}
         aria-live="polite"
         onScroll={event => {
           const element = event.currentTarget
@@ -345,6 +375,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
       >
         {lead}
         {history.length === 0 && live === undefined && empty}
+        {!searching && latestStart > 0 && <button type="button" className="ghost chat-show-earlier" onClick={showEarlier}>Show earlier messages</button>}
         {settled}
         {live !== undefined && (
           <div className="msg-row">

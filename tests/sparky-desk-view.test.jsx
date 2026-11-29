@@ -223,6 +223,67 @@ it('shows when no messages match and disables navigation', async () => {
   expect(searchButton('Previous match').disabled).toBe(true)
 })
 
+async function mountLongHistory() {
+  api.projects.sparky.history.mockResolvedValue(Array.from({ length: 500 }, (_, index) => {
+    const number = index + 1
+    return {
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      content: number === 10 || number === 450 ? `Message ${number} about checkout` : `Message ${number}`,
+      at: NOW + index,
+    }
+  }))
+  await mount()
+  return container.querySelector('.transcript')
+}
+
+it('shows the latest 200 messages and reveals earlier messages one page at a time', async () => {
+  const transcript = await mountLongHistory()
+  const rows = () => transcript.querySelectorAll('.msg.user, .msg-row')
+  const earlier = () => button('Show earlier messages', transcript)
+  expect(rows()).toHaveLength(200)
+  expect(rows()[0].textContent).toContain('Message 301')
+  expect(rows()[199].textContent).toContain('Message 500')
+  expect(earlier()).toBeDefined()
+
+  Object.defineProperty(transcript, 'scrollHeight', { get: () => rows().length * 20 })
+  await click(earlier())
+  expect(rows()).toHaveLength(400)
+  expect(rows()[0].textContent).toContain('Message 101')
+  expect(transcript.scrollTop).toBe(4000)
+
+  await click(earlier())
+  expect(rows()).toHaveLength(500)
+  expect(earlier()).toBeUndefined()
+})
+
+it('renders and scrolls to an older search match, then returns to the latest page', async () => {
+  const transcript = await mountLongHistory()
+  const rows = () => transcript.querySelectorAll('.msg.user, .msg-row')
+  expect(transcript.textContent).not.toContain('Message 10 about checkout')
+  Object.defineProperties(transcript, { scrollHeight: { value: 4000 }, clientHeight: { value: 200 } })
+  transcript.scrollTop = 3800
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+    return this.classList.contains('msg-row') && this.textContent.includes('Message 10 about checkout')
+      ? { top: 900 - transcript.scrollTop, height: 40 }
+      : { top: 0, height: 0 }
+  })
+
+  await type(searchField(), 'checkout')
+  expect(matchCount()).toBe('1 of 2')
+  expect(activeMatch().textContent).toContain('Message 10 about checkout')
+  expect(rows()).toHaveLength(200)
+  expect(transcript.scrollTop).toBe(820)
+
+  await click(searchButton('Next match'))
+  expect(matchCount()).toBe('2 of 2')
+  expect(activeMatch().textContent).toContain('Message 450 about checkout')
+  await click(searchButton('Clear search'))
+  expect(activeMatch()).toBeNull()
+  expect(rows()[0].textContent).toContain('Message 301')
+  expect(rows()).toHaveLength(200)
+  expect(transcript.scrollTop).toBe(4000)
+})
+
 it('keeps Shift+Enter for newlines and sends a multiline draft with Enter', async () => {
   await mount()
   const field = container.querySelector('.project-composer textarea')
