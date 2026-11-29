@@ -302,14 +302,33 @@ const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has confl
  * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
  * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
  */
-async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find'] } = {}) {
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find']; untouchedTests?: 'passes on main' | 'fails on main' | 'different files' } = {}) {
   dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin); git(dir, 'clone', '-q', origin, repo)
   const identify = (folder: string) => { git(folder, 'config', 'user.name', 'Test'); git(folder, 'config', 'user.email', 'test@example.com') }
   identify(repo)
-  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [`node -e "require('node:fs').appendFileSync('${ran}', 'x')"`] }))
+  const checks = options.untouchedTests === undefined ? [`node -e "require('node:fs').appendFileSync('${ran}', 'x')"`] : [
+    { label: 'Tests', command: 'node check.cjs' },
+  ]
+  if (options.untouchedTests !== undefined) {
+    writeFileSync(join(repo, 'check.cjs'), `
+      const fs = require('node:fs')
+      const merged = fs.existsSync('feature.txt')
+      const retry = fs.existsSync(${JSON.stringify(ran)})
+      fs.appendFileSync(${JSON.stringify(ran)}, merged ? 'x' : 'b')
+      if (merged || ${options.untouchedTests === 'fails on main'}) {
+        console.error('FAIL alpha.test.ts')
+        console.error('AssertionError: expected 1 to equal 2')
+        console.error(retry && ${options.untouchedTests === 'different files'} ? 'FAIL gamma.test.ts' : 'FAIL beta.test.ts')
+        console.error('TypeError: another error')
+        console.error('Test Files 2 failed')
+        process.exitCode = 1
+      }
+    `)
+  }
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks }))
   writeFileSync(join(repo, 'shared.txt'), 'one\ntwo\nthree\n')
   git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
   const earlier = git(repo, 'rev-parse', 'HEAD')
@@ -849,6 +868,36 @@ it('tries untouched test failures again at 15, 30 and 60 minutes when the check 
   expect(caught(journal, 'merge.again').map(call => (call[2] as { data: { attempt: number } }).data.attempt)).toEqual([1, 2, 3])
   expect(caught(journal, 'merge.again')[0]![2]).toMatchObject({ taskId: task.id, data: { reason: 'untouched tests failed' } })
   noRepairTry(now())
+}, 60_000)
+
+it.each(['passes on main', 'fails on main', 'different files'] as const)('handles a second untouched test failure (%s)', async untouchedTests => {
+  const { ctx: work, now, task, puts } = await approved({ untouchedTests })
+  const start = vi.spyOn(work.work, 'start').mockImplementation(() => {})
+  const runs = () => readFileSync(join(dir, 'ran'), 'utf8')
+  const notice = 'Merge checks failed in tests this task did not change: alpha.test.ts, beta.test.ts'
+  await work.work.catchUp(task.id)
+  expect(now().reviewNotice).toBe(notice)
+  expect(runs()).toBe('x')
+  expect(start).not.toHaveBeenCalled()
+
+  vi.useFakeTimers({ toFake: ['Date'] })
+  later(15 * minute)
+  await work.work.checkMerges()
+  expect(runs()).toBe(untouchedTests === 'different files' ? 'xx' : 'xxb')
+  expect(puts).toHaveLength(0)
+  if (untouchedTests === 'passes on main') {
+    const feedback = 'This change breaks tests it did not edit\n\nFailing files: alpha.test.ts, beta.test.ts\nFirst error: AssertionError: expected 1 to equal 2'
+    expect(now().feedback).toBe(feedback)
+    expect(now().sendBackNotes).toContain(feedback)
+    expect(now().approvalBy).toBeUndefined()
+    expect(now().reviewNotice).toBeUndefined()
+    expect(start).toHaveBeenCalledExactlyOnceWith(task.id, { kind: 'sparky' })
+  } else {
+    expect(now().reviewNotice).toBe(untouchedTests === 'different files' ? notice.replace('beta.test.ts', 'gamma.test.ts') : notice)
+    expect(now().approvalBy).toBe('reviewer')
+    expect(now().checksWithout).toBeUndefined()
+    expect(start).not.toHaveBeenCalled()
+  }
 }, 60_000)
 
 it('names the other tasks when a combined merge check starts', async () => {
