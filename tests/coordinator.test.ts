@@ -145,6 +145,18 @@ it('leaves agents and computers kept out of building off the team Sparky chooses
   expect(names()).toEqual([])
 })
 
+it('keeps a confirmed Sparky task with a suggested agent free to move, and a person\'s own choice fixed', async () => {
+  const { ctx } = await machine()
+  const codex = ctx.bots.create({ ...agent, name: 'Codex' })
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Suggested' })
+  const app = createApi(ctx, { ...apiHost, local: true }).handlers
+  const self = ctx.nodes.self().id
+  const suggested = await app['tasks.create']!({ projectId: project.id, name: 'From Sparky', agentId: codex.id, ownerNode: self, pin: false }) as { id: string }
+  expect(ctx.projects.task(suggested.id)?.pin).toBeUndefined()
+  const chosen = await app['tasks.create']!({ projectId: project.id, name: 'From the person', agentId: codex.id, ownerNode: self }) as { id: string }
+  expect(ctx.projects.task(chosen.id)?.pin).toEqual({ nodeId: self, agentId: codex.id })
+})
+
 it('refuses incompatible assignments from the app and task_update without changing the task', async () => {
   const { ctx } = await machine()
   const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Plugins' })
