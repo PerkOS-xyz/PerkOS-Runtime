@@ -355,6 +355,7 @@ export class Health extends Service {
   private async readMemoryView(): Promise<string | undefined> {
     if (!process.versions.electron || this.readingMemoryView) return undefined
     this.readingMemoryView = true
+    // Silent: If the view lookup fails, the memory warning can still report the process and its usage.
     const request = openDesktopView().catch(() => undefined).finally(() => { this.readingMemoryView = false })
     // A busy renderer can take a long time to answer. Keep one outstanding read at most.
     const timer = new AbortController()
