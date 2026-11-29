@@ -12,7 +12,7 @@ import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { computerProblems } from '../src/shared/computer-watch'
+import { AppMemoryWatch, computerProblems } from '../src/shared/computer-watch'
 import type { NodeLoadSample, NodeView, Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
 
@@ -75,6 +75,80 @@ it('reports the latest disk reading only when it is below 5 GB', () => {
   })])
   samples.other.push(diskSample(6_000_000_000, now + 2000))
   expect(computerProblems(self, [node], [], samples, now + 2000)).toEqual([])
+})
+
+const minuteMs = 60_000
+const toMiB = (gb: number): number => gb * 1_000_000_000 / 1024 ** 2
+
+it('stays quiet for healthy app memory and readings exactly at the limits', () => {
+  const watch = new AppMemoryWatch()
+  for (let minute = 0; minute <= 40; minute++) {
+    watch.observe(now + minute * minuteMs, { window: toMiB(0.6), main: toMiB(1.8) })
+    expect(watch.read(now + minute * minuteMs).warnings).toEqual([])
+  }
+  for (let minute = 41; minute <= 46; minute++) {
+    watch.observe(now + minute * minuteMs, { window: toMiB(1.5), main: toMiB(2.5) })
+    expect(watch.read(now + minute * minuteMs).warnings).toEqual([])
+  }
+})
+
+it.each([
+  ['window', 1.6, 1.5],
+  ['main', 2.6, 2.5],
+] as const)('warns once the %s process has been above its limit for five minutes', (process, high, limit) => {
+  const watch = new AppMemoryWatch()
+  const reading = { window: toMiB(0.6), main: toMiB(1.8), [process]: toMiB(high) }
+  for (let minute = 0; minute < 5; minute++) {
+    watch.observe(now + minute * minuteMs, reading)
+    expect(watch.read(now + minute * minuteMs).warnings).toEqual([])
+  }
+  expect(watch.read(now + 5 * minuteMs).warnings).toEqual([])
+  watch.observe(now + 5 * minuteMs, reading)
+  expect(watch.read(now + 5 * minuteMs).warnings).toEqual([{ process, gb: high, reason: 'high' }])
+  watch.observe(now + 6 * minuteMs, { ...reading, [process]: toMiB(limit) })
+  const recovered = watch.read(now + 6 * minuteMs)
+  expect(recovered.warnings).toEqual([])
+  expect(recovered.recovered).toContain(process)
+})
+
+it('warns after 30 minutes of growth and clears after a drop', () => {
+  const watch = new AppMemoryWatch()
+  const at = (minute: number) => now + minute * minuteMs
+  for (let minute = 0; minute < 30; minute++) {
+    watch.observe(at(minute), { window: toMiB(0.3 + minute * 0.02), main: toMiB(1.8) })
+    expect(watch.read(at(minute)).warnings).toEqual([])
+  }
+  watch.observe(at(30), { window: toMiB(0.9), main: toMiB(1.8) })
+  expect(computerProblems(self, [], [], {}, at(30), watch.read(at(30)).warnings, 'Sparky PM')).toEqual([{
+    kind: 'app-memory', nodeId: self.id, cause: 'window',
+    text: 'The window process on Desk is using 0.90 GB of memory. The open view was Sparky PM. Its memory grew for 30 minutes without a drop.',
+  }])
+  watch.observe(at(31), { window: toMiB(0.9), main: toMiB(1.8) })
+  expect(watch.read(at(31)).warnings).toHaveLength(1)
+  watch.observe(at(32), { window: toMiB(0.8), main: toMiB(1.8) })
+  expect(watch.read(at(32)).warnings).toEqual([])
+  expect(watch.read(at(32)).recovered).toContain('window')
+})
+
+it('clears a main process growth warning on a drop before the high limit has held for five minutes', () => {
+  const watch = new AppMemoryWatch()
+  for (let minute = 0; minute <= 30; minute++) {
+    watch.observe(now + minute * minuteMs, { window: undefined, main: toMiB(1.1 + minute * 0.05) })
+  }
+  expect(watch.read(now + 30 * minuteMs).warnings).toEqual([{ process: 'main', gb: 2.6, reason: 'growth' }])
+  watch.observe(now + 31 * minuteMs, { window: undefined, main: toMiB(2.55) })
+  expect(watch.read(now + 31 * minuteMs)).toEqual({ warnings: [], recovered: ['main'] })
+})
+
+it('starts growth over after a drop and restarts both streaks across a missing minute', () => {
+  const watch = new AppMemoryWatch()
+  for (let minute = 0; minute <= 35; minute++) {
+    const main = minute < 18 ? 1 + minute * 0.03 : 0.8 + (minute - 18) * 0.03
+    const window = minute === 30 ? undefined : toMiB(minute < 28 ? 0.6 : 1.8)
+    watch.observe(now + minute * minuteMs, { window, main: toMiB(main) })
+    expect(watch.read(now + minute * minuteMs).warnings).toEqual([])
+  }
+  expect(watch.read(now + 37 * minuteMs)).toEqual({ warnings: [], recovered: [] })
 })
 
 it('keeps peer warnings open on a project without peer-owned work until recovery is reported', async () => {

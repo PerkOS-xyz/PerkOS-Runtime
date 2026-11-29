@@ -3,7 +3,7 @@ import { NODE_LOAD_CPU_UNIT } from './logs'
 
 export interface WatchedComputer extends ComputerVersion { id: string; name: string; behindSince?: number }
 export interface ComputerProblem {
-  kind: 'offline' | 'behind' | 'busy' | 'update-failed' | 'low-disk'
+  kind: 'offline' | 'behind' | 'busy' | 'update-failed' | 'low-disk' | 'app-memory'
   nodeId: string
   cause: string
   text: string
@@ -13,6 +13,55 @@ export type ComputerBoards = ReadonlyArray<ReadonlyArray<Task>>
 export const COMPUTER_OFFLINE_MS = 10 * 60_000
 const BYTES_PER_GB = 1_000_000_000
 export const UPDATE_DISK_MIN_BYTES = 5 * BYTES_PER_GB
+const MEMORY_SAMPLE_MAX_GAP_MS = 90_000  // The journal samples every minute.
+const MEMORY_LIMITS_GB = { window: 1.5, main: 2.5 } as const
+const MEMORY_PROCESSES = ['window', 'main'] as const
+type MemoryProcess = typeof MEMORY_PROCESSES[number]
+interface MemoryRun {
+  at: number
+  gb: number
+  highSince: number | undefined
+  risingSince: number | undefined
+  warning: MemoryWarning['reason'] | undefined
+  recovered: boolean
+}
+type MemoryWarning = { process: MemoryProcess; gb: number; reason: 'high' | 'growth' }
+
+export class AppMemoryWatch {
+  private readonly runs = new Map<MemoryProcess, MemoryRun>()
+
+  observe(at: number, sample: Record<MemoryProcess, number | undefined>): void {
+    if (!Number.isFinite(at)) return
+    for (const process of MEMORY_PROCESSES) {
+      const mb = sample[process]
+      if (mb === undefined || !Number.isFinite(mb) || mb < 0) continue
+      const previous = this.runs.get(process)
+      if (previous !== undefined && at <= previous.at) continue
+      const gb = (mb * 1024 ** 2) / BYTES_PER_GB // The journal records MiB.
+      const consecutive = previous !== undefined && at - previous.at <= MEMORY_SAMPLE_MAX_GAP_MS
+      const highSince = gb > MEMORY_LIMITS_GB[process] ? (consecutive ? previous.highSince ?? at : at) : undefined
+      const risingSince = consecutive && gb > previous.gb ? previous.risingSince ?? previous.at : undefined
+      const high = highSince !== undefined && (previous?.warning === 'high' || at - highSince >= 5 * 60_000)
+      // A flat reading breaks a new run of growth. An open growth warning needs a drop to clear.
+      const grew = (previous?.warning === 'growth' && gb >= previous.gb)
+        || (risingSince !== undefined && at - risingSince >= 30 * 60_000)
+      const warning = high ? 'high' : grew ? 'growth' : undefined
+      const recovered = warning === undefined && (highSince === undefined || previous?.warning === 'growth' || previous?.recovered === true)
+      this.runs.set(process, { at, gb, highSince, risingSince, warning, recovered })
+    }
+  }
+
+  read(now: number): { warnings: MemoryWarning[]; recovered: MemoryProcess[] } {
+    const warnings: MemoryWarning[] = []
+    const recovered: MemoryProcess[] = []
+    for (const [process, run] of this.runs) {
+      if (run.at > now || now - run.at > MEMORY_SAMPLE_MAX_GAP_MS) continue
+      if (run.warning !== undefined) warnings.push({ process, gb: run.gb, reason: run.warning })
+      else if (run.recovered) recovered.push(process)
+    }
+    return { warnings, recovered }
+  }
+}
 
 export function computerWork(boards: ComputerBoards, nodeId: string): Task[] {
   return boards.flatMap(board => board.filter(task => task.ownerNode === nodeId && (task.status === 'In progress' || task.status === 'Review' || (task.status === 'Backlog' && (task.parents ?? []).every(id => board.some(parent => parent.id === id && parent.status === 'Done'))))))
@@ -34,7 +83,7 @@ export function cpuWindow(samples: readonly NodeLoadSample[], now: number, minut
     })
 }
 
-export function computerProblems(self: WatchedComputer, nodes: readonly NodeView[], boards: ComputerBoards, samples: Readonly<Record<string, readonly NodeLoadSample[]>>, now: number): ComputerProblem[] {
+export function computerProblems(self: WatchedComputer, nodes: readonly NodeView[], boards: ComputerBoards, samples: Readonly<Record<string, readonly NodeLoadSample[]>>, now: number, memory: readonly MemoryWarning[] = [], view?: string): ComputerProblem[] {
   const problems: ComputerProblem[] = []
   for (const node of nodes) {
     const tasks = computerWork(boards, node.id)
@@ -58,6 +107,11 @@ export function computerProblems(self: WatchedComputer, nodes: readonly NodeView
     if (free !== undefined && free < UPDATE_DISK_MIN_BYTES) {
       problems.push({ kind: 'low-disk', nodeId: node.id, cause: 'low-disk', text: `${node.name} has ${(free / BYTES_PER_GB).toFixed(1)} GB of free disk space. An update needs more free space.` })
     }
+  }
+  for (const { process, gb, reason } of memory) {
+    const why = reason === 'high' ? `It has stayed above ${MEMORY_LIMITS_GB[process]} GB for five minutes.` : 'Its memory grew for 30 minutes without a drop.'
+    const openView = view === undefined ? 'The open view could not be read.' : `The open view was ${view}.`
+    problems.push({ kind: 'app-memory', nodeId: self.id, cause: process, text: `The ${process} process on ${self.name} is using ${gb.toFixed(2)} GB of memory. ${openView} ${why}` })
   }
   for (const node of [self, ...nodes.filter(node => node.state === 'online')]) {
     const series = samples[node.id] ?? []
