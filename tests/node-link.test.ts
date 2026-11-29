@@ -3,13 +3,21 @@ import type { AddressInfo } from 'node:net'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import type { CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type LinkPermission } from '../src/shared/contract'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { NodeLink } from '../src/main/core/node-link'
 import { writeJson } from '../src/main/core/store'
+import { Log } from '../src/main/core/log'
+import { fileBox } from '../src/main/core/file-box'
+import { Secrets } from '../src/main/core/secrets'
+import { LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
+import { RemoteAccess } from '../src/main/remote'
+import { linkComputers } from './link-fixture'
+import { freePort } from './free-port'
 
 vi.mock('../src/main/core/store', { spy: true })
 
@@ -184,4 +192,91 @@ describe('the link to another computer', () => {
     link.stop()
     expect(saved()).toEqual({ boot: 'b', seq: 102 })
   })
+})
+
+describe('linking two owned computers through the one that already reaches both', () => {
+  const running: Array<{ ctx: Context; remote?: RemoteAccess; dataDir: string }> = []
+  afterEach(async () => {
+    for (const machine of running.splice(0)) {
+      await machine.remote?.dispose()
+      await machine.ctx.fiber.dispose()
+      rmSync(machine.dataDir, { recursive: true, force: true })
+    }
+  })
+
+  async function computer(serve = false): Promise<{ ctx: Context; remote?: RemoteAccess; dataDir: string; port: number }> {
+    const dataDir = mkdtempSync(join(tmpdir(), 'perkos-owned-link-'))
+    const ctx = new Context()
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+    const port = await freePort()
+    const made: { ctx: Context; remote?: RemoteAccess; dataDir: string; port: number } = { ctx, dataDir, port }
+    if (serve) {
+      made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await made.remote.enable()
+    }
+    running.push(made)
+    return made
+  }
+
+  it('stores the own-computer grant on both sides, notices and journals both, and unlinks from either', async () => {
+    const laptop = await computer()
+    const studio = await computer(true)
+    const mini = await computer(true)
+    await linkComputers(laptop.ctx.nodes, studio.remote!)
+    await linkComputers(laptop.ctx.nodes, mini.remote!)
+    await vi.waitFor(() => {
+      expect(laptop.ctx.nodes.list()).toHaveLength(2)
+      expect(laptop.ctx.nodes.list().every(node => node.state === 'online')).toBe(true)
+    }, { timeout: 8000 })
+    await expect(laptop.ctx.nodes.linkOwned('not-linked', studio.ctx.nodes.self().id)).rejects.toThrow(LINK_NOT_HERE)
+    const studioHeard: unknown[] = []
+    const miniHeard: unknown[] = []
+    studio.ctx.on('link/joined', event => studioHeard.push(event))
+    mini.ctx.on('link/joined', event => miniHeard.push(event))
+    const studioJournal = vi.spyOn(studio.ctx.log, 'write')
+    const miniJournal = vi.spyOn(mini.ctx.log, 'write')
+    const studioId = studio.ctx.nodes.self().id
+    const miniId = mini.ctx.nodes.self().id
+    const linked = await laptop.ctx.nodes.linkOwned(miniId, studioId)
+    expect(linked.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
+    expect(linked.permission).not.toHaveProperty('until')
+    expect(linked.permission).not.toHaveProperty('taskLimit')
+    const device = () => studio.remote!.status().devices.find(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)
+    expect(device()?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
+    expect(device()?.permission).not.toHaveProperty('until')
+    expect(device()?.permission).not.toHaveProperty('taskLimit')
+    expect(device()?.invitationId).toBeUndefined()
+    const saved = JSON.parse(readFileSync(join(mini.dataDir, 'nodes.json'), 'utf8')) as Array<{ id: string; permission?: LinkPermission }>
+    const row = saved.find(each => each.id === studioId)
+    expect(row?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
+    expect(row?.permission).not.toHaveProperty('until')
+    expect(row?.permission).not.toHaveProperty('taskLimit')
+    expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }])
+    expect(miniHeard).toEqual([{ type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }])
+    expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy,
+    } })
+    expect(miniJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy,
+    } })
+    expect(studio.remote!.linkRequests()).toEqual([])
+    expect(mini.remote!.currentInvitation()).toBeUndefined()
+    await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
+    await mini.ctx.nodes.unlink(studioId)
+    await vi.waitFor(() => {
+      expect(mini.ctx.nodes.list().some(node => node.id === studioId)).toBe(false)
+      expect(device()).toBeUndefined()
+    }, { timeout: 8000 })
+    await laptop.ctx.nodes.linkOwned(miniId, studioId)
+    await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
+    const again = studio.remote!.status().devices.find(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)
+    expect(again?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    studio.remote!.revoke(again!.id)
+    await vi.waitFor(() => {
+      expect(mini.ctx.nodes.list().some(node => node.id === studioId)).toBe(false)
+      expect(studio.remote!.status().devices.some(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)).toBe(false)
+    }, { timeout: 8000 })
+  }, 30_000)
 })

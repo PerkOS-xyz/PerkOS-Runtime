@@ -1,5 +1,5 @@
 import { Home } from '../src/main/core/home'
-import { linkComputers } from './link-fixture'
+import { approvePending, linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,16 +8,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
-import { createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
+import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS } from '../src/shared/contract'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
-import { callTool } from '../src/coordinator/tools'
+import { callTool, tools } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
 import { fileBox } from '../src/main/core/file-box'
-import { Nodes } from '../src/main/core/nodes'
+import { LINK_GUEST, LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Plans } from '../src/main/core/plan'
@@ -852,4 +852,91 @@ describe('choosing a linked computer as project router', () => {
     expect(take({ peer: 'full', sameAccount: true, asking })).toMatchObject({ router: { nodeId: ctx.nodes.self().id } })
     expect(ctx.projects.router(project.id)).toMatchObject({ nodeId: ctx.nodes.self().id })
   })
+})
+
+describe('linking two owned computers', () => {
+  const coordinatorTools = (ctx: Context, linkRouter?: boolean): CoordinatorClient => {
+    const { handlers } = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', ...(linkRouter ? { linkRouter } : {}) })
+    return { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  }
+  const own = { agents: 'all' as const, projects: 'all' as const, may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
+
+  it('stays behind the device switch and calls nodes.linkOwned only when that switch is on', async () => {
+    expect(tools.find(tool => tool.name === 'link_computers')?.inputSchema.required).toEqual(['computer', 'other'])
+    const { ctx } = await machine()
+    const linkOwned = vi.spyOn(ctx.nodes, 'linkOwned')
+    await expect(callTool(coordinatorTools(ctx), 'link_computers', { computer: 'studio', other: 'mini' })).rejects.toThrow(COORDINATOR_NO_LINK)
+    await expect(callTool(coordinatorTools(ctx), 'link_computers', { computer: 'studio', other: 'mini' })).rejects.toThrow('May link computers and choose the router')
+    await expect(callTool(coordinatorTools(ctx, true), 'link_computers', { computer: 'studio', other: 'studio' })).rejects.toThrow('Choose two different computers.')
+    expect(linkOwned).not.toHaveBeenCalled()
+    linkOwned.mockResolvedValue({ computers: [{ id: 'studio', name: 'Studio' }, { id: 'mini', name: 'Mini' }], permission: own })
+    await expect(callTool(coordinatorTools(ctx, true), 'link_computers', { computer: 'studio', other: 'mini' })).resolves.toMatchObject({
+      computers: [{ id: 'studio' }, { id: 'mini' }], permission: { agents: 'all', projects: 'all' },
+    })
+    expect(linkOwned).toHaveBeenCalledExactlyOnceWith('studio', 'mini')
+  })
+
+  it('refuses a computer that is not linked here and a guest computer', async () => {
+    const { ctx } = await machine()
+    await expect(ctx.nodes.linkOwned('missing', 'also-missing')).rejects.toThrow(LINK_NOT_HERE)
+    const laptop = await machine(true)
+    const guestHome = await machine(true)
+    const studio = await machine(true)
+    const address = 'http://127.0.0.1:' + guestHome.remote!.port
+    const invite = guestHome.remote!.invite(address, { agents: ['a'], projects: ['p'], may: ['see state'], until: Date.now() + 60_000 })
+    await approvePending(laptop.ctx.nodes, guestHome.remote!, await laptop.ctx.nodes.link(invite.text, ''))
+    await linkComputers(laptop.ctx.nodes, studio.remote!)
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list().every(node => node.state === 'online')).toBe(true), { timeout: 8000 })
+    const before = studio.remote!.status().devices.length
+    await expect(callTool(coordinatorTools(laptop.ctx, true), 'link_computers', {
+      computer: guestHome.ctx.nodes.self().id, other: studio.ctx.nodes.self().id,
+    })).rejects.toThrow(LINK_GUEST)
+    expect(studio.remote!.status().devices).toHaveLength(before)
+    expect(guestHome.remote!.linkRequests()).toEqual([])
+  }, 30_000)
+
+  it('links two owned computers with a notice and a journal entry on each, and unlinks from the one that dialed', async () => {
+    const start = folders.length
+    const laptop = await machine(true)
+    const studio = await machine(true)
+    const mini = await machine(true)
+    const dirs = folders.slice(start)
+    await Promise.all([laptop, studio, mini].map((each, index) => each.ctx.plugin(Log, { dataDir: dirs[index]! })))
+    await linkComputers(laptop.ctx.nodes, studio.remote!)
+    await linkComputers(laptop.ctx.nodes, mini.remote!)
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list().every(node => node.state === 'online')).toBe(true), { timeout: 8000 })
+    const studioHeard: unknown[] = []
+    const miniHeard: unknown[] = []
+    studio.ctx.on('link/joined', event => studioHeard.push(event))
+    mini.ctx.on('link/joined', event => miniHeard.push(event))
+    const studioJournal = vi.spyOn(studio.ctx.log, 'write')
+    const miniJournal = vi.spyOn(mini.ctx.log, 'write')
+    const studioId = studio.ctx.nodes.self().id
+    const miniId = mini.ctx.nodes.self().id
+    const linked = await callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId }) as { permission: { until?: number; taskLimit?: number; givenBy: string } }
+    expect(linked.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
+    expect(linked.permission.until).toBeUndefined()
+    expect(linked.permission.taskLimit).toBeUndefined()
+    const miniDevice = () => studio.remote!.status().devices.find(device => device.fingerprint === mini.ctx.nodes.self().fingerprint)
+    expect(miniDevice()?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenBy: linked.permission.givenBy })
+    expect(miniDevice()?.permission).not.toHaveProperty('until')
+    expect(miniDevice()?.permission).not.toHaveProperty('taskLimit')
+    expect(miniDevice()?.invitationId).toBeUndefined()
+    expect(studio.remote!.currentInvitation()).toBeUndefined()
+    expect(mini.remote!.currentInvitation()).toBeUndefined()
+    expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }])
+    expect(miniHeard).toEqual([{ type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }])
+    expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy,
+    } })
+    expect(miniJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy,
+    } })
+    await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
+    await mini.ctx.nodes.unlink(studioId)
+    await vi.waitFor(() => {
+      expect(mini.ctx.nodes.list().some(node => node.id === studioId)).toBe(false)
+      expect(miniDevice()).toBeUndefined()
+    }, { timeout: 8000 })
+  }, 30_000)
 })
