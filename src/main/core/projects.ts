@@ -30,7 +30,7 @@ import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
+import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -53,7 +53,9 @@ import { previewNewProjectFolder } from './project-folder-preview'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
 
-export { FOLDER_WAIT_SUFFIX }
+export function isFolderWait(notice: string | undefined): boolean {
+  return notice === PLAIN_FOLDER_ELSEWHERE || notice?.endsWith(FOLDER_WAIT_SUFFIX) === true
+}
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
@@ -80,6 +82,19 @@ export interface ProjectsConfig {
 }
 
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
+
+type ProjectWithFolderHost = Project & { plainFolderHost?: string }
+
+function plainFolderPath(folder: string): string | undefined {
+  try {
+    const path = realpathSync(folder)
+    // A checkout at this path has its own Git entry. Bare repositories also stay on the Git path.
+    if (statSync(path).isDirectory() && lstatSync(join(path, '.git'), { throwIfNoEntry: false }) === undefined
+      && !['HEAD', 'objects', 'refs'].every(entry => existsSync(join(path, entry)))) return path
+  } catch { // Silent: a folder that cannot be inspected is unready.
+    return undefined
+  }
+}
 
 function readRepository(value: unknown): ProjectRepository | undefined {
   const owner = text(field(value, 'owner'))
@@ -329,8 +344,8 @@ export class Projects extends Service {
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
-    // Existing selected folders supply the repository identity for boards created before it was shared.
-    for (const project of this.items) this.rememberFolderOrigin(project.id, project.folder)
+    // Existing selected folders supply their identity for boards created before it was shared.
+    for (const project of this.items) this.rememberFolder(project.id, project.folder)
     // Refresh cached reviews before other listeners read the board.
     ctx.on('oplog/changed', (scope, touched) => {
       const projectId = scopeProject(scope)
@@ -386,12 +401,12 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId)])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId), project?.plainFolderHost])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
       }
-      if (touched?.some(field => field.entity === PROJECT && (field.field === 'folderOrigin' || field.field === 'repository'))) ctx.emit('projects/folder', projectId)
+      if (touched?.some(field => field.entity === PROJECT && ['folderOrigin', 'repository', 'plainFolderHost'].includes(field.field))) ctx.emit('projects/folder', projectId)
     })
     for (const project of this.items) {
       const org = ctx.orgs.list().find(org => org.id === project.orgId)
@@ -473,12 +488,14 @@ export class Projects extends Service {
   }
 
   /** @returns every project in every business, oldest first. */
-  list(): Project[] {
+  list(): ProjectWithFolderHost[] {
     return this.items.map(project => this.withBoard(project))
   }
 
   /** A project with its board's shared settings. */
-  private withBoard({ localWorkflow: _localWorkflow, ...project }: SavedProject): Project & { boardColumns?: BoardColumn[] } {
+  private withBoard({ localWorkflow: _localWorkflow, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
+    const plainFolderHost = this.plainFolderHost(saved.id)
+    let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
     const allow = this.allowed(project.id)
     const business = this.sharedBusiness(project.id)
@@ -1039,10 +1056,20 @@ export class Projects extends Service {
   async resolveRepository(id: string, decision?: { replaceRevision?: number }): Promise<ProjectRepository | undefined> {
     const project = this.items.find(item => item.id === id)
     if (project === undefined || this.isLocalOnly(id)) return undefined
+    const host = this.plainFolderHost(id)
+    const restriction = plainFolderReason(host, this.ctx.nodes.self().id)
+    if (restriction !== undefined) {
+      if (decision !== undefined) throw new Error(restriction)
+      return undefined
+    }
     const folder = project.folder
+    if (host !== undefined && folder !== undefined && plainFolderPath(folder) !== undefined) {
+      if (decision !== undefined) throw new Error('Choose a checkout with a GitHub origin.')
+      return undefined
+    }
     const origin = folder === undefined ? undefined
       : await gitFresh(folder, ['config', '--local', '--includes', '--null', '--get-all', 'remote.origin.url'], 5_000)
-    if (!this.items.includes(project) || this.isLocalOnly(id)) {
+    if (!this.items.includes(project) || this.isLocalOnly(id) || plainFolderReason(this.plainFolderHost(id), this.ctx.nodes.self().id) !== undefined) {
       if (decision !== undefined) throw new Error('Project settings changed. Try again.')
       return undefined
     }
@@ -1076,7 +1103,7 @@ export class Projects extends Service {
    * @param shared - project metadata from the source computer.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown; plainFolderHost?: string }): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
     if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
@@ -1085,6 +1112,9 @@ export class Projects extends Service {
     if (business !== undefined && this.sharedBusiness(shared.id) === undefined) fields.business = business
     const repository = readRepository(shared.repository)
     if (repository !== undefined && repository.revision > (this.sharedRepository(shared.id)?.revision ?? 0)) fields.repository = repository
+    if (shared.plainFolderHost !== undefined && this.plainFolderHost(shared.id) === undefined && this.folderOrigin(shared.id) === undefined) {
+      fields.plainFolderHost = shared.plainFolderHost
+    }
     if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
     if (known !== undefined) return this.withBoard(known)
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
@@ -1156,29 +1186,47 @@ export class Projects extends Service {
     return text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['folderOrigin'])
   }
 
-  private rememberFolderOrigin(id: string, folder: string | undefined): void {
-    if (folder === undefined || this.folderOrigin(id) !== undefined) return
-    const origin = folderRepository(folder)?.origin
-    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
+  private plainFolderHost(id: string): string | undefined {
+    const host = text(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['plainFolderHost'])
+    if (host !== undefined && this.folderOrigin(id) === undefined) return host
   }
 
-  readyFolder(id: string, expected?: string): { path: string; common: string } | undefined {
+  private rememberFolder(id: string, folder: string | undefined): void {
+    if (folder === undefined || this.folderOrigin(id) !== undefined) return
+    const self = this.ctx.nodes.self().id
+    const host = this.plainFolderHost(id)
+    if (plainFolderReason(host, self) !== undefined) return
+    const origin = folderRepository(folder)?.origin
+    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
+    else if (host === undefined && plainFolderPath(folder) !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { plainFolderHost: self })
+  }
+
+  readyFolder(id: string, expected?: string): { path: string; common?: string } | undefined {
     const path = this.items.find(project => project.id === id)?.folder
     if (path === undefined) return
     const origin = this.folderOrigin(id)
-    if (origin === undefined || (expected !== undefined && origin !== expected)) return
+    if (expected !== undefined && origin !== expected) return
+    if (origin === undefined) {
+      if (this.plainFolderHost(id) !== this.ctx.nodes.self().id) return
+      const local = plainFolderPath(path)
+      if (local !== undefined) return { path: local }
+      return
+    }
     const repository = folderRepository(path)
     if (repository?.origin === origin) return { path, common: repository.common }
   }
 
-  folderWait(id: string, computer?: string): string {
-    if (computer !== undefined) return computer + ' has no checked folder for this project.' + FOLDER_WAIT_SUFFIX
+  folderWait(id: string, nodeId = this.ctx.nodes.self().id): string {
+    const restriction = plainFolderReason(this.plainFolderHost(id), nodeId)
+    if (restriction !== undefined) return restriction
+    if (nodeId !== this.ctx.nodes.self().id) return this.computer(nodeId).ownerName + ' has no checked folder for this project.' + FOLDER_WAIT_SUFFIX
     const missing = this.items.find(project => project.id === id)?.folder === undefined
     return this.ctx.nodes.self().name + (missing ? ' has no folder for this project yet.' : ' has no checked folder for this project.') + FOLDER_WAIT_SUFFIX
   }
 
   async computerFolderReady(id: string, nodeId: string): Promise<boolean> {
     if (nodeId === this.ctx.nodes.self().id) return this.readyFolder(id) !== undefined
+    if (plainFolderReason(this.plainFolderHost(id), nodeId) !== undefined) return false
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', [id, this.folderOrigin(id) ?? null], BY_ITSELF)
@@ -1192,9 +1240,9 @@ export class Projects extends Service {
   }
 
   async checkTaskComputer(id: string, nodeId: string): Promise<void> {
-    const computer = this.computer(nodeId)
+    this.computer(nodeId)
     if (await this.computerFolderReady(id, nodeId)) return
-    throw new Error(this.folderWait(id, nodeId === this.ctx.nodes.self().id ? undefined : computer.ownerName))
+    throw new Error(this.folderWait(id, nodeId))
   }
 
   /**
@@ -1211,7 +1259,7 @@ export class Projects extends Service {
     if (existsSync(chats)) for (const file of readdirSync(chats)) {
       if ((file === `project-${id}.github.json` || file.startsWith(`project-${id}-`) && file.endsWith('.github.json'))) rmSync(join(chats, file), { force: true })
     }
-    this.rememberFolderOrigin(id, folder)
+    this.rememberFolder(id, folder)
     const changed = this.change(id, current => {
       const { folder: _old, ...rest } = current
       return folder === undefined ? rest : { ...rest, folder }
@@ -1786,7 +1834,7 @@ export class Projects extends Service {
    * @param id - a project id.
    * @returns the project, or undefined.
    */
-  project(id: string): Project | undefined {
+  project(id: string): ProjectWithFolderHost | undefined {
     const project = this.items.find(item => item.id === id)
     return project === undefined ? undefined : this.withBoard(project)
   }

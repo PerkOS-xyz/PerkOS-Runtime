@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -11,8 +11,9 @@ import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { PLAIN_FOLDER_ELSEWHERE } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 
 let dataDir: string
 
@@ -24,14 +25,72 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-async function core(): Promise<Context> {
+async function core(folder = dataDir): Promise<Context> {
   const ctx = new Context()
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
+  await ctx.plugin(Orgs, { dataDir: folder })
+  await ctx.plugin(Bots, { dataDir: folder })
+  await sharedData(ctx, folder)
+  await ctx.plugin(Projects, { dataDir: folder })
   return ctx
 }
+
+it('keeps an existing plain project folder ready only on its host', async () => {
+  const host = await core()
+  const peerData = mkdirSync(join(dataDir, 'peer'), { recursive: true })!
+  const peer = await core(peerData)
+  try {
+    const folder = mkdirSync(join(dataDir, 'designs'), { recursive: true })!
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Designs' })
+    host.projects.setFolder(project.id, folder)
+    const scope = `project:${project.id}`
+    const hostId = host.nodes.self().id
+    expect(host.projects.readyFolder(project.id)).toEqual({ path: realpathSync(folder) })
+    expect(host.projects.readyFolder(project.id, 'a-repository-origin')).toBeUndefined()
+    peer.projects.adopt(project)
+    peer.oplog.apply(scope, host.oplog.since(scope, {}))
+    peer.projects.setFolder(project.id, peerData)
+    expect(peer.projects.readyFolder(project.id)).toBeUndefined()
+    expect(peer.projects.folderWait(project.id)).toBe(PLAIN_FOLDER_ELSEWHERE)
+    vi.spyOn(host.nodes, 'call').mockResolvedValue(true)
+    expect(await host.projects.computerFolderReady(project.id, peer.nodes.self().id)).toBe(false)
+    expect(host.nodes.call).not.toHaveBeenCalled()
+    rmSync(folder, { recursive: true })
+    expect(host.projects.readyFolder(project.id)).toBeUndefined()
+    expect(host.projects.project(project.id)?.plainFolderHost).toBe(hostId)
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
+
+it('recognizes a plain folder configured before folder owners were recorded', async () => {
+  writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([
+    { id: 'legacy-folder', orgId: 'old', name: 'Notes', folder: dataDir, createdAt: 1, updatedAt: 1 },
+  ]))
+  const ctx = await core()
+  try {
+    expect(ctx.projects.readyFolder('legacy-folder')).toEqual({ path: realpathSync(dataDir) })
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('requires the established origin for repository project folders', async () => {
+  const ctx = await core()
+  try {
+    const repo = testCheckout(dataDir)
+    const wrong = testCheckout(dataDir, join(dataDir, 'other'))
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Repository' })
+    ctx.projects.setFolder(project.id, repo)
+    const origin = ctx.projects.folderOrigin(project.id)
+    expect(origin).toBeDefined()
+    expect(ctx.projects.readyFolder(project.id, origin)).toMatchObject({ path: repo, common: expect.any(String) })
+    expect(ctx.projects.readyFolder(project.id, 'another-origin')).toBeUndefined()
+    ctx.projects.setFolder(project.id, wrong)
+    expect(ctx.projects.readyFolder(project.id)).toBeUndefined()
+    ctx.projects.setFolder(project.id, dataDir)
+    expect(ctx.projects.readyFolder(project.id)).toBeUndefined()
+    expect(ctx.projects.folderOrigin(project.id)).toBe(origin)
+  } finally { await ctx.fiber.dispose() }
+})
 
 function splitFixture(ctx: Context, folder?: string) {
   const orgId = ctx.orgs.active()
