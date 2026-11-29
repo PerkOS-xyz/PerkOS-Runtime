@@ -290,6 +290,40 @@ it('saves the routing computer and task moves together and shows the saved choic
   expect(field('Who routes').selectedOptions[0].text).toBe('Nobody')
 })
 
+it('shows both takeover orders in Routing and saves reordered computers', async () => {
+  const start = {
+    ...project,
+    routingOrder: ['mac', 'mini', 'linux'],
+    mergingOrder: ['mini', 'mac', 'linux'],
+    takeoverComputerNames: { mini: 'Mac mini', linux: 'Linux workstation' },
+  }
+  await render({ project: start })
+  await click('Routing')
+
+  const routing = field('Routing takeover order')
+  const merging = field('Merging takeover order')
+  const names = list => [...list.querySelectorAll('li span')].map(name => name.textContent)
+  const move = (list, label) => list.querySelector(`button[aria-label="${label}"]`)
+  expect(routing.closest('section').hidden).toBe(false)
+  expect(merging.closest('section').hidden).toBe(false)
+  expect(names(routing)).toEqual(['Mac Studio', 'Mac mini', 'Linux workstation'])
+  expect(names(merging)).toEqual(['Mac mini', 'Mac Studio', 'Linux workstation'])
+  expect(move(routing, 'Move Mac Studio up').disabled).toBe(true)
+  expect(move(merging, 'Move Linux workstation down').disabled).toBe(true)
+
+  await act(async () => move(routing, 'Move Linux workstation up').click())
+  await act(async () => move(merging, 'Move Mac mini down').click())
+  expect(names(routing)).toEqual(['Mac Studio', 'Linux workstation', 'Mac mini'])
+  expect(names(merging)).toEqual(['Mac Studio', 'Mac mini', 'Linux workstation'])
+  expectNoWrites()
+  await click('Save')
+  expect(api.update).toHaveBeenCalledExactlyOnceWith('p', {
+    routingOrder: ['mac', 'linux', 'mini'],
+    mergingOrder: ['mac', 'mini', 'linux'],
+  })
+  expect(buttons('Save').every(button => button.disabled)).toBe(true)
+})
+
 it.each([
   [{ nodeId: 'mac', name: 'Mac Studio', moves: false }, 'This computer', 'here', { here: true, moves: true }],
   [{ nodeId: 'studio', name: 'Studio' }, 'Studio', 'elsewhere', { moves: true }],

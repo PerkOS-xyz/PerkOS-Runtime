@@ -261,13 +261,24 @@ function draft(value: unknown): BotDraft {
   }
 }
 
-function projectPatch(value: unknown): Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } {
+function projectPatch(value: unknown): Parameters<Context['projects']['update']>[1] {
   const name = field(value, 'name')
   const goal = field(value, 'goal')
   const key = field(value, 'key')
   const theme = field(value, 'theme')
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
-  return { ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}), theme, excludedBuildAgents: field(value, 'excludedBuildAgents'), excludedReviewAgents: field(value, 'excludedReviewAgents'), excludedBuildNodes: field(value, 'excludedBuildNodes'), ...(typeof key === 'string' ? { key } : {}), ...(typeof name === 'string' ? { name } : {}), ...(typeof goal === 'string' ? { goal } : {}) }
+  return {
+    ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}),
+    theme,
+    excludedBuildAgents: field(value, 'excludedBuildAgents'),
+    excludedReviewAgents: field(value, 'excludedReviewAgents'),
+    excludedBuildNodes: field(value, 'excludedBuildNodes'),
+    routingOrder: field(value, 'routingOrder'),
+    mergingOrder: field(value, 'mergingOrder'),
+    ...(typeof key === 'string' ? { key } : {}),
+    ...(typeof name === 'string' ? { name } : {}),
+    ...(typeof goal === 'string' ? { goal } : {}),
+  }
 }
 
 /** The task fields a window may set; anything else is dropped. */
@@ -593,7 +604,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
-    if (update.fixStoppedTasks !== undefined && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
+    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined)
+      && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error('Change this setting in the PerkOS Runtime window.')
     }
     return ctx.projects.update(text(id, 'project'), update)
@@ -1711,7 +1723,9 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (limit !== 'auto' && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > MAX_BUILDER_LIMIT)) {
         throw new Error(`Choose Auto or 1 to ${MAX_BUILDER_LIMIT} builder runs.`)
       }
-      return ctx.work.setBuilderLimit(limit)
+      const saved = ctx.work.setBuilderLimit(limit)
+      ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
+      return saved
     },
     'nodes.self': () => ctx.nodes.self(),
     'nodes.rename': name => {

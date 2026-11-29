@@ -3877,6 +3877,12 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .routing-choices label { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
 .project-settings .routing-choices input { width: auto; flex: none; }
 .routing-choices > .routing-choices + .routing-choices { margin-top: 6px; }
+.takeover-order { margin: 0; padding-inline-start: 24px; }
+.takeover-order li { padding-inline-start: 4px; }
+.takeover-order li + li { margin-top: 4px; }
+.takeover-order li > div { display: flex; align-items: center; gap: 4px; min-height: 32px; }
+.takeover-order li span { flex: 1; overflow-wrap: anywhere; }
+.takeover-order li button.ghost { display: grid; place-items: center; flex: none; padding: 0; width: 32px; height: 32px; }
 .project-setting-control > small, .project-setting-control > .error-line { grid-column: 1 / -1; }
 .project-setting-control > small { display: block; margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-faint); }
 .project-settings input, .project-settings select, .project-settings textarea { box-sizing: border-box; width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--text); font-family: var(--font-mono); font-size: 12px; }

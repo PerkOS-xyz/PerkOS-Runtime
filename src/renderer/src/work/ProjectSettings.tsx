@@ -2,7 +2,7 @@ import { boardStats, statLines } from '../../../shared/board-stats'
 import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
-import { X } from 'lucide-react'
+import { ArrowDown, ArrowUp, X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
 import { buildersFor } from '../../../shared/setup'
@@ -25,6 +25,7 @@ export function reviewMergeSummary(review: Project['review'], automatic: boolean
 const labels = {
   folder: 'Folder', access: 'Access', allow: 'Commands agents may run', review: 'Review', merger: 'Who merges',
   router: 'Who routes', excluded: 'Computers that take moved tasks',
+  routingOrder: 'Routing takeover order', mergingOrder: 'Merging takeover order',
   excludedBuildAgents: 'Builds tasks',
   excludedReviewAgents: 'Reviews tasks',
   excludedBuildNodes: 'Computers left out of new tasks',
@@ -43,7 +44,11 @@ function routingChoice(router: Project['router'], localId: string): RoutingChoic
   return router.moves === true ? 'elsewhere' : 'watch-elsewhere'
 }
 
-function readSettings(project: Project, localId: string) {
+function readSettings(project: Project, localId: string, crews: readonly Crew[]) {
+  const router = project.router?.nodeId
+  const merger = project.merger?.nodeId
+  const defaultOrder = (first?: string, second?: string) =>
+    [...new Set([first, second, ...crews.map(crew => crew.nodeId).sort()].filter((id): id is string => Boolean(id)))]
   return {
     folder: project.folder ?? null,
     access: project.access ?? 'ask',
@@ -51,6 +56,8 @@ function readSettings(project: Project, localId: string) {
     review: project.review ?? 'person',
     merger: project.merger ? project.merger.nodeId + ':' + project.merger.agentId : '',
     router: routingChoice(project.router, localId),
+    routingOrder: project.routingOrder ?? defaultOrder(router, merger),
+    mergingOrder: project.mergingOrder ?? defaultOrder(merger, router),
     excluded: project.router?.settings?.excluded ?? [],
     excludedBuildNodes: project.excludedBuildNodes ?? [],
     excludedBuildAgents: project.excludedBuildAgents ?? [],
@@ -81,8 +88,11 @@ const mergeFields = ['paths', 'lines', 'diff', 'checkMinutes'] as const
 const routerDefaults = { excluded: [], builders: undefined, mergerBuilds: 'last' } satisfies Pick<Values, 'excluded' | 'builders' | 'mergerBuilds'>
 const routerOptions = ['excluded', 'builders', 'mergerBuilds'] as const
 
-function equal(a: Values[Field], b: Values[Field]): boolean {
-  return Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every(value => b.includes(value)) : a === b
+function equal(field: Field, a: Values[Field], b: Values[Field]): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return a === b
+  if (a.length !== b.length) return false
+  if (field === 'routingOrder' || field === 'mergingOrder') return a.every((value, index) => b[index] === value)
+  return a.every(value => b.includes(value))
 }
 
 function Setting({ label, hint, changed, error, children }: {
@@ -108,6 +118,7 @@ const sectionForField: Record<Field, Section> = {
   selfRepair: 'Review and merge', learnAlone: 'Review and merge', fixStoppedTasks: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
   router: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
+  routingOrder: 'Routing', mergingOrder: 'Routing',
   excludedBuildNodes: 'Routing', excludedBuildAgents: 'Routing', excludedReviewAgents: 'Routing', rebalance: 'Board', limit: 'Board', rounds: 'Board', key: 'Board',
 }
 
@@ -132,27 +143,27 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const mergeDetails = useRef<HTMLDetailsElement>(null)
   const onDevice = useOnDevice()
   const disabled = onDevice || saving || picking
-  const source = readSettings(project, localId)
+  const source = readSettings(project, localId, crews)
   const baseline = { ...source }
   for (const field of fields) {
     const entry = confirmed[field]
-    if (entry && equal(source[field], entry.previous)) Object.assign(baseline, { [field]: entry.value })
+    if (entry && equal(field, source[field], entry.previous)) Object.assign(baseline, { [field]: entry.value })
   }
   // Keep confirmed writes visible while the board's project update is in flight.
   useEffect(() => {
-    const current = readSettings(project, localId)
+    const current = readSettings(project, localId, crews)
     setConfirmed(previous => {
       const next = { ...previous }
       for (const field of fields) {
         const entry = previous[field]
-        if (entry && !equal(current[field], entry.previous)) delete next[field]
+        if (entry && !equal(field, current[field], entry.previous)) delete next[field]
       }
       return Object.keys(next).length === Object.keys(previous).length ? previous : next
     })
-  }, [project, localId, confirmed])
+  }, [project, localId, crews, confirmed])
   const values = { ...baseline, ...draft }
   const changed = (field: Field): boolean =>
-    !equal(values[field], baseline[field]) || (field === 'allow' && Boolean(command?.trim()))
+    !equal(field, values[field], baseline[field]) || (field === 'allow' && Boolean(command?.trim()))
   const dirty = fields.some(changed)
   const feedback = (field: Field) => ({ label: labels[field], changed: changed(field), error: errors[field] })
   const clearFeedback = (field: Field): void => {
@@ -163,7 +174,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const edit = <K extends Field>(field: K, value: Values[K]): void => {
     setDraft(previous => {
       const next = { ...previous }
-      if (equal(value, baseline[field])) delete next[field]
+      if (equal(field, value, baseline[field])) delete next[field]
       else next[field] = value
       if (field === 'router' && value === 'nobody') {
         for (const option of routerOptions) delete next[option]
@@ -199,6 +210,9 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const candidates = crews.flatMap(crew => crew.agents.map(agent => ({ nodeId: crew.nodeId, agentId: agent.id, name: `${agent.name} on ${crew.short.split(' · ')[0]}` })))
   const merger = candidates.find(item => item.nodeId + ':' + item.agentId === values.merger)
   const mergerName = merger?.name ?? (values.merger ? project.merger?.name?.split(' · ')[0] : undefined)
+  const takeoverNames = new Map(Object.entries(project.takeoverComputerNames ?? {}))
+  if (project.router) takeoverNames.set(project.router.nodeId, project.router.name)
+  for (const crew of crews) takeoverNames.set(crew.nodeId, crew.short.split(' · ')[0]!)
   const routingHere = values.router === 'here' || values.router === 'watch-here'
   const watching = values.router === 'watch-here' || values.router === 'watch-elsewhere'
   const unlinkedOwners = new Map<string, string>()
@@ -295,6 +309,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         ...(Object.keys(routing).length ? { settings: routing } : {}),
       })
     })
+    queue(['routingOrder', 'mergingOrder'], () => api.update(id, {
+      ...(changed('routingOrder') ? { routingOrder: values.routingOrder } : {}),
+      ...(changed('mergingOrder') ? { mergingOrder: values.mergingOrder } : {}),
+    }))
     queue(['automatic'], () => api.setMergeAfterApproval(id, values.automatic))
     queue(['fixStoppedTasks'], () => api.update(id, { fixStoppedTasks: values.fixStoppedTasks }))
     queue(['learnAlone'], () => api.setLearnAlone(id, values.learnAlone))
@@ -485,6 +503,26 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         </select>
         {Array.from(unlinkedOwners, ([owner, name]) => <p key={owner}>{name} is not linked to this computer, so its tasks are not routed.</p>)}
       </>}</Setting>
+      {(['routingOrder', 'mergingOrder'] as const).map(field => <Setting key={field} {...feedback(field)}>{id =>
+        <ol id={id} className="takeover-order" aria-label={labels[field]}>
+          {values[field].map((nodeId, index, order) => {
+            const name = takeoverNames.get(nodeId) ?? nodeId
+            const move = (offset: number): void => {
+              const next = [...order]
+              next.splice(index, 1)
+              next.splice(index + offset, 0, nodeId)
+              edit(field, next)
+            }
+            return <li key={nodeId}><div>
+              <span>{name}</span>
+              <button type="button" className="ghost" aria-label={`Move ${name} up`} disabled={disabled || readOnly || index === 0}
+                onClick={() => move(-1)}><ArrowUp size={14} aria-hidden="true" /></button>
+              <button type="button" className="ghost" aria-label={`Move ${name} down`} disabled={disabled || readOnly || index === order.length - 1}
+                onClick={() => move(1)}><ArrowDown size={14} aria-hidden="true" /></button>
+            </div></li>
+          })}
+        </ol>
+      }</Setting>)}
       <Setting {...feedback('excludedBuildNodes')} hint="These computers can finish current builds, review and merge.">{id =>
         <div id={id} className="routing-choices" role="group" aria-label={labels.excludedBuildNodes} aria-describedby={id + '-hint'}>
           {Array.from(new Map([
