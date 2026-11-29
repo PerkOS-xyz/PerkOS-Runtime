@@ -30,7 +30,7 @@ import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LinkRequests } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
-import { LINK_FROM_OWNED, LINK_GUEST, UNCHECKED_MS, ownComputerLink, type ByAccount, type LinkClosed } from './core/nodes'
+import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
@@ -131,6 +131,7 @@ interface Device {
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
   permission?: LinkPermission
+  introduced?: true
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
   /** For a device that coordinates: the person let it create and edit agents. Off unless they turned it on. */
@@ -278,6 +279,8 @@ export class RemoteAccess {
   private readonly tickets = new Map<string, { deviceId: string; expiresAt: number; tls: boolean; key?: PublicJwk }>()
   /** Computers just admitted for another owned computer, not connected yet: only these can be taken back. */
   private readonly freshOwned = new Set<string>()
+  private readonly ownedSockets = new Map<WebSocket, { deviceId: string; address?: string }>()
+  private readonly ownedReplies = new WeakMap<WebSocket, Map<string, (result: unknown, error?: string) => void>>()
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
@@ -315,6 +318,23 @@ export class RemoteAccess {
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
+    ownedListeners.set(ctx.root, {
+      peers: () => this.ownedComputers(),
+      has: id => this.devices().some(device => device.nodeId === id),
+      urls: () => this.server === undefined || this.tlsPort === undefined ? [] : this.urls(this.reach()).urls,
+      port: () => this.server === undefined || this.tlsPort === undefined ? undefined : this.port,
+      call: id => this.ownedIncomingCall(id),
+      grant: async (args, options, accountRequired) => {
+        if (options?.automatic !== true) return this.admitOwned(args[0], args[1], args[2])
+        const nodes = this.ctx.get('nodes')
+        const id = args[0]
+        if (nodes === undefined || typeof id !== 'string') throw new Error('That computer is not one this link can name.')
+        const accountId = accountRequired || options.certificate !== undefined
+          ? await nodes.ownedAccountId(id, args[2], options.certificate) : undefined
+        return this.admitOwned(id, args[1], args[2], { accountId })
+      },
+      drop: (id, grant) => this.dropOwned(id, grant),
+    })
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
@@ -571,6 +591,41 @@ export class RemoteAccess {
       online: (this.online.get(device.id) ?? 0) > 0,
       lastSeenAt: this.computerLastHeard.get(device.id) ?? device.lastSeenAt,
     }])
+  }
+
+  private ownedDevice(device: Device): boolean {
+    return device.nodeId !== undefined && !this.unconfirmed(device) && ownComputerLink(device.permission)
+  }
+
+  private ownedComputers(): OwnedPeer[] {
+    const addresses = new Map([...this.ownedSockets.values()].map(({ deviceId, address }) => [deviceId, address]))
+    return this.devices().flatMap(device => device.nodeId === undefined || !this.ownedDevice(device)
+      || (device.introduced === true && device.lastSeenAt === undefined) ? [] : [{
+      id: device.nodeId, name: device.name, key: device.key, byAccount: device.account !== undefined, address: addresses.get(device.id),
+    }])
+  }
+
+  private ownedIncomingCall(id: string): OwnedCall | undefined {
+    const device = this.devices().find(each => each.nodeId === id && each.key !== undefined && this.ownedDevice(each))
+    if (device === undefined) return undefined
+    const socket = [...this.ownedSockets].find(([client, peer]) => peer.deviceId === device.id && client.readyState === client.OPEN)?.[0]
+    if (socket === undefined) return undefined
+    return (method, args) => new Promise((resolve, reject) => {
+      const replies = this.ownedReplies.get(socket) ?? new Map()
+      this.ownedReplies.set(socket, replies)
+      const id = randomUUID()
+      const finish = (result: unknown, error?: string): void => {
+        clearTimeout(timeout)
+        replies.delete(id)
+        if (error === undefined) resolve(result)
+        else reject(new Error(error))
+      }
+      const timeout = setTimeout(() => finish(undefined, 'The computer did not answer the link request.'), 30_000).unref()
+      replies.set(id, finish)
+      socket.send(JSON.stringify({ event: { type: OWNED_REQUEST, id, method, args } }), error => {
+        if (error != null) finish(undefined, error.message)
+      })
+    })
   }
 
   private fullPermission(): LinkPermission {
@@ -888,7 +943,9 @@ export class RemoteAccess {
    * @param key - its public key.
    * @returns the token it dials with, the grant, and this computer's own identity and key.
    */
-  admitOwned(nodeId: unknown, name: unknown, key: unknown): { token: string; permission: LinkPermission; deviceId: string; node: { id: string; name: string }; key: PublicJwk } {
+  admitOwned(nodeId: unknown, name: unknown, key: unknown, automatic?: { accountId?: string }): {
+    token: string; permission: LinkPermission; deviceId: string; node: { id: string; name: string }; key: PublicJwk; tlsPort?: number
+  } {
     if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId)) throw new Error('That computer is not one this link can name.')
     const clean = typeof name === 'string' ? cleanComputerName(name) : ''
     if (clean === '') throw new Error('That computer has no name.')
@@ -899,23 +956,37 @@ export class RemoteAccess {
     const ownKey = nodes?.key?.jwk
     if (self === undefined || ownKey === undefined) throw new Error('Unlock this computer’s key before linking.')
     if (nodeId === self.id) throw new Error('That is this computer.')
+    if (automatic !== undefined) {
+      if (this.server === undefined || this.tlsPort === undefined) throw new Error('This computer is not accepting encrypted links.')
+      if (automatic.accountId !== undefined && this.ctx.get('account')?.get() === undefined) throw new Error(NOT_LINKED['signed-out'])
+      const existing = this.devices().find(device => device.nodeId === nodeId)
+      // A grant can be left here if its reply was lost. Give an active attempt time to finish before replacing it.
+      const stale = existing?.introduced === true && existing.lastSeenAt === undefined
+        && Date.now() - existing.pairedAt > 60_000 && this.ownedDevice(existing)
+      if (nodes?.hasOutgoingLink(nodeId) || (existing !== undefined && !stale)) throw new Error('These computers already have a link.')
+    }
     const permission = this.fullPermission()
-    const admitted = this.letIn(clean, { id: nodeId, key: offered, permission, tls: false })
+    const admitted = this.letIn(clean, { id: nodeId, key: offered, permission, accountId: automatic?.accountId,
+      tls: automatic !== undefined, introduced: automatic !== undefined })
     if ('error' in admitted) throw new Error(admitted.error)
     this.freshOwned.add(admitted.deviceId)
     this.changed()
-    this.ctx.get('log')?.write('info', 'link.approved', {
-      data: { id: nodeId, fingerprint: nodeFingerprint(offered), approvedBy: this.permissionGiver() },
-    })
-    this.ctx.emit('link/joined', { type: 'link/joined', id: nodeId, name: clean })
-    return { token: admitted.token, permission, deviceId: admitted.deviceId, node: { id: self.id, name: self.name }, key: ownKey }
+    if (automatic === undefined) this.ownedJoined(nodeId, clean, offered)
+    return { token: admitted.token, permission, deviceId: admitted.deviceId, node: { id: self.id, name: self.name }, key: ownKey,
+      ...(automatic === undefined ? {} : { tlsPort: this.tlsPort }) }
+  }
+
+  private ownedJoined(id: string, name: string, key: PublicJwk): void {
+    this.ctx.get('log')?.write('info', 'link.approved', { data: { id, fingerprint: nodeFingerprint(key), approvedBy: this.permissionGiver() } })
+    this.ctx.emit('link/joined', { type: 'link/joined', id, name })
   }
 
   /** Take back a computer just let in, when the other side did not keep the link. A link that has connected stays. */
-  dropOwned(nodeId: unknown): boolean {
+  dropOwned(nodeId: unknown, grant?: unknown): boolean {
     if (typeof nodeId !== 'string') return false
     const device = this.devices().find(each => each.nodeId === nodeId)
     if (device === undefined || !this.freshOwned.has(device.id) || device.lastSeenAt !== undefined || (this.online.get(device.id) ?? 0) > 0) return false
+    if ((device.introduced === true || grant !== undefined) && grant !== device.id) return false
     if (!ownComputerLink(device.permission)) return false
     this.freshOwned.delete(device.id)
     this.revoke(device.id)
@@ -923,6 +994,7 @@ export class RemoteAccess {
   }
 
   private removeDevice(deviceId: string, ended?: string): RemoteStatus {
+    this.freshOwned.delete(deviceId)
     this.agentCalls.delete(deviceId)
     this.keyMismatches.delete(deviceId)
     const devices = this.devices()
@@ -1113,7 +1185,7 @@ export class RemoteAccess {
           const deltas = params.get('boardVersion') === String(BOARD_VERSION)
           const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, tls)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, tls, request.socket.remoteAddress)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -1169,6 +1241,7 @@ export class RemoteAccess {
 
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
+    ownedListeners.delete(this.ctx.root)
     clearTimeout(this.permissionTimer)
     this.stopEvents()
     this.stopAgentProjects()
@@ -1359,13 +1432,14 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, tls: boolean): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, tls: boolean, address?: string): void {
     const watched = client as WebSocket & { deviceId?: string; alive?: boolean; tls?: boolean }
     watched.deviceId = deviceId
     watched.alive = true
     watched.tls = tls
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId)
+    this.freshOwned.delete(deviceId)
     const heard = (): void => { if (device?.nodeId !== undefined) this.computerLastHeard.set(deviceId, Date.now()) }
     heard()
     // A computer let in by the account just connected: is it still in the account?
@@ -1393,6 +1467,7 @@ export class RemoteAccess {
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
+    if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
     if (linked?.permission !== undefined) this.sendPermissionEnd(client, linked.permission)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
@@ -1554,26 +1629,45 @@ export class RemoteAccess {
         send({ id, result: accepted })
         return
       }
-      // These stay off the API table. `nodes.call` refuses every `nodes.*` call, so a coordinator cannot ask a
-      // third computer this way. Only an owned computer already linked here, dialing on its own socket, can.
-      if (method === 'nodes.grantOwned' || method === 'nodes.acceptOwned' || method === 'nodes.dropOwned') {
+      // These stay off the API table. Pairing messages are between the computers on this socket.
+      const ownedMethod = OWNED_METHODS.find(each => each === method)
+      if (ownedMethod !== undefined || method === 'nodes.ownedReady' || method === 'nodes.ownedReply') {
         const caller = this.devices().find(device => device.id === deviceId)
-        if (peer === undefined || caller?.nodeId !== peer) {
+        if (peer === undefined || caller?.nodeId !== peer || message.as !== undefined) {
           send({ id, error: LINK_FROM_OWNED })
           return
         }
-        if (!ownComputerLink(caller.permission, caller.account !== undefined)) {
+        if (!this.ownedDevice(caller)) {
           send({ id, error: LINK_GUEST })
           return
         }
-        Promise.resolve()
-          .then((): unknown => {
-            if (method === 'nodes.grantOwned') return this.admitOwned(values[0], values[1], values[2])
-            if (method === 'nodes.dropOwned') return this.dropOwned(values[0])
-            const nodes = this.ctx.get('nodes')
-            if (nodes === undefined) throw new Error('Unlock this computer’s key before linking.')
-            return nodes.acceptOwnedLink(values[0], values[1], values[2], values[3], values[4])
-          })
+        const automatic = method === 'nodes.grantOwned' && (values[3] as { automatic?: unknown } | undefined)?.automatic === true
+          || method === 'nodes.acceptOwned' && (values[5] as { automatic?: unknown } | undefined)?.automatic === true
+        if ((automatic || method === 'nodes.ownedPeers' || method === 'nodes.ownedReady' || method === 'nodes.ownedReply')
+          && (!tls || key === undefined || caller.key === undefined || thumbprintOf(key) !== thumbprintOf(caller.key))) {
+          send({ id, error: LINK_FROM_OWNED })
+          return
+        }
+        const nodes = this.ctx.get('nodes')
+        if (method === 'nodes.ownedReady') {
+          if (!this.ownedSockets.has(client)) {
+            this.ownedSockets.set(client, { deviceId, address })
+            nodes?.checkOwnedLinks(true)
+          }
+          send({ id, result: true })
+          return
+        }
+        if (method === 'nodes.ownedReply') {
+          const [request, result, error] = values
+          if (typeof request === 'string') this.ownedReplies.get(client)?.get(request)?.(result, typeof error === 'string' ? error : undefined)
+          send({ id, result: true })
+          return
+        }
+        if (nodes === undefined || ownedMethod === undefined) {
+          send({ id, error: 'Unlock this computer’s key before linking.' })
+          return
+        }
+        void nodes.ownedRequest(ownedMethod, values, caller.account !== undefined)
           .then(result => send({ id, result: result ?? null }), (error: unknown) => {
             this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
             send({ id, error: error instanceof Error ? error.message : String(error) })
@@ -1649,6 +1743,8 @@ export class RemoteAccess {
       load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)
+      this.ownedSockets.delete(client)
+      for (const finish of this.ownedReplies.get(client)?.values() ?? []) finish(undefined, 'The link to that computer was closed.')
       this.release(deviceId)
       this.online.set(deviceId, remaining)
       this.changed()
@@ -1878,7 +1974,7 @@ export class RemoteAccess {
     }
   }
 
-  private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string; tls: boolean },
+  private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string; tls: boolean; introduced?: boolean },
     coordinate = false, mcp = false, invitation?: { permission: AgentPermission; projectId?: string }): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
     const devices = this.devices()
     const replaced = node === undefined ? [] : devices.filter(each => each.nodeId === node.id)
@@ -1891,6 +1987,7 @@ export class RemoteAccess {
       device.permission = node.permission
       if (node.invitationId !== undefined) device.invitationId = node.invitationId
       device.proofRequired = true
+      if (node.introduced === true) device.introduced = true
       if (node.tls || replaced.some(each => each.tlsRequired === true)) device.tlsRequired = true
       if (replaced.some(each => each.encrypted === true)) device.encrypted = true
       if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
@@ -1915,6 +2012,7 @@ export class RemoteAccess {
       throw error
     }
     for (const old of replaced) {
+      this.freshOwned.delete(old.id)
       this.keyMismatches.delete(old.id)
       for (const client of this.sockets.clients) {
         if ((client as WebSocket & { deviceId?: string }).deviceId === old.id) client.close(4401, 'Linked again')

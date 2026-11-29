@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -92,7 +93,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
   const relaunch = vi.fn()
   const run = vi.fn(async (cwd: string, command: string, args: string[]) => {
     if (command === 'git') return runUpdateCommand(cwd, command, args)
-    if (args[0] === 'install') await mkdir(join(cwd, 'node_modules'))
+    if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) await mkdir(join(cwd, 'node_modules'))
     if (args[0] === 'run') {
       if (failBuild) throw new Error('compiler failed\nlast build line')
       await mkdir(join(cwd, 'out'))
@@ -101,9 +102,10 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
     return ''
   })
   const log = vi.fn()
-  const updater = new AutoUpdate({ batchMinutes: 0, ...timing, ...sparky, port: 4317, recoveryLog: join(root, 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
+  const restart = () => new AutoUpdate({ batchMinutes: 0, ...timing, ...sparky, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
+  const updater = restart()
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
-  return { root, old, target, git, updater, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
+  return { root, old, target, git, updater, restart, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
 
 it('waits for saved Sparky drafts and an active answer to both clear', async () => {
@@ -647,13 +649,73 @@ it('cleans inherited npm configuration case insensitively', () => {
 it('rejects skipped install scripts before activation', async () => {
   const f = await setup(true)
   const original = f.run.getMockImplementation()!
-  f.run.mockImplementation(async (cwd, command, args) => args[0] === 'install'
+  f.run.mockImplementation(async (cwd, command, args) => command === 'npm' && (args[0] === 'install' || args[0] === 'ci')
     ? 'npm warn install-scripts electron scripts were skipped'
     : original(cwd, command, args))
   await f.updater.check()
   expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
   expect(f.log).toHaveBeenCalledWith('update.step_failed', expect.objectContaining({ step: 'npm install' }))
+  expect(f.updater.status.updateError).toContain('failed at npm ci')
   expect(f.relaunch).not.toHaveBeenCalled()
+})
+
+it.each(['succeeds', 'fails'] as const)('retries a failed npm install with npm ci and saves the result when it %s', async outcome => {
+  const f = await setup(true)
+  const registryPassword = randomUUID()
+  const npmToken = randomUUID()
+  const inheritedToken = randomUUID()
+  const privateKeyBody = randomUUID()
+  const keyLabel = ['PRIVATE', 'KEY'].join(' ')
+  vi.stubEnv('REGISTRY_TOKEN', inheritedToken)
+  const original = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'npm' && args[0] === 'install') {
+      await writeFile(join(cwd, 'package-lock.json'), 'rewritten lock')
+      throw new Error('first install failed')
+    }
+    if (command === 'npm' && args[0] === 'ci') {
+      expect(await readFile(join(cwd, 'package-lock.json'), 'utf8')).toBe('new lock')
+      if (outcome === 'fails') throw new Error([
+        'old output', ...Array.from({ length: 20 }, () => 'more output'), 'verbose '.repeat(110),
+        '\x1b[31mnpm error code E401\x1b[0m',
+        `npm error GET https://registry-user:${registryPassword}@example.test/package`,
+        `npm error _authToken=${npmToken}`, `npm error ${inheritedToken}`,
+        `-----BEGIN ${keyLabel}-----`, privateKeyBody, `-----END ${keyLabel}-----`,
+        'npm error registry denied access',
+      ].join('\n'))
+    }
+    return original(cwd, command, args)
+  })
+
+  await f.updater.check()
+
+  const installs = f.run.mock.calls.flatMap(([, command, [subcommand]]) => command === 'npm' && subcommand !== 'run' ? [subcommand] : [])
+  expect(installs).toEqual(['install', 'ci'])
+  expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'npm install', reason: 'Error: first install failed' })
+  const { updateError, lastUpdate } = f.updater.status
+  if (outcome === 'succeeds') {
+    expect(updateError).toBeUndefined()
+    expect(lastUpdate).toEqual({ outcome: 'succeeded', target: f.target })
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+    expect(f.relaunch).toHaveBeenCalledOnce()
+  } else {
+    expect(lastUpdate).toEqual({ outcome: 'failed', target: f.target, error: updateError })
+    const [heading, ...lines] = updateError!.split('\n')
+    expect(heading).toBe(`Update to ${f.target.slice(0, 7)} failed at npm ci`)
+    expect(lines.length).toBeLessThanOrEqual(12)
+    expect(lines.join('\n').length).toBeLessThanOrEqual(960)
+    expect(lines).toContain('npm error code E401')
+    expect(lines).toContain('npm error GET https://[redacted]@example.test/package')
+    expect(lines.at(-1)).toBe('npm error registry denied access')
+    expect(updateError).not.toMatch(/\x1b|old output|first install failed/)
+    for (const value of [registryPassword, npmToken, inheritedToken, privateKeyBody]) {
+      expect(updateError).not.toContain(value)
+    }
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+    expect(f.relaunch).not.toHaveBeenCalled()
+  }
+  expect(f.restart().status).toMatchObject({ lastUpdate })
+  expect(f.restart().status.updateError).toBe(updateError)
 })
 
 it('fetches the Electron binary after a fresh install and before the build', async () => {
@@ -709,7 +771,7 @@ it.each([[true, false], [false, false], [false, true]])('watchdog recovery: heal
     writeFile: vi.fn().mockResolvedValue(undefined), unlink: vi.fn(),
   }
   const child = { unref: vi.fn() }
-  const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
+  const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', target: 'new-build', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
   await runInNewContext(script, {
     require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
     process: { pid: 789, kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
@@ -719,12 +781,16 @@ it.each([[true, false], [false, false], [false, true]])('watchdog recovery: heal
     AbortSignal, console,
   })
   if (locked) expect(run).not.toHaveBeenCalled()
-  expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 2)
+  expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 3)
   if (!healthy && !locked) {
     expect(time).toBeGreaterThanOrEqual(90000)
     expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
     expect(fs.appendFile).toHaveBeenCalledWith('/data/recovery.log', expect.stringContaining('update.step_failed'))
+    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-result.json.tmp', JSON.stringify({
+      outcome: 'failed', target: 'new-build', error: 'Update to new-bui failed at relaunch\nApp did not answer within 90 seconds',
+    }), { mode: 0o600 })
+    expect(fs.rename).toHaveBeenCalledWith('/data/update-result.json.tmp', '/data/update-result.json')
     expect(fs.writeFile).toHaveBeenCalledWith('/data/update-window.json', JSON.stringify({ hidden: true, relaunched: true }))
   }
 })
@@ -778,7 +844,7 @@ it('restores the old build after a failed manual relaunch and limits the retry d
   expect(f.log).toHaveBeenCalledWith('update.deferred', { target: f.target, drainedMs: 900_000 })
 })
 
-it('rejects npm stderr warnings even when install exits successfully', async () => {
+it.each(['install', 'ci'])('rejects npm %s stderr warnings even when it exits successfully', async subcommand => {
   const bin = await mkdtemp(join(tmpdir(), 'perkos-fake-npm-'))
   folders.push(bin)
   await writeFile(join(bin, 'npm'), '#!/bin/sh\n[ -z "$npm_config_ignore_scripts" ] || exit 2\necho "npm warn install-scripts electron was blocked" >&2\n')
@@ -786,8 +852,19 @@ it('rejects npm stderr warnings even when install exits successfully', async () 
   vi.stubEnv('PATH', bin + ':' + process.env.PATH)
   vi.stubEnv('npm_config_ignore_scripts', 'true')
   try {
-    await expect(runUpdateCommand(bin, 'npm', ['install'])).rejects.toThrow('Install scripts were skipped')
+    await expect(runUpdateCommand(bin, 'npm', [subcommand])).rejects.toThrow('Install scripts were skipped')
   } finally { vi.unstubAllEnvs() }
+})
+
+it('keeps the stdout and stderr tail of a failed command', async () => {
+  const output = runUpdateCommand(tmpdir(), process.execPath, ['-e', `
+    for (let line = 0; line < 20; line++) console.log('old output ' + line)
+    console.log('last stdout line')
+    console.error('\\u001b[31mlast stderr line\\u001b[0m')
+    process.exitCode = 1
+  `])
+  await expect(output).rejects.toThrow(/last stdout line\nlast stderr line$/)
+  await expect(output).rejects.not.toThrow(/old output 0\n|\x1b/)
 })
 
 

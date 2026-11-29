@@ -21,7 +21,8 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
-import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeView, Project, Task } from '../../shared/contract'
+import type { ComputerVersion, CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeView, Project, Task } from '../../shared/contract'
+import { formatBuildVersion } from '../../shared/build-version'
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
@@ -34,6 +35,7 @@ import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/se
 import type {} from '../plugins/node-load/sampler'
 import type { IncomingComputer } from '../remote'
 import { readRouterStatus } from '../plugins/router/look'
+import { updateOutputTail } from './auto-update'
 import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
 import { mainThreadWarnings } from './main-thread'
@@ -85,6 +87,21 @@ const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_g
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
+
+function cleanUpdateError<T extends ComputerVersion>(computer: T): T {
+  if (typeof computer.updateError !== 'string') return computer
+  const [heading = '', ...lines] = computer.updateError.split(/\r?\n/)
+  // Older computers can still send output that has not been cleaned.
+  return { ...computer, updateError: [updateOutputTail(heading), updateOutputTail(lines.join('\n'))].filter(Boolean).join('\n') }
+}
+
+function updateSummary(computer: ComputerVersion & { lastUpdate?: unknown }): string {
+  if (computer.updateError) return computer.updateError.split('\n', 1)[0]!
+  const result = computer.lastUpdate
+  if (typeof result === 'object' && result !== null && 'outcome' in result && result.outcome === 'succeeded'
+    && 'target' in result && typeof result.target === 'string') return `Update to ${updateOutputTail(result.target).slice(0, 7)} succeeded`
+  return 'No update result reported'
+}
 
 /** Read the active labels already exposed by the desktop's navigation and project tabs. */
 async function openDesktopView(): Promise<string | undefined> {
@@ -308,8 +325,8 @@ export class Health extends Service {
     try {
       await this.ready
       this.watchReviewers(now)
-      const self = this.ctx.nodes.self()
-      const nodes = this.ctx.nodes.list()
+      const self = cleanUpdateError(this.ctx.nodes.self())
+      const nodes = this.ctx.nodes.list().map(cleanUpdateError)
       const projects = this.ctx.projects.list()
       const boards = projects.map(project => this.ctx.projects.board(project.id))
       const newer = nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
@@ -333,8 +350,15 @@ export class Health extends Service {
         memory.warnings.length === 0 ? undefined : this.readMemoryView(),
       ])
       const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
+      const computers = [self, ...nodes]
       for (const problem of computerProblems(watched, nodes, boards, samples, now, memory.warnings, view)) {
-        this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, problem.text, problem.action, problem.nodeId)
+        let text = problem.text
+        if (problem.kind === 'update-failed') {
+          const output = computers.find(node => node.id === problem.nodeId)?.updateError?.split('\n').slice(1).join('\n')
+          const versions = computers.map(node => `- ${node.name} · ${formatBuildVersion(node.version)} · ${updateSummary(node)}`).sort()
+          text = [text, output && `Failure details\n${output}`, ['Computers and their last update results', ...versions].join('\n')].filter(Boolean).join('\n\n')
+        }
+        this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, text, problem.action, problem.nodeId)
       }
       for (const process of memory.recovered) {
         this.over('app-memory', `${self.id}:${process}`, self.id, `The ${process} process's memory use came down.`)
@@ -708,11 +732,14 @@ export class Health extends Service {
       const agents = roster.find(node => node.nodeId === nodeId)?.agents ?? []
       return { agents: agents.length, reviewers: agents.filter(agent => agent.role.trim().toLowerCase() === 'reviewer').map(agent => agent.name) }
     }
-    const version = (each: { version?: string; versionCommit?: string; updatingTo?: string; updateError?: string; updateBlocked?: HealthComputer['updateBlocked'] }): Pick<HealthComputer, 'version' | 'versionCommit' | 'updatingTo' | 'updateError' | 'updateBlocked'> => ({
-      ...(each.versionCommit === undefined ? {} : { versionCommit: each.versionCommit }),
-      ...(each.updateBlocked === undefined ? {} : { updateBlocked: each.updateBlocked }),
-      ...(each.version === undefined ? {} : { version: each.version }), ...(each.updatingTo === undefined ? {} : { updatingTo: each.updatingTo }), ...(each.updateError === undefined ? {} : { updateError: each.updateError }),
-    })
+    const version = (computer: ComputerVersion): Pick<HealthComputer, 'version' | 'versionCommit' | 'updatingTo' | 'updateError' | 'updateBlocked'> => {
+      const { version, versionCommit, updatingTo, updateError, updateBlocked } = cleanUpdateError(computer)
+      return {
+        ...(version === undefined ? {} : { version }), ...(versionCommit === undefined ? {} : { versionCommit }),
+        ...(updatingTo === undefined ? {} : { updatingTo }), ...(updateError === undefined ? {} : { updateError }),
+        ...(updateBlocked === undefined ? {} : { updateBlocked }),
+      }
+    }
     const computers: HealthComputer[] = [
       { nodeId: self.id, name: self.name, local: true, online: true, ...version(self), ...crew(self.id) },
       ...this.ctx.nodes.list().map(node => ({ nodeId: node.id, name: node.name, local: false, online: node.state === 'online', ...version(node), ...(node.problem === undefined ? {} : { problem: node.problem }), ...crew(node.id) })),

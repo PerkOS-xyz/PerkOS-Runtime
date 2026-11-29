@@ -113,6 +113,48 @@ function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json'
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
+it('links both own computers from the existing two links and repairs their missing link on startup', async () => {
+  const laptop = await computer()
+  const studio = await computer({ serve: true })
+  const mini = await computer({ serve: true })
+  const studioId = await linkTo(laptop, studio)
+  const miniId = await linkTo(laptop, mini)
+  const direct = () => [
+    { from: studio, to: miniId },
+    { from: mini, to: studioId },
+  ].find(({ from, to }) => from.ctx.nodes.list().some(node => node.id === to && node.state === 'online'))
+  await until(() => direct() !== undefined)
+  await until(() => laptop.ctx.nodes.self().missingOwnedLinks === undefined)
+  const { from, to } = direct()!
+
+  await laptop.ctx.fiber.dispose()
+  expect(from.ctx.nodes.reachable().has(to)).toBe(true)
+  await from.ctx.nodes.unlink(to)
+  expect(direct()).toBeUndefined()
+
+  const restarted = await computer({ dataDir: laptop.dataDir })
+  await until(() => restarted.ctx.nodes.onlineIds().length === 2 && direct() !== undefined)
+  await until(() => restarted.ctx.nodes.self().missingOwnedLinks === undefined)
+})
+
+it('reports a missing direct link between two own computers that cannot accept each other', async () => {
+  const home = await computer({ serve: true })
+  const studio = await computer()
+  const mini = await computer()
+  const guest = await computer({ serve: true })
+  studio.ctx.nodes.rename('Studio')
+  mini.ctx.nodes.rename('Mini')
+  await linkTo(studio, home)
+  await linkTo(mini, home)
+  const address = 'http://127.0.0.1:' + home.port
+  const invite = home.remote!.invite(address, { agents: [], projects: [], may: ['see state'] })
+  await approvePending(guest.ctx.nodes, home.remote!, await guest.ctx.nodes.link(address, invite.code))
+  await until(() => home.ctx.nodes.self().missingOwnedLinks?.[0]?.unconfirmed === undefined
+    && home.ctx.nodes.self().missingOwnedLinks?.length === 1)
+  expect(home.ctx.nodes.self().missingOwnedLinks?.map(pair => pair.computers.map(node => node.name).sort())).toEqual([['Mini', 'Studio']])
+  expect(guest.remote!.status().devices).toEqual([])
+})
+
 it('creates one persistent key on the first run and journals only its fingerprint', async () => {
   const first = await computer()
   const key = first.ctx.nodes.key!

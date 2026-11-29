@@ -29,8 +29,9 @@ import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
+import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -78,16 +79,16 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false, folder = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await ctx.plugin(Chats, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
-  if (log) await ctx.plugin(Log, { dataDir })
-  await ctx.plugin(Work, { dataDir, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
+  await ctx.plugin(Orgs, { dataDir: folder })
+  await ctx.plugin(Bots, { dataDir: folder })
+  await ctx.plugin(Chats, { dataDir: folder })
+  await sharedData(ctx, folder)
+  await ctx.plugin(Projects, { dataDir: folder })
+  if (log) await ctx.plugin(Log, { dataDir: folder })
+  await ctx.plugin(Work, { dataDir: folder, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
   // Keep background access probes out of the task runtime streams controlled by these tests.
   vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
   if (options === undefined) ctx.work.setBuilderLimit(8)
@@ -662,6 +663,118 @@ it('moves a build with denied commands to a proven local builder before review',
     } finally { unblock() }
     await until(() => ctx.projects.task(blocked.id)?.status === 'Review')
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['local builder', 'no replacement', 'replacement also refuses'])('handles exhausted edit retries with %s', async scenario => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Edit the files')
+    const replacement = scenario === 'no replacement' ? undefined
+      : ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.bots.observeCommand(scout, 'ran')
+    if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    const attempts: string[] = []
+    commandReports = request => {
+      attempts.push(request.bot.id)
+      return request.bot.id === scout || scenario === 'replacement also refuses'
+        ? [{ type: 'command', outcome: 'denied', input: { command: 'touch draft.txt' } }] : []
+    }
+    const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
+    const questions = () => ctx.oplog.list(`project:${item.projectId}`, 'coordination')
+      .map(({ fields }) => fields).filter(fields => fields.kind === 'question')
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' || ctx.projects.task(item.id)?.dispatchState === 'held')
+    if (scenario === 'local builder') {
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', agentId: replacement?.id })
+      expect(questions()).toEqual([])
+    } else {
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: question })
+      expect(questions()).toEqual([expect.objectContaining({ taskId: item.id, text: question })])
+    }
+    expect(attempts).toEqual([scout, scout, scout, ...(replacement ? [replacement.id] : [])])
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['gitBuildBase', 'worktreeAdd'] as const)('retries a Git failure in %s and starts the task', async operation => {
+  const ctx = await core(undefined, undefined, undefined, true)
+  const git = vi.spyOn(gitOperations, operation)
+    .mockRejectedValueOnce(new Error("Connection reset for 'https://build-user:example-pass@example.invalid/team/project?access_token=example-query'\nThe remote disconnected.\nAuthorization: Basic ZmFrZS1mb3ItdGVzdA=="))
+    .mockRejectedValueOnce(new Error('Remote temporarily unavailable'))
+  try {
+    const { task } = setup(ctx)
+    const item = task('Retry the checkout')
+    const observed: string[] = []
+    ctx.on('oplog/changed', scope => {
+      const error = ctx.projects.task(item.id)?.error
+      if (scope === `project:${item.projectId}` && error && !observed.includes(error)) observed.push(error)
+    })
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+
+    expect(git).toHaveBeenCalledTimes(3)
+    expect(observed).toHaveLength(2)
+    expect(observed[0]).toContain('Connection reset for')
+    expect(observed[0]).not.toMatch(/build-user|example-pass|example-query|remote disconnected|[\r\n]/i)
+    expect(ctx.projects.task(item.id)?.error).toBeUndefined()
+    const journal = (await ctx.log.query({ eventPrefix: 'error.caught', taskId: item.id })).entries
+    expect(journal).toEqual(expect.arrayContaining([
+      expect.objectContaining({ data: expect.objectContaining({ message: expect.stringContaining('The remote disconnected.'), tryNumber: 1, pauseMs: 250 }) }),
+      expect.objectContaining({ data: expect.objectContaining({ message: 'Remote temporarily unavailable', tryNumber: 2, pauseMs: 500 }) }),
+    ]))
+    expect(JSON.stringify(journal)).toContain('https://example.invalid/team/project')
+    expect(JSON.stringify(journal)).not.toMatch(/build-user|example-pass|example-query|ZmFrZS1mb3ItdGVzdA/)
+  } finally {
+    git.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('hands off a task after three Git failures to a builder with a checked project folder', async () => {
+  const ctx = await core()
+  const remoteDir = join(dataDir, 'destination')
+  mkdirSync(remoteDir)
+  const remote = await core(undefined, undefined, undefined, false, remoteDir)
+  const prepare = vi.spyOn(gitOperations, 'worktreeAdd')
+  try {
+    const { task } = setup(ctx)
+    const item = task('Move the checkout')
+    const project = ctx.projects.project(item.projectId)!
+    remote.projects.adopt(project)
+    remote.projects.setFolder(project.id, testCheckout(remoteDir, join(remoteDir, 'checkout'), project.folder))
+    const builder = remote.bots.create({ name: 'Destination builder', role: 'builder', runtime: 'fake', model: '', instructions: '' }, { unscoped: true })
+    for (let attempt = 0; attempt < 3; attempt++) prepare.mockRejectedValueOnce(new Error('Could not create the checkout'))
+    const destination = { ...remote.nodes.self(), state: 'online' as const, url: '', queued: [], linkedAt: 0 }
+    const unready = { ...destination, id: 'no-checkout', name: 'No checkout' }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([unready, destination])
+    const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args) => {
+      if (method === 'projects.folderReady') return nodeId === destination.id && remote.projects.readyFolder(project.id, String(args[1])) !== undefined
+      if (nodeId === destination.id && method === 'bots.list') return remote.bots.list()
+      throw new Error(`Unexpected call to ${nodeId}: ${method}`)
+    })
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.ownerNode === destination.id)
+    expect(prepare).toHaveBeenCalledTimes(3)
+    expect(call.mock.calls.map(([node, method]) => [node, method])).toEqual([
+      [unready.id, 'projects.folderReady'], [destination.id, 'projects.folderReady'], [destination.id, 'bots.list'],
+    ])
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued', agentId: builder.id,
+      error: expect.stringContaining('Could not create the checkout') })
+    expect(ctx.projects.task(item.id)?.attempt).toBeUndefined()
+
+    const scope = `project:${project.id}`
+    remote.oplog.apply(scope, ctx.oplog.since(scope, {}))
+    await until(() => remote.projects.task(item.id)?.status === 'Review')
+    expect(remote.projects.task(item.id)).toMatchObject({ ownerNode: destination.id, agentId: builder.id, attempt: { runNumber: 1 } })
+    expect(remote.projects.task(item.id)?.error).toBeUndefined()
+  } finally {
+    prepare.mockRestore()
+    await ctx.fiber.dispose()
+    await remote.fiber.dispose()
+  }
 })
 
 it.each([true, false])('moves a legacy command retry without a worktree to an able builder (%s)', async remoteCanRun => {
@@ -2532,7 +2645,7 @@ describe('agents working their tasks', () => {
         await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed' && ctx.work.states().length === 0)
         const stopped = ctx.projects.task(item.id)!
         expect(stopped).toMatchObject({ status: 'Backlog', error: expect.stringContaining('Then press Start.') })
-        expect(stopped.error).toContain(scenario === 'cannot-record' ? 'Possible secret in secret.txt' : 'Check access to the project’s Git remote')
+        expect(stopped.error).toContain(scenario === 'cannot-record' ? 'Possible secret in secret.txt:1' : 'Check access to the project’s Git remote')
         expect(stopped.error).not.toMatch(/[\r\n]/)
         expect(needsYou(ctx.projects.project(item.projectId)!, [stopped])).toEqual([
           expect.objectContaining({ taskId: item.id, reason: 'Stopped trying: ' + stopped.error }),
@@ -2570,6 +2683,101 @@ describe('agents working their tasks', () => {
       await ctx.fiber.dispose()
     }
   }, 30_000)
+
+  it.each(['removed', 'still present'] as const)('starts the builder for a refused test fixture and handles the next hand-in (%s)', async outcome => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Roster)
+      await ctx.plugin(Coordinator)
+      await ctx.plugin(ProjectChat)
+      await ctx.plugin(Repair, { everyMs: 0 })
+      const { task } = setup(ctx)
+      const item = task('Clean up test output')
+      ctx.projects.setReview(item.projectId, 'person')
+      const repo = ctx.projects.project(item.projectId)!.folder!
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+      git(repo, 'config', 'user.name', 'Test')
+      git(repo, 'config', 'user.email', 'test@example.com')
+      const settled = async () => {
+        await until(() => ctx.work.states().length === 0)
+        const current = ctx.projects.task(item.id)
+        expect(current?.error).toBeUndefined()
+        expect(current?.status).toBe('Review')
+      }
+      ctx.work.start(item.id)
+      await settled()
+      const { worktree: folder, branch } = ctx.projects.task(item.id)!
+      const original = git(folder!, 'rev-parse', 'HEAD')
+      const fixture = ['-----BEGIN ', 'PRIVATE KEY-----'].join('')
+      const file = 'tests/fixture.test.ts'
+      const another = 'tests/another.test.ts'
+      mkdirSync(join(folder!, 'tests'))
+      writeFileSync(join(folder!, file), `// First version\n${fixture}\n`)
+
+      const refused = await ctx.work.approve(item.id, true)
+      expect(reviewExit(refused.reviewNotice).kind).toBe('send back')
+      expect(refused.reviewNotice).toContain(`${file}:2`)
+      expect(refused.reviewNotice).not.toContain(fixture)
+      const dirty = `// Updated fixture\n\n${fixture}\n${fixture}\n`
+      writeFileSync(join(folder!, file), dirty)
+      writeFileSync(join(repo, 'main.txt'), 'Main moved\n')
+      git(repo, 'add', 'main.txt')
+      git(repo, 'commit', '-qm', 'Main moved')
+      const main = git(repo, 'rev-parse', 'HEAD')
+      const notes = vi.spyOn(ctx.projectChat, 'note')
+      const prompt: string[] = []
+      const clean = "const fixture = ['-----BEGIN ', 'PRIVATE KEY-----'].join('')\n"
+      reply = async function* (request) {
+        prompt.push(request.messages.at(-1)!.content)
+        const workspace = request.workspace!.folder
+        expect(workspace).toBe(folder)
+        expect(git(workspace, 'rev-parse', 'HEAD')).toBe(original)
+        expect(git(workspace, 'status', '--porcelain', '--untracked-files=all')).toBe(`?? ${file}`)
+        expect(readFileSync(join(workspace, file), 'utf8')).toBe(dirty)
+        writeFileSync(join(workspace, file), clean)
+        if (outcome === 'still present') writeFileSync(join(workspace, another), `// Moved here\n${fixture}\n`)
+        yield 'Finished the fixture update.'
+      }
+      await ctx.repair.pass()
+      await settled()
+      expect(prompt).toHaveLength(1)
+      expect(prompt[0]).toContain(`${file}:3,4`)
+      expect(prompt[0]).toContain('build it at run time')
+      expect(prompt[0]).not.toContain(fixture)
+      const repairNotice = notes.mock.calls.find(([, text]) => text.includes('Possible secret at'))?.[1]
+      expect(repairNotice).toContain(`${file}:3,4`)
+      expect(repairNotice).not.toContain(fixture)
+      expect(git(folder!, 'rev-parse', 'HEAD')).toBe(original)
+      expect(git(repo, 'rev-parse', branch!)).toBe(original)
+
+      if (outcome === 'still present') {
+        const blocked = await ctx.work.approve(item.id, true)
+        expect(reviewExit(blocked.reviewNotice).kind).toBe('person')
+        await ctx.repair.pass()
+        const questions = ctx.coordinator.messages(item.projectId).filter(message => message.kind === 'question' && message.to === 'person')
+        expect(questions).toEqual([expect.objectContaining({ detail: expect.stringContaining(`${another}:2`) })])
+        expect(questions[0]?.detail).not.toContain(fixture)
+        expect(ctx.work.states()).toEqual([])
+        expect(git(folder!, 'rev-parse', 'HEAD')).toBe(original)
+        return
+      }
+
+      let recorded: string | undefined
+      reply = async function* (request) {
+        const workspace = request.workspace!.folder
+        expect(git(workspace, 'merge-base', 'HEAD', main)).toBe(main)
+        recorded = git(workspace, 'show', `HEAD:${file}`)
+        yield 'Checked the fixture against the latest main.'
+      }
+      ctx.work.sendBack(item.id, 'Check the fixture against the latest main.')
+      await settled()
+      expect(recorded).toBe(clean.trim())
+      expect(git(folder!, 'status', '--porcelain')).toBe('')
+      expect((await ctx.work.approve(item.id)).status).toBe('Done')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 
   it('isolates concurrent tasks and reuses a saved worktree when sent back', async () => {
     const repo = join(dataDir, 'repo')

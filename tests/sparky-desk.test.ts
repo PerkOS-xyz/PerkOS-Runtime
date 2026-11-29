@@ -2233,6 +2233,99 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it.each(['Home', 'project'])('sends a Review task back to its builder after confirmation in %s chat', async chat => {
+    const ctx = await core(true)
+    try {
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const builder = ctx.bots.create({ name: 'Checkout builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page', agentId: builder.id, status: 'Review' })
+      const start = vi.spyOn(ctx.work, 'start')
+      const note = 'Fix the checkout total for discounted orders.'
+      const home = chat === 'Home'
+      const request = (home ? 'Sparky Admin, could you please send ' + task.code + ' back' : 'Please send back the task ' + task.code)
+        + ' to its builder with this note: ' + note
+      const target = home ? { project: project.id, task: task.code } : { task: task.code }
+      answer = runtimeRequest => {
+        if (home && requests.length === 1) {
+          return 'The app adds the send-back when you confirm.\nPROPOSE: '
+            + JSON.stringify([{ ...target, kind: 'update', prompt: note }])
+        }
+        if (home) expect(runtimeRequest.bot.instructions).toContain('Copy the person’s feedback into the send-back note.')
+        return 'PROPOSE: ' + JSON.stringify([{ ...target, kind: 'send-back', note }])
+      }
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const { turnId } = (home ? api['home.send']!(request) : api['projects.sparky.send']!(project.id, request)) as { turnId: string }
+      const chatId = home ? sparkyOf(ctx.bots.list())!.id : sparkyChatId(project.id)
+      const reply = () => ctx.chats.history(chatId).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      expect(requests[0]?.bot.instructions).toContain(home
+        ? '{"project":"project-id","kind":"send-back","task":"TASK-2"'
+        : '{"kind":"send-back","task":"TASK-2","note":"the person’s feedback"}')
+      expect(reply()?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
+        { label: expect.stringContaining('Send back ' + task.code), details: [note] },
+      ] })
+      expect(reply()?.content).not.toContain('The app adds the send-back')
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(start).not.toHaveBeenCalled()
+
+      if (home) await api['home.decideProposal']!(turnId, true, 'button')
+      else await api['projects.sparky.decideProposal']!(project.id, turnId, true, 'button')
+      expect(start).toHaveBeenCalledExactlyOnceWith(task.id, AT_THE_WINDOW.for)
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'In progress', agentId: builder.id, feedback: note, feedbackBy: 'person' })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('drops the send-back promise when Home cannot make the requested card', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const offered = await offerAtHome(ctx, [{ project: project.id, task: task.code, kind: 'update', priority: 'High' }],
+        'Send back ' + task.code + '.', 'The app adds the send-back when you confirm.')
+      expect(offered.reply?.card).toBeUndefined()
+      expect(offered.reply?.content).toContain('No send-back was proposed for ' + task.code)
+      expect(offered.reply?.content).not.toContain('when you confirm')
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', priority: task.priority })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['Home', 'project'])('releases a waiting task to the routing computer without changing its waits in %s chat', async chat => {
+    const ctx = await core(true)
+    try {
+      const { project, task: parent } = stuck(ctx)
+      const outsideProject = ctx.projects.create({ orgId: project.orgId, name: 'Catalogue' })
+      const outsideParent = ctx.projects.createTask({ projectId: outsideProject.id, name: 'Update discounts' })
+      const self = ctx.nodes.self()
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
+      linkPeer(ctx)
+      const task = ctx.projects.createTask({
+        projectId: project.id, name: 'Menu', agentId: 'codex', ownerNode: peer.id, parents: [parent.id],
+        outsideWaits: [{ projectId: outsideProject.id, task: outsideParent.id }],
+      }, AT_THE_WINDOW.for)
+      expect(task.pin).toEqual({ nodeId: peer.id, agentId: 'codex' })
+      const release = { kind: 'update', task: task.code, router: true }
+      const request = 'Release ' + task.code + ' from its fixed agent and let the routing computer place it.'
+      const proposal = chat === 'Home'
+        ? await offerAtHome(ctx, [{ project: project.id, ...release }], request)
+        : await offer(ctx, project.id, [release], undefined, request)
+      const reply = chat === 'Home' ? ctx.chats.history(sparkyOf(ctx.bots.list())!.id).at(-1)
+        : ctx.sparkyDesk.history(project.id).at(-1)
+      expect(reply?.card).toMatchObject({ kind: 'proposal', rows: [
+        { label: expect.stringContaining('Let the routing computer place ' + task.code) },
+      ] })
+      expect(ctx.projects.task(task.id)?.pin).toEqual(task.pin)
+      await proposal.decide(true)
+
+      const released = ctx.projects.task(task.id)!
+      expect(released).toMatchObject({
+        status: 'Backlog', ownerNode: self.id, parents: [parent.id],
+        outsideWaits: [{ projectId: outsideProject.id, taskId: outsideParent.id }],
+        placement: { at: expect.any(Number) },
+      })
+      expect(released.pin).toBeUndefined()
+      expect(released.agentId).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['Home', 'project'])('keeps the full %s reply above the reason a task move was refused', async chat => {
     const ctx = await core(true)
     try {
@@ -3085,7 +3178,8 @@ describe('Sparky proposals', () => {
     const ctx = await core(true)
     const remoteDir = join(dataDir, 'destination')
     const remote = await core(true, remoteDir)
-    const prepare = vi.spyOn(git, 'worktreeAdd').mockRejectedValueOnce(new Error('Cannot create task folder'))
+    const failure = new Error('Cannot create task folder')
+    const prepare = vi.spyOn(git, 'worktreeAdd').mockRejectedValueOnce(failure).mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
     try {
       const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Coffee shop' })
       const origin = project.folder!
@@ -3098,8 +3192,9 @@ describe('Sparky proposals', () => {
       await api['tasks.start']!(task.id)
       await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({
         status: 'Backlog', dispatchState: 'failed', firstStartedAt: expect.any(Number), startedBy: expect.any(String),
-        error: 'Could not prepare the task branch. Check Git in the task folder. Then press Start.',
+        error: 'Could not prepare the task branch. Check Git in the task folder. Cannot create task folder. Then press Start.',
       }), { timeout: 5_000 })
+      expect(prepare).toHaveBeenCalledTimes(3)
       expect(ctx.projects.task(task.id)?.worktree).toBeUndefined()
       expect(ctx.projects.task(task.id)?.attempt).toBeUndefined()
 
