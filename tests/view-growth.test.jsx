@@ -14,6 +14,7 @@ const START = Date.UTC(2026, 10, 28, 12)
 const project = { id: 'view-growth', orgId: 'org', name: 'Launch', goal: '', review: 'reviewer', createdAt: START, updatedAt: START }
 const sparky = { id: 'sparky', name: 'Sparky', role: 'coordinator', runtime: 'echo', model: '', instructions: '' }
 const builder = { ...sparky, id: 'builder', name: 'Builder', role: 'Builder' }
+const team = [builder]
 const noop = () => {}
 
 const board = Array.from({ length: BOARD_SIZE }, (_, index) => ({
@@ -125,7 +126,7 @@ it('keeps the long Sparky transcript bounded and settled across board changes', 
 
 it('keeps the long project chat bounded and settled across board changes', async () => {
   await checkBoardChanges('Project Chat',
-    tasks => <ProjectChat project={project} sparky={sparky} team={[builder]} tasks={tasks} work={[]} history={history}
+    tasks => <ProjectChat project={project} sparky={sparky} team={team} tasks={tasks} work={[]} history={history}
       answering={() => false} onSpeaker={noop} onSend={noop} onCleared={noop} />,
     () => container.querySelector('.room-pick-count')?.textContent,
     running => String(BOARD_SIZE - Number(running)),
