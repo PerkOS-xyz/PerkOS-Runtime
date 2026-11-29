@@ -82,7 +82,7 @@ export function canRepairTask(sparky = true, repair?: Pick<TaskRepair, 'count'>,
 /** The most times one approval is merged again by itself. */
 export const MERGE_AGAIN_TRIES = 4
 const MERGE_AGAIN_MS = 2 * 60_000
-const UNTOUCHED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
+const MERGE_AGAIN_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60_000)
 /** A merge notice older than this, with no merge under way on this computer, was cut short by a restart. */
 export const MERGE_RUNNING_MS = MERGE_AGAIN_MS
 export const PERSON_APPROVED = 'Approved by the person.'
@@ -121,6 +121,10 @@ export const MERGE_BASE_MOVED = 'Main moved while merging. Checking again.'
 export const MERGE_BASE_MOVED_STOP = 'Main moved during five merge attempts.'
 export const MERGE_BASE_MOVED_BLOCK = `Waiting for you: ${MERGE_BASE_MOVED_STOP}`
 
+export function isMergeBaseMoveLimit(notice: string | undefined): boolean {
+  return notice === MERGE_BASE_MOVED_STOP || notice === MERGE_BASE_MOVED_BLOCK
+}
+
 /** GitHub's merge response, including the wrapper stored by older versions. */
 export function isMergeBaseMoved(reason: string | undefined): boolean {
   return /^(?:Waiting for you: )?(?:GitHub could not merge pull request: )?(?:gh: )?(?:the )?(?:base branch was modified|head branch (?:is|was) out of date|head branch (?:is|was) not up[ -]to[ -]date)(?=$|[.!\s])/i.test(reason ?? '')
@@ -152,7 +156,7 @@ export function isMergeTurnWaiting(notice: string | undefined): boolean {
 }
 
 const MERGE_CHECKS_RUNNING = /^(Waiting for checks on |Running merge checks(?:$| together with ))/
-export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|^(Waiting for the project merge turn(?: |$)|Main moved while merging\\. Checking again\\.$)`)
+export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|^(Waiting for the project merge turn(?: |$)|Main moved while merging\\. Checking again\\.$|Main moved during five merge attempts\\.$)`)
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
@@ -167,8 +171,8 @@ export function mergeAgainAfter(notice: string | undefined, tries: number): numb
   if (isMergeTurnRetry(notice)) return MERGE_TURN_RETRY_MS
   if (isMergeTurnWaiting(notice) || isMergeBaseMoved(notice)) return 0
   if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
-  if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return UNTOUCHED_WAITS_MS[Math.min(tries, UNTOUCHED_WAITS_MS.length - 1)]
-  if (UNTOUCHED_FAILURES.test(notice ?? '')) return tries < MERGE_AGAIN_TRIES ? UNTOUCHED_WAITS_MS[tries] : undefined
+  if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return MERGE_AGAIN_WAITS_MS[Math.min(tries, MERGE_AGAIN_WAITS_MS.length - 1)]
+  if (isMergeBaseMoveLimit(notice) || UNTOUCHED_FAILURES.test(notice ?? '')) return MERGE_AGAIN_WAITS_MS[tries]
   if (tries >= MERGE_AGAIN_TRIES) return undefined
   if (notice === undefined || MERGE_AGAIN_NOTICES.test(notice)) return MERGE_AGAIN_MS
   return MERGE_RUNNING.test(notice) ? 0 : undefined
@@ -221,7 +225,8 @@ export function commitSecretDetails(notice: string | undefined): string | undefi
 
 export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Main moved while merging\. Checking again\.$/, kind: 'none', reason: 'main moved while merging' },
-  { match: /^Waiting for you: Main moved during five merge attempts\.$/, kind: 'person', reason: 'main moved during five merge attempts' },
+  { match: /^Main moved during five merge attempts\.$/, kind: 'none', reason: 'main moved during five merge attempts' },
+  { match: /^Waiting for you: Main moved during five merge attempts\.$/, kind: 'person', reason: 'main moved during five merge attempts', waitMs: 0 },
   { match: /^Computer is draining for an app update\.$/, kind: 'retry', reason: 'the computer is updating' },
   { match: BUILD_SIZE_MATCH, kind: 'retry', reason: 'the change needs sizing before review' },
   { match: /^Waiting for you: the builder still declined after a size retry\./, kind: 'person', reason: 'the builder still declined after a size retry' },
@@ -374,6 +379,7 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   if (notice === MERGE_BASE_MOVED || isMergeBaseMoved(notice)) return MERGE_BASE_MOVED
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice) || notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
+    if (isMergeBaseMoveLimit(notice)) return `${MERGE_BASE_MOVED_STOP} The merge runs again by itself.`
     return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'
   }
   // Reviewers were found and none of them can review where it runs. One that can may still be on a computer that
