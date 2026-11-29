@@ -51,8 +51,15 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
   const candidates = [...pending.values()].flat()
   ctx.oplog.deferRollback(candidates)
   let peers = ctx.nodes.list()
-  const linked = peers.map(peer => peer.id)
-  if (candidates.length > 0 && linked.length > 0) {
+  const linked = new Set(peers.map(peer => peer.id))
+  // Computers that joined this listener are saved with devices, even while offline.
+  const devices = readJson(join(dataDir, 'devices.json'), [])
+  if (Array.isArray(devices)) {
+    for (const device of devices as Array<{ nodeId?: string } | null>) {
+      if (typeof device?.nodeId === 'string' && device.nodeId !== node) linked.add(device.nodeId)
+    }
+  }
+  if (candidates.length > 0 && peers.length > 0) {
     const signal = AbortSignal.timeout(10_000)
     // Node links start asynchronously. Limit time spent starting reads,
     // then let any outstanding RPC finish under the link's own timeout.
@@ -74,13 +81,13 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
     }))
   }
   const missing = ctx.oplog.missingRollbackOps(candidates)
-  const waiting = linked.length === 0 ? [] : missing
+  const waiting = linked.size === 0 ? [] : missing
   const previous = saved.filter(entry => entry.recovery !== recovery)
   if (waiting.length > 0 || previous.length < saved.length) {
-    if (waiting.length > 0) previous.push({ recovery, before: restore.before, peers: linked, ops: waiting })
+    if (waiting.length > 0) previous.push({ recovery, before: restore.before, peers: [...linked], ops: waiting })
     writeJson(pendingFile, previous)
   }
-  const lost = linked.length === 0 ? ctx.oplog.reserveLost(missing, recovery) : 0
+  const lost = linked.size === 0 ? ctx.oplog.reserveLost(missing, recovery) : 0
   const count = waiting.length
   const msg = count > 0
     ? `The update rolled back and ${count} local log ${count === 1 ? 'change is' : 'changes are'} pending recovery from linked computers.`

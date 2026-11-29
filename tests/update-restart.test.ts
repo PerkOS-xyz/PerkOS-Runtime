@@ -12,6 +12,7 @@ import { writeJson } from '../src/main/core/store'
 import { restoreMarker } from '../src/main/core/update-backup'
 import { pendingRollbackFile, recoverUpdate } from '../src/main/core/update-restore'
 import { restartAfterUpdate } from '../src/main/update-restart'
+import { legacyComputer } from './link-fixture'
 import { sharedData } from './shared-data'
 
 vi.mock('node:child_process', async importOriginal => ({
@@ -110,7 +111,7 @@ it('waits for the old PID, folder owner and port before launching', async () => 
   expect(launched).toEqual(['npm run start'])
 })
 
-it.each(['offline peer', 'no peers'])('recovers the rolled-back log with %s', async links => {
+it.each(['offline outgoing peer', 'offline incoming peer', 'no peers'])('recovers the rolled-back log with %s', async links => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-update-restore-'))
   const ctx = new Context()
   const restarted = new Context()
@@ -126,9 +127,9 @@ it.each(['offline peer', 'no peers'])('recovers the rolled-back log with %s', as
     const [missing] = new OpLog(failed, node, transactor(failed)).write('global', 'task', 't1', { name: 'Written before rollback' })
     failed.close()
     writeJson(restoreMarker(dataDir), { discarded, before })
-    if (links === 'offline peer') {
+    if (links === 'offline outgoing peer') {
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'peer', name: 'Peer', state: 'offline', url: 'ws://peer', linkedAt: 1, queued: [] }])
-    }
+    } else if (links === 'offline incoming peer') legacyComputer(dataDir, 'Peer', 'peer')
 
     await recoverUpdate(ctx, dataDir)
     expect(existsSync(restoreMarker(dataDir))).toBe(false)
