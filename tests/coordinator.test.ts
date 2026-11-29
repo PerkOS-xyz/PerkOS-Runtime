@@ -27,6 +27,7 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Secrets } from '../src/main/core/secrets'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
 import { settledBy } from '../src/shared/sparky-notes'
@@ -475,6 +476,139 @@ describe('Sparky\'s decision about a failing task', () => {
 })
 
 describe('the lead of a project', () => {
+  async function escalationPair() {
+    const builder = (await machine()).ctx
+    const backup = (await machine()).ctx
+    const project = builder.projects.create({ orgId: builder.orgs.active(), name: 'Shared build' })
+    backup.projects.adopt(project)
+    const scope = `project:${project.id}`
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    sync(builder, backup)
+    sync(backup, builder)
+    const builderNode = builder.nodes.self().id
+    const backupNode = backup.nodes.self().id
+    vi.spyOn(builder.nodes, 'reachable').mockImplementation(() => new Set([backupNode]))
+    vi.spyOn(backup.nodes, 'reachable').mockImplementation(() => new Set([builderNode]))
+    return { builder, backup, project, scope, sync }
+  }
+
+  function addSettledMessages(ctx: Context, scope: string): void {
+    const now = Date.now()
+    ctx.oplog.writeBatch(scope, Array.from({ length: 51 }, (_, index) => ({
+      entity: 'coordination', id: `settled-${index}`, fields: { kind: 'question', to: 'person', text: 'Settled', ok: true, ts: now + index + 1 },
+    })))
+  }
+
+  it.each(['missing', 'expired', 'offline'])('lets a project peer decide when the lead is %s', async lead => {
+    const { builder, backup, project, scope, sync } = await escalationPair()
+    if (lead !== 'missing') {
+      builder.oplog.write(scope, 'lead', project.id, { holder: 'away', until: Date.now() + (lead === 'expired' ? -1 : 60_000) })
+    }
+    const agent = backup.bots.create({ name: 'Other builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+    await backup.roster.announce()
+    const consult = vi.spyOn(backup.work, 'consult').mockResolvedValue('{"action":"reassign","agent":"Other builder","note":"Try a different runner."}')
+    vi.spyOn(backup.projects, 'computerFolderReady').mockResolvedValue(true)
+    const origin = vi.spyOn(builder.work, 'consult')
+    const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
+    builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    expect(builder.coordinator.messages(project.id)).toEqual([expect.objectContaining({ kind: 'escalation', to: 'lead', taskId: task.id })])
+    expect(builder.coordinator.messages(project.id)[0]?.leadDeadline).toBeNull()
+
+    sync(builder, backup)
+    await backup.coordinator.decide()
+    sync(backup, builder)
+
+    expect(consult).toHaveBeenCalledOnce()
+    expect(origin).not.toHaveBeenCalled()
+    expect(builder.projects.task(task.id)).toMatchObject({ agentId: agent.id, ownerNode: backup.nodes.self().id })
+    expect(builder.coordinator.messages(project.id)).toEqual([expect.objectContaining({ kind: 'escalation', taskId: task.id, ok: true, answer: expect.stringContaining('Try a different runner.') })])
+    expect(builder.coordinator.lead(project.id)?.holder).toBe(lead === 'offline' ? 'away' : undefined)
+  })
+
+  it('hands an open escalation to the person if the lead disconnects and the backup cannot answer', async () => {
+    const { builder, backup, project, scope, sync } = await escalationPair()
+    const builderNode = builder.nodes.self().id
+    const backupNode = backup.nodes.self().id
+    vi.spyOn(builder.nodes, 'reachable').mockImplementation(() => new Set([backupNode, 'lead']))
+    const reachable = vi.spyOn(backup.nodes, 'reachable').mockImplementation(() => new Set([builderNode, 'lead']))
+    const consult = vi.spyOn(backup.work, 'consult').mockRejectedValue(new Error('Sparky is unavailable.'))
+    builder.oplog.write(scope, 'lead', project.id, { holder: 'lead', until: Date.now() + 60 * 60_000 })
+    const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builderNode })
+    builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    sync(builder, backup)
+    await backup.coordinator.decide()
+    const escalation = backup.coordinator.messages(project.id)[0]!
+    expect(escalation).toMatchObject({ to: 'lead', leadDeadline: expect.any(Number) })
+    expect(consult).not.toHaveBeenCalled()
+
+    reachable.mockImplementation(() => new Set([builderNode]))
+    backup.emit('nodes/changed', backup.nodes.list())
+    await backup.coordinator.decide()
+    expect(consult).toHaveBeenCalledOnce()
+    expect(backup.coordinator.messages(project.id)).toEqual([expect.objectContaining({ id: escalation.id, to: 'person', text: escalation.text })])
+  })
+
+  it('wakes at ten minutes, shows the stop, and hands off despite a late lead reply', async () => {
+    const { builder, backup, project, scope, sync } = await escalationPair()
+    await backup.plugin(SparkyDesk, { dataDir: folders.at(-1)! })
+    let reply!: (answer: string) => void
+    const waiting = new Promise<string>(resolve => { reply = resolve })
+    const lead = vi.spyOn(builder.work, 'consult').mockReturnValue(waiting)
+    const consult = vi.spyOn(backup.work, 'consult').mockResolvedValue('{"action":"ask","question":"Which runner should we use?"}')
+    const stopCards = () => backup.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    try {
+      builder.coordinator.take(project.id)
+      const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
+      builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+      addSettledMessages(builder, scope)
+      sync(builder, backup)
+      const escalation = backup.coordinator.messages(project.id).at(-1)!
+      expect(escalation.leadDeadline).toBe(escalation.ts + 10 * 60_000)
+
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      expect(lead).toHaveBeenCalledOnce()
+      expect(consult).not.toHaveBeenCalled()
+      expect(stopCards()).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(1)
+      await backup.coordinator.decide()
+      expect(consult).toHaveBeenCalledOnce()
+      expect(stopCards()).toEqual([expect.objectContaining({ content: expect.stringContaining('The runner stopped.') })])
+      expect(backup.oplog.get(scope, 'coordination', escalation.id)).toMatchObject({ ok: true, answer: 'Sparky asked you about it.' })
+      expect(backup.coordinator.messages(project.id).filter(message => message.taskId === task.id)).toEqual([
+        expect.objectContaining({ kind: 'question', to: 'person', from: backup.nodes.self().id, taskId: task.id, text: 'Which runner should we use?' }),
+      ])
+
+      reply('{"action":"ask","question":"Late answer from the lead"}')
+      await builder.coordinator.decide()
+      expect(builder.coordinator.messages(project.id).filter(message => message.taskId === task.id)).toEqual([expect.objectContaining({ id: escalation.id, leadDeadline: null })])
+      sync(backup, builder)
+      expect(builder.coordinator.messages(project.id).filter(message => message.taskId === task.id && message.kind === 'question')).toHaveLength(1)
+      expect(builder.coordinator.lead(project.id)).toEqual(backup.coordinator.lead(project.id))
+    } finally {
+      reply('')
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps an old open question available to the settling loop beyond the newest 50 messages', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Long history' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Finish setup' })
+    const question = ctx.coordinator.ask(task, 'Which setup should we use?')
+    const scope = `project:${project.id}`
+    addSettledMessages(ctx, scope)
+    const messages = ctx.coordinator.messages(project.id)
+    expect(messages).toHaveLength(51)
+    expect(messages.at(-1)).toMatchObject({ id: question, text: 'Which setup should we use?' })
+    expect(messages.some(message => message.id === 'settled-0')).toBe(false)
+
+    ctx.projects.record(task.id, { status: 'Done' })
+    expect(ctx.oplog.get(scope, 'coordination', question)).toMatchObject({ ok: true, answer: expect.stringContaining('is done') })
+    expect(ctx.coordinator.messages(project.id)).toHaveLength(50)
+  })
+
   it('sends a failing task to the person when nobody leads, and to the lead, who gives it to another agent, once it does', async () => {
     const { ctx } = await machine()
     const claude = ctx.bots.create({ ...agent, name: 'Claude' })

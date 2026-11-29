@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CoordinationMessage, Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { Coordinator } from '../src/main/core/coordinator'
+import { Coordinator, type CoordinationMessageView } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Home } from '../src/main/core/home'
 import { LiveTurns } from '../src/main/core/live'
@@ -207,7 +207,7 @@ describe('test notice API', () => {
 describe('waiting counts by task id', () => {
   const input = { projectId: 'p', projectName: 'Runtime', self: 'laptop', hub: true, messages: [] as CoordinationMessage[] }
   const board = (...tasks: Array<Partial<Task>>): Task[] => tasks.map(fields => task({ status: 'Backlog', result: undefined, ...fields }))
-  const escalation = (fields: Partial<CoordinationMessage>): CoordinationMessage => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ...fields } as CoordinationMessage)
+  const escalation = (fields: Partial<CoordinationMessageView>): CoordinationMessageView => ({ id: 'm1', kind: 'escalation', from: 'laptop', fromName: 'Laptop', to: 'lead', text: 'It stopped.', ts: 1, ...fields })
 
   it('explains a hold when the person queue reaches its own cap', () => {
     const tasks = board(...Array.from({ length: 4 }, (_, index) => ({ id: `person-${index}`, status: 'Review' as const, reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })))
@@ -223,11 +223,20 @@ describe('waiting counts by task id', () => {
     expect(waiting).toMatchObject({ count: 1, taskIds: ['t1'], items: [{ id: 't1', kind: 'conflicts' }], notice: { title: 'TASK-4 Menu has an alert in Runtime', body: 'Changed on two computers' } })
   })
 
-  it('counts a task that stopped trying only while the lead is not still deciding it', () => {
+  it('shows a stopped task when no lead is online or the lead’s ten minutes are up', () => {
     const tasks = board({ id: 't1', code: 'TASK-9', name: 'Fix', dispatchState: 'failed', error: 'No model answered' })
-    expect(waitingNotice({ ...input, tasks })).toMatchObject({ count: 1, notice: { title: 'TASK-9 Fix has an alert in Runtime', body: 'Stopped trying: No model answered' } })
-    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1' })] }).count).toBe(0)
-    expect(waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1', ok: true })] }).count).toBe(1)
+    const stopped = { count: 1, notice: { title: 'TASK-9 Fix has an alert in Runtime', body: 'Stopped trying: No model answered' } }
+    const notice = (fields: Partial<CoordinationMessageView>) => waitingNotice({ ...input, tasks, messages: [escalation({ taskId: 't1', ...fields })] })
+    const start = Date.now()
+    const deadline = start + 10 * 60_000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(deadline - 1)
+    try {
+      expect(notice({ ts: start, leadDeadline: null })).toMatchObject(stopped)
+      expect(notice({ ts: start, ok: true })).toMatchObject(stopped)
+      expect(notice({ ts: start, leadDeadline: deadline })).toMatchObject({ count: 0, notice: undefined })
+      clock.mockReturnValue(deadline)
+      expect(notice({ ts: start, leadDeadline: deadline })).toMatchObject(stopped)
+    } finally { clock.mockRestore() }
   })
 
   it('counts a stopped task once when Sparky then asks the person about it', () => {

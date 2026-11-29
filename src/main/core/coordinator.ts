@@ -14,9 +14,9 @@ import { readTaskAttempt, taskJournal } from './attempt-journal'
  * another computer goes to the lead when that computer can reach it; when it
  * cannot (the lead is offline, or not linked to it), it takes the turn.
  *
- * A computer whose task failed twice in a row escalates it to the lead, or to
- * the person when nobody leads. The lead's Sparky either gives the task to
- * another agent, on any computer, or asks the person one question. Each
+ * A computer whose task failed twice in a row escalates it. The online lead
+ * has ten minutes to answer before another project computer can take over.
+ * Sparky either gives the task to another agent or asks the person. Each
  * message is an entity `coordination` in the project's scope, so every
  * computer on the project and the person see the same ones.
  */
@@ -50,7 +50,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** Who leads a project, or its messages, changed. */
-    'coordination/changed'(projectId: string, lead: ProjectLead | undefined, messages: CoordinationMessage[]): void
+    'coordination/changed'(projectId: string, lead: ProjectLead | undefined, messages: CoordinationMessageView[]): void
   }
 }
 
@@ -61,7 +61,8 @@ const RETHINK = 'rethink'
 export const RETHINK_NOTICE = roundTwoRethinking
 /** How long the lead holds the turn after it last planned or decided. */
 export const LEAD_MS = 24 * 60 * 60_000
-/** The most messages a project keeps showing; older settled ones are left in the log. */
+const ESCALATION_WAIT_MS = 10 * 60_000
+/** Keep the newest messages and any older ones still open. */
 const SHOWN = 50
 const RULE_PROPOSAL_MS = 14 * 24 * 60 * 60_000
 const ruleKey = (rule: string): string => rule.trim().toLowerCase().replace(/^\d+\.\s+/, '')
@@ -69,6 +70,19 @@ const ruleKey = (rule: string): string => rule.trim().toLowerCase().replace(/^\d
 
 const same = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase()
 const short = (name: string): string => (/[’']s\s+(.+)$/.exec(name)?.[1] ?? name).trim()
+
+/** The deadline for an open escalation, or null when a lead no longer has the turn. */
+export type CoordinationMessageView = CoordinationMessage & { leadDeadline?: number | null }
+
+function openEscalation(message: CoordinationMessage): boolean {
+  return message.kind === 'escalation' && message.to === 'lead' && message.ok !== true
+}
+
+function leadDeadline(message: CoordinationMessage, lead: ProjectLead | undefined, now: number): number | undefined {
+  if (lead === undefined || !openEscalation(message)) return undefined
+  const deadline = Math.min(lead.until, message.ts + ESCALATION_WAIT_MS)
+  return deadline > now ? deadline : undefined
+}
 
 function readMessage(id: string, fields: Record<string, unknown>): CoordinationMessage | undefined {
   const kind = fields['kind']
@@ -192,11 +206,17 @@ export function readDecision(reply: string): Decision | undefined {
   return undefined
 }
 
-function sendMessage(ctx: Context, projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number; ruleBrief?: string }, id: string = randomUUID()): string {
+type NewMessage = Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number; ruleBrief?: string }
+
+function messageFields(ctx: Context, projectId: string, message: NewMessage) {
   const self = ctx.nodes.self()
   const task = message.taskId === undefined ? undefined : ctx.projects.task(message.taskId, projectId)
   const subject = task === undefined ? {} : { taskCode: task.code, taskAttempt: task.attempt ?? null }
-  ctx.oplog.write(projectScope(projectId), MESSAGE, id, { ...message, ...subject, from: self.id, fromName: self.name, ts: Date.now() })
+  return { ...message, ...subject, from: self.id, fromName: self.name, ts: Date.now() }
+}
+
+function sendMessage(ctx: Context, projectId: string, message: NewMessage, id: string = randomUUID()): string {
+  ctx.oplog.write(projectScope(projectId), MESSAGE, id, messageFields(ctx, projectId, message))
   return id
 }
 
@@ -241,6 +261,8 @@ export class Coordinator extends Service {
   static readonly inject = ['projects', 'oplog', 'db', 'nodes', 'work', 'roster', 'orgs', 'bots', 'runtimes']
 
   private deciding: Promise<void> | undefined
+  private readonly escalationWakes = new Map<string, ReturnType<typeof setTimeout> | undefined>()
+  private disposed = false
   private readonly rethinking = new Set<string>()
 
   private again = false
@@ -252,11 +274,28 @@ export class Coordinator extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'coordinator')
-    ctx.on('oplog/changed', scope => {
+    const refreshEscalations = (): void => {
+      for (const projectId of this.escalationWakes.keys()) this.publish(projectId)
+    }
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (scope === 'global' && (touched === undefined || touched.some(field => field.entity === 'node' && field.field === 'reachable'))) refreshEscalations()
       const projectId = scopeProject(scope)
       if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
-      ctx.emit('coordination/changed', projectId, this.lead(projectId), this.messages(projectId))
-      void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
+      this.publish(projectId)
+    })
+    ctx.on('nodes/changed', refreshEscalations)
+    ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') refreshEscalations() })
+    ctx.on('brakes/changed', () => { if (this.escalationWakes.size > 0) this.requestDecision() })
+    ctx.effect(() => {
+      for (const project of ctx.projects.list()) {
+        const messages = this.messages(project.id)
+        if (messages.some(openEscalation)) this.publish(project.id, messages)
+      }
+      return () => {
+        this.disposed = true
+        for (const timer of this.escalationWakes.values()) clearTimeout(timer)
+        this.escalationWakes.clear()
+      }
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
       this.escalate(projectId, tasks)
@@ -271,6 +310,25 @@ export class Coordinator extends Service {
     })
   }
 
+  private publish(projectId: string, messages = this.messages(projectId)): void {
+    clearTimeout(this.escalationWakes.get(projectId))
+    if (messages.some(openEscalation)) {
+      const deadline = messages.reduce((next, message) => Math.min(next, message.leadDeadline ?? Infinity), Infinity)
+      const timer = Number.isFinite(deadline) ? setTimeout(() => this.publish(projectId), Math.max(0, deadline - Date.now())) : undefined
+      timer?.unref()
+      this.escalationWakes.set(projectId, timer)
+      this.requestDecision()
+    } else {
+      this.escalationWakes.delete(projectId)
+    }
+    this.ctx.emit('coordination/changed', projectId, this.lead(projectId), messages)
+  }
+
+  private requestDecision(): void {
+    if (this.disposed) return
+    void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
+  }
+
   /** @returns who leads the project now, or undefined when nobody does. */
   lead(projectId: string): ProjectLead | undefined {
     const fields = this.ctx.oplog.get(projectScope(projectId), LEAD, projectId)
@@ -278,6 +336,11 @@ export class Coordinator extends Service {
     const until = fields?.['until']
     if (typeof holder !== 'string' || typeof until !== 'number' || until <= Date.now()) return undefined
     return { holder, holderName: typeof fields?.['holderName'] === 'string' ? fields['holderName'] : 'A computer', until }
+  }
+
+  private onlineLead(projectId: string, reachable: ReadonlySet<string>): ProjectLead | undefined {
+    const lead = this.lead(projectId)
+    return lead !== undefined && (lead.holder === this.ctx.nodes.self().id || reachable.has(lead.holder)) ? lead : undefined
   }
 
   /** Lead the project from here, for a day from now. */
@@ -317,15 +380,19 @@ export class Coordinator extends Service {
     return { roster, computers: roster.map(node => ({ name: node.name, ...(node.version === undefined ? {} : { version: node.version }), online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }
   }
 
-  /** @returns the project's messages, the newest first. */
-  messages(projectId: string): CoordinationMessage[] {
-    return this.ctx.oplog.list(projectScope(projectId), MESSAGE)
+  /** @returns the newest messages and all open messages, newest first. */
+  messages(projectId: string): CoordinationMessageView[] {
+    const messages = this.ctx.oplog.list(projectScope(projectId), MESSAGE)
       .flatMap(each => {
         const message = readMessage(each.id, each.fields)
         return message === undefined ? [] : [message]
       })
       .sort((a, b) => b.ts - a.ts)
-      .slice(0, SHOWN)
+      .filter((message, index) => index < SHOWN || message.ok !== true)
+    if (!messages.some(openEscalation)) return messages
+    const now = Date.now()
+    const lead = this.onlineLead(projectId, this.ctx.roster.reviewReachable())
+    return messages.map(message => openEscalation(message) ? { ...message, leadDeadline: leadDeadline(message, lead, now) ?? null } : message)
   }
 
   private ruleProposals(projectId: string) {
@@ -407,7 +474,7 @@ export class Coordinator extends Service {
       .finally(() => this.checkingRules.delete(projectId))
   }
 
-  private send(projectId: string, message: Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number }): string {
+  private send(projectId: string, message: NewMessage): string {
     return sendMessage(this.ctx, projectId, message)
   }
 
@@ -1116,62 +1183,102 @@ export class Coordinator extends Service {
     this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, settledBy: initiatorText(by) })
   }
 
-  /** A task this computer does that failed twice, and was not escalated for those failures yet, goes to the lead. */
+  /** Send one escalation for each stopped build. */
   private escalate(projectId: string, tasks: readonly Task[]): void {
     const self = this.ctx.nodes.self().id
-    const failed = tasks.filter(task => task.ownerNode === self && task.dispatchState === 'failed'
-      && task.commandBlockId === undefined)
+    const failed = tasks.filter(task => task.ownerNode === self && this.stillFailed(task))
     if (failed.length === 0) return
+    const project = this.ctx.projects.project(projectId)
+    if (project === undefined) return
     const scope = projectScope(projectId)
     const sent = this.ctx.oplog.list(scope, MESSAGE).filter(each => each.fields['kind'] === 'escalation')
-    for (const task of failed) {
-      if (sent.some(each => each.fields['taskId'] === task.id && each.fields['attempts'] === (task.failures ?? 0))) continue
-      const lead = this.lead(projectId)
-      this.send(projectId, {
+    const unsent = failed.filter(task => !sent.some(each => each.fields['taskId'] === task.id && each.fields['attempts'] === (task.failures ?? 0)))
+    if (unsent.length === 0) return
+    const reachable = this.ctx.projects.isLocalOnly(projectId) ? new Set<string>() : this.ctx.roster.reviewReachable()
+    const computerCanDecide = this.onlineLead(projectId, reachable) !== undefined || project.routingOrder?.some(id => reachable.has(id)) === true
+    this.ctx.oplog.writeBatch(scope, unsent.map(task => ({
+      entity: MESSAGE, id: randomUUID(), fields: messageFields(this.ctx, projectId, {
         kind: 'escalation',
-        to: lead === undefined ? 'person' : 'lead',
+        to: computerCanDecide ? 'lead' : 'person',
         taskId: task.id,
         attempts: task.failures ?? 0,
         text: `${task.name} stopped after failing${task.agentName === undefined ? '' : ` with ${task.agentName}`}: ${task.error ?? 'no reason given'}`,
-      })
-    }
+      }),
+    })))
   }
 
-  /** On the lead: decide every open escalation, one at a time. */
+  private stillFailed(task: Task, attempts?: unknown): boolean {
+    return task.status !== 'Done' && task.dispatchState === 'failed' && task.commandBlockId === undefined
+      && (typeof attempts !== 'number' || attempts === (task.failures ?? 0))
+  }
+
+  private escalationRoute(project: Project, message: CoordinationMessage) {
+    const self = this.ctx.nodes.self().id
+    const reachable = this.ctx.projects.isLocalOnly(project.id) ? new Set<string>() : this.ctx.roster.reviewReachable()
+    const lead = this.onlineLead(project.id, reachable)
+    if (lead !== undefined && leadDeadline(message, lead, Date.now()) !== undefined) {
+      return { node: lead.holder, leading: true, consult: true }
+    }
+    // Use the shared project order, giving a different computer the first chance to help the builder.
+    const order = [...(project.routingOrder ?? []), self].filter(id => id !== message.from)
+    const backup = [...order, message.from].find(id => id !== lead?.holder && (id === self || reachable.has(id)))
+    return { node: backup ?? lead?.holder, leading: false, consult: backup !== undefined }
+  }
+
+  /** Decide open escalations this computer is eligible to handle, one at a time. */
   async decide(): Promise<void> {
     if (this.deciding !== undefined) {
       this.again = true
       return this.deciding
     }
-    this.deciding = this.decideAll().finally(() => {
+    this.deciding = Promise.resolve().then(() => this.decideAll()).finally(() => {
       this.deciding = undefined
       if (this.again) {
         this.again = false
-        void this.decide().catch((error: unknown) => { this.ctx.get('log')?.error('coordinator.decide', 'coordinator.ts decide', error) })
+        this.requestDecision()
       }
     })
     return this.deciding
   }
 
   private async decideAll(): Promise<void> {
-    if (this.ctx.get('brakes')?.stopped === true) return
+    if (this.disposed || this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
-      if (this.lead(project.id)?.holder !== self) continue
       for (const message of this.messages(project.id)) {
-        if (message.kind !== 'escalation' || message.to !== 'lead' || message.ok === true || message.taskId === undefined) continue
+        if (this.disposed) return
+        if (!openEscalation(message) || message.taskId === undefined) continue
+        const scope = projectScope(project.id)
+        const saved = this.ctx.oplog.get(scope, MESSAGE, message.id)
+        if (saved?.to !== 'lead' || saved.ok === true) continue
+        const route = this.escalationRoute(project, message)
+        if (route.node !== self) continue
         const task = this.ctx.projects.task(message.taskId, project.id)
-        if (task === undefined) {
-          this.ctx.oplog.write(projectScope(project.id), MESSAGE, message.id, { ok: true, answer: 'The task was deleted.' })
-          continue
+        if (task === undefined || !this.stillFailed(task, saved.attempts)) {
+          this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer: task === undefined ? 'The task was deleted.' : 'The task is no longer stopped for this failure.' })
+        } else if (!route.consult) {
+          this.ctx.oplog.write(scope, MESSAGE, message.id, { to: 'person' })
+        } else {
+          await this.handle(project, task, message, route.leading)
         }
-        await this.handle(project, task, message)
       }
     }
   }
 
-  /** Ask the lead's Sparky about one failing task, and do what it decided. */
-  private async handle(project: Project, task: Task, message: CoordinationMessage): Promise<void> {
+  /** Ask this computer's Sparky about one failing task, then apply its decision if it still has the turn. */
+  private async handle(project: Project, task: Task, message: CoordinationMessage, leading: boolean): Promise<void> {
+    const scope = projectScope(project.id)
+    const mayDecide = (): boolean => {
+      if (this.disposed) return false
+      const saved = this.ctx.oplog.get(scope, MESSAGE, message.id)
+      const current = this.ctx.projects.task(task.id, project.id)
+      const board = this.ctx.projects.project(project.id)
+      if (saved?.to !== 'lead' || saved.ok === true || board === undefined || current === undefined
+        || !this.stillFailed(current, saved.attempts) || current.ownerNode !== task.ownerNode || current.attempt?.attemptId !== task.attempt?.attemptId
+        || this.ctx.get('brakes')?.stopped === true) return false
+      const route = this.escalationRoute(board, message)
+      return route.node === this.ctx.nodes.self().id && route.consult && route.leading === leading
+    }
     const { roster, computers } = this.team(project)
     const prompt = [
       `You are Sparky, the coordinator of the project "${project.name}". A task stopped after failing twice.`,
@@ -1185,26 +1292,48 @@ export class Coordinator extends Service {
       '{"action":"reassign","agent":"agent name","computer":"computer name","note":"one sentence for the person"}',
       '{"action":"ask","question":"one short question for the person"}',
     ].filter(line => line !== '').join('\n\n')
-    const reply = await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id, 'repair').catch(this.caught('coordinator.ts reassign', ''))
+    const now = Date.now()
+    const remaining = leading ? (leadDeadline(message, this.lead(project.id), now) ?? now) - now : 120_000
+    const signal = AbortSignal.timeout(Math.min(120_000, remaining))
+    let onAbort: () => void = () => undefined
+    let reply: string
+    try {
+      reply = await Promise.race([
+        this.ctx.work.consult(prompt, signal, task.id, 'repair'),
+        new Promise<string>(resolve => {
+          onAbort = () => resolve('')
+          signal.addEventListener('abort', onAbort, { once: true })
+        }),
+      ]).catch(this.caught('coordinator.ts reassign', ''))
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+    }
     const decision = readDecision(reply)
-    const scope = projectScope(project.id)
-    this.take(project.id)
-    if (decision?.action === 'reassign') {
+    if (decision?.action === 'reassign' && this.ctx.projects.boardColumns(project.id) === undefined) {
       const computer = roster.find(node => decision.computer !== '' && (same(node.name, decision.computer) || same(short(node.name), decision.computer)))
       const found = (computer === undefined ? roster : [computer]).flatMap(node => node.agents.filter(agent => same(agent.name, decision.agent)).map(agent => ({ node, agent })))
         // A reviewer agent never builds: with it as the builder, nobody is left to review.
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
       if (found !== undefined && await this.ctx.projects.computerFolderReady(project.id, found.node.nodeId)) {
-        if (this.ctx.projects.task(task.id)?.dispatchState !== task.dispatchState) return
+        if (!mayDecide()) return
         this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
         const answer = `Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
         this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer })
+        if (leading) this.take(project.id)
         return
       }
     }
+    if (!mayDecide()) return
+    if (!leading && decision?.action !== 'ask') {
+      this.ctx.oplog.write(scope, MESSAGE, message.id, { to: 'person' })
+      return
+    }
     const question = decision?.action === 'ask' ? decision.question : `${task.name} keeps failing (${task.error ?? 'no reason given'}). What should change?`
-    this.send(project.id, { kind: 'question', to: 'person', taskId: task.id, text: question })
-    this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer: 'Sparky asked you about it.' })
+    this.ctx.oplog.writeBatch(scope, [
+      { entity: MESSAGE, id: `escalation-question:${message.id}`, fields: messageFields(this.ctx, project.id, { kind: 'question', to: 'person', taskId: task.id, text: question }) },
+      { entity: MESSAGE, id: message.id, fields: { ok: true, answer: 'Sparky asked you about it.' } },
+    ])
+    if (leading) this.take(project.id)
   }
 
   /**
