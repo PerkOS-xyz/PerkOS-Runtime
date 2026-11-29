@@ -2,10 +2,12 @@ import { type JournalEvent } from '../../shared/journal-events'
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { promisify } from 'node:util'
+import { dirname, join } from 'node:path'
+import { promisify, stripVTControlCharacters } from 'node:util'
 import { projectEnvironment } from './project-env'
 import { trackGitMutation } from './git'
+import { redact } from './log'
+import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
 import type { ComputerVersion, Project, UpdateAnswer } from '../../shared/contract'
@@ -29,16 +31,32 @@ export const assertInstallScripts = (output: string): void => {
   }
 }
 
+const secretName = /(?:auth|credential|password|passwd|secret|token|api[_-]?key|private[_-]?key)/i
+
+/** Redact before taking the tail so cutting a long command cannot expose part of a secret. */
+export function updateOutputTail(output: string): string {
+  let clean = stripVTControlCharacters(output).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
+    .replace(/(\b[a-z][\w+.-]*:\/\/)[^/\s]+@/gi, '$1[redacted]@')
+  const secrets = Object.entries(process.env).flatMap(([key, value]) => secretName.test(key) && value && value.length >= 4 ? [value] : [])
+  for (const secret of secrets.sort((a, b) => b.length - a.length)) clean = clean.replaceAll(secret, '[redacted]')
+  return clean.trim().split('\n').slice(-12).map(line => {
+    if (/\bnpm_[a-z0-9]{20,}\b|\bbasic\s+[a-z0-9+/=]{8,}|(?:auth(?:orization)?|credential|password|passwd|secret|token|api[_-]?key)\s*["']?\s*[:=]\s*\S+/i.test(line)) return '[redacted]'
+    return String(redact(line))
+  }).join('\n').slice(-960).trimStart()
+}
+
 const execute = promisify(execFile)
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
     const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: updateEnvironment() })
     const result = command === 'git' ? await trackGitMutation(cwd, args, run) : await run()
-    if (command === 'npm' && args[0] === 'install') assertInstallScripts(result.stdout + '\n' + result.stderr)
+    if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) assertInstallScripts(result.stdout + '\n' + result.stderr)
     return result.stdout.trim()
   } catch (error) {
     const failure = error as Error & { stdout?: string; stderr?: string }
-    throw new Error([failure.message, failure.stdout, failure.stderr].filter(Boolean).join('\n').split('\n').slice(-20).join('\n'))
+    const output = [failure.stdout?.trim(), failure.stderr?.trim()].filter(Boolean).join('\n')
+    throw new Error(updateOutputTail(output || failure.message))
   }
 }
 
@@ -60,9 +78,14 @@ export interface UpdateRelaunch {
   beganStarts: number
 }
 
+type UpdateResult = { outcome: 'succeeded'; target: string } | { outcome: 'failed'; target: string; error: string }
+
+const UPDATE_RESULT_FILE = 'update-result.json'
+
 /** Source updates wait for their batch before reserving the computer for activation. */
 export class AutoUpdate {
-  readonly status: ComputerVersion
+  readonly status: ComputerVersion & { lastUpdate?: UpdateResult }
+  private readonly resultFile: string
   private readonly started = Date.now()
   private running = false
   private installing = false
@@ -108,6 +131,34 @@ export class AutoUpdate {
     this.lastTurnAt = options.lastTurnAt ?? -Infinity
     for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
+    this.resultFile = join(dirname(options.recoveryLog), UPDATE_RESULT_FILE)
+    try {
+      const saved = readJson(this.resultFile, undefined) as Partial<UpdateResult> | undefined
+      if (typeof saved?.target === 'string') {
+        if (saved.outcome === 'succeeded') this.setResult({ outcome: 'succeeded', target: saved.target })
+        else if (saved.outcome === 'failed' && typeof saved.error === 'string') this.setResult({ outcome: 'failed', target: saved.target, error: saved.error })
+      }
+    } catch (error) { options.log?.('update.step_failed', { step: 'read last update result', reason: updateOutputTail(String(error)) }) }
+  }
+
+  private setResult(result: UpdateResult): void {
+    this.status.lastUpdate = result
+    if (result.outcome === 'failed') this.status.updateError = result.error
+    else delete this.status.updateError
+  }
+
+  private saveResult(result: UpdateResult): void {
+    this.setResult(result)
+    try { writeJson(this.resultFile, result) }
+    catch (error) { this.options.log?.('update.step_failed', { step: 'save last update result', reason: updateOutputTail(String(error)) }) }
+  }
+
+  private recordFailure(target: string, stage: string, error: unknown): void {
+    this.failed = { target, at: Date.now() }
+    this.manual = false
+    const output = updateOutputTail(error instanceof Error ? error.message : String(error))
+    const heading = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}`
+    this.saveResult({ outcome: 'failed', target, error: output ? `${heading}\n${output}` : heading })
   }
   /**
    * True while an update waits for the computer to be free or is being put in
@@ -199,7 +250,8 @@ export class AutoUpdate {
   holdForGap(): boolean {
     if (this.takingGap) return true
     const now = Date.now()
-    if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.status.updateError
+    if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked
+      || (this.failed?.target === this.target && now - this.failed.at < retryMs)
       || this.forcedAt !== undefined || now < this.retryAt || !(this.manual || this.settled(now))
       || (!(this.batchMs > 0 && !this.manual && this.status.updateEvenWhenBusy !== false) && !this.options.canTakeGap?.())
       || this.waitForSparky()) return false
@@ -432,7 +484,6 @@ export class AutoUpdate {
         }
       }
       this.status.updatingTo = target.slice(0, 7)
-      delete this.status.updateError
       if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
       this.holdForGap()
       const due = this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
@@ -485,7 +536,16 @@ export class AutoUpdate {
       const changedLock = await git('diff', before, target, '--', 'package-lock.json') !== ''
       stage = 'npm install'
       if (changedLock) {
-        assertInstallScripts(await run(checkout, 'npm', ['install']))
+        try {
+          assertInstallScripts(await run(checkout, 'npm', ['install']))
+        } catch (error) {
+          this.options.log?.('update.step_failed', { step: stage, reason: updateOutputTail(String(error)) })
+          // npm install can rewrite the lockfile. Retry against the lockfile from the target checkout.
+          stage = 'restore lockfile for npm ci'
+          await run(checkout, 'git', ['restore', '--source=HEAD', '--', 'package-lock.json'])
+          stage = 'npm ci'
+          assertInstallScripts(await run(checkout, 'npm', ['ci']))
+        }
         // Electron's package has no install script: a fresh install has no binary until its own installer fetches it.
         stage = 'install Electron'
         await run(checkout, 'node', ['node_modules/electron/install.js'])
@@ -526,18 +586,17 @@ export class AutoUpdate {
       }
       stage = 'start recovery watchdog'
       const watchdog = join(temporary, 'watchdog.cjs')
-      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database }))
+      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, target, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database }))
       await run(this.options.root, 'node', ['-e', `const child = require('node:child_process').spawn(process.execPath, [${JSON.stringify(watchdog)}], { detached: true, stdio: 'ignore', env: process.env }); child.once('error', e => { throw e }); child.once('spawn', () => child.unref());`])
       stage = 'relaunch'
       ready = true
     } catch (error) {
-      await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
-      if (stage === 'fetch') this.logCheck({ reason: String(error).replace(/\s+/g, ' ').trim().slice(0, 240) })
-      else this.options.log?.('update.step_failed', { step: stage, reason: String(error) })
+      await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: updateOutputTail(String(rollbackError)) }))
+      const reason = updateOutputTail(String(error))
+      if (stage === 'fetch') this.logCheck({ reason: reason.replace(/\s+/g, ' ').trim().slice(0, 240) })
+      else this.options.log?.('update.step_failed', { step: stage, reason })
       if (stage === 'fetch' && !this.wantsUpdate) return
-      this.failed = { target, at: Date.now() }
-      this.manual = false
-      this.status.updateError = `Update to ${target.slice(0, 7) || 'latest main'} failed at ${stage}\n${error instanceof Error ? error.message : String(error)}`
+      this.recordFailure(target, stage, error)
     } finally {
       if (temporary) {
         // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
@@ -566,33 +625,33 @@ export class AutoUpdate {
           target, heldMergeChecks: this.heldMergeChecks.size, heldReviews: this.held.reviews.size,
           heldMs: Date.now() - this.gapAt,
         })
+        // The relaunch can exit this process before it returns. The watchdog records a failure if the new app cannot start.
+        this.saveResult({ outcome: 'succeeded', target })
         await this.options.relaunch({
           target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size, beganStarts: 0,
         })
       } catch (error) {
-        await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: String(rollbackError) }))
+        await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: updateOutputTail(String(rollbackError)) }))
         // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
         if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
-        this.options.log?.('update.step_failed', { step: 'relaunch', reason: String(error) })
-        this.failed = { target, at: Date.now() }
+        this.options.log?.('update.step_failed', { step: 'relaunch', reason: updateOutputTail(String(error)) })
         this.oneShot = false
-        this.manual = false
         this.sparkyRestartAccepted = false
         this.installing = this.running = false
         delete this.status.updatingTo
         delete this.status.updatePending
         this.releaseDrain()
-        this.status.updateError = `Update to ${target.slice(0, 7)} failed at relaunch\n${String(error)}`
-        this.publishStatus()
+        this.recordFailure(target, 'relaunch', error)
       }
+      this.publishStatus()
     }
   }
 }
 
 /** Runs outside Electron so quitting or a broken new binary cannot stop recovery. */
-export function recoveryScript(config: { root: string; temporary: string; before: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup }): string {
+export function recoveryScript(config: { root: string; temporary: string; before: string; target?: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup }): string {
   return `
-const { root, temporary, before, port, parent, folders, logFile, database } = ${JSON.stringify(config)};
+const { root, temporary, before, target, port, parent, folders, logFile, database } = ${JSON.stringify(config)};
 const fs = require('node:fs/promises');
 const { dirname, join } = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
@@ -629,6 +688,14 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     throw error;
   }
   try {
+    if (target) {
+      const resultFile = join(dataDir, ${JSON.stringify(UPDATE_RESULT_FILE)});
+      const error = 'Update to ' + target.slice(0, 7) + ' failed at relaunch\\nApp did not answer within 90 seconds';
+      try {
+        await fs.writeFile(resultFile + '.tmp', JSON.stringify({ outcome: 'failed', target, error }), { mode: 0o600 });
+        await fs.rename(resultFile + '.tmp', resultFile);
+      } catch { /* Silent: a failed result write must not stop rollback, which logs its own result below. */ }
+    }
     await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
     if (database) {
       const { file, snapshot, marker } = database;

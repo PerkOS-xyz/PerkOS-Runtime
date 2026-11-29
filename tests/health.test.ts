@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1122,6 +1123,44 @@ it('reports each computer and what kept failing on it, what still happens first'
   vi.setSystemTime(start + 76 * 60_000)
   expect(ctx.health.settle()).toBe(1)
   expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
+})
+
+it('shows the failed update output and each computer’s last update result in Health', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const { project: made } = project(ctx)
+  const self = ctx.nodes.rename('Laptop')
+  const current = { version: '0.0.1029', lastUpdate: { outcome: 'succeeded', target: 'abcdef0123' } }
+  const npmToken = randomUUID()
+  ctx.nodes.version = current
+  const studio: NodeView = {
+    id: 'studio', name: 'Studio', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1004',
+    updateError: `Update to abcdef0 failed at npm ci\r\n\x1b[31mnpm error code E401\x1b[0m\r\n_authToken=${npmToken}\r\nnpm error registry denied access`,
+  }
+  const mini: NodeView = { id: 'mini', name: 'Mini', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1028' }
+  const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
+
+  await ctx.health.watchComputers()
+
+  const report = await ctx.health.report()
+  const [notice] = questions(ctx, made.id)
+  expect(report.problems).toEqual([expect.objectContaining({ nodeId: studio.id, text: notice!.text, over: false })])
+  expect(notice!.text).toContain('npm error code E401\n[redacted]\nnpm error registry denied access')
+  expect(notice!.text).not.toContain('\x1b')
+  expect(notice!.text).not.toContain(npmToken)
+  expect(notice!.text).toContain([
+    '- Laptop · v0.0.1029 · Update to abcdef0 succeeded',
+    '- Mini · v0.0.1028 · No update result reported',
+    '- Studio · v0.0.1004 · Update to abcdef0 failed at npm ci',
+  ].join('\n'))
+  expect(report.computers).toMatchObject([
+    { nodeId: self.id, version: '0.0.1029' },
+    { nodeId: studio.id, version: '0.0.1004', updateError: expect.stringContaining('npm error code E401\n[redacted]') },
+    { nodeId: mini.id, version: '0.0.1028' },
+  ])
+
+  nodes.mockReturnValue([{ ...studio, updateError: 'Update to abcdef1 failed at npm ci\nnpm error code ENOSPC' }, mini])
+  await ctx.health.watchComputers()
+  expect(questions(ctx, made.id)).toMatchObject([{ id: notice!.id, text: expect.stringContaining('npm error code ENOSPC') }])
 })
 
 it('reads the reports of older versions, which did not name their computer by id', async () => {
