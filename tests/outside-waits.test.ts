@@ -4,10 +4,16 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { watchOutsideWaits } from '../src/main/core/outside-waits'
 import { Projects } from '../src/main/core/projects'
+import { PARENT_STUCK_MS, Repair } from '../src/main/core/repair'
+import { Roster } from '../src/main/core/roster'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
 import type { Task } from '../src/shared/contract'
 import { waitingFor } from '../src/shared/tasks'
 import { sharedData } from './shared-data'
@@ -31,7 +37,7 @@ beforeEach(async () => {
   endpoint = ctx.projects.createTask({ projectId: api.id, name: 'Endpoint', status: 'Review' })
   task = ctx.projects.createTask({ projectId: console.id, name: 'Connect', ownerNode: ctx.nodes.self().id,
     outsideWaits: [{ projectId: api.id, task: endpoint.id }] })
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
   watchOutsideWaits(ctx)
 })
 
@@ -77,4 +83,35 @@ it.each(['deleted task', 'missing project', 'remote owner', 'completed waiter'] 
   if (scenario === 'missing project') expect(blockers()).toHaveLength(1)
   if (scenario === 'deleted task') expect(blockers()).toEqual([])
   if (scenario === 'remote owner' || scenario === 'completed waiter') expect(write).not.toHaveBeenCalled()
+})
+
+it('asks the person about a cross-project stop from the waiting task’s owner and settles the question when it ends', async () => {
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Chats, { dataDir })
+  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Roster)
+  await ctx.plugin(Coordinator)
+  await ctx.plugin(Repair, { everyMs: 0 })
+  const peer = ctx.projects.createTask({ projectId: task.projectId, name: 'Peer task', outsideWaits: [{ projectId: endpoint.projectId, task: endpoint.id }] })
+  ctx.oplog.write(`project:${peer.projectId}`, 'task', peer.id, { ownerNode: 'peer' })
+  const open = () => ctx.coordinator.messages(task.projectId).filter(message => message.kind === 'question' && message.ok !== true)
+  const start = Date.now()
+  ctx.projects.record(endpoint.id, { status: 'Backlog', dispatchState: 'held', error: 'API needs an agent' })
+  vi.setSystemTime(start + PARENT_STUCK_MS - 1)
+  await ctx.repair.pass()
+  expect(open()).toEqual([])
+
+  vi.setSystemTime(start + PARENT_STUCK_MS)
+  expect(waits()?.[0]?.status).toBe('Review')
+  await ctx.repair.pass()
+  expect(open()).toEqual([expect.objectContaining({
+    to: 'person', taskId: task.id, text: expect.stringContaining(`API ${endpoint.code}`), detail: expect.stringContaining('remove this dependency'),
+  })])
+  const [question] = open()
+  await ctx.repair.pass()
+  expect(open().map(message => message.id)).toEqual([question?.id])
+  ctx.projects.record(endpoint.id, { dispatchState: null, error: null })
+  await ctx.repair.pass()
+  expect(open()).toEqual([])
+  expect(ctx.coordinator.messages(task.projectId).find(message => message.id === question?.id)?.ok).toBe(true)
 })

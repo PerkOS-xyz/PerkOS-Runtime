@@ -33,6 +33,7 @@ const machines: Array<{ ctx: Context; dir: string }> = []
 let asked: RuntimeChatRequest[] = []
 afterEach(async () => {
   vi.restoreAllMocks()
+  vi.useRealTimers()
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
   asked = []
 })
@@ -466,6 +467,51 @@ it('asks whether to drop the wait on a parent stuck for hours, and drops it on t
   expect(question?.action).toEqual({ kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id })
   ctx.coordinator.act(project.id, question!.id)
   expect(ctx.projects.task(child.id)?.parents ?? []).toEqual([])
+})
+
+it.each(['stopped', 'failed', 'held'] as const)('counts two hours from the first stop for a %s parent, even if its text changes', async state => {
+  const ctx = await machine(); const { project, task: parent } = board(ctx)
+  const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', parents: [parent.id], ownerNode: ctx.nodes.self().id })
+  const childQuestions = () => questions(ctx, project.id).filter(message => message.taskId === child.id)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const start = Date.now()
+  if (state === 'stopped') ctx.projects.record(parent.id, { status: 'Review', reviewNotice: 'Review stopped.' })
+  else ctx.projects.record(parent.id, { dispatchState: state, error: 'First error' })
+
+  vi.setSystemTime(start + PARENT_STUCK_MS - 60_000)
+  if (state === 'stopped') ctx.projects.record(parent.id, { reviewNotice: 'Waiting for you: no project checks configured' })
+  else ctx.projects.record(parent.id, { error: 'Updated error' })
+  vi.setSystemTime(start + PARENT_STUCK_MS - 1)
+  await ctx.repair.pass()
+  expect(childQuestions()).toEqual([])
+
+  vi.setSystemTime(start + PARENT_STUCK_MS)
+  await ctx.repair.pass()
+  const asked = childQuestions()
+  expect(asked).toHaveLength(1)
+  expect(asked[0]?.detail).toContain(state === 'stopped' ? 'no project checks configured' : 'Updated error')
+  await ctx.repair.pass()
+  expect(childQuestions().map(message => message.id)).toEqual(asked.map(message => message.id))
+})
+
+it('starts a new wait clock after a parent resumes work', async () => {
+  const ctx = await machine(); const { project, task: parent } = board(ctx)
+  const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', parents: [parent.id], ownerNode: ctx.nodes.self().id })
+  const childQuestions = () => questions(ctx, project.id).filter(message => message.taskId === child.id)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const start = Date.now()
+  ctx.projects.record(parent.id, { dispatchState: 'held', error: 'First stop' })
+  vi.setSystemTime(start + 40 * 60_000)
+  ctx.projects.record(parent.id, { status: 'In progress', dispatchState: 'working', error: null })
+  const second = start + 60 * 60_000
+  vi.setSystemTime(second)
+  ctx.projects.record(parent.id, { status: 'Backlog', dispatchState: 'held', error: 'Second stop' })
+  vi.setSystemTime(start + PARENT_STUCK_MS)
+  await ctx.repair.pass()
+  expect(childQuestions()).toEqual([])
+  vi.setSystemTime(second + PARENT_STUCK_MS)
+  await ctx.repair.pass()
+  expect(childQuestions()[0]?.detail).toContain('Second stop')
 })
 
 it('settles its own questions once the wait or the review they were about is over', async () => {

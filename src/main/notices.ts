@@ -6,7 +6,7 @@
  */
 import type { CoordinationMessage, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
-import { needsYou } from '../shared/needs-you'
+import { needsYou, waitingTasksLine } from '../shared/needs-you'
 import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, reviewExit } from '../shared/review-exits'
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
@@ -39,16 +39,19 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const byId = new Map(input.tasks.map(task => [task.id, task]))
   const texts = new Map(input.messages.map(message => [message.id, message.text.replace(/\s+/g, ' ').trim().slice(0, 160)]))
   // Each waiting task once, by id, whatever makes it wait.
-  const found = new Map<string, { kind: WaitingKind; reason: string }>()
+  const found = new Map<string, { kind: WaitingKind; reason: string; waitingTasks: number }>()
   let questionsCount = 0
   const selfRepair = input.review !== 'person' && input.sparky !== false
-  for (const item of needsYou({ id: input.projectId, selfRepair, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
+  for (const item of needsYou({ id: input.projectId, selfRepair, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self, includeHeld: true })) {
     if (item.taskId === undefined) { if (prefs.questions) questionsCount++; continue }
     const task = byId.get(item.taskId)
-    const kind: WaitingKind = task?.conflicts?.length ? 'conflicts' : task?.dispatchState === 'failed' ? 'stopped' : item.questionId !== undefined && texts.get(item.questionId) === item.reason ? 'questions' : 'review'
+    const question = item.questionId === undefined ? undefined : texts.get(item.questionId)
+    const suffix = item.waitingTasks === undefined ? '' : ` · ${waitingTasksLine(item.waitingTasks)}`
+    const fromQuestion = question !== undefined && question.slice(0, 160 - suffix.length) + suffix === item.reason
+    const kind: WaitingKind = task?.conflicts?.length ? 'conflicts' : task?.dispatchState === 'failed' || task?.dispatchState === 'held' ? 'stopped' : fromQuestion ? 'questions' : 'review'
     if (!prefs[kind]) continue
     if (kind === 'stopped' && deciding.has(item.taskId)) continue
-    found.set(item.taskId, { kind, reason: item.reason })
+    found.set(item.taskId, { kind, reason: item.reason, waitingTasks: item.waitingTasks ?? 0 })
   }
   const ids = new Set(found.keys())
   const count = ids.size + questionsCount
@@ -68,8 +71,12 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
     return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: `${taskLabel(only)} has an alert in ${input.projectName}`, body: [found.get(only.id)?.reason, holdLine].filter(Boolean).join(' '), ...(reason === undefined ? {} : { reason }) } }
   }
   const summary = [ids.size > 0 ? `${ids.size} ${ids.size === 1 ? 'task has an alert' : 'tasks have alerts'} in ${input.projectName}` : '', questionsCount > 0 ? `${questionsCount} open ${questionsCount === 1 ? 'question' : 'questions'} for you in ${input.projectName}` : ''].filter(Boolean).join('. ')
+  const blockers = [...found].flatMap(([id, { waitingTasks }]) => {
+    const task = byId.get(id)
+    return waitingTasks > 0 && task !== undefined ? [`${taskLabel(task)} · ${waitingTasksLine(waitingTasks)}.`] : []
+  })
   const commandBlockers = [...new Set(items.flatMap(item => item.commandAttempt === undefined ? [] : [byId.get(item.id)?.error]).filter(Boolean))]
-  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: [...commandBlockers, holdLine].filter(Boolean).join(' ') || 'Open the project to see the alerts.' } }
+  return { count, held, taskIds, items, notice: { key: `waiting:${input.projectId}`, projectId: input.projectId, title: summary, body: [...blockers, ...commandBlockers, holdLine].filter(Boolean).join(' ') || 'Open the project to see the alerts.' } }
 }
 
 /** Remembers what was told, so each thing is told once, and nothing that was already waiting when the app started. */

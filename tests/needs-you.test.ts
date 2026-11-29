@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { needsYou } from '../src/shared/needs-you'
+import { waitingNotice } from '../src/main/notices'
 import type { CoordinationMessage, Task, TaskReview } from '../src/shared/contract'
 
 const project = { id: 'p' }
@@ -54,6 +55,45 @@ it('lists person review, failed dispatch, conflicts, and manual merge decisions'
     ['no-pr', 'Needs a manual merge on GitHub: destination changed', 'open'],
     ['dismissed', 'Merge dismissed', 'open'],
     ['review', 'Ready for your review', 'open'],
+  ])
+})
+
+it.each([
+  ['stopped', { reviewNotice: 'Review stopped.' }, 'Review stopped', 'review'],
+  ['failed', { status: 'Backlog', dispatchState: 'failed', error: 'No model answered' }, 'Stopped trying: No model answered', 'stopped'],
+  ['held', { status: 'Backlog', dispatchState: 'held', error: 'The agent changed' }, 'Held: The agent changed', 'stopped'],
+] as const)('lists a %s blocker first and counts each unfinished task behind it once', (_kind, patch, reason, noticeKind) => {
+  const blocker = task('blocker', { code: 'TASK-7', statusAt: 100, ...patch })
+  const older = task('older', { statusAt: 10 })
+  const waits = [
+    task('first', { status: 'Backlog', parents: [blocker.id] }),
+    task('second', { status: 'Backlog', parents: [blocker.id, 'first'] }),
+    task('third', { status: 'Backlog', parents: ['second'] }),
+    task('done', { status: 'Done', parents: [blocker.id] }),
+    task('free', { status: 'Backlog', parents: ['done'] }),
+  ]
+  const board = [older, blocker, ...waits]
+  expect(needsYou(project, board, [], { includeHeld: true }).map(item => [item.taskId, item.reason, item.waitingTasks])).toEqual([
+    ['blocker', `${reason} · 3 tasks wait behind it`, 3], ['older', 'Ready for your review', undefined],
+  ])
+  const input = { projectId: 'p', projectName: 'Project', self: 'local', hub: true, messages: [] }
+  expect(waitingNotice({ ...input, tasks: board })).toMatchObject({
+    taskIds: ['blocker', 'older'], items: [{ id: 'blocker', kind: noticeKind }, { id: 'older', kind: 'review' }],
+    notice: { body: 'TASK-7 blocker · 3 tasks wait behind it.' },
+  })
+  expect(waitingNotice({ ...input, tasks: [blocker, waits[0]!] }).notice?.body).toBe(`${reason} · 1 task waits behind it`)
+})
+
+it('includes holds without dependents and keeps a split with live parts out of the notices', () => {
+  const held = task('held', { status: 'Backlog', dispatchState: 'held', error: 'The agent changed' })
+  const split = task('split', { status: 'Backlog', dispatchState: 'held', splitInto: ['part'] })
+  const tasks = [held, split, task('part', { status: 'Backlog' })]
+  const input = { projectId: 'p', projectName: 'Project', self: 'local', hub: true, messages: [], tasks }
+  expect(waitingNotice(input)).toMatchObject({ count: 1, taskIds: ['held'], notice: { body: 'Held: The agent changed' } })
+  expect(needsYou(project, tasks, [], { includeHeld: true, publicReasons: true })[0]?.reason).toBe('Task held')
+  expect(needsYou(project, tasks)).toEqual([])
+  expect(needsYou(project, tasks, [question('hold-question', { taskId: held.id })])).toMatchObject([
+    { taskId: held.id, questionId: 'hold-question', reason: 'Which option?' },
   ])
 })
 
