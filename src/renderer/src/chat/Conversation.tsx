@@ -162,7 +162,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   multilineComposer?: boolean
   /** Open at the top, where the lead is, until the person writes or scrolls down. */
   startAtTop?: boolean
-  /** Offer full-history search and page the Sparky transcript. */
+  /** Offer full-history search. */
   searchable?: boolean
   /** Offer a live conversation: the agent listens, answers out loud and listens again. Only on this computer. */
   liveTalk?: boolean
@@ -199,7 +199,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   const selected = Math.min(selection, matches.length - 1)
   const selectedIndex = matches[selected]
   const activeMatch = useRef<HTMLDivElement>(null)
-  const latestStart = searchable ? Math.max(0, history.length - visibleCount) : 0
+  const latestStart = Math.max(0, history.length - visibleCount)
   const earlierMatch = selectedIndex !== undefined && selectedIndex < latestStart
   const firstVisible = earlierMatch ? Math.floor(selectedIndex / HISTORY_PAGE_SIZE) * HISTORY_PAGE_SIZE : latestStart
   const endVisible = earlierMatch ? firstVisible + HISTORY_PAGE_SIZE : history.length
