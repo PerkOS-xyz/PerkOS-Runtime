@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
+import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
@@ -65,6 +65,12 @@ it('gives the wait before an approved task is merged again by itself', () => {
   expect(noticeLine('Waiting for you: fetch: fatal', true, undefined, 4)).toBe('GitHub or git failed for a moment. Sparky tries again by itself.')
   expect(mergeAgainTries({ approvalBy: 'person', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal' })).toBeUndefined()
   expect(mergeAgainTries({ approvalBy: 'reviewer', dispatchState: 'awaiting_merge', reviewNotice: 'Waiting for you: fetch: fatal', mergeAgain: { tries: 2, at: 1 } })).toBe(2)
+})
+
+it.each([MERGE_BASE_MOVED_STOP, MERGE_BASE_MOVED_BLOCK])('waits 15, 30 and 60 minutes before trying the merge again after %s', notice => {
+  expect([0, 1, 2, 3].map(tries => mergeAgainAfter(notice, tries))).toEqual([900_000, 1_800_000, 3_600_000, undefined])
+  expect(noticeLine(notice, true, undefined, 2)).toBe('Main moved during five merge attempts. The merge runs again by itself.')
+  expect(noticeLine(MERGE_BASE_MOVED_BLOCK, true, undefined, 3)).toBe('Main moved during five merge attempts. Try the merge again.')
 })
 
 it('makes pull request conflicts immediate and delays failed checks', () => {

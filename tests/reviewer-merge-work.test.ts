@@ -22,9 +22,9 @@ import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
-import { mergeCardState, mergeTurnLine, ownerMergeLine } from '../src/shared/merges'
+import { canRetryOwnerMerge, mergeCardState, mergeTurnLine, ownerMergeLine } from '../src/shared/merges'
 import { reviewCardLine } from '../src/shared/review'
-import { MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, PERSON_SENT_BACK, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, PERSON_SENT_BACK, resolveConflictsNote, reviewExit } from '../src/shared/review-exits'
 import { sharedData } from './shared-data'
 import { scratchPush } from './scratch-push'
 
@@ -302,7 +302,7 @@ const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has confl
  * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
  * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
  */
-async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find']; untouchedTests?: 'passes on main' | 'fails on main' | 'different files' } = {}) {
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find']; untouchedTests?: 'passes on main' | 'fails on main' | 'different files'; onMerge?: () => void } = {}) {
   dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
@@ -363,9 +363,9 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
   await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
     pullRequests: { find: options.find ?? (async () => pr), view: async () => pr, open: async () => pr },
     github: async args => {
-      if (args.includes('PUT')) { puts.push(args); return JSON.stringify({ merged: true }) }
+      if (args.includes('PUT')) { puts.push(args); options.onMerge?.(); return JSON.stringify({ merged: true }) }
       if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
-      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: mainIn(), head: { sha: git(origin, 'rev-parse', branch), ref: branch, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: options.onMerge !== undefined || mainIn(), head: { sha: git(origin, 'rev-parse', branch), ref: branch, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
       if (args[1] === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
       throw new Error(`Unexpected GitHub call ${args}`)
     },
@@ -812,16 +812,67 @@ it('resumes an approved merge with the saved GitHub refusal on the startup pass'
   noRepairTry(now())
 }, 30_000)
 
-it('keeps a reviewer-approved merge stopped after five base moves until the person retries', async () => {
-  const notice = 'Waiting for you: Main moved during five merge attempts.'
-  const { ctx: work, task, now, puts } = await approved({ notice })
+it('automatically retries a saved five-base-moves notice after 15 minutes', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const { ctx: work, now, puts } = await approved({ notice: MERGE_BASE_MOVED_BLOCK, onMerge: () => {} })
+  later(15 * minute - 1)
   await work.work.checkMerges()
-  expect(now().reviewNotice).toBe(notice)
+  expect(now().reviewNotice).toBe(MERGE_BASE_MOVED_STOP)
+  expect(canRetryOwnerMerge(now())).toBe(false)
   expect(puts).toHaveLength(0)
-  await work.work.mergeDecision(task.id, task.id, true)
+  later(1)
+  await work.work.checkMerges()
   expect(now().reviewNotice).toBe(MERGED)
   expect(puts).toHaveLength(1)
+  expect(now().mergeAgain).toBeUndefined()
 }, 30_000)
+
+it('backs off between five merge tries, retries after each wait, and asks the person after the final round', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const triesAt: number[] = []
+  const { ctx: work, project, now, task, puts } = await approved({
+    notice: 'Waiting for you: GitHub could not merge pull request: Gh: Base branch was modified.',
+    onMerge: () => {
+      triesAt.push(performance.now())
+      throw new Error('Base branch was modified. Review and try the merge again.')
+    },
+  })
+  await work.plugin(Roster)
+  await work.plugin(Coordinator)
+  await work.plugin(Repair, { everyMs: 0 })
+  const questions = () => work.coordinator.messages(project.id).filter(message => message.kind === 'question' && message.to === 'person' && message.taskId === task.id)
+  const expectRound = (round: number) => {
+    expect(puts).toHaveLength(round * 5)
+    const times = triesAt.slice((round - 1) * 5)
+    for (const [index, pause] of [250, 500, 750, 1_000].entries()) {
+      expect(times[index + 1]! - times[index]!).toBeGreaterThanOrEqual(pause - 5)
+    }
+  }
+  await work.work.checkMerges()
+  expectRound(1)
+  for (const [index, wait] of [15, 30, 60].entries()) {
+    expect(now().reviewNotice).toBe(MERGE_BASE_MOVED_STOP)
+    expect(canRetryOwnerMerge(now())).toBe(false)
+    expect(reviewCardLine(project.review, now())).toContain('The merge runs again by itself.')
+    later(wait * minute - 1)
+    await work.work.checkMerges()
+    expect(puts).toHaveLength((index + 1) * 5)
+    await work.repair.pass()
+    expect(questions()).toHaveLength(0)
+    later(1)
+    await work.work.checkMerges()
+    expectRound(index + 2)
+    expect(now().mergeAgain?.tries).toBe(index + 1)
+  }
+  expect(now().reviewNotice).toBe(MERGE_BASE_MOVED_BLOCK)
+  expect(canRetryOwnerMerge(now())).toBe(true)
+  await work.repair.pass()
+  expect(questions()).toEqual([expect.objectContaining({ text: 'Main moved during five merge attempts' })])
+  later(120 * minute)
+  await work.work.checkMerges()
+  expect(puts).toHaveLength(20)
+  noRepairTry(now())
+}, 60_000)
 
 it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
   const { ctx: work, now, journal, puts, task, project } = await approved({ notice })
