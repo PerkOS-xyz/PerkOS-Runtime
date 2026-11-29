@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
+import { CommitSecretError, git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, gitRecordTaskWork, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
@@ -392,6 +392,32 @@ if (args.includes(${JSON.stringify(command)})) {
     await expect(refused).rejects.toThrow(/settings\.txt.*look like they carry a key/)
     await expect(refused).rejects.toMatchObject({ matches: [{ path: 'settings.txt', lines: [3] }] })
     expect((await gitStatus(repo)).files.every(file => !file.staged)).toBe(true)
+  })
+
+  it('reports the added line numbers and preserves the task work when recording is refused', async () => {
+    await gitBranch(repo, 'fixture')
+    const head = sh(repo, 'rev-parse', 'HEAD')
+    const fixture = ['-----BEGIN ', 'PRIVATE KEY-----'].join('')
+    const path = 'fixture.test.ts'
+    const content = `// Fixture\n++${fixture}\n\n${fixture}\n`
+    writeFileSync(join(repo, path), content)
+    writeFileSync(join(repo, 'README.md'), '# Updated\n')
+    sh(repo, 'add', 'README.md')
+    const before = sh(repo, 'status', '--porcelain')
+
+    const recording = gitRecordTaskWork(repo, 'fixture')
+    await expect(recording).rejects.toBeInstanceOf(CommitSecretError)
+    await expect(recording).rejects.toMatchObject({
+      complete: true, locations: [`${path}:2,4`], message: expect.not.stringContaining(fixture),
+    })
+    expect(sh(repo, 'rev-parse', 'HEAD')).toBe(head)
+    expect(sh(repo, 'status', '--porcelain')).toBe(before)
+    expect(readFileSync(join(repo, path), 'utf8')).toBe(content)
+
+    writeFileSync(join(repo, path), "const fixture = ['-----BEGIN ', 'PRIVATE KEY-----'].join('')\n")
+    await gitRecordTaskWork(repo, 'fixture')
+    expect(sh(repo, 'status', '--porcelain')).toBe('')
+    expect(sh(repo, 'show', `HEAD:${path}`)).not.toContain(fixture)
   })
 
   it('disables signing before a planted gpg program can run', async () => {
