@@ -459,14 +459,19 @@ describe('remote access', () => {
     const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
     const exported = publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
     const key = { kty: exported.kty, crv: exported.crv, x: exported.x, y: exported.y }
-    const ask = async (address: string): Promise<{ error?: string }> => {
+    const ask = async (
+      address: string,
+      method = 'nodes.grantOwned',
+      args: unknown[] = ['mini-node', 'Mini', key],
+      as?: unknown,
+    ): Promise<{ error?: string; result?: { deviceId?: string } | boolean }> => {
       const socket = new WebSocket(address)
-      const reply = new Promise<{ error?: string }>(resolve => socket.on('message', raw => {
-        const message = JSON.parse(String(raw)) as { id?: number; error?: string }
+      const reply = new Promise<{ error?: string; result?: { deviceId?: string } | boolean }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; error?: string; result?: { deviceId?: string } | boolean }
         if (message.id === 1) resolve(message)
       }))
       await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
-      socket.send(JSON.stringify({ id: 1, method: 'nodes.grantOwned', args: ['mini-node', 'Mini', key] }))
+      socket.send(JSON.stringify({ id: 1, method, args, as }))
       try { return await reply } finally { socket.close() }
     }
     const names = (): string[] => remote.status().devices.map(device => device.name)
@@ -479,7 +484,13 @@ describe('remote access', () => {
     const heard: unknown[] = []
     ctx.on('link/joined', event => heard.push(event))
     const journal = vi.spyOn(ctx.log, 'write')
-    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${owned.token}`)).error).toBeUndefined()
+    const address = `ws://127.0.0.1:${port}/ws?token=${owned.token}`
+    expect((await ask(address, 'nodes.ownedReady', [])).error).toBe(LINK_FROM_OWNED)
+    expect((await ask(address, 'nodes.ownedPeers', [])).error).toBe(LINK_FROM_OWNED)
+    expect((await ask(address, 'nodes.grantOwned', ['mini-node', 'Mini', key, { automatic: true }])).error).toBe(LINK_FROM_OWNED)
+    expect((await ask(address, 'nodes.grantOwned', ['mini-node', 'Mini', key], { kind: 'person' })).error).toBe(LINK_FROM_OWNED)
+    const granted = await ask(address)
+    expect(granted.error).toBeUndefined()
     const added = remote.status().devices.find(device => device.name === 'Mini')
     expect(added?.computer).toBe(true)
     expect(added?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
@@ -490,6 +501,8 @@ describe('remote access', () => {
     expect(journal).toHaveBeenCalledWith('info', 'link.approved', { data: {
       id: 'mini-node', fingerprint: nodeFingerprint(key), approvedBy: added?.permission?.givenBy,
     } })
+    expect((await ask(address, 'nodes.dropOwned', ['mini-node', 'another-grant'])).result).toBe(false)
+    expect((await ask(address, 'nodes.dropOwned', ['mini-node', added?.id])).result).toBe(true)
   })
 
   it('refuses a router request from a linked computer not let in by the same account, and from a phone', async () => {

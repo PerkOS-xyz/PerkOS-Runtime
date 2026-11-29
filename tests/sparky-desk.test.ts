@@ -2083,6 +2083,7 @@ describe('Sparky proposals', () => {
   ] as const)('reports builder availability after restart when %s', async (scenario, statusReads, expected) => {
     const ctx = await core(true)
     try {
+      ctx.nodes.rename('Local test computer')
       const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
       const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
       const builder = { id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['ask' as const], free: false }
@@ -3084,7 +3085,8 @@ describe('Sparky proposals', () => {
     const ctx = await core(true)
     const remoteDir = join(dataDir, 'destination')
     const remote = await core(true, remoteDir)
-    const prepare = vi.spyOn(git, 'worktreeAdd').mockRejectedValueOnce(new Error('Cannot create task folder'))
+    const failure = new Error('Cannot create task folder')
+    const prepare = vi.spyOn(git, 'worktreeAdd').mockRejectedValueOnce(failure).mockRejectedValueOnce(failure).mockRejectedValueOnce(failure)
     try {
       const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Coffee shop' })
       const origin = project.folder!
@@ -3097,8 +3099,9 @@ describe('Sparky proposals', () => {
       await api['tasks.start']!(task.id)
       await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({
         status: 'Backlog', dispatchState: 'failed', firstStartedAt: expect.any(Number), startedBy: expect.any(String),
-        error: 'Could not prepare the task branch. Check Git in the task folder. Then press Start.',
+        error: 'Could not prepare the task branch. Check Git in the task folder. Cannot create task folder. Then press Start.',
       }), { timeout: 5_000 })
+      expect(prepare).toHaveBeenCalledTimes(3)
       expect(ctx.projects.task(task.id)?.worktree).toBeUndefined()
       expect(ctx.projects.task(task.id)?.attempt).toBeUndefined()
 

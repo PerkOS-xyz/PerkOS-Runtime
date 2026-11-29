@@ -54,7 +54,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, neverStarted } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, neverStarted } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -74,6 +74,7 @@ import { isMergeBaseMoveLimit, MERGE_BASE_MOVED_BLOCK, REVIEW_DECISIONS } from '
 import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
+import { peerAgents } from './sparky-proposals'
 import { PAUSED } from './brakes'
 import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
@@ -84,6 +85,7 @@ import { journalCommandRepair } from './repair'
 import type {} from './scheduler'
 import type {} from './knowledge'
 import { looksSecret } from './knowledge/note'
+import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
 import { MAX_REVIEW_VALUE, MAX_VALUE } from './oplog'
@@ -106,6 +108,7 @@ declare module '@deepseek-ai/cordis' {
 /** How often streamed work is pushed to the window. */
 const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
+const BUILD_GIT_RETRY_MS = [250, 500]
 const BUILDER_MIN_FREE_MEMORY = 15
 const BUILD_SILENCE_MS = 15 * 60_000
 const BUILD_DEADLINE_MS = 60 * 60_000
@@ -2195,7 +2198,8 @@ export class Work extends Service {
 
   private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
     const retrying = resumed && task.connectionRetry !== undefined
-    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: retrying ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    const keepError = retrying || (resumed && this.movingBuild(task))
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: keepError ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
   }
 
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
@@ -5958,14 +5962,16 @@ export class Work extends Service {
     if (dependency !== undefined) return wait(dependency)
     if (folder === undefined || projectCheckout === undefined) return wait(this.ctx.projects.folderWait(projectId))
     if (projectCheckout.common === undefined) return { path: projectCheckout.path }
-    try {
+    const preparation: { step: 'gitBuildBase' | 'prepareBuild' } = { step: 'prepareBuild' }
+    const prepare = async (): Promise<BuildFolder | undefined> => {
+      preparation.step = 'prepareBuild'
       const repo = await gitStatus(folder)
       if (!current() || signal.aborted) return
       if (!repo.repo) return wait(this.ctx.projects.folderWait(projectId))
-      // Silent: the refusal below puts Git remote guidance on the card and in the journal.
-      const base = await gitBuildBase(folder, signal).catch(() => null)
+      preparation.step = 'gitBuildBase'
+      const base = await gitBuildBase(folder, signal)
+      preparation.step = 'prepareBuild'
       if (!current() || signal.aborted) return
-      if (base === null) return refuse('Could not read the latest main. Check access to the project’s Git remote.')
       const refs = buildReferences(task.prompt)
       if (refs.length > 0) {
         const missing = base === undefined ? refs : await missingBuildReferences(folder, refs, base.commit, signal)
@@ -5991,7 +5997,7 @@ export class Work extends Service {
       const open = await gitTaskMergePending(worktree, base)
       const unmerged = await git(worktree, ['diff', '--name-only', '--diff-filter=U', '-z'], undefined, signal)
       if (!current() || signal.aborted) return
-      if (unmerged.code !== 0) return refuse('Could not verify the task folder’s merge state.')
+      if (unmerged.code !== 0) throw new WorktreeRecoveryError(unmerged.stderr.trim() || 'Could not verify the task folder’s merge state.')
       if (!open && unmerged.stdout !== '') {
         return refuse('The task folder has unresolved conflicts. Finish the operation in the task folder.')
       }
@@ -6032,20 +6038,107 @@ export class Work extends Service {
       if (newWait !== undefined) return wait(newWait)
       if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       return { path: folder, worktree }
-    } catch (error) {
-      if (error instanceof CommitSecretError) {
-        const file = error.matches[0]!.path
-        const location = file.length <= 40 ? ` in ${file}` : ' in the task folder'
-        return refuse(`Possible secret${location}. Move it to Settings or an ignored .env file.`)
+    }
+    // The destination gets its own tries. A second handoff could send it back to the first computer.
+    const movedAfterGitFailure = run.moved && task.error !== undefined
+    try {
+      for (let index = 0; current() && !signal.aborted; index++) {
+        try {
+          const prepared = await prepare()
+          if (prepared && (index > 0 || movedAfterGitFailure) && current() && !signal.aborted) this.ctx.projects.record(id, { error: null })
+          return prepared
+        } catch (error) {
+          if (!current() || signal.aborted) return
+          if (error instanceof CommitSecretError) {
+            const file = error.matches[0]!.path
+            const location = file.length <= 40 ? ` in ${file}` : ' in the task folder'
+            return refuse(`Possible secret${location}. Move it to Settings or an ignored .env file.`)
+          }
+          const raw = error instanceof Error ? error.message : String(error)
+          const message = String(redact(raw
+            .replace(/(\b[a-z][a-z\d+.-]*:\/\/)[^/\s"'<>]*@/gi, '$1')
+            .replace(/(\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>?#]+)[?#][^\s"'<>]*/gi, '$1')
+            .replace(/(\bauthorization\s*:\s*basic\s+)[^\s"'<>]+/gi, '$1[redacted]')))
+          const reason = preparation.step === 'gitBuildBase' ? 'Could not read the latest main. Check access to the project’s Git remote.'
+            : 'Could not prepare the task branch. Check Git in the task folder.'
+          const firstLine = message.trim().split(/\r?\n/, 1)[0]!.replace(/\s+/g, ' ')
+          // Recovery errors already describe the task folder problem. Reserve room for the restart instruction.
+          const recovery = error instanceof WorktreeRecoveryError && firstLine !== ''
+          const limit = recovery ? 123 : 50
+          const half = Math.floor(limit / 2)
+          const detail = firstLine.length <= limit ? firstLine : `${firstLine.slice(0, half - 1)}…${firstLine.slice(-(limit - half))}`
+          const text = recovery ? detail : [reason, detail].filter(Boolean).join(' ')
+          const notice = /[.!?]$/.test(text) ? text : text + '.'
+          const pauseMs = BUILD_GIT_RETRY_MS[index]
+          this.ctx.get('log')?.error('work.step', `work.ts ${preparation.step}`, message, {
+            ...taskJournal(task), by: run.by, expected: true, extra: { tryNumber: index + 1, pauseMs: pauseMs ?? null },
+          })
+          this.ctx.projects.record(id, { error: notice })
+          if (pauseMs === undefined) {
+            if (!movedAfterGitFailure && await this.moveAfterGitFailure(current, signal)) return
+            return refuse(notice)
+          }
+          try { await delay(pauseMs, undefined, { signal }) } catch (error) { if (!signal.aborted) throw error }
+        }
       }
-      if (error instanceof WorktreeRecoveryError) return refuse(error.message)
-      return refuse('Could not prepare the task branch. Check Git in the task folder.')
     } finally {
       const latest = current()
       if (signal.aborted && latest && !run.pausedForUpdate) {
         this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', waitNotice: null, error: this.braking ?? 'Stopped before it was done.' })
       }
     }
+  }
+
+  private async moveAfterGitFailure(current: () => Task | undefined, signal: AbortSignal): Promise<boolean> {
+    const task = current()
+    if (!task) return false
+    const project = this.ctx.projects.project(task.projectId)
+    const worktree = join(this.dataDir, 'worktrees', task.projectId, task.id)
+    const movable = (latest: Task) => latest.pin === undefined && !existsSync(worktree)
+      && canMoveBeforeBuild(latest.dispatchState === 'prerequisite_wait' ? { ...latest, dispatchState: 'failed' } : latest)
+    if (!project || project.rebalanceWaiting === false || this.ctx.projects.boardColumns(project.id) || !movable(task)) return false
+    const self = this.ctx.nodes.self()
+    const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
+    const business = orgs.get(project.orgId)
+    const roster = this.ctx.get('roster')?.list() ?? []
+    const destinations = this.ctx.nodes.list().filter(node => node.id !== self.id && node.state === 'online'
+      && !node.updateDraining && !node.updatingTo && buildNodeExclusion(project, node.id) === undefined)
+    const findCandidates = Promise.allSettled(destinations.map(async node => {
+      if (!await this.ctx.projects.computerFolderReady(project.id, node.id) || signal.aborted) return
+      const bots = await this.ctx.nodes.call(node.id, 'bots.list', [], BY_ITSELF) as Bot[]
+      const peer = roster.find(entry => entry.nodeId === node.id)
+      const agent = peerAgents(bots, peer, id => orgs.get(id)).filter(agent => !agent.sparky && agent.name !== 'Sparky'
+        && agent.role.trim().toLowerCase() !== 'reviewer' && !cannotRunCommands(agent)
+        && (agent.business === undefined || agent.business === business || agent.business === project.orgId)
+        && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)
+        && buildAgentExclusion(project, node.id, agent.id) === undefined)
+        .sort((a, b) => buildPreference(a) - buildPreference(b))[0]
+      if (agent) return { node, agent }
+    }))
+    const candidates = await untilStopped(findCandidates, signal).catch(error => {
+      if (!signal.aborted) throw error
+      return []
+    })
+    const latest = current()
+    const settings = this.ctx.projects.project(project.id)
+    if (signal.aborted || !latest || !movable(latest) || !settings || settings.rebalanceWaiting === false
+      || settings.access !== project.access || this.ctx.projects.boardColumns(project.id) || this.dependencyNotice(latest)) return false
+    const online = this.ctx.nodes.list()
+    for (const candidate of candidates) {
+      if (candidate.status !== 'fulfilled' || !candidate.value) continue
+      const { node, agent } = candidate.value
+      if (!online.some(each => each.id === node.id && each.state === 'online' && !each.updateDraining && !each.updatingTo)
+        || buildNodeExclusion(settings, node.id) || buildAgentExclusion(settings, node.id, agent.id)) continue
+      const move: BuildMove = { id: randomUUID(), state: 'waiting',
+        from: { ownerNode: self.id, agentId: latest.agentId ?? null }, to: { ownerNode: node.id, agentId: agent.id } }
+      this.ctx.oplog.write(projectScope(project.id), TASK, task.id, {
+        ...move.to, ownerName: node.name, agentName: agent.name, waitNotice: null, dispatchState: 'queued',
+        ...latest.status === 'Backlog' ? { status: 'In progress', statusAt: Date.now(), firstStartedAt: latest.firstStartedAt ?? Date.now() } : {},
+        rebalanceNotice: `Moved from ${self.name}: Git could not prepare the task there.`, [BUILD_MOVE]: move,
+      })
+      return true
+    }
+    return false
   }
 
   checkAgentAccess(id: string, project?: Project): void {

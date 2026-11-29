@@ -1,8 +1,13 @@
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { createServer, type Server } from 'node:http'
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
+import { build } from 'vite'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Coordinator } from '../src/coordinator/client'
@@ -20,6 +25,7 @@ let pairs: unknown[]
 let calls: { method: string; args: unknown[] }[]
 let connections: string[]
 let initialSeq: number
+let appVersion: string
 const router = { nodeId: 'router-id', name: 'Router', moves: true }
 let projectRouter: typeof router | undefined
 let projectRemovalError: string | undefined
@@ -64,6 +70,7 @@ const capturedTask = {
 beforeEach(async () => {
   pairs = []; calls = []; connections = []
   initialSeq = 1
+  appVersion = '0.1.1234'
   projectRouter = undefined
   projectRemovalError = undefined
   pendingOrder = null
@@ -130,7 +137,7 @@ beforeEach(async () => {
           { ...question, id: 'lead-question', to: 'lead' },
         ] },
         'proof.image': pngData,
-        'nodes.self': { id: 'local-id', name: 'This computer', version: '0.1.1234' },
+        'nodes.self': { id: 'local-id', name: 'This computer', version: appVersion },
         'nodes.list': [{ id: 'other-id', name: 'Other computer', version: '0.2.1240', state: 'offline', lastSeenAt: 700 }],
         'bots.list': [{ id: 'agent', name: 'Builder' }],
         'nodes.call': [{ id: 'remote-agent', name: 'Remote builder' }],
@@ -437,6 +444,92 @@ it('discovers computer IDs and lists agents locally or on a linked computer', as
   expect(await callTool(client, 'list_agents', { computer: 'other-id' })).toMatchObject({ agents: [{ id: 'remote-agent' }] })
   expect(calls).toContainEqual(expect.objectContaining({ method: 'nodes.call', args: ['other-id', 'bots.list', []] }))
 })
+
+it('announces a changed tool list once after restart and MCP initialization', async () => {
+  const toolListFile = join(directory, 'tool-list')
+  const oldTools = tools.filter(tool => !['sparky_chat', 'sparky_confirm'].includes(tool.name))
+    .sort((a, b) => a.name.localeCompare(b.name, 'en'))
+  const oldSignature = createHash('sha256').update(JSON.stringify(oldTools)).digest('hex')
+  const open = () => {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const messages: Record<string, any>[] = []
+    output.on('data', chunk => { messages.push(JSON.parse(String(chunk))) })
+    const lines = startMcp(new Coordinator(port), input, output, { toolListFile })
+    const send = (method: string, id?: number) => input.write(JSON.stringify({ jsonrpc: '2.0', method, id }) + '\n')
+    send('initialize', 1)
+    return { messages, send, close: () => lines.close() }
+  }
+
+  const first = open()
+  first.send('notifications/initialized')
+  expect(first.messages).toHaveLength(1)
+  expect(await readFile(toolListFile, 'utf8')).toMatch(/^[a-f0-9]{64}$/)
+  first.close()
+
+  await writeFile(toolListFile, oldSignature)
+  const restarted = open()
+  expect(restarted.messages).toEqual([expect.objectContaining({ id: 1, result: expect.objectContaining({ capabilities: { tools: { listChanged: true } } }) })])
+  restarted.send('notifications/initialized')
+  restarted.send('notifications/initialized')
+  expect(restarted.messages.slice(1)).toEqual([{ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }])
+  restarted.send('tools/list', 2)
+  expect(restarted.messages[2]?.result.tools.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining(['sparky_chat', 'sparky_confirm']))
+  restarted.close()
+
+  const unchanged = open()
+  unchanged.send('notifications/initialized')
+  expect(unchanged.messages).toHaveLength(1)
+  unchanged.close()
+})
+
+it('keeps its startup build and reads the updated installation’s tool catalog', async () => {
+  const archive = join(directory, 'app.asar')
+  const outDir = join(archive + '.unpacked', 'out', 'coordinator')
+  const entry = join(outDir, 'index.cjs')
+  const manifest = join(archive, 'package.json')
+  await mkdir(archive)
+  await writeFile(manifest, JSON.stringify({ version: appVersion }))
+  await build({ configFile: resolve('coordinator.vite.config.ts'), build: { outDir, emptyOutDir: true }, logLevel: 'silent' })
+  const catalog = JSON.parse(execFileSync(process.execPath, [entry, '--tool-catalog'], { encoding: 'utf8', timeout: 5000 }))
+  expect(catalog).toEqual({ version: appVersion, toolNames: tools.map(tool => tool.name) })
+
+  const child = spawn(process.execPath, [entry, String(port), 'test'], { env: { ...process.env, XDG_CONFIG_HOME: directory } })
+  const closed = once(child, 'close')
+  const lines = createInterface({ input: child.stdout })
+  const responses = lines[Symbol.asyncIterator]()
+  const send = async (id: number, method: string, params?: unknown) => {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+    const reply = await responses.next()
+    if (reply.done) throw new Error('Coordinator closed before answering.')
+    const message = JSON.parse(reply.value)
+    expect(message.id).toBe(id)
+    return message.result
+  }
+  try {
+    expect(await send(1, 'initialize')).toMatchObject({ serverInfo: { version: '0.1.1234' } })
+    expect(await send(2, 'tools/call', { name: 'pair', arguments: { code: '123456' } })).not.toHaveProperty('isError')
+    const same = await send(3, 'tools/call', { name: 'overview' })
+    expect(JSON.parse(same.content[0].text).summary).toMatch(/^1 items need you, including TASK-1/)
+
+    appVersion = '0.2.1241'
+    await writeFile(manifest, JSON.stringify({ version: appVersion }))
+    const currentCatalog = { version: appVersion, toolNames: [...catalog.toolNames, 'future_tool'] }
+    await writeFile(entry, `process.stdout.write(${JSON.stringify(JSON.stringify(currentCatalog))})\n`)
+    const stale = await send(4, 'tools/call', { name: 'overview' })
+    expect(JSON.parse(stale.content[0].text).summary.split('\n').slice(0, 3)).toEqual([
+      'The PerkOS app (v0.2.1241) is newer than this coordinator (v0.1.1234).',
+      'This coordinator lacks future_tool.',
+      'Restart the PerkOS coordinator connection to load the current tools.',
+    ])
+  } finally {
+    lines.close()
+    child.stdin.end()
+    child.kill()
+    await closed
+  }
+}, 15_000)
+
 it('speaks newline-delimited MCP without printing the token and allows calls while waiting', async () => {
   const input = new PassThrough()
   const output = new PassThrough()

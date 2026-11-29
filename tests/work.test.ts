@@ -78,16 +78,16 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false, folder = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir })
-  await ctx.plugin(Bots, { dataDir })
-  await ctx.plugin(Chats, { dataDir })
-  await sharedData(ctx, dataDir)
-  await ctx.plugin(Projects, { dataDir })
-  if (log) await ctx.plugin(Log, { dataDir })
-  await ctx.plugin(Work, { dataDir, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
+  await ctx.plugin(Orgs, { dataDir: folder })
+  await ctx.plugin(Bots, { dataDir: folder })
+  await ctx.plugin(Chats, { dataDir: folder })
+  await sharedData(ctx, folder)
+  await ctx.plugin(Projects, { dataDir: folder })
+  if (log) await ctx.plugin(Log, { dataDir: folder })
+  await ctx.plugin(Work, { dataDir: folder, pullRequests, ...(options ?? { builderSpacingMs: 0 }), github })
   // Keep background access probes out of the task runtime streams controlled by these tests.
   vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
   if (options === undefined) ctx.work.setBuilderLimit(8)
@@ -662,6 +662,85 @@ it('moves a build with denied commands to a proven local builder before review',
     } finally { unblock() }
     await until(() => ctx.projects.task(blocked.id)?.status === 'Review')
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['gitBuildBase', 'worktreeAdd'] as const)('retries a Git failure in %s and starts the task', async operation => {
+  const ctx = await core(undefined, undefined, undefined, true)
+  const git = vi.spyOn(gitOperations, operation)
+    .mockRejectedValueOnce(new Error("Connection reset for 'https://build-user:example-pass@example.invalid/team/project?access_token=example-query'\nThe remote disconnected.\nAuthorization: Basic ZmFrZS1mb3ItdGVzdA=="))
+    .mockRejectedValueOnce(new Error('Remote temporarily unavailable'))
+  try {
+    const { task } = setup(ctx)
+    const item = task('Retry the checkout')
+    const observed: string[] = []
+    ctx.on('oplog/changed', scope => {
+      const error = ctx.projects.task(item.id)?.error
+      if (scope === `project:${item.projectId}` && error && !observed.includes(error)) observed.push(error)
+    })
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+
+    expect(git).toHaveBeenCalledTimes(3)
+    expect(observed).toHaveLength(2)
+    expect(observed[0]).toContain('Connection reset for')
+    expect(observed[0]).not.toMatch(/build-user|example-pass|example-query|remote disconnected|[\r\n]/i)
+    expect(ctx.projects.task(item.id)?.error).toBeUndefined()
+    const journal = (await ctx.log.query({ eventPrefix: 'error.caught', taskId: item.id })).entries
+    expect(journal).toEqual(expect.arrayContaining([
+      expect.objectContaining({ data: expect.objectContaining({ message: expect.stringContaining('The remote disconnected.'), tryNumber: 1, pauseMs: 250 }) }),
+      expect.objectContaining({ data: expect.objectContaining({ message: 'Remote temporarily unavailable', tryNumber: 2, pauseMs: 500 }) }),
+    ]))
+    expect(JSON.stringify(journal)).toContain('https://example.invalid/team/project')
+    expect(JSON.stringify(journal)).not.toMatch(/build-user|example-pass|example-query|ZmFrZS1mb3ItdGVzdA/)
+  } finally {
+    git.mockRestore()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('hands off a task after three Git failures to a builder with a checked project folder', async () => {
+  const ctx = await core()
+  const remoteDir = join(dataDir, 'destination')
+  mkdirSync(remoteDir)
+  const remote = await core(undefined, undefined, undefined, false, remoteDir)
+  const prepare = vi.spyOn(gitOperations, 'worktreeAdd')
+  try {
+    const { task } = setup(ctx)
+    const item = task('Move the checkout')
+    const project = ctx.projects.project(item.projectId)!
+    remote.projects.adopt(project)
+    remote.projects.setFolder(project.id, testCheckout(remoteDir, join(remoteDir, 'checkout'), project.folder))
+    const builder = remote.bots.create({ name: 'Destination builder', role: 'builder', runtime: 'fake', model: '', instructions: '' }, { unscoped: true })
+    for (let attempt = 0; attempt < 3; attempt++) prepare.mockRejectedValueOnce(new Error('Could not create the checkout'))
+    const destination = { ...remote.nodes.self(), state: 'online' as const, url: '', queued: [], linkedAt: 0 }
+    const unready = { ...destination, id: 'no-checkout', name: 'No checkout' }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([unready, destination])
+    const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args) => {
+      if (method === 'projects.folderReady') return nodeId === destination.id && remote.projects.readyFolder(project.id, String(args[1])) !== undefined
+      if (nodeId === destination.id && method === 'bots.list') return remote.bots.list()
+      throw new Error(`Unexpected call to ${nodeId}: ${method}`)
+    })
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.ownerNode === destination.id)
+    expect(prepare).toHaveBeenCalledTimes(3)
+    expect(call.mock.calls.map(([node, method]) => [node, method])).toEqual([
+      [unready.id, 'projects.folderReady'], [destination.id, 'projects.folderReady'], [destination.id, 'bots.list'],
+    ])
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued', agentId: builder.id,
+      error: expect.stringContaining('Could not create the checkout') })
+    expect(ctx.projects.task(item.id)?.attempt).toBeUndefined()
+
+    const scope = `project:${project.id}`
+    remote.oplog.apply(scope, ctx.oplog.since(scope, {}))
+    await until(() => remote.projects.task(item.id)?.status === 'Review')
+    expect(remote.projects.task(item.id)).toMatchObject({ ownerNode: destination.id, agentId: builder.id, attempt: { runNumber: 1 } })
+    expect(remote.projects.task(item.id)?.error).toBeUndefined()
+  } finally {
+    prepare.mockRestore()
+    await ctx.fiber.dispose()
+    await remote.fiber.dispose()
+  }
 })
 
 it.each([true, false])('moves a legacy command retry without a worktree to an able builder (%s)', async remoteCanRun => {
