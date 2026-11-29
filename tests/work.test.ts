@@ -443,6 +443,103 @@ it('continues the same build after two drops without sending it to Backlog', asy
   }
 })
 
+it.each([
+  { name: '15 minutes of silence', minutes: 15, reason: 'The build produced no output for 15 min.' },
+  { name: 'one hour with regular output', minutes: 60, reason: 'The build reached its 1 h time limit.' },
+])('stops and retries a build after $name', async ({ minutes, reason }) => {
+  const retryMs = 50
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [retryMs] })
+  vi.useFakeTimers()
+  try {
+    const { scout, task } = setup(ctx)
+    const draft = task('Finish after a timeout')
+    const requests: RuntimeChatRequest[] = []
+    let began!: () => void
+    const started = new Promise<void>(resolve => { began = resolve })
+    let release = () => {}
+    reply = async function* (request) {
+      requests.push(request)
+      if (requests.length === 1) {
+        began()
+        if (minutes === 60) {
+          for (let elapsed = 0; elapsed < minutes; elapsed += 10) {
+            if (elapsed > 0) await new Promise<void>(resolve => { setTimeout(resolve, 10 * 60_000) })
+            yield 'Still working. '
+          }
+        }
+        // The task must retry even when the stream remains blocked after being aborted.
+        await new Promise<void>(resolve => { release = resolve })
+      } else {
+        yield 'Finished the work.'
+      }
+    }
+    try {
+      ctx.work.start(draft.id, { kind: 'person' })
+      await started
+      await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1)
+      expect(requests[0]?.signal.aborted).toBe(false)
+      expect(ctx.projects.task(draft.id)?.dispatchState).toBe('working')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(requests[0]?.signal.aborted).toBe(true)
+      expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'In progress', agentId: scout, dispatchState: 'queued',
+        error: reason, connectionRetry: { drops: 1, at: Date.now() + retryMs } })
+
+      await vi.advanceTimersByTimeAsync(retryMs)
+      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.workspace?.folder).toBe(requests[0]?.workspace?.folder)
+      expect(ctx.projects.task(draft.id)?.error).toBeUndefined()
+    } finally {
+      release()
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('leaves a build working while it waits for the person to answer', async () => {
+  const ctx = await core()
+  vi.useFakeTimers()
+  const chat = vi.spyOn(fake, 'chat')
+  try {
+    const draft = setup(ctx).task('Wait for an answer')
+    const approval = { id: 'question', tool: 'confirm', reason: 'Can I continue?' }
+    let waiting: AbortSignal | undefined
+    let answer!: () => void
+    const answered = new Promise<void>(resolve => { answer = resolve })
+    chat.mockImplementation(async function* ({ signal }) {
+      yield { type: 'approval', approval: { ...approval, state: 'asking' } }
+      waiting = signal
+      await answered
+      yield { type: 'approval', approval: { ...approval, state: 'allowed' } }
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 14 * 60_000)
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      })
+      yield { type: 'text', delta: 'Finished after the answer.' }
+    })
+    try {
+      ctx.work.start(draft.id, { kind: 'person' })
+      await until(() => waiting !== undefined)
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60_000)
+      expect(waiting?.aborted).toBe(false)
+      expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'In progress', dispatchState: 'working' })
+      expect(ctx.projects.task(draft.id)?.connectionRetry).toBeUndefined()
+      answer()
+      await vi.advanceTimersByTimeAsync(14 * 60_000)
+      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+      expect(chat).toHaveBeenCalledTimes(1)
+    } finally {
+      answer()
+    }
+  } finally {
+    chat.mockRestore()
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
 it.each([false, true])('rests the provider after five drops and tells the person once (alternate: %s)', async alternate => {
   const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5], connectionRestMs: 2_000 }, true)
   try {
