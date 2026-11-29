@@ -53,7 +53,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { MAX_BUILDER_LIMIT } from '../../shared/contract'
-import type { AccessMode, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, neverStarted } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -107,6 +107,8 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
 const BUILDER_MIN_FREE_MEMORY = 15
+const BUILD_SILENCE_MS = 15 * 60_000
+const BUILD_DEADLINE_MS = 60 * 60_000
 const REVIEW_SPACING_MS = 2_000
 const NO_REVIEW_CONTEXT = 'Waiting for you: the complete review prompt is too large for every eligible reviewer. The person needs to review this task.'
 /** How often the pull requests of approved work are looked at. */
@@ -208,6 +210,60 @@ type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
 type BuildFolder = { path: string; worktree?: string }
+type BuildTimeout = 'build-silent' | 'build-deadline'
+
+class BuildDeadline {
+  private readonly controller = new AbortController()
+  readonly signal = this.controller.signal
+  private readonly pending = new Set<string>()
+  private endsAt = performance.now() + BUILD_DEADLINE_MS
+  private pausedAt = 0
+  private timer?: ReturnType<typeof setTimeout>
+  kind?: BuildTimeout
+
+  constructor() { this.output() }
+
+  async wait<T>(run: Promise<T>): Promise<T> {
+    let abort!: () => void
+    const expired = new Promise<never>((_, reject) => {
+      abort = () => reject(this.signal.reason)
+      if (this.signal.aborted) abort()
+      else this.signal.addEventListener('abort', abort, { once: true })
+    })
+    try {
+      return await Promise.race([run, expired])
+    } finally {
+      this.signal.removeEventListener('abort', abort)
+      this.clear()
+    }
+  }
+
+  output(): void {
+    if (this.pending.size > 0 || this.signal.aborted) return
+    this.clear()
+    const remaining = this.endsAt - performance.now()
+    const total = remaining <= BUILD_SILENCE_MS
+    this.timer = setTimeout(() => {
+      this.kind = total ? 'build-deadline' : 'build-silent'
+      const reason = total ? `The build reached its ${duration(BUILD_DEADLINE_MS)} time limit.`
+        : `The build produced no output for ${duration(BUILD_SILENCE_MS)}.`
+      this.controller.abort(new Error(reason))
+    }, Math.max(0, Math.min(remaining, BUILD_SILENCE_MS))).unref()
+  }
+
+  approval(approval: ApprovalView): void {
+    if (approval.state === 'asking') {
+      if (this.pending.size === 0) this.pausedAt = performance.now()
+      this.pending.add(approval.id)
+      this.clear()
+    } else if (this.pending.delete(approval.id) && this.pending.size === 0) {
+      this.endsAt += performance.now() - this.pausedAt
+      this.output()
+    }
+  }
+
+  private clear(): void { clearTimeout(this.timer) }
+}
 
 function smallDocumentationTask(task: Task, project: Project, attempt: NonNullable<Task['attempt']>): boolean {
   const file = task.files?.[0]
@@ -262,7 +318,7 @@ export function workContext(input: { project: Project; business: string; task: T
     name: 'Interrupted build',
     priority: 1,
     required: true,
-    text: 'The model connection dropped during this attempt. Inspect the existing changes and continue the work in this folder.',
+    text: `${task.error ?? 'The model connection dropped during this attempt.'} Inspect the existing changes and continue the work in this folder.`,
   })
   if (task.editRetries !== undefined) notes.push({
     name: 'Refused shell edit',
@@ -2137,7 +2193,8 @@ export class Work extends Service {
   }
 
   private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
-    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: resumed && task.connectionRetry !== undefined ? task.waitNotice ?? null : null, error: null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    const retrying = resumed && task.connectionRetry !== undefined
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: retrying ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
   }
 
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
@@ -6055,8 +6112,12 @@ export class Work extends Service {
       const proofIssues = new Map<string, ProofIssue>()
       let refusedEdit = false
       let answer: string
+      const deadline = new BuildDeadline()
+      const stop = seatTools?.signal ?? run.controller.signal
+      const signal = AbortSignal.any([stop, deadline.signal])
       try {
-        answer = await this.ask(agent, context.map(part => part.text).join('\n\n'), seatTools?.signal ?? run.controller.signal, delta => {
+        // Release the builder slot even if the runtime leaves its stream open after a timeout.
+        answer = await deadline.wait(this.ask(agent, context.map(part => part.text).join('\n\n'), signal, delta => {
           if (!refusedEdit) run.state.text += delta
           this.movement(run, run.state.activity ?? THINKING)
           this.push(false)
@@ -6082,8 +6143,14 @@ export class Work extends Service {
           }
           else proofIssues.set(command, { command, reason })
           return false
-        }, seatTools)
+        }, seatTools, deadline))
       } catch (error) {
+        if (deadline.kind !== undefined && !stop.aborted) {
+          const timeout: Error = deadline.signal.reason
+          this.retryDroppedConnection(run, attempt, agent, picked, deadline.kind, timeout.message)
+          journalRun.finish(run.controller.signal, true, true)
+          throw timeout
+        }
         const reason = error instanceof Error ? error.message : String(error)
         const drop = denied || run.controller.signal.aborted ? undefined : connectionDrop(reason)
         if (!refusedEdit && (!denied || ran)) {
@@ -6149,7 +6216,7 @@ export class Work extends Service {
       if (answer.trim() === '') throw new Error(`${agent.name} returned an empty answer.`)
       if (task.connectionRetry !== undefined) {
         this.ctx.get('log')?.write('info', 'run.connection_recovered', { ...checkFields, ...attempt, data: { runtime: journalRun.runtime, tryNumber: task.connectionRetry.drops + 1 } })
-        this.ctx.projects.record(taskId, { connectionRetry: null })
+        this.ctx.projects.record(taskId, { connectionRetry: null, error: null })
       }
       const proposal = readRethink(answer)
       const tree = worktree === undefined ? undefined : await reviewedTree(worktree)
@@ -6301,7 +6368,7 @@ export class Work extends Service {
     }
   }
 
-  private retryDroppedConnection(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, reasonKind: ConnectionDrop, reason: string): void {
+  private retryDroppedConnection(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, reasonKind: ConnectionDrop | BuildTimeout, reason: string): void {
     if (this.gone()) return
     const task = this.ctx.projects.task(run.state.taskId)
     if (task?.status !== 'In progress' || task.attempt?.runId !== attempt.runId || task.agentId !== agent.id || !this.ctx.projects.owns(task)) return
@@ -6310,21 +6377,26 @@ export class Work extends Service {
     const now = Date.now()
     const nextTryAt = exhausted ? null : now + (this.connectionRetryMs[tryNumber - 1] ?? CONNECTION_RETRY_MS[tryNumber - 1]!)
     const runtime = 'error' in picked ? agent.runtime : picked.runtime.id
+    const timeout = reasonKind === 'build-silent' || reasonKind === 'build-deadline'
+    const taskError = timeout ? { error: reason } : {}
     run.connectionFailure = reason
     this.ctx.get('log')?.write('warn', 'run.connection_dropped', {
       ...taskJournal(task), ...attempt, by: run.by, data: { runtime, reasonKind, tryNumber, nextTryAt },
     })
     if (nextTryAt !== null) {
+      const time = timeout ? new Date(nextTryAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : undefined
       this.ctx.projects.record(task.id, {
-        dispatchState: 'queued', connectionRetry: { drops: tryNumber, at: nextTryAt }, waitNotice: connectionRetryNotice(nextTryAt, tryNumber),
+        dispatchState: 'queued', connectionRetry: { drops: tryNumber, at: nextTryAt }, ...taskError,
+        waitNotice: time === undefined ? connectionRetryNotice(nextTryAt, tryNumber) : `${reason} Trying again at ${time} (${tryNumber} of ${CONNECTION_TRIES})`,
       })
       return
     }
 
     const restUntil = now + this.connectionRestMs
     this.ctx.get('runtimes')?.restConnection(runtime, restUntil)
-    const notice = 'The model service dropped the connection five times. The provider is resting on this computer.'
-    this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice })
+    const notice = timeout ? `${reason} The provider is resting on this computer.`
+      : 'The model service dropped the connection five times. The provider is resting on this computer.'
+    this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice, ...taskError })
     this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? task.name}: ${notice}`, `connection-rest:${attempt.attemptId}`)
     const project = this.ctx.projects.project(task.projectId)
     if (project === undefined || this.ctx.projects.boardColumns(task.projectId) || task.pin?.agentId !== undefined || buildAgentExclusion(project, task.ownerNode, task.agentId) !== undefined) return
@@ -6571,14 +6643,14 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, seatTools?: SeatTools): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, seatTools?: SeatTools, deadline?: BuildDeadline): Promise<string> {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
     if (buildRun === undefined) journalRun.watch(signal)
     let failed = true
     try {
-      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools)
+      const answer = await this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline)
       failed = false
       return answer
     } finally {
@@ -6586,7 +6658,7 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: { folder: string; access: AccessMode; taskId: string; allow?: string[] }, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void, deadline?: BuildDeadline): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked: PickedRuntime = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
@@ -6606,12 +6678,13 @@ export class Work extends Service {
     let answer = ''
     let afterTool = false
     const command = (outcome: CommandOutcome): void => {
-      if (this.gone()) return
+      if (this.gone() || signal.aborted) return
       if (!accessTool && outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
       onCommand?.(outcome)
     }
     const showTool = (tool: ToolView): void => {
-      if (this.gone()) return
+      if (this.gone() || signal.aborted) return
+      deadline?.output()
       journalRun.tool(tool)
       accessTool?.(tool)
       if (onProofIssue && tool.name.toLowerCase() === 'bash') {
@@ -6632,7 +6705,8 @@ export class Work extends Service {
     }
     // Text after a tool call starts a new paragraph, as in a chat.
     const add = (delta: string): void => {
-      if (this.gone()) return
+      if (this.gone() || signal.aborted) return
+      if (delta !== '') deadline?.output()
       if (planning && answer.length + delta.length > PLAN_TEXT_LIMIT) {
         throw new Error('The planner returned too much text. Start planning again.')
       }
@@ -6648,7 +6722,7 @@ export class Work extends Service {
     const selection = { model: picked.model, status: picked.status, effort, useDefault: !agent.model, lastModel: picked.runtime.id === agent.runtime ? lastRunModel(agent) : undefined }
     let identity = resolveRuntimeIdentity(selection)
     const observe = (update?: RuntimeIdentity): void => {
-      if (this.gone()) return
+      if (this.gone() || signal.aborted) return
       identity = resolveRuntimeIdentity(selection, identity, update)
       journalRun.identity = identity
       if (!accessTool && picked.runtime.id === agent.runtime) this.ctx.bots.observe(agent, identity)
@@ -6687,12 +6761,21 @@ export class Work extends Service {
         seatTools,
         retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, appliedEffort) => observe({ model, modelSource: 'flag', effort: appliedEffort, ...(effort && !appliedEffort ? { effortUnavailable: true } : {}) }),
-        onStatus: () => { if (!this.gone()) onActivity?.(THINKING) },
+        onStatus: () => {
+          if (this.gone() || signal.aborted) return
+          deadline?.output()
+          onActivity?.(THINKING)
+        },
         onText: add,
         onTool: showTool,
-        onCommand: outcome => { if (outcome === 'ran') command(outcome) },
-        onApproval: () => undefined,
+        onCommand: outcome => {
+          deadline?.output()
+          if (outcome === 'ran') command(outcome)
+        },
+        onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
         onUsage: (route, promptTokens, output, cached) => {
+          if (signal.aborted) return
+          deadline?.output()
           journalRun.count({ type: 'usage', route: route.id, prompt: promptTokens, output, cached, turns: 1 }, route.model)
         },
       })
@@ -6705,14 +6788,17 @@ export class Work extends Service {
     const chunks = picked.runtime.chat({ bot: runtimeBot, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools, ...(working === undefined ? {} : { workspace: working }) })
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
+      signal.throwIfAborted()
       if (planning) {
-        signal.throwIfAborted()
         if (chunk.type === 'tool' || chunk.type === 'command' || chunk.type === 'approval') {
           throw new Error('The planner attempted to use a tool. Start planning again.')
         }
       }
+      if (chunk.type === 'approval') deadline?.approval(chunk.approval)
+      if (chunk.type === 'status' && chunk.text !== '') deadline?.output()
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'command') {
+        deadline?.output()
         if (chunk.outcome === 'denied' && picked.runtime.reportsCommandDenials) {
           const command = field(chunk.input, 'command')
           if (typeof command === 'string' && command.trim()) {
@@ -6729,6 +6815,7 @@ export class Work extends Service {
         continue
       }
       if (chunk.type === 'usage') {
+        deadline?.output()
         journalRun.count(chunk)
         continue
       }
