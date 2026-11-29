@@ -455,6 +455,7 @@ if (shot === 'board' || noBuilderShot || deskShot) {
 }
 export function ShotBoard() {
   const [knowledge, setKnowledge] = useState(knowledgeShot)
+  const [notificationsHost, setNotificationsHost] = useState<HTMLDivElement | null>(null)
   const params = new URLSearchParams(location.search)
   const maximized = params.get('maximized') === 'true'
   const density = params.get('density')
@@ -470,8 +471,8 @@ export function ShotBoard() {
   })
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
-      <TopBar place="project" orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
+      <TopBar place="project" notificationsRef={setNotificationsHost} orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
+      <ProjectBoard notificationsHost={notificationsHost} localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(questionShot ? { open: { version: 1, taskIds: [], questionId: 'computer-health' } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {
