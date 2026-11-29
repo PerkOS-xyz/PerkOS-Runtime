@@ -47,6 +47,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
 import { BuilderRoom, RAMP_STEP_MS } from './builder-room'
+import { builderCapacity, BUILDER_MAX_LOAD_PER_CORE } from './capacity'
 import { basename, isAbsolute, join, matchesGlob, relative } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
@@ -88,6 +89,8 @@ import { taskSavedFileMatches, taskWriteFile } from './task-files'
 import { MAX_REVIEW_VALUE, MAX_VALUE } from './oplog'
 import type { ErrorCode } from '../../shared/error-codes'
 
+export { builderCapacity }
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     work: Work
@@ -103,7 +106,6 @@ declare module '@deepseek-ai/cordis' {
 /** How often streamed work is pushed to the window. */
 const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
-const BUILDER_MAX_LOAD_PER_CORE = 2
 const BUILDER_MIN_FREE_MEMORY = 15
 const REVIEW_SPACING_MS = 2_000
 const NO_REVIEW_CONTEXT = 'Waiting for you: the complete review prompt is too large for every eligible reviewer. The person needs to review this task.'
@@ -137,13 +139,6 @@ const TRAIN_SEND_BACK = /^Merge train (?:conflict in|checks failed in) /
 
 function personDirected(by: Initiator | undefined): boolean {
   return by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
-}
-
-export function builderCapacity(setting: BuilderLimit, cores: number, load: number, pressure = false): { limit: number; loadPerCore: number } {
-  const processors = Math.max(1, cores)
-  const loadPerCore = load / processors
-  const limit = setting === 'auto' ? Math.max(1, Math.round(processors / 5)) : setting
-  return { limit: pressure || loadPerCore > BUILDER_MAX_LOAD_PER_CORE ? 0 : limit, loadPerCore }
 }
 
 function manualStart(by: Initiator | undefined): boolean {

@@ -50,7 +50,7 @@ import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
 import { ProjectFolderJobs } from './project-folder-jobs'
 import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from './runtime'
-import { builderCapacity } from './work'
+import { builderCapacity } from './capacity'
 import { previewNewProjectFolder } from './project-folder-preview'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
@@ -166,7 +166,7 @@ function reviewSource(task: Task): string {
 }
 
 // Persist the sharing restriction before any project or board change is published.
-type SavedProject = Project & { localWorkflow?: true }
+type SavedProject = Project & { localWorkflow?: true; adopted?: true }
 
 function readProject(value: unknown): SavedProject | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
@@ -181,6 +181,7 @@ function readProject(value: unknown): SavedProject | undefined {
     goal: goal ?? '',
     ...(folder === undefined || folder === '' ? {} : { folder }),
     ...(field(value, 'localWorkflow') === true ? { localWorkflow: true as const } : {}),
+    ...(field(value, 'adopted') === true ? { adopted: true as const } : {}),
     ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
@@ -504,7 +505,7 @@ export class Projects extends Service {
   }
 
   /** A project with its board's shared settings. */
-  private withBoard({ localWorkflow: _localWorkflow, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
+  private withBoard({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
     const plainFolderHost = this.plainFolderHost(saved.id)
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
@@ -1173,7 +1174,7 @@ export class Projects extends Service {
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
-    const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
+    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true }
     this.items.push(project)
     this.saveProjects()
     // Shared cycle dates arrive with the board instead of using this computer's adoption time.
@@ -1221,7 +1222,7 @@ export class Projects extends Service {
       if (key === 'PR') throw new Error('PR looks like a pull request. Pick another key.')
       Object.assign(shared, { key, taskCodePrefixMigrated: true })
     }
-    const next: Project = {
+    const next: SavedProject = {
       ...current,
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'project') }),
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
@@ -1340,7 +1341,7 @@ export class Projects extends Service {
     })
   }
 
-  private change(id: string, edit: (current: Project) => Project): Project {
+  private change(id: string, edit: (current: SavedProject) => SavedProject): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
@@ -1351,7 +1352,8 @@ export class Projects extends Service {
       this.items[index] = current
       throw error
     }
-    return { ...next }
+    const { adopted: _adopted, ...project } = next
+    return project
   }
 
   /**
@@ -1441,10 +1443,12 @@ export class Projects extends Service {
     return this.cycles(projectId).findLast(cycle => cycle.closedAt === undefined)?.id ?? cycleId(projectId, 1)
   }
 
-  private ensureCycles(projectId: string): void {
+  private ensureCycles({ id: projectId, createdAt, adopted }: SavedProject): void {
     const scope = projectScope(projectId)
-    if (!this.ctx.oplog.get(scope, 'cycle', cycleId(projectId, 1))) {
-      this.ctx.oplog.write(scope, 'cycle', cycleId(projectId, 1), { number: 1, startedAt: this.items.find(p => p.id === projectId)!.createdAt })
+    // Capacity reports can arrive before board sync. Only the creator has the original start date.
+    const first = cycleId(projectId, 1)
+    if (!adopted && !this.ctx.oplog.get(scope, 'cycle', first)) {
+      this.ctx.oplog.write(scope, 'cycle', first, { number: 1, startedAt: createdAt })
     }
     // A close marker also repairs a partially received close on another computer.
     for (const cycle of this.cycles(projectId)) {
@@ -1456,7 +1460,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.get(scope, PROJECT, projectId)?.currentCycleId !== current) this.ctx.oplog.write(scope, PROJECT, projectId, { currentCycleId: current })
     const closed = new Set(this.cycles(projectId).filter(c => c.closedAt !== undefined).map(c => c.id))
     for (const row of this.ctx.oplog.list(scope, TASK)) {
-      const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : cycleId(projectId, 1)
+      const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : first
       const target = closed.has(assigned) && row.fields.status !== 'Done' ? current : assigned
       if (row.fields.cycleId !== target) this.ctx.oplog.write(scope, TASK, row.id, { cycleId: target })
     }
@@ -1526,7 +1530,9 @@ export class Projects extends Service {
   private coding = false
 
   private ensureCodes(projectId: string): void {
-    if (this.coding || this.project(projectId) === undefined) return
+    if (this.coding) return
+    const project = this.items.find(item => item.id === projectId)
+    if (project === undefined) return
     this.coding = true
     try {
       const scope = projectScope(projectId)
@@ -1536,7 +1542,7 @@ export class Projects extends Service {
         if (saved?.['key'] === undefined || key === legacyProjectKey(this.project(projectId)!.name)) key = 'TASK'
         this.ctx.oplog.write(scope, PROJECT, projectId, { key, taskCodePrefixMigrated: true })
       }
-      this.ensureCycles(projectId)
+      this.ensureCycles(project)
       const rows = this.ctx.oplog.list(scope, TASK)
       this.ctx.db.transaction(() => {
         for (const change of codeAssignments(rows, key)) {

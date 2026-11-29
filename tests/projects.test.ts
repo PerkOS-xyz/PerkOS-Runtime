@@ -117,6 +117,35 @@ it('saves both takeover orders through the project API and retains them after sy
   }
 })
 
+it('uses the shared first-cycle date when capacity is published before board sync', async () => {
+  const host = await core()
+  const peerData = mkdirSync(join(dataDir, 'peer'), { recursive: true })!
+  let peer = await core(peerData)
+  try {
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const scope = `project:${project.id}`
+    const first = `${project.id}:cycle:1`
+    peer.provide('work', { getBuilderLimit: () => 3 } as Context['work'])
+    peer.projects.adopt({ id: project.id, name: project.name })
+    await vi.waitFor(() => expect(peer.oplog.get(scope, 'takeover-computer', peer.nodes.self().id)?.slots).toBe(3))
+    expect(peer.projects.cycles(project.id)).toEqual([])
+
+    await peer.fiber.dispose()
+    peer = await core(peerData)
+    expect(peer.projects.createTask({ projectId: project.id, name: 'Work before sync' }).cycleId).toBe(first)
+    expect(peer.projects.cycles(project.id)).toEqual([])
+
+    peer.oplog.apply(scope, host.oplog.since(scope, peer.oplog.vector(scope)))
+    host.oplog.apply(scope, peer.oplog.since(scope, host.oplog.vector(scope)))
+    expect(peer.projects.cycles(project.id)).toEqual([{ id: first, number: 1, startedAt: project.createdAt }])
+    expect(host.oplog.conflicts(scope)).toEqual([])
+    expect(peer.oplog.conflicts(scope)).toEqual([])
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
+
 it('keeps an existing plain project folder ready only on its host', async () => {
   const host = await core()
   const peerData = mkdirSync(join(dataDir, 'peer'), { recursive: true })!
