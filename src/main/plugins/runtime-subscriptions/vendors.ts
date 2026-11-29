@@ -182,9 +182,13 @@ function resolveLinks(path: string): string {
   return join(real, relative(existing, path))
 }
 
-/** A command as the person wrote it, without the shell Codex wraps it in (`/bin/zsh -lc '…'`). */
+/**
+ * A command as the person wrote it, without the shell Codex wraps it in (`/bin/zsh -lc '…'`).
+ * The shell is the person's own, so its folder differs by system: `/usr/bin/bash` on Linux, `/opt/homebrew/bin/zsh` with Homebrew.
+ */
 export function unwrapShell(command: string): string {
-  const match = /^\/bin\/(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(command.trim())
+  // Only the folders a system or its package manager installs a shell in: a shell from anywhere else is shown as written.
+  const match = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\/(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*)\1\s*$/.exec(command.trim())
   return match?.[2] ?? command
 }
 
