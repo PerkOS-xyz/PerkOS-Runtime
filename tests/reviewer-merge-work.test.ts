@@ -78,6 +78,7 @@ it.each([
   let merged = false
   let readable = false
   let mutate = () => {}
+  let mutated = false
   ctx = new Context()
   await ctx.plugin(Log, { dataDir: dir })
   const journal = vi.spyOn(ctx.log, 'write')
@@ -119,7 +120,11 @@ it.each([
       if (args.includes('PUT')) { merged = true; return JSON.stringify({ merged: true }) }
       if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
       if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', head: { sha: head, ref: 'task', repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
-      if (args[1] === 'repos/a/b/git/ref/heads/main') { if (phase === 'checked') mutate(); return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } }) }
+      if (args[1] === 'repos/a/b/git/ref/heads/main') {
+        // 'checked': change once, after the checks passed and while this task holds the merge turn.
+        if (phase === 'checked' && !mutated && ctx?.projects.task(task.id)?.mergeTurn !== undefined) { mutated = true; mutate() }
+        return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
+      }
       throw new Error(`Unexpected GitHub call ${args}`)
     },
   })
