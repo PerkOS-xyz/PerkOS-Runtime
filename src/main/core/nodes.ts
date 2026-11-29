@@ -650,6 +650,7 @@ export class Nodes extends Service {
     const calls = new Map(peers.map(peer => [peer.id, this.ownedCall(peer)]))
     const fresh = new Map<string, OwnedReport>()
     await Promise.all(peers.map(async peer => {
+      // Silent: an unavailable report leaves the last known topology in place. The next check can retry.
       const report = await calls.get(peer.id)?.('nodes.ownedPeers', []).catch(() => undefined) as OwnedReport | undefined
       if (!Array.isArray(report?.peers) || !Array.isArray(report.urls)
         || report.peers.some(peer => typeof peer?.id !== 'string' || typeof peer.name !== 'string')) return
@@ -993,7 +994,13 @@ export class Nodes extends Service {
         return { computers: [{ id: joiner.id, name: joiner.name }, { id: host.id, name: host.name }], permission }
       } catch (error) {
         // Do not drop another attempt's grant if one of the computers linked again meanwhile.
-        if (typeof granted?.deviceId === 'string') await hostCall('nodes.dropOwned', [joiner.id, granted.deviceId]).catch(() => undefined)
+        if (typeof granted?.deviceId === 'string') {
+          await hostCall('nodes.dropOwned', [joiner.id, granted.deviceId]).catch((failure: unknown) => {
+            this.ctx.get('log')?.write('warn', 'node.check-failed', {
+              msg: 'Could not clean up an incomplete computer link.', data: { reason: reasonOf(failure) },
+            })
+          })
+        }
         throw error
       }
     } finally {
@@ -1046,7 +1053,7 @@ export class Nodes extends Service {
         const address = nodeAddress(typeof candidate === 'string' ? candidate : '')
         if (await discoverTls(address, offered) !== tlsPort) throw new Error('The encrypted link address changed.')
         return address
-      })).catch(() => { throw new Error(`Could not reach ${name} on its encrypted link address.`) })
+      })).catch((cause: unknown) => { throw new Error(`Could not reach ${name} on its encrypted link address.`, { cause }) })
       if (this.hasOutgoingLink(id) || ownedListeners.get(this.ctx.root)?.has(id)) throw new Error('These computers already have a link.')
     } else {
       address = nodeAddress(typeof url === 'string' ? url : '')
@@ -1447,7 +1454,11 @@ export class Nodes extends Service {
         if (open) {
           const current = this.linked().find(each => each.id === nodeId)
           if (encrypted === true && current?.key !== undefined && ownComputerLink(current.permission)) {
-            void link.call('nodes.ownedReady', [], undefined).catch(() => undefined)
+            void link.call('nodes.ownedReady', [], undefined).catch((error: unknown) => {
+              this.ctx.get('log')?.write('debug', 'node.check-failed', {
+                msg: 'Could not announce readiness for computer linking.', data: { reason: reasonOf(error) },
+              })
+            })
             this.checkOwnedLinks(true)
           }
           for (const { id, name } of this.linked().find(node => node.id === nodeId)?.joinNotices ?? []) this.sendJoin(nodeId, id, name)
@@ -1628,7 +1639,12 @@ export class Nodes extends Service {
         || !ownComputerLink(node.permission) || typeof event.id !== 'string'
         || !Array.isArray(event.args) || !OWNED_METHODS.includes(event.method)) return
       const reply = (result: unknown, error?: string): void => {
-        if (this.links.get(nodeId) === link) void link.call('nodes.ownedReply', [event.id, result, error], undefined).catch(() => undefined)
+        if (this.links.get(nodeId) !== link) return
+        void link.call('nodes.ownedReply', [event.id, result, error], undefined).catch((failure: unknown) => {
+          this.ctx.get('log')?.write('debug', 'node.check-failed', {
+            msg: 'Could not reply to a computer linking request.', data: { reason: reasonOf(failure) },
+          })
+        })
       }
       void this.ownedRequest(event.method, event.args, node.account !== undefined)
         .then(result => reply(result), (error: unknown) => reply(undefined, reasonOf(error)))
