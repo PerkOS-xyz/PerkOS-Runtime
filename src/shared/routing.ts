@@ -205,35 +205,28 @@ export function hasFreshRouterStatus(status: RouterStatus | undefined, nodeId: s
     && Math.abs(now - status.at) <= ROUTER_STATUS_MAX_AGE_MS
 }
 
-/** Rank capacity only with reports from every other project computer except the silent router. */
+/** Start at the selected router and wrap through the order to this computer. */
+export function routerPredecessors(order: readonly string[], routerId: string, selfId: string): string[] | undefined {
+  const end = order.indexOf(selfId)
+  if (end < 0 || routerId === selfId) return undefined
+  const start = order.indexOf(routerId)
+  // A router can be selected before it appears in the saved order.
+  if (start < 0) return [routerId, ...order.slice(0, end)]
+  return start < end ? order.slice(start, end) : [...order.slice(start), ...order.slice(0, end)]
+}
+
+/** Only the local computer can take over, once it has checked every predecessor. */
 export function electRouter(
   projectId: string,
-  computerIds: Iterable<string>,
-  statuses: RouteInput['statuses'],
+  selfId: string,
+  status: RouterStatus | undefined,
   now: number,
-  { selfId, mergerId }: { selfId: string; mergerId?: string },
-): { winner: RouterStatus | undefined; reachedAll: boolean } {
-  let winner: RouterStatus | undefined
-  let local: RouterStatus | undefined
-  let mostFree = 0
-  let reachedAll = true
-  for (const id of computerIds) {
-    const status = Object.hasOwn(statuses, id) ? statuses[id] : undefined
-    if (!hasFreshRouterStatus(status, id, now) || !Object.hasOwn(status.projects, projectId)) {
-      if (id !== selfId) reachedAll = false
-      continue
-    }
-    if (status.stopped || status.updating) continue
-    const slots = freeSlots(status)
-    if (!Number.isFinite(slots)) continue
-    if (id === selfId) local = status
-    const free = status.takes && status.hold === undefined ? Math.max(0, slots) : 0
-    if (winner === undefined || free > mostFree || (free === mostFree && byId(id, winner.nodeId) < 0)) {
-      winner = status
-      mostFree = free
-    }
-  }
-  return { winner: reachedAll ? winner : selfId === mergerId ? local : undefined, reachedAll }
+  ahead: readonly string[] | undefined,
+  isSilent: (id: string) => boolean,
+): RouterStatus | undefined {
+  if (!hasFreshRouterStatus(status, selfId, now) || !Object.hasOwn(status.projects, projectId)
+    || status.stopped || status.updating || ahead === undefined || !ahead.every(isSilent)) return undefined
+  return status
 }
 
 function freeBuilders(builders: ReturnType<typeof projectBuilders>, promised?: Promised) {
