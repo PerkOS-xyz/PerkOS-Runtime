@@ -25,6 +25,7 @@ import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
+import { sparkyChatId } from '../../shared/chats'
 import { electRouter, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
@@ -33,7 +34,7 @@ import type {} from '../plugins/node-load/sampler'
 import type { IncomingComputer } from '../remote'
 import { linkGrants, sharesLog } from '../link-permission'
 import { readRouterStatus } from '../plugins/router/look'
-import { projectScope, TASK } from './board'
+import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
 import { mainThreadWarnings } from './main-thread'
 import type {} from './coordinator'
@@ -66,6 +67,7 @@ const RECORD = 'health'
 const UPDATE_WARNINGS = new Set(['update-failed', 'low-disk'])
 const ROUTER_OFFLINE = 'router-offline'
 const ROUTER_TAKEOVER = 'router-takeover'
+export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
 const ROUTER_OFFLINE_MS = 5 * 60_000
 const REVIEWER_PROPOSED = 'reviewer_proposed'
 const REVIEWER_CAUSE = 'no reviewer reachable'
@@ -217,6 +219,17 @@ export class Health extends Service {
     ctx.on('nodes/changed', nodes => {
       for (const id of this.answering.keys()) if (!nodes.some(node => node.id === id && node.state === 'online')) this.answering.delete(id)
     })
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (!touched?.some(change => change.entity === ROUTER_TAKEOVER)) return
+      const projectId = scopeProject(scope)
+      if (projectId === undefined || ctx.projects.project(projectId) === undefined) return
+      const ids = new Set(touched.filter(change => change.entity === ROUTER_TAKEOVER).map(change => change.entityId))
+      for (const id of ids) this.postRouterTakeover(projectId, id)
+    })
+    for (const project of ctx.projects.list()) {
+      const takeover = ctx.projects.routerTakeover(project.id)
+      if (takeover !== undefined) this.postRouterTakeover(project.id, takeover.id)
+    }
     const pending: LogEntry[] = []
     let replaying = true
     this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
@@ -405,8 +418,29 @@ export class Health extends Service {
     }
     const limits = unreachable.length === 0 ? '' : ` It cannot reach ${unreachable.join(', ')} for routing.`
     const text = `${self.name} took over routing after ${takeover.formerName} stopped answering. It can reach ${reachable.join(', ')} for routing.${limits}`
-    const messageId = coordinator.notify(projectId, text, undefined, `${ROUTER_TAKEOVER}:${takeover.id}`)
-    this.ctx.oplog.write(projectScope(projectId), ROUTER_TAKEOVER, takeover.id, { messageId })
+    const messageId = coordinator.notify(projectId, text, undefined, `${ROUTER_TAKEOVER_NOTICE_PREFIX}${takeover.id}`)
+    this.ctx.oplog.write(projectScope(projectId), ROUTER_TAKEOVER, takeover.id, { messageId, text, at: now })
+  }
+
+  private postRouterTakeover(projectId: string, id: string): void {
+    const chats = this.ctx.get('chats')
+    const record = this.ctx.oplog.get(projectScope(projectId), ROUTER_TAKEOVER, id)
+    if (chats === undefined || record === undefined) return
+    // Older takeover records only kept the board message ID.
+    const previous = record.text === undefined
+      ? this.ctx.get('coordinator')?.messages(projectId).find(message => message.id === record.messageId) : undefined
+    const text = record.text ?? previous?.text
+    const at = record.at ?? previous?.ts
+    if (typeof text !== 'string' || typeof at !== 'number') return
+    try {
+      chats.postOnce(sparkyChatId(projectId), {
+        id: `${ROUTER_TAKEOVER}-${id}`, role: 'assistant', source: 'PerkOS Runtime',
+        content: text, at,
+        card: { kind: 'news', items: [{ what: 'sparky', name: 'Sparky', line: text }] },
+      })
+    } catch (error) {
+      this.ctx.get('log')?.error('io.step', 'health.ts postRouterTakeover', error, { projectId })
+    }
   }
 
   /** One proposal at a time on the owner computer, even when several projects are waiting. */

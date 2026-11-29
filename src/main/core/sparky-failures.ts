@@ -5,12 +5,14 @@ import type { Asking } from '../../shared/initiator'
 import type { LogEntry } from '../../shared/logs'
 import { BY_HAND_EVENTS, HANDED_EVENTS, REPAIRED_EVENTS, repairStepOf, selfRepairLine, selfRepairScore } from '../../shared/self-repair'
 import { settledBy } from '../../shared/sparky-notes'
-import { causeOf } from './health'
+import { causeOf, ROUTER_TAKEOVER_NOTICE_PREFIX } from './health'
 import { queryAll } from './logs-query'
 
 /** The current evidence for a notice, checked at the point Sparky uses it. */
 export function verifyNotice(message: CoordinationMessage, tasks: readonly Task[], computers: readonly Pick<NodeView, 'name' | 'lastSeenAt' | 'state'>[], here: string, now: number): CoordinationMessage | undefined {
   if (message.to !== 'person' || message.ok === true) return undefined
+  // Health posts the takeover to chat as news, outside the notices that need attention.
+  if (message.key?.startsWith(ROUTER_TAKEOVER_NOTICE_PREFIX)) return undefined
   const unconfirmed = (text: string): CoordinationMessage => {
     const { action: _action, detail: _detail, taskId: _taskId, ...notice } = message
     return { ...notice, text }

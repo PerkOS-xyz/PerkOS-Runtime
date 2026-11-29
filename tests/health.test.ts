@@ -10,21 +10,26 @@ import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
-import { causeOf, Health } from '../src/main/core/health'
+import { causeOf, Health, type HealthConfig } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
 import { MAIN_TEST_CALL } from '../src/main/core/main-test-call'
+import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler } from '../src/main/core/scheduler'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { RemoteAccess } from '../src/main/remote'
+import { watchMilestones } from '../src/main/milestones'
+import { sparkyChatId } from '../src/shared/chats'
 import type { NodeView } from '../src/shared/contract'
 import { ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { freePort } from './free-port'
-import { legacyComputer } from './link-fixture'
-import { sharedData } from './shared-data'
+import { legacyComputer, linkComputers } from './link-fixture'
+import { projectWithCheckout, sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 // Each machine opens a SQLite database and replays its journal on disk.
@@ -37,7 +42,7 @@ afterEach(async () => {
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-async function machine(): Promise<{ ctx: Context; dir: string }> {
+async function machine(config?: Omit<HealthConfig, 'dataDir'>): Promise<{ ctx: Context; dir: string }> {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-health-'))
   const ctx = new Context()
   machines.push({ ctx, dir })
@@ -51,7 +56,7 @@ async function machine(): Promise<{ ctx: Context; dir: string }> {
   await ctx.plugin(Work, { dataDir: dir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
-  health = await ctx.plugin(Health, { dataDir: dir })
+  health = await ctx.plugin(Health, { dataDir: dir, ...config })
   await ctx.health.ready
   return { ctx, dir }
 }
@@ -275,9 +280,134 @@ it('selects the most free capacity from fresh linked reports and announces from 
   winner.ctx.oplog.apply(scope, ctx.oplog.since(scope, winner.ctx.oplog.vector(scope)))
   expect(winner.ctx.projects.router(made.id)).toEqual(elected)
   await winner.ctx.health.watchComputers()
-  expect(questions(winner.ctx, made.id).map(message => message.text)).toEqual([
-    `${fastest.name} took over routing after Laptop stopped answering. It can reach ${fastest.name}, Omarchy for routing. It cannot reach Laptop, Mac Studio for routing.`,
-  ])
+  const notice = `${fastest.name} took over routing after Laptop stopped answering. It can reach ${fastest.name}, Omarchy for routing. It cannot reach Laptop, Mac Studio for routing.`
+  expect(questions(winner.ctx, made.id).map(message => message.text)).toEqual([notice])
+  expect(winner.ctx.chats.history(sparkyChatId(made.id))).toMatchObject([{ content: notice }])
+})
+
+it('elects one router on a capacity tie and assigns and starts ready work there', async () => {
+  const peers = [await machine(), await machine()] as const
+  const [winner, runnerUp] = peers[0].ctx.nodes.self().id < peers[1].ctx.nodes.self().id ? peers : [peers[1], peers[0]] as const
+  for (const { ctx, dir } of peers) {
+    await ctx.plugin(Brakes)
+    await ctx.plugin(router, { dataDir: dir })
+    vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 2, limit: 2, running: 0, queued: 0 })
+  }
+  const { ctx, dir } = winner
+  const self = ctx.nodes.self()
+  const made = projectWithCheckout(ctx, dir, { orgId: ctx.orgs.active(), name: 'Project' })
+  const ready = ctx.projects.createTask({ projectId: made.id, name: 'Ready task' })
+  const laptop = { id: 'laptop', name: 'Laptop' }
+  ctx.projects.setRouter(made.id, { nodeId: laptop.id, name: laptop.name, moves: true })
+  ctx.projects.setAutoRun(made.id, true)
+  const scope = projectScope(made.id)
+  const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+  runnerUp.ctx.projects.adopt(made)
+  sync(ctx, runnerUp.ctx)
+
+  for (const [here, peer] of [[ctx, runnerUp.ctx], [runnerUp.ctx, ctx]] as const) {
+    vi.spyOn(here.nodes, 'list').mockReturnValue([
+      { ...peer.nodes.self(), state: 'online', url: '', queued: [], linkedAt: 0 },
+      { ...laptop, state: 'offline', url: '', queued: [], linkedAt: 0 },
+    ])
+    vi.spyOn(here.nodes, 'call').mockImplementation(async (_id, method) => {
+      if (method === 'nodes.load') return { series: [] }
+      return peer.router.status()
+    })
+  }
+
+  const builder = ctx.bots.create({ name: 'Free builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  const entered = vi.fn()
+  ctx.effect(() => ctx.runtimes.add({
+    id: 'fake',
+    status: async () => ({ id: 'fake', label: 'Fake', where: 'Test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) {
+      entered()
+      await new Promise<void>(resolve => request.signal?.addEventListener('abort', () => resolve(), { once: true }))
+    },
+  }))
+  await ctx.roster.announce()
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  await Promise.all(peers.map(peer => peer.ctx.health.watchComputers()))
+  expect(ctx.projects.task(ready.id)?.ownerNode).toBeUndefined()
+  expect(ctx.router.overview().projects).toEqual([])
+  expect(runnerUp.ctx.router.overview().projects).toEqual([])
+  vi.setSystemTime(start + 5 * 60_000)
+  await Promise.all(peers.map(peer => peer.ctx.health.watchComputers()))
+  for (const { ctx } of peers) expect(ctx.projects.router(made.id)?.nodeId).toBe(self.id)
+  expect(ctx.router.overview().projects.map(project => project.id)).toEqual([made.id])
+  expect(runnerUp.ctx.router.overview().projects).toEqual([])
+
+  sync(runnerUp.ctx, ctx)
+  sync(ctx, runnerUp.ctx)
+  expect(questions(runnerUp.ctx, made.id)).toEqual(questions(ctx, made.id))
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  await vi.waitFor(() => expect(ctx.projects.task(ready.id)).toMatchObject({ ownerNode: self.id, agentId: builder.id }))
+  await ctx.plugin(Scheduler)
+  expect(await ctx.scheduler.look()).toEqual([ready.id])
+  await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { timeout: 5_000 })
+  expect(ctx.work.states()).toMatchObject([{ taskId: ready.id, agentId: builder.id, state: 'working' }])
+  sync(ctx, runnerUp.ctx)
+  expect(runnerUp.ctx.projects.task(ready.id)).toMatchObject({ ownerNode: self.id, status: 'In progress' })
+  ctx.work.stop(ready.id)
+})
+
+it('syncs the board and chat takeover to a returning router and keeps the replacement active', async () => {
+  const winner = await machine({ everyMs: 0, incomingComputers: () => remote.incomingComputers() })
+  const former = await machine({ everyMs: 0 })
+  const remote = new RemoteAccess(winner.ctx, { dataDir: winner.dir, webRoot: winner.dir, port: await freePort() })
+  const self = winner.ctx.nodes.self()
+  const laptop = former.ctx.nodes.rename('Laptop')
+  for (const { ctx, dir } of [winner, former]) {
+    await ctx.plugin(Brakes)
+    await ctx.plugin(router, { dataDir: dir })
+    await ctx.plugin(SparkyDesk, { dataDir: dir, batchMs: 0, gapMs: 0 })
+    watchMilestones(ctx, dir)
+  }
+  await former.ctx.plugin(OplogSync)
+  vi.spyOn(former.ctx.work, 'builderStatus').mockReturnValue({ cores: 32, limit: 32, running: 0, queued: 0 })
+  const made = former.ctx.projects.create({ orgId: former.ctx.orgs.active(), name: 'Project' })
+  const selected = { nodeId: laptop.id, name: laptop.name, moves: true }
+  former.ctx.projects.setRouter(made.id, selected)
+  winner.ctx.projects.adopt(made)
+  const chatId = sparkyChatId(made.id)
+  const notices = (ctx: Context) => ctx.sparkyDesk.history(made.id).filter(message => message.content.includes('took over routing'))
+  const events = vi.fn()
+  former.ctx.on('turn/event', events)
+
+  try {
+    await remote.enable()
+    await linkComputers(former.ctx.nodes, remote)
+    await vi.waitFor(() => expect(winner.ctx.projects.router(made.id)).toEqual(selected), { timeout: 5_000 })
+    await remote.disable()
+    await vi.waitFor(() => expect(former.ctx.nodes.list()[0]?.state).toBe('offline'))
+    const lastHeard = remote.incomingComputers().find(node => node.id === laptop.id)!.lastSeenAt!
+    vi.useFakeTimers({ toFake: ['Date'], now: lastHeard + 5 * 60_000 })
+    await winner.ctx.health.watchComputers()
+    await vi.waitFor(() => expect(notices(winner.ctx)).toHaveLength(1))
+    const elected = { ...selected, nodeId: self.id, name: self.name }
+    const takeover = questions(winner.ctx, made.id)[0]!
+    expect(notices(winner.ctx)).toMatchObject([{ content: takeover.text }])
+    expect(former.ctx.projects.router(made.id)).toEqual(selected)
+
+    await remote.enable()
+    former.ctx.nodes.wake()
+    await vi.waitFor(() => expect(former.ctx.projects.router(made.id)).toEqual(elected), { timeout: 5_000 })
+    expect(questions(former.ctx, made.id)).toEqual([takeover])
+    expect(notices(former.ctx)).toMatchObject([{ content: takeover.text }])
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn/done', chatId, message: expect.objectContaining({ content: takeover.text }) }))
+
+    vi.setSystemTime(Date.now() + 5 * 60_000)
+    await Promise.all([winner.ctx.health.watchComputers(), former.ctx.health.watchComputers()])
+    expect(former.ctx.projects.router(made.id)).toEqual(elected)
+    expect(winner.ctx.projects.router(made.id)).toEqual(elected)
+    expect(former.ctx.router.overview().projects).toEqual([])
+    expect(winner.ctx.router.overview().projects.map(project => project.id)).toEqual([made.id])
+    expect(questions(winner.ctx, made.id)).toEqual([takeover])
+    expect(notices(winner.ctx)).toHaveLength(1)
+    expect(notices(former.ctx)).toHaveLength(1)
+  } finally { await remote.dispose() }
 })
 
 it('journals behind and busy notices once and routes them to the computer owning the work', async () => {
