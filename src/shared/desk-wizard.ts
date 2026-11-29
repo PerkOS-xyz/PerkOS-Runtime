@@ -4,6 +4,7 @@
  */
 import type { Bot, RuntimeStatus } from './contract'
 import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers, PowerTarget, SeatAnswer } from './desks'
+import { DESK_CONTEXT_PREFIX } from './desks'
 import { supportsReview } from './review'
 import { sparkyOf } from './setup'
 
@@ -207,10 +208,10 @@ export function summary(desk: Desk, state: WizardState, bots: readonly Bot[], ru
   const project: SummaryLine[] = [
     { label: 'Project', value: `${answer('project.name')}, in ${business}` },
     ...(answer('project.goal') === '' ? [] : [{ label: 'Goal', value: answer('project.goal') }]),
-    ...(desk.release ? [{ label: 'Release', value: desk.release.tag }] : []),
+    ...(typeof desk.release === 'object' ? [{ label: 'Release', value: desk.release.tag }] : []),
     ...asked.flatMap(question => {
       const value = state.values[question.id]
-      return (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith('social-video.') && value
+      return (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith(DESK_CONTEXT_PREFIX) && value
         ? [{ label: question.label, value }] : []
     }),
     ...(state.look === undefined ? [] : [{ label: 'Folder', value: `${state.look.folder} on this computer` }]),

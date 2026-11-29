@@ -29,8 +29,8 @@ export type DeskTier = typeof DESK_TIERS[number]
 /** What a written answer may fill. */
 export const TEXT_TARGETS = ['project.name', 'project.goal'] as const
 export type TextTarget = typeof TEXT_TARGETS[number]
-const SOCIAL_VIDEO_TARGETS = ['social-video.window', 'social-video.networks', 'social-video.account'] as const
-type SocialVideoTarget = typeof SOCIAL_VIDEO_TARGETS[number]
+export const DESK_CONTEXT_PREFIX = 'project.context.'
+type DeskContextTarget = `${typeof DESK_CONTEXT_PREFIX}${string}`
 
 /** The settings that give a team power. A desk may ask about them; the words and the answer are never its own. */
 export const POWER_TARGETS = ['project.access', 'project.allow', 'project.review', 'project.merger', 'project.mergeAfterApproval', 'project.selfRepair', 'project.autoRun'] as const
@@ -54,7 +54,7 @@ export interface DeskSeat {
 }
 
 export type DeskQuestion =
-  | { id: string; kind: 'text' | 'long-text'; fills: TextTarget | SocialVideoTarget; label: string; help?: string; required?: boolean; default?: string; from?: 'repository-name' }
+  | { id: string; kind: 'text' | 'long-text'; fills: TextTarget | DeskContextTarget; label: string; help?: string; required?: boolean; default?: string; from?: 'repository-name' }
   | { id: string; kind: 'folder'; fills: 'project.folder'; label: string; help?: string; required?: boolean }
   | { id: string; kind: 'detected'; shows: DeskDetector }
   | { id: string; kind: 'seat'; seat: string }
@@ -110,6 +110,11 @@ export type DeskColumn = { id: string; label: string } & (
   | { kind: 'approve' | 'done'; seat?: never }
 )
 
+export interface DeskRelease {
+  tag: string
+  commit: string
+}
+
 export interface Desk {
   id: string
   /** The format of the file: can this app read it. */
@@ -129,11 +134,13 @@ export interface Desk {
   theme?: PortableThemeFile
   /** The exact plugins.lock text published with this descriptor. */
   pluginsLock?: string
-  release?: { tag: string; commit: string }
+  repository?: string
+  /** A catalogue tag hint or the exact release read from the repository. */
+  release?: string | DeskRelease
 }
 
 /** How a desk shows in a list, before it is opened. */
-export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'description'> & { seats: number }
+export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'description'> & { seats: number; unavailable?: string }
 
 export interface DeskPickerCatalogue {
   desks: DeskCard[]
@@ -149,6 +156,8 @@ export interface DeskOrigin {
 }
 
 const ID = /^[a-z][a-z0-9-]{0,39}$/
+export const DESK_REPOSITORY = /^https:\/\/github\.com\/(PerkOS-xyz\/PerkOS-Desk-[a-zA-Z0-9_.-]+)$/
+export const DESK_RELEASE_TAG = /^v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/
 const LIMITS = { name: 60, description: 300, title: 60, label: 160, help: 300, role: 40, instructions: 8000, projectName: 120, projectGoal: 1000, greeting: 160 } as const
 const MOST = { seats: 8, steps: 6, questions: 10 } as const
 
@@ -249,7 +258,7 @@ function readColumns(value: unknown, seats: readonly DeskSeat[]): DeskColumn[] {
   return columns
 }
 
-function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[], socialVideoRelease: boolean): DeskQuestion {
+function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[], releaseDeskId?: string): DeskQuestion {
   if (!isRecord(value)) return fail(where, 'must be a question.')
   const questionId = id(value['id'], `${where}.id`)
   const kind = oneOf(value['kind'], ['text', 'long-text', 'folder', 'detected', 'seat', 'power'] as const, `${where}.kind`, 'The kind of question')
@@ -282,7 +291,13 @@ function readQuestion(value: unknown, where: string, seats: readonly DeskSeat[],
     return { ...shared, kind, fills: 'project.folder' }
   }
   only(value, ['id', 'kind', 'fills', 'label', 'help', 'required', 'default', 'from'], where, 'is not something a written question takes.')
-  const fills = oneOf(value['fills'], socialVideoRelease ? [...TEXT_TARGETS, ...SOCIAL_VIDEO_TARGETS] : TEXT_TARGETS, `${where}.fills`, 'What the answer fills')
+  const target = value['fills']
+  // Previously installed releases used their desk ID as the namespace for setup answers.
+  const context = releaseDeskId === undefined || typeof target !== 'string' ? undefined
+    : target.startsWith(DESK_CONTEXT_PREFIX) ? target.slice(DESK_CONTEXT_PREFIX.length)
+      : target.startsWith(`${releaseDeskId}.`) ? target.slice(releaseDeskId.length + 1) : undefined
+  const fills = context !== undefined && ID.test(context) ? `${DESK_CONTEXT_PREFIX}${context}` as const
+    : oneOf(target, TEXT_TARGETS, `${where}.fills`, 'What the answer fills')
   if (value['from'] !== undefined && (value['from'] !== 'repository-name' || fills !== 'project.name')) return fail(`${where}.from`, 'only the project\'s name can be proposed from the repository\'s name.')
   return {
     ...shared,
@@ -336,6 +351,14 @@ function readDeskTheme(value: unknown): PortableThemeFile {
   }
 }
 
+function readRelease(value: unknown, repository: string | undefined): Desk['release'] {
+  if (typeof value === 'string' && repository !== undefined && DESK_RELEASE_TAG.test(value)) return value
+  if (isRecord(value) && typeof value.tag === 'string' && /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(value.tag) &&
+    typeof value.commit === 'string' && /^[0-9a-f]{40}$/.test(value.commit)) return { tag: value.tag, commit: value.commit }
+  if (value === undefined && repository === undefined) return
+  return fail('release', repository === undefined ? 'must identify a published tag and exact commit.' : 'must identify a vX.Y.Z tag or a published tag and exact commit.')
+}
+
 /**
  * Read a desk file. Fields this app does not know are left out, so an older app reads a newer desk of the same
  * format; a kind, a target or a detector it does not know refuses the whole desk, never half of it.
@@ -345,6 +368,14 @@ function readDeskTheme(value: unknown): PortableThemeFile {
  */
 export function readDesk(value: unknown): Desk {
   if (!isRecord(value)) return fail('The desk', 'must be a JSON object.')
+  const deskId = id(value['id'], 'id')
+  const tier = oneOf(value['tier'], DESK_TIERS, 'tier', 'The tier')
+  const repository = value['repository']
+  if (repository !== undefined && (tier !== 'public' || typeof repository !== 'string' || !DESK_REPOSITORY.test(repository))) {
+    return fail('repository', 'must be a public desk repository at https://github.com/PerkOS-xyz/PerkOS-Desk-<name>.')
+  }
+  const release = readRelease(value['release'], repository)
+  const releaseDeskId = tier === 'public' && typeof release === 'object' ? deskId : undefined
   const format = whole(value['format'], 'format')
   if (format > DESK_COLUMNS_FORMAT) return fail('format', `this desk was made for a newer PerkOS Runtime (format ${format}; this one reads ${DESK_COLUMNS_FORMAT}).`)
   if (value['columns'] !== undefined && format < DESK_COLUMNS_FORMAT) return fail('columns', `requires desk format ${DESK_COLUMNS_FORMAT}.`)
@@ -358,7 +389,7 @@ export function readDesk(value: unknown): Desk {
     if (!isRecord(step)) return fail(where, 'must be a step.')
     const questions: unknown = step['questions']
     if (!Array.isArray(questions) || questions.length === 0 || questions.length > MOST.questions) return fail(`${where}.questions`, `a step has 1 to ${MOST.questions} questions.`)
-    return { id: id(step['id'], `${where}.id`), title: text(step['title'], `${where}.title`, LIMITS.title), questions: questions.map((question, at) => readQuestion(question, `${where}.questions[${at}]`, seats, value.id === 'social-video' && value.release !== undefined)) }
+    return { id: id(step['id'], `${where}.id`), title: text(step['title'], `${where}.title`, LIMITS.title), questions: questions.map((question, at) => readQuestion(question, `${where}.questions[${at}]`, seats, releaseDeskId)) }
   })
   const questions = steps.flatMap(step => step.questions)
   const ids = [...steps.map(step => step.id), ...questions.map(question => question.id)]
@@ -371,10 +402,6 @@ export function readDesk(value: unknown): Desk {
   if (!targets.includes('project.name')) return fail('steps', 'one question must ask the project\'s name.')
   const unasked = seats.find(seat => !targets.includes(`seat ${seat.id}`))
   if (unasked !== undefined) return fail('steps', `the seat "${unasked.id}" has no question, so the person would never see it.`)
-  const release = value['release']
-  if (release !== undefined && (!isRecord(release) || typeof release.tag !== 'string' ||
-    !/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(release.tag) || typeof release.commit !== 'string' ||
-    !/^[0-9a-f]{40}$/.test(release.commit))) return fail('release', 'must identify a published tag and exact commit.')
   const pluginsLock = value['pluginsLock'] === undefined && seats.some(seat => seat.uses?.length)
     ? JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: {} }) : value['pluginsLock']
   if (pluginsLock !== undefined) {
@@ -382,15 +409,16 @@ export function readDesk(value: unknown): Desk {
     try { parsePluginsLock(pluginsLock) } catch (error) { return fail('pluginsLock', String(error)) }
   }
   return {
-    id: id(value['id'], 'id'),
+    id: deskId,
     format,
     version: whole(value['version'], 'version'),
-    tier: oneOf(value['tier'], DESK_TIERS, 'tier', 'The tier'),
+    tier,
     name: text(value['name'], 'name', LIMITS.name),
     description: text(value['description'], 'description', LIMITS.description, { empty: true }),
     seats,
     steps,
-    ...(release === undefined ? {} : { release: { tag: release.tag as string, commit: release.commit as string } }),
+    ...(repository === undefined ? {} : { repository }),
+    ...(release === undefined ? {} : { release }),
     ...(typeof pluginsLock === 'string' ? { pluginsLock } : {}),
     ...(value['columns'] === undefined ? {} : { columns: readColumns(value['columns'], seats) }),
     ...(value['theme'] === undefined ? {} : { theme: readDeskTheme(value['theme']) }),
@@ -575,7 +603,7 @@ export function checkAnswers(desk: Desk, value: unknown): DeskAnswers {
 }
 
 /** @returns the answer to the question that fills a target, if the person gave one. */
-export function answerFor(desk: Desk, answers: DeskAnswers, target: TextTarget | SocialVideoTarget | 'project.folder'): string | undefined {
+export function answerFor(desk: Desk, answers: DeskAnswers, target: TextTarget | DeskContextTarget | 'project.folder'): string | undefined {
   const question = desk.steps.flatMap(step => step.questions).find(each => (each.kind === 'text' || each.kind === 'long-text' || each.kind === 'folder') && each.fills === target)
   return question === undefined ? undefined : answers.values[question.id]
 }

@@ -60,10 +60,17 @@ export async function readPublicCatalogue(fetcher: typeof fetch, signal: AbortSi
       continue
     }
     try {
-      if (body?.['ok'] !== true) throw new Error('Invalid desk response.')
-      const descriptor = record(body['desk'])
+      const descriptor = record(body?.['desk'])
+      if (body?.['ok'] !== true || !descriptor) throw new Error('Invalid desk response.')
+      for (const field of ['repository', 'release']) {
+        if (card[field] !== undefined && descriptor[field] !== undefined && card[field] !== descriptor[field]) {
+          throw new Error(`Desk ${field} does not match its listing.`)
+        }
+      }
       const lock = body['pluginsLock']
-      const desk = readDesk(lock === undefined ? descriptor : { ...descriptor, pluginsLock: lock })
+      const desk = readDesk({ repository: card.repository, release: card.release, ...descriptor,
+        ...(lock === undefined ? {} : { pluginsLock: lock }) })
+      if (desk.repository !== undefined && typeof desk.release !== 'string') throw new Error('A repository listing must give a release tag hint.')
       if (desk.id !== id || desk.version !== card['version'] || desk.tier !== card['tier']) throw new Error('Desk does not match its listing.')
       desks.push(desk)
     } catch (error) {
