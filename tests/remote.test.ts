@@ -1,6 +1,7 @@
 import { legacyComputer } from './link-fixture'
+import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import type { CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -17,7 +18,10 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
-import { writeJson } from '../src/main/core/store'
+import { readJson, writeJson } from '../src/main/core/store'
+import { Secrets } from '../src/main/core/secrets'
+import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
+import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
@@ -438,6 +442,54 @@ describe('remote access', () => {
     expect(heard).toHaveLength(1)
     expect(heard[0]).toMatchObject({ reset: true })
     expect(remote.status().devices.find(device => device.name === 'Phone')?.online).toBe(false)
+  })
+
+  it('admits one owned computer for another and refuses a guest and a phone', async () => {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+    const guest = legacyComputer(dataDir, 'Guest', 'guest-node')
+    const owned = legacyComputer(dataDir, 'Laptop', 'laptop-node')
+    const file = join(dataDir, 'devices.json')
+    const saved = readJson(file, []) as Array<Record<string, unknown>>
+    const guestDevice = saved.find(device => device['nodeId'] === 'guest-node')
+    guestDevice!.permission = { agents: ['a'], projects: ['p'], may: ['see state'], completed: 0, givenAt: Date.now(), givenBy: 'Test', until: Date.now() + 60_000 }
+    writeJson(file, saved)
+    await remote.enable()
+    const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const exported = publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+    const key = { kty: exported.kty, crv: exported.crv, x: exported.x, y: exported.y }
+    const ask = async (address: string): Promise<{ error?: string }> => {
+      const socket = new WebSocket(address)
+      const reply = new Promise<{ error?: string }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; error?: string }
+        if (message.id === 1) resolve(message)
+      }))
+      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
+      socket.send(JSON.stringify({ id: 1, method: 'nodes.grantOwned', args: ['mini-node', 'Mini', key] }))
+      try { return await reply } finally { socket.close() }
+    }
+    const names = (): string[] => remote.status().devices.map(device => device.name)
+    const before = names()
+    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${guest.token}`)).error).toBe(LINK_GUEST)
+    expect(names()).toEqual(before)
+    const phone = (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toBe(LINK_FROM_OWNED)
+    expect(names().filter(name => name === 'Mini')).toEqual([])
+    const heard: unknown[] = []
+    ctx.on('link/joined', event => heard.push(event))
+    const journal = vi.spyOn(ctx.log, 'write')
+    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${owned.token}`)).error).toBeUndefined()
+    const added = remote.status().devices.find(device => device.name === 'Mini')
+    expect(added?.computer).toBe(true)
+    expect(added?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
+    expect(added?.permission).not.toHaveProperty('until')
+    expect(added?.permission).not.toHaveProperty('taskLimit')
+    expect(added?.invitationId).toBeUndefined()
+    expect(heard).toEqual([{ type: 'link/joined', id: 'mini-node', name: 'Mini' }])
+    expect(journal).toHaveBeenCalledWith('info', 'link.approved', { data: {
+      id: 'mini-node', fingerprint: nodeFingerprint(key), approvedBy: added?.permission?.givenBy,
+    } })
   })
 
   it('refuses a router request from a linked computer not let in by the same account, and from a phone', async () => {

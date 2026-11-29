@@ -19,7 +19,7 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { ComputerUpdateAnswer, ComputerVersion, Bot, ChatMessage, CoreEvent, LinkPermission, LinkShare, LinkWaiting, RosterNode, NodeView, ProjectOverview, QueuedMessage, RuntimeStatus, UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -164,6 +164,35 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
 
 /** What a computer answers when it lets this one in. */
 interface Admitted { permission?: LinkPermission; token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
+
+/** A coordinator asked to link a computer this one cannot reach. */
+export const LINK_NOT_HERE = 'Link both computers to this one first.'
+/** A coordinator asked to link a computer that was let in as a guest. */
+export const LINK_GUEST = 'A guest computer cannot be linked this way.'
+/** A phone, or a computer this one does not own, asked this one to admit another computer. */
+export const LINK_FROM_OWNED = 'Only a computer you own can ask this one to link another of your computers.'
+
+/**
+ * Whether a link is one of the person's own computers: made by the account, kept from before guest links
+ * existed, or given every action of "One of my computers" with no time limit and no task limit.
+ * @param permission - what that computer may do here. Absent on a link from before guest links.
+ * @param byAccount - the link was made by the PerkOS account, with no code.
+ */
+export function ownComputerLink(permission: LinkPermission | undefined, byAccount = false): boolean {
+  if (byAccount || permission === undefined) return true
+  return permission.agents === 'all' && permission.projects === 'all'
+    && Array.isArray(permission.may) && LINK_ACTIONS.every(action => permission.may.includes(action))
+    && permission.until === undefined && permission.taskLimit === undefined && permission.endedAt === undefined
+}
+
+/** The fixed "One of my computers" grant, when a payload is exactly that and nothing was added. */
+function ownLinkPermission(value: unknown): LinkPermission | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const permission = value as LinkPermission
+  if (!ownComputerLink(permission) || permission.may.length !== LINK_ACTIONS.length) return undefined
+  if (typeof permission.givenAt !== 'number' || typeof permission.givenBy !== 'string' || permission.givenBy === '' || permission.completed !== 0) return undefined
+  return { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: permission.givenAt, givenBy: permission.givenBy }
+}
 
 /** Why the other computer's account statement was not taken, said to the person at this one. */
 const NOT_LINKED: Record<NotPeer, string> = {
@@ -700,6 +729,111 @@ export class Nodes extends Service {
       : this.linkEnds.keep(this.key, { from: this.identity.id, to: nodeId, grant }, { url: node.url, key: current.key })
     this.removeLink(nodeId)
     if (note !== undefined) await this.deliverLinkEnds(note.proof)
+  }
+
+  /**
+   * Link two of this person's computers that are already linked from here. The first dials the second.
+   * Both must be online, and neither may be a guest. The new link is the same grant as "One of my computers",
+   * with no code. A call through `nodes.call` cannot do this: that path refuses `nodes.*`, so this dials each
+   * computer on the link this one already has.
+   * @param leftId - the computer that will dial.
+   * @param rightId - the computer that will let it in.
+   * @returns the two computers and the grant the second one gave.
+   */
+  async linkOwned(leftId: string, rightId: string): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
+    if (leftId === rightId) throw new Error('Choose two different computers.')
+    if (leftId === this.identity.id || rightId === this.identity.id) throw new Error('That is this computer.')
+    const joiner = this.ownedOutgoing(leftId)
+    const host = this.ownedOutgoing(rightId)
+    const joinerLink = this.links.get(joiner.id)
+    const hostLink = this.links.get(host.id)
+    if (joinerLink?.open !== true) throw new Error(`${joiner.name} is offline.`)
+    if (hostLink?.open !== true) throw new Error(`${host.name} is offline.`)
+    if (joiner.key === undefined || host.key === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
+    const granted = await hostLink.call<{ token?: unknown; permission?: unknown; node?: unknown; key?: unknown }>('nodes.grantOwned', [joiner.id, joiner.name, joiner.key], undefined)
+    const permission = ownLinkPermission(granted?.permission)
+    if (permission === undefined || typeof granted?.token !== 'string') {
+      // Silent: the host may already have dropped the half-made link, and the refusal above is what the person reads.
+      await hostLink.call('nodes.dropOwned', [joiner.id], undefined).catch(() => undefined)
+      throw new Error(LINK_GUEST)
+    }
+    try {
+      await joinerLink.call('nodes.acceptOwned', [host.url, granted.node, granted.key, granted.token, permission], undefined)
+    } catch (error) {
+      // Silent: taking back the half-made grant must not hide why the other computer refused the link.
+      await hostLink.call('nodes.dropOwned', [joiner.id], undefined).catch(() => undefined)
+      throw error
+    }
+    return { computers: [{ id: joiner.id, name: joiner.name }, { id: host.id, name: host.name }], permission }
+  }
+
+  /** An outgoing link to one of the person's own computers, or a refusal when it is missing or a guest. */
+  private ownedOutgoing(id: string): Linked {
+    const node = this.linked().find(each => each.id === id)
+    if (node === undefined) {
+      const incoming = linkGrants.get(this.ctx.root)?.(id)
+      if (incoming !== undefined && !ownComputerLink(incoming)) throw new Error(LINK_GUEST)
+      throw new Error(LINK_NOT_HERE)
+    }
+    if (!ownComputerLink(node.permission, node.account !== undefined)) throw new Error(LINK_GUEST)
+    return node
+  }
+
+  /**
+   * Keep a link another of this person's computers asked this one to open: its token, its key, and connect.
+   * The grant has to be the fixed "One of my computers" permission. This computer shows the join and journals it.
+   * @param url - the computer to dial, as this computer's introducer already reaches it.
+   * @param host - that computer's id and name.
+   * @param key - that computer's public key.
+   * @param token - the token it just gave this one.
+   * @param permission - what it lets this one do there.
+   * @returns the new link, as `list` shows it.
+   */
+  async acceptOwnedLink(url: unknown, host: unknown, key: unknown, token: unknown, permission: unknown): Promise<NodeView> {
+    const address = nodeAddress(typeof url === 'string' ? url : '')
+    const offered = publicJwk(key)
+    if (offered === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
+    const named = typeof host === 'object' && host !== null ? host as { id?: unknown; name?: unknown } : undefined
+    const id = named?.id
+    if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id)) throw new Error('That computer runs an older PerkOS Runtime. Update it, then link again.')
+    if (id === this.identity.id) throw new Error('That is this computer.')
+    if (typeof token !== 'string' || token.length < 16) throw new Error('That computer did not finish the link. Try again.')
+    const grant = ownLinkPermission(permission)
+    if (grant === undefined) throw new Error(LINK_GUEST)
+    const name = typeof named?.name === 'string' && cleanComputerName(named.name) !== '' ? cleanComputerName(named.name) : 'A computer'
+    const before = this.linked().find(each => each.id === id)
+    if (before?.key !== undefined && !this.sameKey(id, before.key, offered)) {
+      this.refuseKey(id)
+      throw new Error(KEY_CHANGED)
+    }
+    if (this.adopting.has(id)) throw new Error('This computer is already being linked.')
+    this.adopting.add(id)
+    try {
+      await this.ctx.secrets.set(`node/${id}`, token)
+      const others = this.linked().filter(each => each.id !== id)
+      this.save([...others, {
+        id, name, url: address, grant: grantId(tokenHash(token)), linkedAt: before?.linkedAt ?? Date.now(),
+        ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }),
+        share: before?.share, joinNotices: before?.joinNotices, permission: grant, key: offered,
+        ...(before?.tlsRequired === true ? { tlsRequired: true as const } : {}),
+        tlsPort: before?.tlsPort, encrypted: before?.encrypted,
+      }])
+    } finally {
+      this.adopting.delete(id)
+    }
+    this.problems.delete(id)
+    this.paused.delete(id)
+    this.links.get(id)?.stop()
+    this.links.delete(id)
+    this.connect(id, address, token)
+    this.changed()
+    this.ctx.get('log')?.write('info', 'link.approved', {
+      data: { id, fingerprint: nodeFingerprint(offered), approvedBy: this.ctx.get('profile')?.get().name ?? 'This computer’s person' },
+    })
+    this.ctx.emit('link/joined', { type: 'link/joined', id, name })
+    const view = this.list().find(each => each.id === id)
+    if (view === undefined) throw new Error('That computer did not finish the link. Try again.')
+    return view
   }
 
   private async deliverLinkEnds(first?: string): Promise<void> {

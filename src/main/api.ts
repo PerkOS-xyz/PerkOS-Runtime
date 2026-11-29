@@ -170,6 +170,7 @@ export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'da
 
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
 export const COORDINATOR_NO_ROUTER = 'This coordinator may not choose another computer as router. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
+export const COORDINATOR_NO_LINK = 'This coordinator may not link computers. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
 export const ROUTER_FROM_OWN_COMPUTER = 'Only a linked computer of the same person, allowed to change folders and settings, can ask this computer to route a project.'
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
@@ -1784,6 +1785,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
         .then(ready => ready ? router.handover(taskId, destination, reason)
           : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder'))
+    },
+    // A coordinator the person let link computers joins two computers already linked here. The window still uses nodes.link.
+    'nodes.linkOwned': (left, right) => {
+      requireCoordinator()
+      if (!paired || host.linkRouter !== true) throw new Error(COORDINATOR_NO_LINK)
+      return ctx.nodes.linkOwned(text(left, 'computer'), text(right, 'computer'))
     },
     'nodes.link': (address, code, accountComputerId) => {
       linksHere()

@@ -30,7 +30,7 @@ import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LinkRequests } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
-import { UNCHECKED_MS, type ByAccount, type LinkClosed } from './core/nodes'
+import { LINK_FROM_OWNED, LINK_GUEST, UNCHECKED_MS, ownComputerLink, type ByAccount, type LinkClosed } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
 import { readJson, writeJson } from './core/store'
@@ -276,6 +276,8 @@ export class RemoteAccess {
   private linkAsks: number[] = []
   /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
   private readonly tickets = new Map<string, { deviceId: string; expiresAt: number; tls: boolean; key?: PublicJwk }>()
+  /** Computers just admitted for another owned computer, not connected yet: only these can be taken back. */
+  private readonly freshOwned = new Set<string>()
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
@@ -876,6 +878,48 @@ export class RemoteAccess {
       return this.removeDevice(deviceId, note.proof)
     }
     return this.removeDevice(deviceId)
+  }
+
+  /**
+   * Let in one of the person's computers because another of their computers asked. The grant is "One of my
+   * computers", with no code and no time limit. This computer shows the join and journals who approved it.
+   * @param nodeId - the computer being let in.
+   * @param name - its name.
+   * @param key - its public key.
+   * @returns the token it dials with, the grant, and this computer's own identity and key.
+   */
+  admitOwned(nodeId: unknown, name: unknown, key: unknown): { token: string; permission: LinkPermission; deviceId: string; node: { id: string; name: string }; key: PublicJwk } {
+    if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId)) throw new Error('That computer is not one this link can name.')
+    const clean = typeof name === 'string' ? cleanComputerName(name) : ''
+    if (clean === '') throw new Error('That computer has no name.')
+    const offered = publicJwk(key)
+    if (offered === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
+    const nodes = this.ctx.get('nodes')
+    const self = nodes?.self()
+    const ownKey = nodes?.key?.jwk
+    if (self === undefined || ownKey === undefined) throw new Error('Unlock this computer’s key before linking.')
+    if (nodeId === self.id) throw new Error('That is this computer.')
+    const permission = this.fullPermission()
+    const admitted = this.letIn(clean, { id: nodeId, key: offered, permission, tls: false })
+    if ('error' in admitted) throw new Error(admitted.error)
+    this.freshOwned.add(admitted.deviceId)
+    this.changed()
+    this.ctx.get('log')?.write('info', 'link.approved', {
+      data: { id: nodeId, fingerprint: nodeFingerprint(offered), approvedBy: this.permissionGiver() },
+    })
+    this.ctx.emit('link/joined', { type: 'link/joined', id: nodeId, name: clean })
+    return { token: admitted.token, permission, deviceId: admitted.deviceId, node: { id: self.id, name: self.name }, key: ownKey }
+  }
+
+  /** Take back a computer just let in, when the other side did not keep the link. A link that has connected stays. */
+  dropOwned(nodeId: unknown): boolean {
+    if (typeof nodeId !== 'string') return false
+    const device = this.devices().find(each => each.nodeId === nodeId)
+    if (device === undefined || !this.freshOwned.has(device.id) || device.lastSeenAt !== undefined || (this.online.get(device.id) ?? 0) > 0) return false
+    if (!ownComputerLink(device.permission)) return false
+    this.freshOwned.delete(device.id)
+    this.revoke(device.id)
+    return true
   }
 
   private removeDevice(deviceId: string, ended?: string): RemoteStatus {
@@ -1508,6 +1552,32 @@ export class RemoteAccess {
       if (method === 'link.joined') {
         const accepted = peer !== undefined && this.ctx.nodes.receiveJoin(values[0], values[1])
         send({ id, result: accepted })
+        return
+      }
+      // These stay off the API table. `nodes.call` refuses every `nodes.*` call, so a coordinator cannot ask a
+      // third computer this way. Only an owned computer already linked here, dialing on its own socket, can.
+      if (method === 'nodes.grantOwned' || method === 'nodes.acceptOwned' || method === 'nodes.dropOwned') {
+        const caller = this.devices().find(device => device.id === deviceId)
+        if (peer === undefined || caller?.nodeId !== peer) {
+          send({ id, error: LINK_FROM_OWNED })
+          return
+        }
+        if (!ownComputerLink(caller.permission, caller.account !== undefined)) {
+          send({ id, error: LINK_GUEST })
+          return
+        }
+        Promise.resolve()
+          .then((): unknown => {
+            if (method === 'nodes.grantOwned') return this.admitOwned(values[0], values[1], values[2])
+            if (method === 'nodes.dropOwned') return this.dropOwned(values[0])
+            const nodes = this.ctx.get('nodes')
+            if (nodes === undefined) throw new Error('Unlock this computer’s key before linking.')
+            return nodes.acceptOwnedLink(values[0], values[1], values[2], values[3], values[4])
+          })
+          .then(result => send({ id, result: result ?? null }), (error: unknown) => {
+            this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
+            send({ id, error: error instanceof Error ? error.message : String(error) })
+          })
         return
       }
       const startedWith = grant

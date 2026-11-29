@@ -44,6 +44,7 @@ export const tools = [
   tool('project_remove', 'Permanently delete a project along with its tasks and chat. Provide the project ID and its exact name. The person must have turned on May delete projects for this device in Settings, Devices.', { project: string, name: string }, ['project', 'name']),
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
   tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
+  tool('link_computers', 'Link two computers you own that are already linked to this one. Both get the same access as One of my computers, with no code. Needs May link computers and choose the router for this device in Settings, Devices. A guest computer is refused. Each computer shows a notice and keeps a journal entry. Either computer can unlink later.', { computer: string, other: string }, ['computer', 'other']),
   tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here, nobody, or {"nodeId": computer ID} for a linked computer (needs May link computers and choose the router for this device in Settings, Devices). Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents and excludedReviewAgents take a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
     project: string,
     field: { ...string, description: 'Supported settings: ' + settingFields.join(', ') },
@@ -87,6 +88,10 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   const s = (key: string): string => input[key] as string
+  if (name === 'link_computers') {
+    if (s('computer') === s('other')) throw new Error('Choose two different computers.')
+    return client.call('nodes.linkOwned', [s('computer'), s('other')])
+  }
   if (name === 'routine_list') return client.call('routines.list', [input.project])
   if (name === 'routine_remove') return client.call('routines.remove', [input.project, input.routine])
   if (name === 'routine_save') {
