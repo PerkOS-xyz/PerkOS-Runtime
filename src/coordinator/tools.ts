@@ -19,7 +19,7 @@ const string = { type: 'string' }
 const strings = { type: 'array', items: string }
 const agentFields = { name: string, role: string, runtime: string, model: string, daily_limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER }, instructions: string }
 const taskFields = { name: string, prompt: string, acceptance: string, agent: string, computer: string, pin: { type: 'boolean' }, priority: { type: 'string', enum: ['High', 'Medium', 'Low'] }, waits: strings, outsideWaits: strings, files: strings }
-const taskFilesDescription = ' files replaces the allowed files with project-relative paths. An empty list clears it. If omitted when writing task text, allowed files come from the paths named in that text.'
+const taskFilesDescription = ' Use files to replace the allowed files with project-relative paths. An empty list clears them. If you omit files when creating a task or changing its text, the allowed files come from paths named in its name, prompt and acceptance criteria. Put paths with spaces in backticks.'
 const outsideWaitsDescription = ' outsideWaits makes the task wait for tasks of other projects, written as <project id>/<task code>.'
 function tool(name: string, description: string, properties: Record<string, unknown> = {}, required: string[] = []) {
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }

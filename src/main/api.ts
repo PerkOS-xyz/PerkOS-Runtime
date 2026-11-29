@@ -289,10 +289,11 @@ function projectRelativeFile(path: unknown): path is string {
 
 function coordinatorTaskFiles(value: unknown): string[] | undefined {
   if (value === undefined) return undefined
-  if (!Array.isArray(value) || !Array.from(value).every(projectRelativeFile)) {
+  const files = Array.isArray(value) ? Array.from(value, path => typeof path === 'string' ? path.replace(/^\.\//, '') : path) : undefined
+  if (files === undefined || !files.every(projectRelativeFile)) {
     throw new Error('files must be a list of project-relative paths of up to 300 characters.')
   }
-  return value
+  return files
 }
 
 function taskBrief({ name, prompt, acceptance }: Partial<Pick<Task, 'name' | 'prompt' | 'acceptance'>>): string {
@@ -300,13 +301,16 @@ function taskBrief({ name, prompt, acceptance }: Partial<Pick<Task, 'name' | 'pr
 }
 
 function filesNamedInBrief(brief: string): string[] {
-  const mentions = /(?<![\w./:\\@%-])(?:\.\/)?(?:[\w.@-]+\/)*(?:[\w@.-]*\.[a-z][\w-]*|Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE)(?![\w/\\@%-]|\.[\w-])/gi
+  const mentions = /(?<!`)`([^`\r\n]+)`(?!`)|(?<![\w./:\\@%-])(?:\.\/)?(?:[\w.@-]+\/)*(?:[\w@.-]*\.[a-z][\w-]*|Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE)(?![\w/\\@%-]|\.[\w-])/gi
   const rootFile = /^(?:Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE|\.gitignore|\.gitattributes)$|\.(?:[cm]?[jt]sx?|json|mdx?|ya?ml|toml|html?|css|scss|py|rs|go|rb|java|kt|swift|cs|cpp|c|h|sh|sql|vue|svelte|lock|sum)$/i
+  const quotedPath = /^(?:[\p{L}\p{N}_.@ -]+\/)*[\p{L}\p{N}_.@ -]+$/u
   const files = new Set<string>()
-  for (const [mention] of brief.matchAll(mentions)) {
-    const path = mention.replace(/^\.\//, '')
+  for (const [mention, quoted] of brief.matchAll(mentions)) {
+    const reference = quoted ?? mention
+    const path = reference.replace(/^\.\//, '')
+    if (quoted !== undefined && !quotedPath.test(path)) continue
     // Bare dotted words can be URLs, versions or API names.
-    if (projectRelativeFile(path) && (mention.includes('/') || rootFile.test(path))) files.add(path)
+    if (projectRelativeFile(path) && (reference.includes('/') || rootFile.test(path))) files.add(path)
   }
   return [...files]
 }

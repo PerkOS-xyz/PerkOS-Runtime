@@ -257,7 +257,7 @@ it('lets a coordinator replace or clear the allowed files explicitly', async () 
   const reference = { project, task: task.code }
   const files = ['src/checkout.ts', 'tests/checkout.test.ts']
 
-  await callTool(client, 'task_update', { ...reference, prompt: 'Update src/cart.ts', files })
+  await callTool(client, 'task_update', { ...reference, prompt: 'Update src/cart.ts', files: ['./src/checkout.ts', 'tests/checkout.test.ts'] })
   expect(ctx.projects.task(task.id)?.files).toEqual(files)
   for (const path of ['../outside.ts', '/tmp/outside.ts', 'src/../../outside.ts', 'C:/outside.ts']) {
     await expect(callTool(client, 'task_update', { ...reference, files: [path] })).rejects.toThrow('project-relative paths')
@@ -297,11 +297,13 @@ it('sets the allowed files from the text of a task created by a coordinator', as
 
   const created = await callTool(client, 'task_create', {
     project, name: 'Update package.json', computer: ctx.nodes.self().id,
-    prompt: 'Edit `./src/checkout.ts` and see https://example.com/docs/setup.md for context.',
-    acceptance: 'Run `tests/checkout.test.ts` for src/checkout.ts.',
+    prompt: 'Edit `./src/checkout.ts`, `docs/Checkout setup.md` and `scripts/update-checkout`. See https://example.com/docs/setup.md for context.',
+    acceptance: 'Cover `cart.submit` in `tests/checkout.test.ts` for src/checkout.ts. Omit `../outside/Other checkout.md`.',
   }) as { id: string }
 
-  expect(ctx.projects.task(created.id)?.files).toEqual(['package.json', 'src/checkout.ts', 'tests/checkout.test.ts'])
+  expect(ctx.projects.task(created.id)?.files).toEqual([
+    'package.json', 'src/checkout.ts', 'docs/Checkout setup.md', 'scripts/update-checkout', 'tests/checkout.test.ts',
+  ])
 })
 
 it('requires agent-management permission and starts a review pass after creating a local reviewer', async () => {
