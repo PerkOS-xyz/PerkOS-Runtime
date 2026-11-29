@@ -171,7 +171,7 @@ export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'da
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
 export const COORDINATOR_NO_ROUTER = 'This coordinator may not choose another computer as router. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
 export const ROUTER_FROM_OWN_COMPUTER = 'Only a linked computer of the same person, allowed to change folders and settings, can ask this computer to route a project.'
-export const COORDINATOR_NO_AGENTS ='This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
+export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
 const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
 const COORDINATOR_NO_LINKED_PROJECT_REMOVAL = 'A coordinator can only delete projects on the computer it is paired with.'

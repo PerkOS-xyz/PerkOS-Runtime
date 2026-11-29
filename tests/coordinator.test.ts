@@ -829,7 +829,7 @@ describe('choosing a linked computer as project router', () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
     const may = (...allowed: string[]) => ({ agents: 'all' as const, projects: 'all' as const, may: allowed as never, completed: 0, givenAt: 0, givenBy: 'Test' })
-    const grants = new Map<string, ReturnType<typeof may>>([
+    const grants = new Map<string, ReturnType<typeof may> & { endedAt?: number }>([
       ['full', may(...LINK_ACTIONS)], ['look', may('see state')], ['ended', { ...may(...LINK_ACTIONS), endedAt: 1 }],
       ['partial', { ...may(...LINK_ACTIONS), projects: [project.id] as never }],
     ])
