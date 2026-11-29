@@ -70,7 +70,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** A project was added, edited or deleted. */
-    'projects/changed'(projects: Project[]): void
+    'projects/changed'(projects: BoardProject[]): void
     /** A new project's settings are ready. */
     'projects/initialized'(projectId: string): void
     /** A project's board changed, here or on a linked computer. */
@@ -88,6 +88,8 @@ export interface ProjectsConfig {
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
 
 type ProjectWithFolderHost = Project & { plainFolderHost?: string }
+type TakeoverSettings = Required<Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'>>
+type BoardProject = ProjectWithFolderHost & TakeoverSettings
 const TAKEOVER_COMPUTER = 'takeover-computer'
 const takeoverOrders = ['routingOrder', 'mergingOrder'] as const
 
@@ -507,12 +509,12 @@ export class Projects extends Service {
   }
 
   /** @returns every project in every business, oldest first. */
-  list(): ProjectWithFolderHost[] {
+  list(): BoardProject[] {
     return this.items.map(project => this.withBoard(project))
   }
 
   /** A project with its board's shared settings. */
-  private withBoard({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
+  private withBoard({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): BoardProject & { boardColumns?: BoardColumn[] } {
     const plainFolderHost = this.plainFolderHost(saved.id)
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
@@ -533,7 +535,8 @@ export class Projects extends Service {
     return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
   }
 
-  private takeoverSettings(id: string, routerId?: string, mergerId?: string, team?: Project['team']): Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'> {
+  /** Resolve the saved orders or the shared defaults for project settings and failover. */
+  private takeoverSettings(id: string, routerId?: string, mergerId?: string, team?: Project['team']): TakeoverSettings {
     const scope = projectScope(id)
     const saved = this.ctx.oplog.get(scope, PROJECT, id)
     const reports = this.ctx.oplog.list(scope, TAKEOVER_COMPUTER)
@@ -787,8 +790,34 @@ export class Projects extends Service {
   }
 
   merger(id: string): Project['merger'] {
-    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as Project['merger']
-    return value && typeof value.nodeId === 'string' && typeof value.agentId === 'string' && typeof value.name === 'string' ? value : undefined
+    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as (Project['merger'] & { takeover?: RouterTakeover }) | undefined
+    if (!value || typeof value.nodeId !== 'string' || typeof value.agentId !== 'string' || typeof value.name !== 'string') return undefined
+    const { takeover: _takeover, ...merger } = value
+    return merger
+  }
+
+  /** The last time another computer took over merging, kept with the merger choice it made. */
+  mergerTakeover(id: string): RouterTakeover | undefined {
+    const value = field(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'], 'takeover')
+    const takeoverId = field(value, 'id')
+    const formerNodeId = field(value, 'formerNodeId')
+    const formerName = field(value, 'formerName')
+    if (typeof takeoverId === 'string' && typeof formerNodeId === 'string' && typeof formerName === 'string') {
+      return { id: takeoverId, formerNodeId, formerName }
+    }
+    return undefined
+  }
+
+  /** Make `winner` the merging computer, only while `former` still holds the role. */
+  takeOverMerger(id: string, former: { nodeId: string; name: string }, winner: NonNullable<Project['merger']>): void {
+    const merger = this.merger(id)
+    if (merger?.nodeId !== former.nodeId || winner.nodeId === former.nodeId) return
+    if (this.isLocalOnly(id) && winner.nodeId !== this.ctx.nodes.self().id) return
+    const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'merger').get(id)
+    const takeoverId = createHash('sha256').update(JSON.stringify(['merger', former.nodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
+    // Keep the announcement attached to the same shared write as the merger choice.
+    const takeover: RouterTakeover = { id: takeoverId, formerNodeId: former.nodeId, formerName: former.name }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: { nodeId: winner.nodeId, agentId: winner.agentId, name: winner.name, takeover } })
   }
 
   setMergeAfterApproval(id: string, on: boolean): Project {
@@ -1925,7 +1954,7 @@ export class Projects extends Service {
    * @param id - a project id.
    * @returns the project, or undefined.
    */
-  project(id: string): ProjectWithFolderHost | undefined {
+  project(id: string): BoardProject | undefined {
     const project = this.items.find(item => item.id === id)
     return project === undefined ? undefined : this.withBoard(project)
   }

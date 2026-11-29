@@ -116,6 +116,7 @@ export function baseCheckDue(since: number, at: number): number {
 }
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
+export const UNTOUCHED_REGRESSION = 'This change breaks tests it did not edit'
 export const MERGE_BASE_MOVED = 'Main moved while merging. Checking again.'
 export const MERGE_BASE_MOVED_STOP = 'Main moved during five merge attempts.'
 export const MERGE_BASE_MOVED_BLOCK = `Waiting for you: ${MERGE_BASE_MOVED_STOP}`
@@ -304,6 +305,9 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
   if (notice === PERSON_APPROVED || notice === PERSON_SENT_BACK) return { kind: 'none', reason: 'nothing' }
   if (isReviewAfterMain(notice)) return { kind: 'none', reason: 'waiting for a fresh approval' }
+  if (notice === UNTOUCHED_REGRESSION || notice.startsWith(UNTOUCHED_REGRESSION + '\n')) {
+    return { kind: 'send back', reason: UNTOUCHED_REGRESSION.toLowerCase(), waitMs: 0, note: notice }
+  }
   const rule = REVIEW_EXITS.find(each => each.match.test(notice))
   if (rule === undefined) return { kind: 'person', reason: 'unknown' }
   // Failed checks name which ones failed, so the builder knows where to look.

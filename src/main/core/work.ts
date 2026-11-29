@@ -71,7 +71,7 @@ import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnCo
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { REVIEW_DECISIONS } from '../../shared/review-exits'
-import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
+import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { PAUSED } from './brakes'
@@ -3044,7 +3044,7 @@ export class Work extends Service {
     let mergeTurnOverruns: Task['mergeTurnOverruns']
     let checksPassed: number | undefined
     let mergeCheckReuse = ''
-    const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, () => {
+    const stillApproved = () => {
       if (this.gone()) return false
       const current = this.ctx.projects.task(taskId)
       return current !== undefined && current.status === 'Review' && this.ctx.projects.owns(current)
@@ -3052,7 +3052,8 @@ export class Work extends Service {
         && reviewSource(current) === source && current.reviewedAt === record.finishedAt
         && current.agentId === shipped.agentId && current.approvedHead === shipped.approvedHead
         && current.pr === shipped.pr && current.branch === shipped.branch && current.pushRepo === shipped.pushRepo
-    }, undefined, {
+    }
+    const notice = await this.inMergeLine(shipped, options => mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, this.github, stillApproved, undefined, {
       ...options, currentProject: () => this.ctx.projects.project(project.id),
       reusedChecks: note => { mergeCheckReuse = note },
       turnOverruns: value => { mergeTurnOverruns = value },
@@ -3062,6 +3063,11 @@ export class Work extends Service {
     const current = this.ctx.projects.task(taskId)
     if (current === undefined || (current.status !== 'Done'
       && (current.dispatchState !== 'awaiting_merge' || current.mergeApproval?.at !== shipped.mergeApproval?.at))) return undefined
+    if (notice.startsWith(UNTOUCHED_REGRESSION)) {
+      const note = reviewExit(notice).note
+      if (note !== undefined && stillApproved()) this.sendBack(taskId, note)
+      return undefined
+    }
     if (TRAIN_SEND_BACK.test(notice) && current.status !== 'Done') {
       this.sendBack(taskId, notice)
       return undefined

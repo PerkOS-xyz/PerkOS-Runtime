@@ -175,3 +175,11 @@ it('leaves checks that fail on the base with the approved task', () => {
     kind: 'none', reason: 'its checks fail without this change',
   })
 })
+
+it('sends repeated untouched test failures back with their files and first error when main passes', () => {
+  const notice = 'This change breaks tests it did not edit\n\nFailing files: tests/a.test.ts, tests/b.test.ts\nFirst error: AssertionError: expected 1 to equal 2'
+  expect(reviewExit(notice)).toEqual({
+    kind: 'send back', reason: 'this change breaks tests it did not edit', waitMs: 0, note: notice,
+  })
+  expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+})

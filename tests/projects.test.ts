@@ -497,6 +497,31 @@ it('names the computer on merge waits saved by older versions', async () => {
   } finally { await ctx.fiber.dispose() }
 })
 
+it('changes the merging computer only while the silent one still holds the role', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const self = ctx.nodes.self()
+    const former = { nodeId: 'laptop', agentId: 'merge', name: 'Merge on Laptop' }
+    ctx.projects.setMerger(project.id, former)
+    const winner = { nodeId: self.id, agentId: 'local', name: `Local on ${self.name}` }
+    ctx.projects.takeOverMerger(project.id, { nodeId: 'mini', name: 'Mac mini' }, winner)
+    expect(ctx.projects.merger(project.id)).toEqual(former)
+    expect(ctx.projects.mergerTakeover(project.id)).toBeUndefined()
+
+    ctx.projects.takeOverMerger(project.id, { nodeId: 'laptop', name: 'Laptop' }, winner)
+    expect(ctx.projects.merger(project.id)).toEqual(winner)
+    expect(ctx.projects.project(project.id)?.merger).toEqual(winner)
+    const takeover = ctx.projects.mergerTakeover(project.id)
+    expect(takeover).toEqual({ id: expect.any(String), formerNodeId: 'laptop', formerName: 'Laptop' })
+
+    // The former merging computer reaching this call later does not take the role back.
+    ctx.projects.takeOverMerger(project.id, { nodeId: 'laptop', name: 'Laptop' }, former)
+    expect(ctx.projects.merger(project.id)).toEqual(winner)
+    expect(ctx.projects.mergerTakeover(project.id)).toEqual(takeover)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('clears only waiting reviewer notices in Review when the person takes over', async () => {
   const ctx = await core()
   try {

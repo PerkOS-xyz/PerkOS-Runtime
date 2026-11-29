@@ -5,7 +5,7 @@ import { checkGroup, groupCovers, mergeChain } from './merge-group'
 import { MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn } from './merge-turn'
 import { untilStopped, type MergeCheckInput } from './merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, isMergeTurnOverrun, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_OVERRUN_LIMIT, MERGE_TURN_RETRY_MS } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, isMergeTurnOverrun, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_OVERRUN_LIMIT, MERGE_TURN_RETRY_MS, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
@@ -782,7 +782,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const progress = options.mergeTurn?.progress
     progress?.()
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-    const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError }>()
+    const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError; firstError?: string }>()
     const reportChecks = (note: string) => options.reusedChecks?.(
       [options.recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
     )
@@ -997,6 +997,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       await validateChecks()
       progress?.()
       const affectedTestMode = process.env.PERKOS_AFFECTED_TESTS ?? 'shadow'
+      // The owner restarts an untouched failure from its saved notice, before this run writes progress.
+      const previousNotice = !acceptedHead && whenIdle ? task.reviewNotice ?? '' : ''
+      const previousFiles = UNTOUCHED_FAILURES.test(previousNotice)
+        ? previousNotice.replace(UNTOUCHED_FAILURES, '').trim().split(', ').sort().join(', ') : undefined
+      let firstError: string | undefined
       const checks = await runChecks({
         folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         diagnoseUntouched: whenIdle,
@@ -1019,11 +1024,17 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           },
         } : {}),
         ...(options.filesRetried === undefined ? {} : { onRetried: options.filesRetried }),
-        onLine: progress,
+        onLine: line => {
+          progress?.()
+          if (previousFiles === undefined || firstError !== undefined) return
+          const diagnostic = errorLine(line)?.line
+          if (diagnostic && /\b[\w.]*(?:Error|Exception)\b[: ]|^→\s*expected\b/i.test(diagnostic)) firstError = diagnostic
+        },
         onFinished: (check, duration, output, files, startLoad, outsideTest, metrics) => {
           progress?.()
           onFinished(check, duration, output, files, startLoad, outsideTest, metrics)
-          if (check.status === 'failed') failures.set(check, { output, files, outsideTest })
+          if (check.status === 'failed') failures.set(check, { output, files, outsideTest, firstError })
+          firstError = undefined
         },
       })
       await validateChecks()
@@ -1042,11 +1053,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           file: String(redact(outsideTest.file)),
         })
       }
-      options.failed?.(failed.map(({ index: _index, outsideTest: _outsideTest, ...failure }) => failure))
+      options.failed?.(failed.map(({ check, output, files }) => ({ check, output, files })))
       const labels = failed.map(({ check }) => check.label)
-      if (failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)) {
-        const names = new Set(failed.flatMap(({ files }) => files?.untouched ?? []))
-        throw new MergeChecksNeedIdleRetry(`Merge checks failed in tests this task did not change: ${[...names].join(', ')}`)
+      const untouchedFiles = failed.every(({ files }) => files !== undefined && files.own.length === 0 && files.untouched.length > 0)
+        ? [...new Set(failed.flatMap(({ files }) => files?.untouched ?? []))] : []
+      const untouchedNotice = untouchedFiles.length ? `Merge checks failed in tests this task did not change: ${untouchedFiles.join(', ')}` : undefined
+      if (untouchedNotice && [...untouchedFiles].sort().join(', ') !== previousFiles) {
+        throw new MergeChecksNeedIdleRetry(untouchedNotice)
       }
       const failedCommands = failed.map(({ index }) => checksToRun[index]!)
       const comparison = JSON.stringify([base, failedCommands])
@@ -1088,6 +1101,14 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             },
           })
           await validateChecks()
+          if (untouchedNotice) {
+            if (baseline.length === failed.length && baseline.every(check => check.status === 'passed')) {
+              const error = failed.map(failure => failure.firstError ?? (failure.output ?? '').split('\n')
+                .map(errorLine).find(line => line?.priority)?.line).find(line => line !== undefined)
+              return `${UNTOUCHED_REGRESSION}\n\nFailing files: ${untouchedFiles.join(', ')}\nFirst error: ${String(redact(error ?? 'No check error output'))}`
+            }
+            throw new MergeChecksNeedIdleRetry(untouchedNotice)
+          }
           retryTimedOutCheck(baseline, 'Merge checks without this change')
           compared.add(comparison)
           if (baseline.length === failed.length && baseline.every(check => startupErrors.has(check)) && startupFailures.every(Boolean)) {
@@ -1104,6 +1125,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           }
         }
       }
+      if (untouchedNotice) throw new MergeChecksNeedIdleRetry(untouchedNotice)
       return wait(`checks: ${labels.join(', ')}`)
     })
     signal?.throwIfAborted()
