@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1129,10 +1130,11 @@ it('shows the failed update output and each computer’s last update result in H
   const { project: made } = project(ctx)
   const self = ctx.nodes.rename('Laptop')
   const current = { version: '0.0.1029', lastUpdate: { outcome: 'succeeded', target: 'abcdef0123' } }
+  const npmToken = randomUUID()
   ctx.nodes.version = current
   const studio: NodeView = {
     id: 'studio', name: 'Studio', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1004',
-    updateError: 'Update to abcdef0 failed at npm ci\r\n\x1b[31mnpm error code E401\x1b[0m\r\n_authToken=secret-value\r\nnpm error registry denied access',
+    updateError: `Update to abcdef0 failed at npm ci\r\n\x1b[31mnpm error code E401\x1b[0m\r\n_authToken=${npmToken}\r\nnpm error registry denied access`,
   }
   const mini: NodeView = { id: 'mini', name: 'Mini', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1028' }
   const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini])
@@ -1143,7 +1145,8 @@ it('shows the failed update output and each computer’s last update result in H
   const [notice] = questions(ctx, made.id)
   expect(report.problems).toEqual([expect.objectContaining({ nodeId: studio.id, text: notice!.text, over: false })])
   expect(notice!.text).toContain('npm error code E401\n[redacted]\nnpm error registry denied access')
-  expect(notice!.text).not.toMatch(/\x1b|secret-value/)
+  expect(notice!.text).not.toContain('\x1b')
+  expect(notice!.text).not.toContain(npmToken)
   expect(notice!.text).toContain([
     '- Laptop · v0.0.1029 · Update to abcdef0 succeeded',
     '- Mini · v0.0.1028 · No update result reported',

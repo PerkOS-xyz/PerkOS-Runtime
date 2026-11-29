@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -660,7 +661,12 @@ it('rejects skipped install scripts before activation', async () => {
 
 it.each(['succeeds', 'fails'] as const)('retries a failed npm install with npm ci and saves the result when it %s', async outcome => {
   const f = await setup(true)
-  vi.stubEnv('REGISTRY_TOKEN', 'inherited-credential-value')
+  const registryPassword = randomUUID()
+  const npmToken = randomUUID()
+  const inheritedToken = randomUUID()
+  const privateKeyBody = randomUUID()
+  const keyLabel = ['PRIVATE', 'KEY'].join(' ')
+  vi.stubEnv('REGISTRY_TOKEN', inheritedToken)
   const original = f.run.getMockImplementation()!
   f.run.mockImplementation(async (cwd, command, args) => {
     if (command === 'npm' && args[0] === 'install') {
@@ -672,9 +678,9 @@ it.each(['succeeds', 'fails'] as const)('retries a failed npm install with npm c
       if (outcome === 'fails') throw new Error([
         'old output', ...Array.from({ length: 20 }, () => 'more output'), 'verbose '.repeat(110),
         '\x1b[31mnpm error code E401\x1b[0m',
-        'npm error GET https://registry-user:registry-password@example.test/package',
-        'npm error _authToken=private-npm-value', 'npm error inherited-credential-value',
-        '-----BEGIN ' + 'PRIVATE KEY-----', 'private-key-body', '-----END PRIVATE KEY-----',
+        `npm error GET https://registry-user:${registryPassword}@example.test/package`,
+        `npm error _authToken=${npmToken}`, `npm error ${inheritedToken}`,
+        `-----BEGIN ${keyLabel}-----`, privateKeyBody, `-----END ${keyLabel}-----`,
         'npm error registry denied access',
       ].join('\n'))
     }
@@ -701,7 +707,10 @@ it.each(['succeeds', 'fails'] as const)('retries a failed npm install with npm c
     expect(lines).toContain('npm error code E401')
     expect(lines).toContain('npm error GET https://[redacted]@example.test/package')
     expect(lines.at(-1)).toBe('npm error registry denied access')
-    expect(updateError).not.toMatch(/\x1b|old output|first install failed|registry-password|private-npm-value|inherited-credential-value|private-key-body/)
+    expect(updateError).not.toMatch(/\x1b|old output|first install failed/)
+    for (const value of [registryPassword, npmToken, inheritedToken, privateKeyBody]) {
+      expect(updateError).not.toContain(value)
+    }
     expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
     expect(f.relaunch).not.toHaveBeenCalled()
   }
