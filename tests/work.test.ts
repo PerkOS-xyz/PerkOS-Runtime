@@ -664,6 +664,39 @@ it('moves a build with denied commands to a proven local builder before review',
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each(['local builder', 'no replacement', 'replacement also refuses'])('handles exhausted edit retries with %s', async scenario => {
+  const ctx = await core()
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Edit the files')
+    const replacement = scenario === 'no replacement' ? undefined
+      : ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.bots.observeCommand(scout, 'ran')
+    if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    const attempts: string[] = []
+    commandReports = request => {
+      attempts.push(request.bot.id)
+      return request.bot.id === scout || scenario === 'replacement also refuses'
+        ? [{ type: 'command', outcome: 'denied', input: { command: 'touch draft.txt' } }] : []
+    }
+    const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
+    const questions = () => ctx.oplog.list(`project:${item.projectId}`, 'coordination')
+      .map(({ fields }) => fields).filter(fields => fields.kind === 'question')
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' || ctx.projects.task(item.id)?.dispatchState === 'held')
+    if (scenario === 'local builder') {
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', agentId: replacement?.id })
+      expect(questions()).toEqual([])
+    } else {
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', error: question })
+      expect(questions()).toEqual([expect.objectContaining({ taskId: item.id, text: question })])
+    }
+    expect(attempts).toEqual([scout, scout, scout, ...(replacement ? [replacement.id] : [])])
+    expect(cannotRunCommands(ctx.bots.get(scout))).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each(['gitBuildBase', 'worktreeAdd'] as const)('retries a Git failure in %s and starts the task', async operation => {
   const ctx = await core(undefined, undefined, undefined, true)
   const git = vi.spyOn(gitOperations, operation)
