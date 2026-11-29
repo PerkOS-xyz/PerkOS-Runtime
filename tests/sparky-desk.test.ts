@@ -2513,7 +2513,7 @@ describe('Sparky proposals', () => {
       ])
 
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
-      const store = new SparkyRequests(dataDir)
+      const store = new SparkyRequests(dataDir, ctx.oplog)
       const [record] = store.list()
       expect(store.list()).toHaveLength(1)
       const orderedParts = [parts[1]!, parts[0]!]
