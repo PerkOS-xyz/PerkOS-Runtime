@@ -1,4 +1,4 @@
-import { type ComponentProps, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Bell } from 'lucide-react'
 import { isTaskStopProposal, sparkyChatId } from '../../../shared/chats'
 import type { ChatMessage, MergeStall } from '../../../shared/contract'
@@ -12,10 +12,6 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
   open: boolean
   onToggle: (open: boolean) => void
 }) {
-  const id = useId()
-  const anchor = `--project-notifications-${id.replace(/[^a-zA-Z0-9-]/g, '')}`
-  const trigger = useRef<HTMLButtonElement>(null)
-  const panel = useRef<HTMLElement>(null)
   const { projectId, tasks } = notes
   const [proposals, setProposals] = useState<ChatMessage[]>([])
   const [busy, setBusy] = useState(false)
@@ -62,7 +58,57 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
       setBusy(false)
     }
   }
-  const total = count + proposals.length
+  return <Notifications count={count + proposals.length} label="Project notifications" open={open} onToggle={onToggle}>
+    {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
+      {proposals.length > 0 && <header>
+        <strong>Sparky proposals</strong>
+        <button type="button" className="ghost" disabled={busy}
+          onClick={() => void decide(proposals.flatMap(message => message.id === undefined ? [] : [message.id]), false)}>Dismiss all proposals</button>
+      </header>}
+      {proposals.map(({ id, at, card }) => id !== undefined && card?.kind === 'proposal' &&
+        <ProposalCard key={id} proposal={card} at={at} active notification blockedReason={busy ? 'Updating proposals…' : undefined}
+          onDecision={accept => void decide([id], accept)} />)}
+      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    </section>}
+    {open && mergeStall !== undefined && <section className="sparky-notes" aria-label="Merge turn stalled">
+      <header><strong>Merge turn stalled</strong></header>
+      <p>{mergeStall.text}</p>
+    </section>}
+    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
+  </Notifications>
+}
+
+export function AllProjectNotifications({ groups, onOpen }: {
+  groups: { projectId: string; name: string; alerts: { id: string; text: string }[] }[]
+  onOpen: (projectId: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const count = groups.reduce((total, group) => total + group.alerts.length, 0)
+  return <Notifications count={count} label="Notifications across projects" open={open} onToggle={setOpen}>
+    {open && (count === 0
+      ? <p className="sparky-notes-empty">No project alerts need you.</p>
+      : <ul className="project-notifications-list">
+        {groups.map(({ projectId, name, alerts }) => <li key={projectId}>
+          <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(projectId) }}>
+            <span className="project-notifications-row-title"><strong>{name}</strong><span className="sparky-notes-count">{alerts.length}</span></span>
+            {alerts.map(({ id, text }) => <span key={id} className="project-notifications-row-alert">{text}</span>)}
+          </button>
+        </li>)}
+      </ul>)}
+  </Notifications>
+}
+
+function Notifications({ count: total, label, open, onToggle, children }: {
+  count: number
+  label: string
+  open: boolean
+  onToggle: (open: boolean) => void
+  children: ReactNode
+}) {
+  const id = useId()
+  const anchor = `--project-notifications-${id.replace(/[^a-zA-Z0-9-]/g, '')}`
+  const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLElement>(null)
   const previousCount = useRef(total)
   const [highlight, setHighlight] = useState(false)
   const native = typeof HTMLElement.prototype.showPopover === 'function'
@@ -108,24 +154,9 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
       aria-haspopup="dialog" aria-controls={id} aria-expanded={open} data-highlight={highlight || undefined} onClick={() => onToggle(!open)}>
       <Bell aria-hidden="true" />{total > 0 && <span className="sparky-notes-count">{total}</span>}
     </button>
-    <section ref={panel} id={id} className="project-notifications-panel" role={open ? 'dialog' : undefined} aria-label="Project notifications"
+    <section ref={panel} id={id} className="project-notifications-panel" role={open ? 'dialog' : undefined} aria-label={label}
       tabIndex={-1} popover={native ? 'manual' : undefined} hidden={!open} style={{ positionAnchor: anchor }}>
-      {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
-        {proposals.length > 0 && <header>
-          <strong>Sparky proposals</strong>
-          <button type="button" className="ghost" disabled={busy}
-            onClick={() => void decide(proposals.flatMap(message => message.id === undefined ? [] : [message.id]), false)}>Dismiss all proposals</button>
-        </header>}
-        {proposals.map(({ id, at, card }) => id !== undefined && card?.kind === 'proposal' &&
-          <ProposalCard key={id} proposal={card} at={at} active notification blockedReason={busy ? 'Updating proposals…' : undefined}
-            onDecision={accept => void decide([id], accept)} />)}
-        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
-      </section>}
-      {open && mergeStall !== undefined && <section className="sparky-notes" aria-label="Merge turn stalled">
-        <header><strong>Merge turn stalled</strong></header>
-        <p>{mergeStall.text}</p>
-      </section>}
-      <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
+      {children}
     </section>
   </>
 }
