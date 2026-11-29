@@ -155,6 +155,33 @@ function freeSlots(status: RouterStatus, promised?: Promised): number {
   return status.limit - status.working - status.queued - (promised?.slots ?? 0)
 }
 
+/** Choose one replacement from the local computer and online linked peers eligible for this election. */
+export function electRouter(
+  projectId: string,
+  candidateIds: Iterable<string>,
+  statuses: RouteInput['statuses'],
+  now: number,
+): RouterStatus | undefined {
+  let winner: RouterStatus | undefined
+  let mostFree = 0
+  for (const id of candidateIds) {
+    const status = Object.hasOwn(statuses, id) ? statuses[id] : undefined
+    if (status?.nodeId !== id || status.version !== ROUTING_VERSION || status.stopped || status.updating
+      || !Object.hasOwn(status.projects, projectId)) continue
+    // Bound clock skew as well as age so a clock set far ahead cannot keep a report fresh.
+    const age = Math.abs(now - status.at)
+    if (!Number.isFinite(age) || age > ROUTER_STATUS_MAX_AGE_MS) continue
+    const slots = freeSlots(status)
+    if (!Number.isFinite(slots)) continue
+    const free = status.takes && status.hold === undefined ? Math.max(0, slots) : 0
+    if (winner === undefined || free > mostFree || (free === mostFree && byId(id, winner.nodeId) < 0)) {
+      winner = status
+      mostFree = free
+    }
+  }
+  return winner
+}
+
 function freeBuilders(builders: ReturnType<typeof projectBuilders>, promised?: Promised) {
   return builders.filter(builder => builder.free && !promised?.agents.includes(builder.id))
 }
