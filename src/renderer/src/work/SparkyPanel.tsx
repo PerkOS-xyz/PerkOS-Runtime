@@ -3,7 +3,7 @@
  * and pulses while it thinks or acts, what it does now, what it runs on, its latest words) and, under it, the
  * person's own chat with Sparky about the project, where where-things-stand shows as cards with buttons.
  */
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { PanelRightClose, Radar } from 'lucide-react'
 import { isTaskStopProposal } from '../../../shared/chats'
 import type { Bot, ChatMessage, CoordinationMessage, CoreEvent, MergeStall, Project, RuntimeStatus, Task } from '../../../shared/contract'
@@ -13,13 +13,13 @@ import { needsYou } from '../../../shared/needs-you'
 import type { SparkyProblem } from '../../../shared/sparky-recovery'
 import { SparkyModelNotice, type SparkyRecoveryControls } from '../chat/SparkyRecovery'
 import { splitProposal } from '../../../shared/sparky-proposal-text'
-import { isSparkyAnswer, type NewsItem, runningTasks } from '../../../shared/sparky-status'
+import { isSparkyAnswer, type NewsItem, runningTasks, type SparkyStatus } from '../../../shared/sparky-status'
 import { splitWorkload } from '../../../shared/sparky-workload'
 import { taskLabel } from '../../../shared/tasks'
 import { ThemeSparkyAvatar, useActiveTemplate } from '../ThemeBranding'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
 import { ProposalCard } from '../chat/ProposalCard'
-import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard } from './SparkyCards'
+import { type Asked, atTheWindow, DecisionDialog, runDecision, sparkyCard, StatusCard } from './SparkyCards'
 import { SparkyWorkloadCard } from './SparkyWorkloadCard'
 import { useSparkyThread } from './useSparkyDesk'
 
@@ -29,6 +29,36 @@ const PHASE_LABEL: Readonly<Record<SparkyPhase, string>> = { listening: 'Listeni
 
 /** How long Sparky's latest words may be under the orb. */
 const CAPTION = 160
+const PROPOSAL_READ_GAP_MS = 10_000
+
+interface ProposalRead {
+  startedAt: number
+  pending?: Promise<void> | undefined
+}
+
+// The history request can outlive the panel, which is unmounted when the person switches chats.
+const proposalReads = new WeakMap<typeof window.perkos, Map<string, ProposalRead>>()
+
+function proposalReadFor(projectId: string): ProposalRead {
+  let reads = proposalReads.get(window.perkos)
+  if (reads === undefined) {
+    reads = new Map()
+    proposalReads.set(window.perkos, reads)
+  }
+  let read = reads.get(projectId)
+  if (read === undefined) {
+    read = { startedAt: -Infinity }
+    reads.set(projectId, read)
+  }
+  return read
+}
+
+const StatusTasks = createContext<readonly Task[]>([])
+
+function LiveStatusCard({ status, groups, onAsk }: { status: SparkyStatus; groups: SparkyGroup[]; onAsk: (asked: Asked) => void }) {
+  const tasks = useContext(StatusTasks)
+  return <StatusCard status={status} tasks={tasks} groups={groups} onAsk={onAsk} />
+}
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value)).replace(/^Error: /, '')
 const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
@@ -107,6 +137,8 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   const [job, setJob] = useState<{ line: string; progress: number } | undefined>()
   const [ripple, setRipple] = useState(0)
   const submitting = useRef<string | undefined>(undefined)
+  const noticeRef = useRef(onNotice)
+  useLayoutEffect(() => { noticeRef.current = onNotice }, [onNotice])
   const activeProposals = useMemo(() => {
     const ids = new Set<string>()
     if (!atTheWindow()) return ids
@@ -130,20 +162,50 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
     }
     return messages
   }, [history, mergeStall])
+  const requestProposalRead = useRef<(() => void) | undefined>(undefined)
   useEffect(() => {
     if (pinnedId === undefined) return
+    const read = proposalReadFor(project.id)
     let current = true
-    // A task can change without Sparky sending a new answer.
-    void window.perkos.projects.sparky.history(project.id).then(messages => {
-      if (!current) return
-      const proposal = messages.find(message => message.id === pinnedId)?.card
-      if (proposal?.kind === 'proposal' && !proposal.available) {
-        setHistory(history => history.map(message => message.id === pinnedId && message.card?.kind === 'proposal'
-          ? { ...message, card: { ...message.card, available: false } } : message))
+    let queued = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const check = (): void => {
+      if (!current || !queued) return
+      if (read.pending !== undefined) {
+        void read.pending.then(check)
+        return
       }
-    }, () => undefined)
-    return () => { current = false }
-  }, [pinnedId, project.id, setHistory, tasks])
+      const now = performance.now()
+      const delay = read.startedAt + PROPOSAL_READ_GAP_MS - now
+      if (delay > 0) {
+        timer = setTimeout(check, delay)
+        return
+      }
+      queued = false
+      read.startedAt = now
+      read.pending = window.perkos.projects.sparky.history(project.id).then(messages => {
+        if (!current) return
+        const proposal = messages.find(message => message.id === pinnedId)?.card
+        if (proposal?.kind === 'proposal' && !proposal.available) {
+          queued = false
+          setHistory(history => history.map(message => message.id === pinnedId && message.card?.kind === 'proposal' && message.card.available
+            ? { ...message, card: { ...message.card, available: false } } : message))
+        }
+      }, () => undefined).finally(() => { read.pending = undefined })
+    }
+    requestProposalRead.current = () => {
+      if (queued) return
+      queued = true
+      check()
+    }
+    return () => {
+      current = false
+      clearTimeout(timer)
+      requestProposalRead.current = undefined
+    }
+  }, [pinnedId, project.id, setHistory])
+  // History already checks availability on load. Recheck when the board changes under a pinned proposal.
+  useEffect(() => { requestProposalRead.current?.() }, [tasks])
   const blockedReason = activeProposals.size === 0 ? undefined
     : job?.line ?? (live === undefined ? undefined : 'Wait for Sparky to finish answering.')
   useEffect(() => {
@@ -187,11 +249,12 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   }, [history])
   const decide = useCallback((id: string, accept: boolean): boolean => {
     if (blockedReason !== undefined || !activeProposals.has(id) || submitting.current !== undefined) return false
+    const reportNotice = noticeRef.current
     submitting.current = id
-    onNotice(undefined)
+    reportNotice(undefined)
     setJob({ line: accept ? 'Carrying out your request…' : 'Canceling the proposal…', progress: 0 })
     void window.perkos.projects.sparky.decideProposal(project.id, id, accept, 'button')
-      .catch((error: unknown) => onNotice(reason(error)))
+      .catch((error: unknown) => reportNotice(reason(error)))
       .finally(() => {
         setHistory(current => current.map(message => message.id === id && message.card?.kind === 'proposal'
           ? { ...message, card: { ...message.card, available: false } } : message))
@@ -199,14 +262,19 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
         setJob(undefined)
       })
     return true
-  }, [onNotice, project.id, blockedReason, activeProposals, setHistory])
+  }, [project.id, blockedReason, activeProposals, setHistory])
   const drawCard = useCallback((message: ChatMessage) => {
     if (message.card?.kind === 'workload') return <SparkyWorkloadCard projectId={project.id} initialCharts={message.card.charts} summary={message.content} />
-    if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks, groups: desk.groups, onAsk: setAsked })
+    if (message.card?.kind === 'status') return <LiveStatusCard status={message.card.status} groups={desk.groups} onAsk={setAsked} />
+    if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks: [], onAsk: setAsked })
     const id = message.id
     return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && activeProposals.has(id)}
       blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
-  }, [project.id, tasks, desk.groups, activeProposals, blockedReason, decide])
+  }, [project.id, desk.groups, activeProposals, blockedReason, decide])
+  const pinnedCard = useMemo(() => pinnedId !== undefined && pinned?.card?.kind === 'proposal'
+    ? <ProposalCard key={pinnedId} pinned proposal={pinned.card} at={pinned.at} active
+      blockedReason={blockedReason} onDecision={accept => { decide(pinnedId, accept) }} />
+    : null, [pinned, pinnedId, blockedReason, decide])
   const firstNews = useRef<number | undefined>(undefined)
   useEffect(() => {
     if (firstNews.current === undefined) { firstNews.current = newsCount; return }
@@ -283,7 +351,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
       <div className="room-conversation sparky-conversation">
         {sparky === undefined
           ? <div className="transcript"><div className="empty"><h2>Sparky is not here</h2><p>Add an agent named Sparky to talk with him about this project.</p></div></div>
-          : (
+          : <StatusTasks.Provider value={tasks}>
             <Conversation
               key={project.id}
               compact
@@ -305,15 +373,14 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
                   <button type="button" className="room-starter sparky-status-button" onClick={status}>Status</button>
                   {transcript.length === 0 && ['What needs me?', 'What merged today?'].map(text => <button key={text} type="button" className="room-starter" disabled={live !== undefined} onClick={() => send(text)}>{text}</button>)}
                 </div>
-                {pinned?.card?.kind === 'proposal' && <ProposalCard key={pinned.id} pinned proposal={pinned.card} at={pinned.at} active
-                  blockedReason={blockedReason} onDecision={accept => { if (pinned.id !== undefined) decide(pinned.id, accept) }} />}
+                {pinnedCard}
               </>}
               empty={<div className="empty sparky-empty"><p>{greeting}</p></div>}
               onSend={send}
               onSpokenSend={spokenSend}
               onStop={() => void window.perkos.projects.sparky.stop(project.id)}
             />
-          )}
+          </StatusTasks.Provider>}
       </div>
       {asked !== undefined && <DecisionDialog asked={asked} onCancel={() => setAsked(undefined)} onConfirm={confirm} />}
     </section>
