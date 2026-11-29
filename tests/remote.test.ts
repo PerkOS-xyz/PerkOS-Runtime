@@ -440,6 +440,26 @@ describe('remote access', () => {
     expect(remote.status().devices.find(device => device.name === 'Phone')?.online).toBe(false)
   })
 
+  it('refuses a router request from a linked computer not let in by the same account, and from a phone', async () => {
+    await remote.enable()
+    const computer = legacyComputer(dataDir, 'Studio', 'node-studio').token
+    const phone = (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
+    const ask = async (address: string): Promise<{ error?: string }> => {
+      const socket = new WebSocket(address)
+      const reply = new Promise<{ error?: string }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; error?: string }
+        if (message.id === 1) resolve(message)
+      }))
+      await new Promise(resolve => socket.once('open', resolve))
+      socket.send(JSON.stringify({ id: 1, method: 'projects.takeRouter', args: ['project'] }))
+      const answer = await reply
+      socket.close()
+      return answer
+    }
+    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${computer}`)).error).toContain('same person')
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toContain('same person')
+  })
+
   it('stops letting codes through after five wrong ones', async () => {
     await remote.enable()
     const code = remote.pair().pairing?.code ?? ''
