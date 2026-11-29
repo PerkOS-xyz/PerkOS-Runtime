@@ -2083,6 +2083,7 @@ describe('Sparky proposals', () => {
   ] as const)('reports builder availability after restart when %s', async (scenario, statusReads, expected) => {
     const ctx = await core(true)
     try {
+      ctx.nodes.rename('Local test computer')
       const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
       const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
       const builder = { id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', accessLevels: ['ask' as const], free: false }
