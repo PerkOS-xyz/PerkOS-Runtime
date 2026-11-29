@@ -3,8 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import { WebSocket } from 'ws'
 import { createApi } from '../src/main/api'
+import { projectScope } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
 import { causeOf, Health } from '../src/main/core/health'
@@ -15,6 +18,12 @@ import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import * as router from '../src/main/plugins/router'
+import { RemoteAccess } from '../src/main/remote'
+import type { NodeView } from '../src/shared/contract'
+import { ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { freePort } from './free-port'
+import { legacyComputer } from './link-fixture'
 import { sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
@@ -163,6 +172,112 @@ it('names the missing project router after five minutes and clears its notice on
   ctx.projects.setRouter(made.id, { nodeId: mini.id, name: mini.name, moves: true })
   await checkAt(asleep + 7 * 60_000)
   expect(questions(ctx, made.id)).toEqual([])
+})
+
+it('takes over using the last heartbeat of an incoming router when there are no outgoing links', async () => {
+  const { ctx, dir } = await machine()
+  const remote = new RemoteAccess(ctx, { dataDir: dir, webRoot: dir, port: await freePort() })
+  const laptop = { nodeId: 'laptop', name: 'Laptop', moves: true, settings: { mergerBuilds: 'last' as const } }
+  const { token } = legacyComputer(dir, laptop.name, laptop.nodeId)
+  await ctx.plugin(Brakes)
+  await ctx.plugin(router, { dataDir: dir })
+  await health.dispose()
+  await ctx.plugin(Health, { dataDir: dir, everyMs: 0, incomingComputers: () => remote.incomingComputers() })
+  const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  ctx.projects.setRouter(made.id, laptop)
+  const self = ctx.nodes.self()
+  vi.spyOn(ctx.roster, 'list').mockReturnValue([
+    { nodeId: 'studio', name: 'Mac Studio', agents: [], busy: 0 },
+    { nodeId: 'omarchy', name: 'Omarchy', agents: [], busy: 0 },
+  ])
+
+  try {
+    await remote.enable()
+    const start = Date.now()
+    vi.useFakeTimers({ toFake: ['Date'], now: start })
+    const socket = new WebSocket(`ws://127.0.0.1:${remote.port}/ws?token=${token}`)
+    await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
+    expect(ctx.nodes.list()).toEqual([])
+    expect(remote.incomingComputers()).toEqual([{ id: laptop.nodeId, name: laptop.name, online: true, lastSeenAt: start }])
+
+    const heartbeat = start + 4 * 60_000
+    vi.setSystemTime(heartbeat)
+    socket.pong()
+    await vi.waitFor(() => expect(remote.incomingComputers()[0]?.lastSeenAt).toBeGreaterThanOrEqual(heartbeat))
+    const closed = new Promise(resolve => socket.once('close', resolve))
+    socket.close()
+    await closed
+    await vi.waitFor(() => expect(remote.incomingComputers()[0]?.online).toBe(false))
+    const lastHeard = remote.incomingComputers()[0]!.lastSeenAt!
+    expect(lastHeard).toBeGreaterThanOrEqual(heartbeat)
+
+    vi.setSystemTime(lastHeard + 5 * 60_000 - 1)
+    await ctx.health.watchComputers()
+    expect(ctx.projects.router(made.id)).toEqual(laptop)
+    expect(questions(ctx, made.id)).toEqual([])
+
+    vi.setSystemTime(lastHeard + 5 * 60_000)
+    await ctx.health.watchComputers()
+    expect(ctx.projects.router(made.id)).toEqual({ ...laptop, nodeId: self.id, name: self.name })
+    expect(ctx.router.overview().projects.map(project => project.id)).toContain(made.id)
+    await ctx.health.watchComputers()
+    expect(questions(ctx, made.id).map(message => message.text)).toEqual([
+      `${self.name} took over routing after Laptop stopped answering. It can reach ${self.name} for routing. It cannot reach Laptop, Mac Studio, Omarchy for routing.`,
+    ])
+  } finally { await remote.dispose() }
+})
+
+it('selects the most free capacity from fresh linked reports and announces from the selected router', async () => {
+  const { ctx, dir } = await machine()
+  const winner = await machine()
+  await ctx.plugin(Brakes)
+  await winner.ctx.plugin(Brakes)
+  await ctx.plugin(router, { dataDir: dir })
+  await winner.ctx.plugin(router, { dataDir: winner.dir })
+  const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  winner.ctx.projects.adopt({ id: made.id, name: made.name })
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const computer = (id: string, name: string, state: NodeView['state'] = 'online'): NodeView => ({
+    id, name, state, url: '', linkedAt: start, queued: [],
+  })
+  const laptop = computer('laptop', 'Laptop', 'offline')
+  const fastest = winner.ctx.nodes.self()
+  const self = ctx.nodes.self()
+  const stale = computer('studio', 'Mac Studio')
+  const reachable = computer('omarchy', 'Omarchy')
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([laptop, computer(fastest.id, fastest.name), stale])
+  vi.spyOn(winner.ctx.nodes, 'list').mockReturnValue([laptop, reachable])
+  vi.spyOn(winner.ctx.roster, 'list').mockReturnValue([{ nodeId: stale.id, name: stale.name, busy: 0, agents: [] }])
+  const original = { nodeId: laptop.id, name: laptop.name, moves: true, settings: { excluded: [stale.id] } }
+  ctx.projects.setRouter(made.id, original)
+  const report = (nodeId: string, name: string, limit: number, queued = 0): RouterStatus => ({
+    nodeId, name, limit, queued, version: ROUTING_VERSION, at: Date.now(), stopped: false, updating: false, updatePending: false,
+    takes: true, working: 1, builders: [], projects: { [made.id]: { folder: true, held: false, builders: [] } },
+  })
+  vi.spyOn(ctx.router, 'status').mockImplementation(() => report(self.id, self.name, 8, 5))
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+    if (method === 'nodes.load') return { series: [] }
+    if (id === fastest.id) return report(fastest.id, fastest.name, 5)
+    return { ...report(stale.id, stale.name, 25), at: Date.now() - ROUTER_STATUS_MAX_AGE_MS - 1 }
+  })
+  vi.spyOn(winner.ctx.nodes, 'call').mockImplementation(async (_id, method) => method === 'nodes.load'
+    ? { series: [] } : report(reachable.id, reachable.name, 1))
+
+  await ctx.health.watchComputers()
+  vi.setSystemTime(start + 5 * 60_000)
+  await ctx.health.watchComputers()
+  const elected = { ...original, nodeId: fastest.id, name: fastest.name }
+  expect(ctx.projects.router(made.id)).toEqual(elected)
+  expect(questions(ctx, made.id)).toEqual([])
+
+  const scope = projectScope(made.id)
+  winner.ctx.oplog.apply(scope, ctx.oplog.since(scope, winner.ctx.oplog.vector(scope)))
+  expect(winner.ctx.projects.router(made.id)).toEqual(elected)
+  await winner.ctx.health.watchComputers()
+  expect(questions(winner.ctx, made.id).map(message => message.text)).toEqual([
+    `${fastest.name} took over routing after Laptop stopped answering. It can reach ${fastest.name}, Omarchy for routing. It cannot reach Laptop, Mac Studio for routing.`,
+  ])
 })
 
 it('journals behind and busy notices once and routes them to the computer owning the work', async () => {
