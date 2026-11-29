@@ -4,6 +4,12 @@ import { waitingFor } from './tasks'
 
 export const ROUTING_VERSION = 2
 export const ROUTER_STATUS_MAX_AGE_MS = 45_000
+export const OWNER_SILENCE_MS = 5 * 60_000
+
+interface OwnerAnswer {
+  name: string
+  at: number
+}
 
 export interface RouterStatus {
   version: number
@@ -75,6 +81,7 @@ export interface RouteInput {
   refused: ReadonlySet<string>
   usedDestinations?: ReadonlySet<string>
   moveLimit?: number
+  ownerAnswers?: ReadonlyMap<string, OwnerAnswer>
   now: number
 }
 
@@ -112,6 +119,35 @@ export interface RouterOverview {
 type KeptReason = 'owner not answering' | 'owner can start it' | 'pinned' | 'started before'
   | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached' | typeof BUILD_NODE_EXCLUDED | typeof BUILD_AGENT_EXCLUDED
 
+interface KeptTask {
+  taskId: string
+  reason: KeptReason
+  notice?: string
+}
+
+export function silentOwner(input: Pick<RouteInput, 'ownerAnswers' | 'statuses' | 'now'>, nodeId: string): OwnerAnswer | undefined {
+  if (Object.hasOwn(input.statuses, nodeId) && input.statuses[nodeId] !== undefined) return undefined
+  const answer = input.ownerAnswers?.get(nodeId)
+  return answer !== undefined && input.now - answer.at >= OWNER_SILENCE_MS ? answer : undefined
+}
+
+export function silentOwnerNotice(name: string, reason: string): string {
+  return `Waiting for ${name} to answer. ${reason}`
+}
+
+function offlineReason(reason: KeptReason): string {
+  switch (reason) {
+    case 'pinned': return 'This task is pinned.'
+    case 'started before': return 'This task already started.'
+    case 'no computer can take it': return 'No other computer can take this task.'
+    case 'move limit reached': return 'The router reached its move limit for this look.'
+    case 'moved twice': return 'This task has already moved twice.'
+    case 'moved lately': return 'This task moved recently.'
+    case 'refused lately': return 'A recent move attempt failed.'
+    default: return reason + '.'
+  }
+}
+
 interface Destination {
   nodeId: string
   name: string
@@ -128,6 +164,7 @@ interface RouteMove {
   rule: Rule
   text: string
   candidates: Destination[]
+  silentOwner?: OwnerAnswer
 }
 
 const priority = { High: 0, Medium: 1, Low: 2 }
@@ -326,9 +363,9 @@ export function readyToRoute(board: readonly Task[]): Task[] {
     && waiting.get(task.id)?.length === 0)
 }
 
-export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array<{ taskId: string; reason: KeptReason }> } {
+export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptTask[] } {
   const moves: RouteMove[] = []
-  const kept: Array<{ taskId: string; reason: KeptReason }> = []
+  const kept: KeptTask[] = []
   const promised = { ...input.promised }
   const current = { ...input, promised }
   const used = new Set(input.usedDestinations)
@@ -341,16 +378,23 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
   const mergerBuilds = input.settings?.mergerBuilds ?? 'last'
 
   for (const task of ready) {
-    const keep = (reason: KeptReason) => kept.push({ taskId: task.id, reason })
     const from = task.ownerNode
-    const owner = from === undefined ? undefined : input.statuses[from]
-    if (from === undefined || owner === undefined) {
+    if (from === undefined) {
+      kept.push({ taskId: task.id, reason: 'owner not answering' })
+      continue
+    }
+    const owner = Object.hasOwn(input.statuses, from) ? input.statuses[from] : undefined
+    const offline = silentOwner(input, from)
+    const keep = (reason: KeptReason) => kept.push({ taskId: task.id, reason,
+      ...(offline === undefined ? {} : { notice: silentOwnerNotice(offline.name, offlineReason(reason)) }),
+    })
+    if (owner === undefined && offline === undefined) {
       keep('owner not answering')
       continue
     }
 
     const agentExclusion = buildAgentExclusion(input.project, from, task.agentId)
-    if (agentExclusion !== undefined) {
+    if (owner !== undefined && agentExclusion !== undefined) {
       keep(agentExclusion)
       continue
     }
@@ -358,20 +402,20 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
       const { builders } = buildAvailability(nodeId, current)
       return builders === undefined ? [] : [{ nodeId, builders }]
     })
-    const full = owner.working + owner.queued >= owner.limit
+    const full = owner !== undefined && owner.working + owner.queued >= owner.limit
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     const exclusion = buildNodeExclusion(input.project, from)
-    if (exclusion === undefined && !owner.updating && !owner.stopped && !full && !freeMerger) {
+    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !freeMerger) {
       keep('owner can start it')
       continue
     }
-    const reason = immovable(task, input)
+    const reason = immovable(task, input) ?? agentExclusion
     if (reason !== undefined) {
       keep(reason)
       continue
     }
     if (moves.length >= (input.moveLimit ?? 3) || eligible.length === 0) {
-      keep(eligible.length === 0 ? exclusion ?? 'no computer can take it' : 'move limit reached')
+      keep(eligible.length === 0 ? (owner === undefined ? undefined : exclusion) ?? 'no computer can take it' : 'move limit reached')
       continue
     }
 
@@ -393,12 +437,15 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: Array
     const winner = candidates[0]!
     const runnerUp = candidates[1]
     const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
-    const text = exclusion !== undefined ? `${owner.name}: ${exclusion}.`
+    const text = owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
+      : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
       : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`
       : `${owner.name} was reserved for merging while another computer could build.`
-    moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to) })
+    moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to),
+      ...(offline === undefined ? {} : { silentOwner: offline }),
+    })
     const prior = promised[winner.to.nodeId]
     promised[winner.to.nodeId] = { slots: (prior?.slots ?? 0) + 1, agents: [...(prior?.agents ?? []), winner.to.agentId] }
     used.add(winner.to.nodeId)

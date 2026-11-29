@@ -5,7 +5,8 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, placeNew, readyToRoute, routeMoves, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { projectScope, TASK } from '../../core/board'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -76,6 +77,7 @@ export class RouterLook {
   private runs = ''
   private lastLook: LookSnapshot | undefined
   private readonly lastStatuses = new Map<string, RouterStatus>()
+  private ownerAnswers: NonNullable<RouteInput['ownerAnswers']> = new Map()
   private readonly missed = new Map<string, number>()
   private holding = new Set<string>()
   private ready = new Map<string, number>()
@@ -207,6 +209,7 @@ export class RouterLook {
     if (projects.length === 0) {
       this.lastLook = undefined
       this.lastStatuses.clear()
+      this.ownerAnswers = new Map()
     }
     if (this.ctx.brakes.stopped || projects.length === 0) return
     this.lastStart = at
@@ -222,8 +225,13 @@ export class RouterLook {
     const ids = needsStatus ? this.ctx.nodes.list().filter(node => node.state === 'online' && node.id !== self).map(node => node.id) : []
     const statuses: Record<string, RouterStatus> = Object.create(null)
     const unanswered: string[] = []
+    const answeredAt = new Map<string, number>()
     if (needsStatus) {
-      const remote = ids.map(id => readRouterStatus(this.ctx, id))
+      const remote = ids.map(async id => {
+        const status = await readRouterStatus(this.ctx, id)
+        if (status !== undefined) answeredAt.set(id, Date.now())
+        return status
+      })
       statuses[self] = this.localStatus()
       const results = await Promise.all(remote)
       for (const [index, id] of ids.entries()) {
@@ -235,6 +243,13 @@ export class RouterLook {
     if (this.disposed || this.ctx.brakes.stopped) return
 
     const now = Date.now()
+    const linked = this.ctx.nodes.list().filter(node => node.id !== self)
+    this.ownerAnswers = new Map(linked.map(node => {
+      const seen = node.lastSeenAt === undefined ? undefined : Math.min(now, node.lastSeenAt)
+      const since = this.ownerAnswers.get(node.id)?.at ?? (node.state === 'offline' ? seen ?? at : at)
+      return [node.id, { name: node.name, at: Math.max(since, seen ?? -Infinity, answeredAt.get(node.id) ?? -Infinity) }]
+    }))
+    const ownerStatus = { ownerAnswers: this.ownerAnswers, statuses, now }
     const agents = Object.fromEntries((this.ctx.get('roster')?.list() ?? []).map(node => [node.nodeId, node.agents]))
     this.promises = this.promises.filter(promise => promise.until > now)
     const promised = this.promisedAt(now)
@@ -247,7 +262,7 @@ export class RouterLook {
       const moving = project.router?.moves === true
       const claimed = withOwner(board, statuses, self)
       const plan = routeMoves({
-        project, board: claimed.board, statuses: claimed.statuses, agents, now, settings: project.router?.settings,
+        ...ownerStatus, project, board: claimed.board, statuses: claimed.statuses, agents, settings: project.router?.settings,
         ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
           : { promised: {}, refused: new Set<string>() }),
       })
@@ -264,8 +279,7 @@ export class RouterLook {
     const readyCount = plans.reduce((count, plan) => count + plan.moves.length + plan.kept.length, 0)
       + eligible.reduce((count, { board, hold }) => count + (hold.held ? readyToRoute(board).length : 0), 0)
     this.lastLook = { at, durationMs, ready: readyCount, statuses, unanswered }
-    const linked = new Set(this.ctx.nodes.list().map(node => node.id))
-    for (const id of this.lastStatuses.keys()) if (!linked.has(id)) this.lastStatuses.delete(id)
+    for (const id of this.lastStatuses.keys()) if (!this.ownerAnswers.has(id)) this.lastStatuses.delete(id)
     for (const id of ids) {
       const status = statuses[id]
       if (status !== undefined) this.lastStatuses.set(id, status)
@@ -315,15 +329,26 @@ export class RouterLook {
       }
     }
 
-    for (const { project, board, moves } of plans) {
-      if (project.router?.moves !== true) continue
+    for (const { project, board, moves, kept } of plans) {
+      const waits = new Map<string, string>()
+      for (const { taskId, notice } of kept) if (notice !== undefined) waits.set(taskId, notice)
+      for (const task of board) {
+        if (waits.has(task.id) || task.ownerNode === undefined) continue
+        const owner = silentOwner(ownerStatus, task.ownerNode)
+        if (owner === undefined) continue
+        if (task.status === 'In progress' || (task.status === 'Backlog' && !neverStarted(task))) {
+          waits.set(task.id, silentOwnerNotice(owner.name, 'This task already started.'))
+        } else if (task.status === 'Backlog' && task.pin !== undefined) {
+          waits.set(task.id, silentOwnerNotice(owner.name, 'This task is pinned.'))
+        }
+      }
       const byId = new Map(board.map(task => [task.id, task]))
-      for (const move of moves) {
+      for (const move of project.router?.moves === true ? moves : []) {
         if (this.disposed || this.ctx.brakes.stopped) return
         const currentProject = this.ctx.projects.project(project.id)
         if (currentProject?.router?.nodeId !== self || currentProject.router.moves !== true
           || currentProject.autoRun !== true || currentProject.rebalanceWaiting === false
-          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router.settings)
+          || JSON.stringify(currentProject.router.settings) !== JSON.stringify(project.router?.settings)
           || JSON.stringify(currentProject.excludedBuildAgents) !== JSON.stringify(project.excludedBuildAgents)) break
         if (buildNodeExclusion(currentProject, move.to.nodeId) !== undefined) continue
         if (move.to.nodeId === self && !this.ctx.router.takes) continue
@@ -340,27 +365,60 @@ export class RouterLook {
         const data = { ...move, ...(ownerless ? { from: 'no computer' } : {}), to: { ...move.to } }
         this.decisions.push(Date.now())
         if (reason !== undefined) {
+          if (move.silentOwner !== undefined && reason !== 'owner has not been silent for five minutes') {
+            const detail = reason === 'no folder' ? 'No other computer confirmed a folder for this task.' : `The move failed: ${reason}.`
+            waits.set(task.id, silentOwnerNotice(move.silentOwner.name, detail))
+          }
           this.refused.set(task.id, Date.now() + REFUSAL_MS)
           this.write('router.move_refused', { ...fields, msg: reason, data: { ...data, reason } })
           continue
         }
         this.promises.push({ nodeId: move.to.nodeId, agentId: move.to.agentId, until: Date.now() + PROMISE_MS })
         this.write('router.moved', { ...fields, msg: move.text, data })
-        const from = ownerless ? 'no computer' : (statuses[move.from]?.name ?? task.ownerName ?? move.from)
+        const from = ownerless ? 'no computer' : (move.silentOwner?.name ?? statuses[move.from]?.name ?? task.ownerName ?? move.from)
         this.ctx.get('projectChat')?.note(project.id,
           `${task.code ?? task.name} moved from ${from} to ${move.to.agentName} on ${move.to.name}: ${move.text}`)
       }
+      this.showOwnerWaits(project, board, waits)
     }
+  }
+
+  private showOwnerWaits(project: Project, board: Task[], waits: ReadonlyMap<string, string>): void {
+    const router = this.ctx.projects.router(project.id)
+    if (this.disposed || this.ctx.brakes.stopped || router?.nodeId !== this.ctx.nodes.self().id) return
+    const changes: Array<{ entity: string; id: string; fields: { rebalanceNotice: string | null } }> = []
+    for (const before of board) {
+      const wait = router.moves === true ? waits.get(before.id) : undefined
+      if (wait === undefined && !before.rebalanceNotice?.includes('Waiting for ')) continue
+      const task = this.ctx.projects.task(before.id)
+      if (task === undefined || task.ownerNode !== before.ownerNode || task.status !== before.status) continue
+      // Keep an earlier move explanation on the card when adding or clearing the wait.
+      const lines = (task.rebalanceNotice ?? '').split('\n')
+      if (/^Waiting for .+ to answer\./.test(lines.at(-1) ?? '')) lines.pop()
+      if (wait !== undefined) lines.push(wait)
+      const notice = lines.filter(Boolean).join('\n') || undefined
+      if (notice !== task.rebalanceNotice) {
+        changes.push({ entity: TASK, id: task.id, fields: { rebalanceNotice: notice ?? null } })
+      }
+    }
+    if (changes.length > 0) this.ctx.get('oplog')?.writeBatch(projectScope(project.id), changes)
   }
 
   private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
+    silentOwner?: { name: string; at: number }
   }, self: string, agentId: string | undefined, expectedPlacementAt?: number): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
     const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
     let timer: NodeJS.Timeout | undefined
     try {
-      if (move.from === self && !await this.ctx.projects.computerFolderReady(projectId, to.ownerNode)) return 'no folder'
+      if ((move.from === self || move.silentOwner !== undefined)
+        && !await this.ctx.projects.computerFolderReady(projectId, to.ownerNode)) return 'no folder'
+      if (move.silentOwner !== undefined) {
+        if (this.disposed) return 'router stopped'
+        const result = this.ctx.router.reclaim(move.taskId, to, why, { nodeId: move.from, ...move.silentOwner })
+        return result.moved ? undefined : result.reason
+      }
       const result = move.from === self
         ? this.ctx.router.handover(move.taskId, to, why)
         : await Promise.race([
@@ -400,8 +458,9 @@ export class RouterLook {
     for (const kept of plan.kept) {
       const since = readySince(byId.get(kept.taskId)!, byId)
       ready.set(kept.taskId, since)
-      if (now - since < 120_000 || !this.remember(this.kept, kept.taskId, kept.reason)) continue
-      this.write('router.kept', { ...fields(kept.taskId), msg: kept.reason, data: kept })
+      const reason = kept.notice ?? kept.reason
+      if (now - since < 120_000 || !this.remember(this.kept, kept.taskId, reason)) continue
+      this.write('router.kept', { ...fields(kept.taskId), msg: reason, data: kept })
       this.decisions.push(now)
     }
   }

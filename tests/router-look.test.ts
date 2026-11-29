@@ -675,7 +675,77 @@ it.each([
   expect(lines('router.moved')).toEqual([])
 })
 
-it('assigns an ownerless ready task once to an eligible builder and leaves a silent owner in place', async () => {
+it('moves an unstarted task at five minutes and shows why protected tasks wait', async () => {
+  const self = ctx.nodes.self()
+  const builder = ctx.bots.create({ name: 'Available builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 1, limit: 1, running: 0, queued: 0 })
+  const ready = task(remote)
+  const pinned = task(remote)
+  const started = task(remote)
+  const backlog = task(remote)
+  const scope = projectScope(projectId)
+  ctx.oplog.write(scope, TASK, pinned.id, { pin: { nodeId: remote } })
+  ctx.oplog.write(scope, TASK, started.id, {
+    status: 'In progress', dispatchState: 'working', firstStartedAt: Date.now(), rebalanceNotice: 'An earlier move.',
+  })
+  ctx.oplog.write(scope, TASK, backlog.id, { firstStartedAt: Date.now() })
+  const linked = ctx.nodes.list()[0]!
+  const startedSilence = Date.now()
+  vi.mocked(ctx.nodes.list).mockReturnValue([{ ...linked, lastSeenAt: startedSilence, state: 'offline' }])
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  chooseRouter(true)
+  await ctx.roster.announce()
+
+  await advance(299_999)
+  for (const item of [ready, pinned, started, backlog]) expect(ctx.projects.task(item.id)?.ownerNode).toBe(remote)
+  expect(lines('router.moved')).toEqual([])
+
+  await advance(2)
+  expect(ctx.projects.task(ready.id)).toMatchObject({
+    ownerNode: self.id, agentId: builder.id,
+    rebalanceNotice: `Moved from Linked to ${self.name}, ${builder.name}: Linked has not answered for at least five minutes.`,
+    route: { moves: 1, last: [expect.objectContaining({ from: remote, fromName: 'Linked' })] },
+  })
+  expect(ctx.projects.task(pinned.id)).toMatchObject({
+    ownerNode: remote, rebalanceNotice: 'Waiting for Linked to answer. This task is pinned.',
+  })
+  expect(ctx.projects.task(started.id)).toMatchObject({
+    ownerNode: remote, status: 'In progress', dispatchState: 'working',
+    rebalanceNotice: 'An earlier move.\nWaiting for Linked to answer. This task already started.',
+  })
+  expect(ctx.projects.task(backlog.id)).toMatchObject({
+    ownerNode: remote, status: 'Backlog', rebalanceNotice: 'Waiting for Linked to answer. This task already started.',
+  })
+  expect(call).not.toHaveBeenCalled()
+
+  vi.mocked(ctx.nodes.list).mockReturnValue([{ ...linked, lastSeenAt: Date.now(), state: 'online' }])
+  await advance(15_000)
+  expect(ctx.projects.task(started.id)?.rebalanceNotice).toBe('An earlier move.')
+  expect(ctx.projects.task(pinned.id)?.rebalanceNotice).toBeUndefined()
+  expect(ctx.projects.task(backlog.id)?.rebalanceNotice).toBeUndefined()
+  expect(lines('router.moved')).toHaveLength(1)
+})
+
+it('restarts the silence clock on a reply and explains when there is no eligible destination', async () => {
+  fullOwner()
+  const waiting = task(remote)
+  chooseRouter(true)
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
+  const reclaim = vi.spyOn(ctx.router, 'reclaim')
+  await advance(285_001)
+  call.mockImplementationOnce(async () => status())
+  await advance(15_000)
+  expect(ctx.projects.task(waiting.id)?.rebalanceNotice).toBeUndefined()
+  await advance(299_999)
+  expect(ctx.projects.task(waiting.id)?.rebalanceNotice).toBeUndefined()
+  await advance(1)
+  expect(ctx.projects.task(waiting.id)).toMatchObject({
+    ownerNode: remote, rebalanceNotice: 'Waiting for Linked to answer. No other computer can take this task.',
+  })
+  expect(reclaim).not.toHaveBeenCalled()
+})
+
+it('assigns an ownerless ready task once while another owner is briefly silent', async () => {
   const self = ctx.nodes.self()
   const eligible = ctx.bots.create({ name: 'Eligible builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
   const excluded = ctx.bots.create({ name: 'Excluded builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
