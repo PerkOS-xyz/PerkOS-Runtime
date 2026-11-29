@@ -21,6 +21,20 @@ const HOUR_MS = 3_600_000
 const NO_COMPUTER = 'router:no-computer'
 const NO_COMPUTER_TEXT = 'The task had no computer.'
 
+export async function readRouterStatus(ctx: Context, id: string): Promise<RouterStatus | undefined> {
+  const deadline = Date.now() + STATUS_MS
+  let timer: NodeJS.Timeout | undefined
+  try {
+    const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), STATUS_MS) })
+    const status = await Promise.race([ctx.nodes.call(id, 'router.status', [], BY_ITSELF), timeout]) as RouterStatus | undefined
+    return Date.now() < deadline && status?.nodeId === id ? status : undefined
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Ready tasks saved before a project had a routing computer have no owner.
  * The routing rule keeps those as "owner not answering" because there is
@@ -174,20 +188,6 @@ export class RouterLook {
     this.timer.unref()
   }
 
-  private async remoteStatus(id: string): Promise<RouterStatus | undefined> {
-    const deadline = Date.now() + STATUS_MS
-    let timer: NodeJS.Timeout | undefined
-    try {
-      const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), STATUS_MS) })
-      const status = await Promise.race([this.ctx.nodes.call(id, 'router.status', [], BY_ITSELF), timeout]) as RouterStatus | undefined
-      return Date.now() < deadline && status?.nodeId === id ? status : undefined
-    } catch {
-      return undefined
-    } finally {
-      clearTimeout(timer)
-    }
-  }
-
   private write(event: JournalEvent, fields: LogFields, level: 'info' | 'warn' = 'info'): void {
     this.ctx.get('log')?.write(level, event, fields)
   }
@@ -223,7 +223,7 @@ export class RouterLook {
     const statuses: Record<string, RouterStatus> = Object.create(null)
     const unanswered: string[] = []
     if (needsStatus) {
-      const remote = ids.map(id => this.remoteStatus(id))
+      const remote = ids.map(id => readRouterStatus(this.ctx, id))
       statuses[self] = this.localStatus()
       const results = await Promise.all(remote)
       for (const [index, id] of ids.entries()) {

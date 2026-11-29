@@ -1594,6 +1594,8 @@ export interface DeviceView {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  /** For a device that coordinates: the person let it link computers and choose the router. */
+  linkRouter?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -2322,6 +2324,8 @@ export interface PerkosApi {
     setManageAgents(deviceId: string, on: boolean): Promise<RemoteStatus>
     setRemoveProjects(deviceId: string, on: boolean): Promise<RemoteStatus>
     setBuildTasks(deviceId: string, on: boolean): Promise<RemoteStatus>
+    /** Let a device that coordinates link computers and choose the router, or stop it. Only this computer's own window can. */
+    setLinkRouter(deviceId: string, on: boolean): Promise<RemoteStatus>
     setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
     endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */

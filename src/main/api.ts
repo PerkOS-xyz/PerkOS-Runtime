@@ -97,6 +97,8 @@ export interface ApiHost {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  /** With `scope` coordinate: the person let this device link computers and choose the router (Settings, Devices). */
+  linkRouter?: boolean
   workProjectId?: string
   deviceId?: string
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
@@ -1878,6 +1880,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'remote.setBuildTasks': (deviceId, on) => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setBuildTasks(text(deviceId, 'device'), on === true)
+    },
+    'remote.setLinkRouter': (deviceId, on) => {
+      // Only the person at this computer's window lets a device link computers and choose the router: never a device, not even for itself.
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setLinkRouter(text(deviceId, 'device'), on === true)
     },
     'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
     'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),

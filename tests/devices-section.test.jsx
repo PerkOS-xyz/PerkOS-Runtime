@@ -202,6 +202,49 @@ it('shows task work permission only for coordinators and saves both switch value
   }
 })
 
+it('shows linking and router permission only for coordinators and saves it for the selected device', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const devices = [
+    { id: 'helper', name: 'Helper', scope: 'coordinate' },
+    { id: 'planner', name: 'Planner', scope: 'coordinate', linkRouter: true },
+    { id: 'phone', name: 'Phone', scope: 'act' },
+    { id: 'viewer', name: 'Viewer', scope: 'view' },
+    { id: 'studio', name: 'Studio', computer: true },
+  ].map(device => ({ pairedAt: 1, online: false, ...device }))
+  let status = { enabled: false, urls: [], devices }
+  const setLinkRouter = vi.fn(async (id, on) => {
+    status = { ...status, devices: status.devices.map(device => device.id === id ? { ...device, linkRouter: on } : device) }
+    return status
+  })
+  window.perkos = { remote: { status: async () => status, setLinkRouter }, onEvent: () => () => {} }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const switches = [...container.querySelectorAll('[role="switch"][aria-label="May link computers and choose the router"]')]
+    expect(switches.map(button => button.closest('li').querySelector('b').textContent)).toEqual(['Helper', 'Planner'])
+    const agents = container.querySelector('[aria-label="May create and edit agents"]')
+    expect(agents.closest('.devices-agents').contains(switches[0])).toBe(true)
+    expect(agents.compareDocumentPosition(switches[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const [helper, planner] = switches
+    expect(helper.getAttribute('aria-checked')).toBe('false')
+    expect(planner.getAttribute('aria-checked')).toBe('true')
+    await act(async () => helper.click())
+    expect(setLinkRouter).toHaveBeenNthCalledWith(1, 'helper', true)
+    expect(helper.getAttribute('aria-checked')).toBe('true')
+    expect(planner.getAttribute('aria-checked')).toBe('true')
+    await act(async () => planner.click())
+    expect(setLinkRouter).toHaveBeenNthCalledWith(2, 'planner', false)
+    expect(helper.getAttribute('aria-checked')).toBe('true')
+    expect(planner.getAttribute('aria-checked')).toBe('false')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('defaults reachability to the network and saves Only this computer', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '07C5-A6F2-D320-1B4F'

@@ -25,12 +25,16 @@ import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
-import type { RouterStatus } from '../../shared/routing'
+import { sparkyChatId } from '../../shared/chats'
+import { electRouter, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
 import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
 import type {} from '../plugins/node-load/sampler'
-import { projectScope, TASK } from './board'
+import type { IncomingComputer } from '../remote'
+import { linkGrants, sharesLog } from '../link-permission'
+import { readRouterStatus } from '../plugins/router/look'
+import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
 import { mainThreadWarnings } from './main-thread'
 import type {} from './coordinator'
@@ -52,6 +56,7 @@ declare module '@deepseek-ai/cordis' {
 
 export interface HealthConfig {
   dataDir: string
+  incomingComputers?: () => IncomingComputer[]
   /** The window failures are counted in, in milliseconds. */
   windowMs?: number
   /** How often to settle notices whose cause stopped, in milliseconds; 0 only when asked (tests). */
@@ -61,6 +66,8 @@ export interface HealthConfig {
 const RECORD = 'health'
 const UPDATE_WARNINGS = new Set(['update-failed', 'low-disk'])
 const ROUTER_OFFLINE = 'router-offline'
+const ROUTER_TAKEOVER = 'router-takeover'
+export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
 const ROUTER_OFFLINE_MS = 5 * 60_000
 const REVIEWER_PROPOSED = 'reviewer_proposed'
 const REVIEWER_CAUSE = 'no reviewer reachable'
@@ -212,6 +219,17 @@ export class Health extends Service {
     ctx.on('nodes/changed', nodes => {
       for (const id of this.answering.keys()) if (!nodes.some(node => node.id === id && node.state === 'online')) this.answering.delete(id)
     })
+    ctx.on('oplog/changed', (scope, touched) => {
+      if (!touched?.some(change => change.entity === ROUTER_TAKEOVER)) return
+      const projectId = scopeProject(scope)
+      if (projectId === undefined || ctx.projects.project(projectId) === undefined) return
+      const ids = new Set(touched.filter(change => change.entity === ROUTER_TAKEOVER).map(change => change.entityId))
+      for (const id of ids) this.postRouterTakeover(projectId, id)
+    })
+    for (const project of ctx.projects.list()) {
+      const takeover = ctx.projects.routerTakeover(project.id)
+      if (takeover !== undefined) this.postRouterTakeover(project.id, takeover.id)
+    }
     const pending: LogEntry[] = []
     let replaying = true
     this.ready = this.remember().catch((error: unknown) => { ctx.get('log')?.error('io.step', 'health.ts remember', error) }).then(() => {
@@ -292,41 +310,136 @@ export class Health extends Service {
   }
 
   private async watchRouters(projects: readonly Project[], nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
-    const routerIds = new Set(projects.map(project => project.router?.nodeId))
-    const routers = nodes.filter(node => routerIds.has(node.id))
-    const watched = new Set(routers.map(node => node.id))
+    const selectedAtStart = new Map(projects.map(project => [project.id, project.router?.nodeId]))
+    const routerIds = new Set(selectedAtStart.values())
+    const incoming = this.config.incomingComputers?.() ?? []
+    const watched = new Set([...nodes, ...incoming].filter(node => routerIds.has(node.id)).map(node => node.id))
     for (const id of this.routerAnswers.keys()) if (!watched.has(id)) this.routerAnswers.delete(id)
+    for (const id of watched) if (!this.routerAnswers.has(id)) this.routerAnswers.set(id, { since: now })
 
-    const answered = new Set<string>()
-    await Promise.all(routers.map(async router => {
-      const watch = this.routerAnswers.get(router.id) ?? { since: now }
-      this.routerAnswers.set(router.id, watch)
-      if (router.state !== 'online') return
-      // Silent: a failed probe leaves the last reply time intact for the five-minute notice.
-      const status = await this.ctx.nodes.call(router.id, 'router.status', [], BY_ITSELF).catch(() => undefined) as RouterStatus | undefined
-      if (status?.nodeId === router.id) {
-        watch.lastAnsweredAt = now
-        answered.add(router.id)
-      }
+    const self = this.ctx.nodes.self()
+    const online = nodes.filter(node => node.state === 'online' && node.id !== self.id)
+    const statuses: Record<string, RouterStatus | undefined> = Object.create(null)
+    await Promise.all(online.filter(node => routerIds.has(node.id)).map(async node => {
+      const status = await readRouterStatus(this.ctx, node.id)
+      statuses[node.id] = status
+      if (status !== undefined) this.routerAnswers.get(node.id)!.lastAnsweredAt = now
     }))
 
-    // The routing choice can change while a status request is in flight.
-    const linked = new Map(this.ctx.nodes.list().map(node => [node.id, node]))
+    const localRouter = this.ctx.get('router')
+    const incomingById = new Map(incoming.map(node => [node.id, node]))
+    const needsCapacity = projects.some(project => {
+      const id = project.router?.nodeId
+      if (id === self.id) return this.pendingRouterNotice(project.id) !== undefined
+      return id !== undefined && this.routerSilentFor(id, incomingById.get(id), now) >= ROUTER_OFFLINE_MS
+    })
+    if (localRouter !== undefined && this.ctx.get('brakes')?.stopped !== true && needsCapacity) {
+      await Promise.all(online.filter(node => !Object.hasOwn(statuses, node.id)).map(async node => {
+        statuses[node.id] = await readRouterStatus(this.ctx, node.id)
+      }))
+      statuses[self.id] = localRouter.status()
+    }
+
+    // The routing choice and connections can change while status requests are in flight.
+    const linked = this.ctx.nodes.list()
+    const currentIncoming = new Map((this.config.incomingComputers?.() ?? []).map(node => [node.id, node]))
+    const checkedAt = Math.max(now, Date.now())
     for (const project of this.ctx.projects.list()) {
       const routerId = project.router?.nodeId
+      const incomingRouter = routerId === undefined ? undefined : currentIncoming.get(routerId)
+      if (routerId !== undefined && routerId !== self.id) {
+        const outgoingRouter = linked.find(node => node.id === routerId)
+        const router = outgoingRouter ?? incomingRouter
+        const silentFor = this.routerSilentFor(routerId, incomingRouter, now)
+        if (router !== undefined && selectedAtStart.get(project.id) === routerId && silentFor >= ROUTER_OFFLINE_MS
+          && (outgoingRouter?.state !== 'online' || Object.hasOwn(statuses, routerId))) {
+          const scope = projectScope(project.id)
+          const candidates = linked.filter(node => {
+            if (node.state !== 'online' || node.id === routerId || statuses[node.id]?.projects == null) return false
+            const grant = linkGrants.get(this.ctx.root)?.(node.id)
+            return this.ctx.nodes.sharingFrom(node.id)?.syncWrites !== false
+              && (grant === undefined || sharesLog(grant, scope))
+          }).map(node => node.id)
+          const winner = this.ctx.get('brakes')?.stopped === true ? undefined
+            : electRouter(project.id, [self.id, ...candidates], statuses, checkedAt)
+          if (winner !== undefined) this.ctx.projects.takeOverRouter(project.id, routerId, winner)
+          else this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for ${Math.floor(silentFor / 60_000)} minutes.`, undefined, routerId, project.id)
+        }
+      }
+
+      const selected = this.ctx.projects.router(project.id)?.nodeId
       for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
         if (record.fields['rule'] !== ROUTER_OFFLINE) continue
-        if (record.fields['node'] !== routerId) this.settleNotice(project.id, record, 'The project changed its routing computer.')
-        else if (routerId !== undefined && answered.has(routerId)) this.settleNotice(project.id, record, 'The routing computer answered again.')
+        if (record.fields['node'] !== selected) this.settleNotice(project.id, record, 'The project changed its routing computer.')
+        else if (routerId !== undefined && (statuses[routerId] !== undefined || incomingRouter?.online === true
+          && this.routerSilentFor(routerId, incomingRouter, now) < ROUTER_OFFLINE_MS)) {
+          this.settleNotice(project.id, record, 'The routing computer answered again.')
+        }
       }
-      if (routerId === undefined) continue
-      const router = linked.get(routerId)
-      const watch = this.routerAnswers.get(routerId)
-      if (router === undefined || watch === undefined) continue
-      const silentFor = now - (watch.lastAnsweredAt ?? watch.since)
-      if (silentFor >= ROUTER_OFFLINE_MS) {
-        this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for ${Math.floor(silentFor / 60_000)} minutes.`, undefined, routerId, project.id)
+      if (selected === self.id && statuses[self.id] !== undefined) {
+        this.announceRouterTakeover(project.id, linked, currentIncoming, statuses, checkedAt)
       }
+    }
+  }
+
+  private routerSilentFor(id: string, incoming: IncomingComputer | undefined, now: number): number {
+    const watch = this.routerAnswers.get(id)
+    if (watch === undefined) return 0
+    const last = Math.max(watch.lastAnsweredAt ?? -Infinity, incoming?.lastSeenAt ?? -Infinity)
+    return now - (last === -Infinity ? watch.since : last)
+  }
+
+  private pendingRouterNotice(projectId: string) {
+    const takeover = this.ctx.projects.routerTakeover(projectId)
+    return takeover !== undefined && !this.ctx.oplog.has(projectScope(projectId), ROUTER_TAKEOVER, takeover.id) ? takeover : undefined
+  }
+
+  private announceRouterTakeover(projectId: string, nodes: ReturnType<Context['nodes']['list']>, incoming: ReadonlyMap<string, IncomingComputer>, statuses: Record<string, RouterStatus | undefined>, now: number): void {
+    const takeover = this.pendingRouterNotice(projectId)
+    const coordinator = this.ctx.get('coordinator')
+    if (takeover === undefined || coordinator === undefined) return
+    const self = this.ctx.nodes.self()
+    const board = this.ctx.projects.board(projectId)
+    const computers = new Map<string, string>([[takeover.formerNodeId, takeover.formerName]])
+    for (const task of board) if (task.ownerNode !== undefined) computers.set(task.ownerNode, task.ownerName ?? task.ownerNode)
+    for (const node of this.ctx.get('roster')?.list() ?? []) computers.set(node.nodeId, node.name)
+    for (const node of [...incoming.values(), ...nodes]) computers.set(node.id, node.name)
+    computers.delete(self.id)
+    const online = new Set(nodes.filter(node => node.state === 'online').map(node => node.id))
+    const reachable = [self.name]
+    const unreachable: string[] = []
+    for (const [id, name] of [...computers].sort((a, b) => a[1].localeCompare(b[1]))) {
+      const status = statuses[id]
+      const canReach = online.has(id) && status?.version === ROUTING_VERSION && status.projects != null
+        && Math.abs(now - status.at) <= ROUTER_STATUS_MAX_AGE_MS
+        && Object.hasOwn(status.projects, projectId)
+      if (canReach) reachable.push(name)
+      else unreachable.push(name)
+    }
+    const limits = unreachable.length === 0 ? '' : ` It cannot reach ${unreachable.join(', ')} for routing.`
+    const text = `${self.name} took over routing after ${takeover.formerName} stopped answering. It can reach ${reachable.join(', ')} for routing.${limits}`
+    const messageId = coordinator.notify(projectId, text, undefined, `${ROUTER_TAKEOVER_NOTICE_PREFIX}${takeover.id}`)
+    this.ctx.oplog.write(projectScope(projectId), ROUTER_TAKEOVER, takeover.id, { messageId, text, at: now })
+  }
+
+  private postRouterTakeover(projectId: string, id: string): void {
+    const chats = this.ctx.get('chats')
+    const record = this.ctx.oplog.get(projectScope(projectId), ROUTER_TAKEOVER, id)
+    if (chats === undefined || record === undefined) return
+    // Older takeover records only kept the board message ID.
+    const previous = record.text === undefined
+      ? this.ctx.get('coordinator')?.messages(projectId).find(message => message.id === record.messageId) : undefined
+    const text = record.text ?? previous?.text
+    const at = record.at ?? previous?.ts
+    if (typeof text !== 'string' || typeof at !== 'number') return
+    try {
+      chats.postOnce(sparkyChatId(projectId), {
+        id: `${ROUTER_TAKEOVER}-${id}`, role: 'assistant', source: 'PerkOS Runtime',
+        content: text, at,
+        card: { kind: 'news', items: [{ what: 'sparky', name: 'Sparky', line: text }] },
+      })
+    } catch (error) {
+      this.ctx.get('log')?.error('io.step', 'health.ts postRouterTakeover', error, { projectId })
     }
   }
 
@@ -740,7 +853,9 @@ export class Health extends Service {
     action?: CoordinationAction; projectId?: string; nodeId?: string; main?: Awaited<ReturnType<Health['checkMain']>>
   } = {}): void {
     const { action, projectId, nodeId, main } = options
-    const self = (nodeId === undefined ? undefined : this.ctx.nodes.list().find(node => node.id === nodeId)) ?? this.ctx.nodes.self()
+    const self: { id: string; name: string; version?: string } = (nodeId === undefined ? undefined
+      : this.ctx.nodes.list().find(node => node.id === nodeId)
+        ?? (rule.id === ROUTER_OFFLINE ? this.config.incomingComputers?.().find(node => node.id === nodeId) : undefined)) ?? this.ctx.nodes.self()
     const version = self.version ?? 'unknown'
     const stableSignature = createHash('sha256').update(JSON.stringify([rule.id, cause, self.id])).digest('hex').slice(0, 16)
     const flaky = rule.id === 'flaky-test'

@@ -50,6 +50,14 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export const REMOTE_PORT = 3170
+
+export interface IncomingComputer {
+  id: string
+  name: string
+  online: boolean
+  lastSeenAt: number | undefined
+}
+
 const PAIR_TTL_MS = 10 * 60_000
 const PAIR_TRIES = 5
 /** How long a computer of the same account has to finish a link it started without a code. */
@@ -131,6 +139,8 @@ interface Device {
   removeProjects?: boolean
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
+  /** For a device that coordinates: the person let it link computers and choose the router. Off unless they turned it on. */
+  linkRouter?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   proofRequired?: true
@@ -248,6 +258,7 @@ export class RemoteAccess {
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
   private readonly sockets = new WebSocketServer({ noServer: true })
   private readonly online = new Map<string, number>()
+  private readonly computerLastHeard = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
   private pairing?: Pairing
   private readonly agentInvitations = new Map<string, { expiresAt: number; permission: AgentPermission; projectId?: string; used?: true }>()
@@ -475,6 +486,7 @@ export class RemoteAccess {
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
+          ...(paired?.scope === 'coordinate' && paired.linkRouter === true ? { linkRouter: true } : {}),
         } : { peer: nodeId }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
@@ -547,6 +559,16 @@ export class RemoteAccess {
 
   private grantTo(nodeId: string): LinkPermission | undefined {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
+  }
+
+  /** Liveness of computers that joined this one, keyed by computer identity. */
+  incomingComputers(): IncomingComputer[] {
+    return this.devices().flatMap(device => device.nodeId === undefined ? [] : [{
+      id: device.nodeId,
+      name: device.name,
+      online: (this.online.get(device.id) ?? 0) > 0,
+      lastSeenAt: this.computerLastHeard.get(device.id) ?? device.lastSeenAt,
+    }])
   }
 
   private fullPermission(): LinkPermission {
@@ -704,6 +726,7 @@ export class RemoteAccess {
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.removeProjects === true ? { removeProjects: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.buildTasks === true ? { buildTasks: true } : {}),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.linkRouter === true ? { linkRouter: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -913,7 +936,7 @@ export class RemoteAccess {
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
       if (scope === 'coordinate') return { ...each, scope }
-      const { manageAgents: _manageAgents, removeProjects: _removeProjects, buildTasks: _buildTasks, ...rest } = each
+      const { manageAgents: _manageAgents, removeProjects: _removeProjects, buildTasks: _buildTasks, linkRouter: _linkRouter, ...rest } = each
       return { ...rest, scope }
     }))
     return this.restart(deviceId)
@@ -962,6 +985,25 @@ export class RemoteAccess {
       if (each.id !== deviceId) return each
       const { buildTasks: _buildTasks, ...rest } = each
       return on ? { ...rest, buildTasks: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /**
+   * Let a device that coordinates link computers and choose the router, or stop it. Its connection is closed so
+   * that it comes back with the new limits. Off unless the person turns it on, including for a device already paired.
+   * @param deviceId - the device.
+   * @param on - true to let it.
+   */
+  setLinkRouter(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let link computers and choose the router.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { linkRouter: _linkRouter, ...rest } = each
+      return on ? { ...rest, linkRouter: true } : rest
     }))
     return this.restart(deviceId)
   }
@@ -1278,13 +1320,17 @@ export class RemoteAccess {
     watched.deviceId = deviceId
     watched.alive = true
     watched.tls = tls
+    const devices = this.devices()
+    const device = devices.find(each => each.id === deviceId)
+    const heard = (): void => { if (device?.nodeId !== undefined) this.computerLastHeard.set(deviceId, Date.now()) }
+    heard()
     // A computer let in by the account just connected: is it still in the account?
-    if (this.devices().find(device => device.id === deviceId)?.account !== undefined) void this.ctx.get('account')?.checkLinks(true)
+    if (device?.account !== undefined) void this.ctx.get('account')?.checkLinks(true)
     client.on('pong', () => {
       watched.alive = true
+      heard()
     })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)
-    const devices = this.devices()
     const mcpDevice = devices.some(device => device.id === deviceId && device.mcp === true)
     const learnedKey = devices.some(device => device.id === deviceId && device.key === undefined) ? key : undefined
     writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
@@ -1292,7 +1338,6 @@ export class RemoteAccess {
       ...(tls ? { tlsRequired: true, encrypted: true } : {}),
     } : device))
     if (tls) {
-      const device = devices.find(each => each.id === deviceId)
       if (device?.encrypted !== true) this.ctx.get('log')?.write('info', 'link.encrypted', { data: { nodeId: device?.nodeId, direction: 'incoming' } })
       for (const other of this.sockets.clients) {
         const peer = other as typeof watched
@@ -1513,14 +1558,19 @@ export class RemoteAccess {
     })
     client.on('close', code => {
       clearTimeout(handshakeTimer)
+      const remaining = Math.max((this.online.get(deviceId) ?? 1) - 1, 0)
+      const lastSeenAt = remaining === 0 ? this.computerLastHeard.get(deviceId) : undefined
       const lastCallAt = this.agentCalls.get(deviceId)
-      if (lastCallAt !== undefined) {
+      if (lastCallAt !== undefined || lastSeenAt !== undefined) {
         try {
           const devices = this.devices()
           if (devices.some(device => device.id === deviceId)) {
-            writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? { ...device, lastCallAt } : device))
+            writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
+              ...device, ...(lastCallAt === undefined ? {} : { lastCallAt }), ...(lastSeenAt === undefined ? {} : { lastSeenAt }),
+            } : device))
           }
           this.agentCalls.delete(deviceId)
+          if (remaining === 0) this.computerLastHeard.delete(deviceId)
         } catch (error) {
           this.ctx.get('log')?.error('remote.call', 'remote.ts close', error)
         }
@@ -1530,7 +1580,7 @@ export class RemoteAccess {
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
       this.listeners.delete(listener)
       this.release(deviceId)
-      this.online.set(deviceId, Math.max((this.online.get(deviceId) ?? 1) - 1, 0))
+      this.online.set(deviceId, remaining)
       this.changed()
     })
   }
