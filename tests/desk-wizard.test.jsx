@@ -1,13 +1,25 @@
 // @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { answersOf, firstProblem, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
+import { isActivity } from '../src/shared/chats'
 import { checkAnswers, deskCard, readDesk } from '../src/shared/desks'
+import { sparkyOf } from '../src/shared/setup'
 import { DeskPicker, DeskWizard } from '../src/renderer/src/desks/DeskWizard'
 import { ShotDeskWizard } from '../src/renderer/src/ShotDeskWizard'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat } from '../src/main/core/project-chat'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Desks } from '../src/main/plugins/desks'
+import { sharedData } from './shared-data'
 
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
@@ -20,6 +32,44 @@ const runtimes = [
 const bot = (id, more = {}) => ({ id, name: id, role: 'builder', orgId: 'o1', runtime: 'codex', model: '', instructions: '', createdAt: 1, ...more })
 const sparky = bot('sparky', { name: 'Sparky', role: '', avatar: 'sparky', orgId: undefined })
 const look = { folder: '/Users/me/cafe', name: 'cafe', repo: true, github: 'example/cafe-site', branch: 'main', changed: 0, setup: { label: 'Setup', command: 'npm ci', runsInAskFirst: true }, checks: [{ label: 'Tests', command: 'npm test', runsInAskFirst: true }, { label: 'End to end', command: 'npm run e2e && ./deploy.sh', runsInAskFirst: false }] }
+
+it('shows one Sparky line with the takeover order in each new project chat', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-desk-takeover-'))
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir })
+    await ctx.plugin(Bots, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(ProjectChat)
+    await ctx.plugin(Desks)
+    ctx.runtimes.add({ id: 'codex', status: async () => runtime('codex') })
+    ctx.nodes.rename('Studio')
+    const orgId = ctx.orgs.active()
+    const blank = ctx.projects.create({ orgId, name: 'Blank project' })
+    ctx.projects.initializeTaskRouting(blank.id)
+    const { project } = await ctx.desks.create({
+      deskId: 'development', orgId, atTheWindow: true,
+      answers: {
+        values: { folder: dataDir, name: 'Cafe site', goal: 'Guests can book a table.' },
+        seats: { builder: { create: { name: 'Builder', runtime: 'codex' } } },
+      },
+    })
+    for (const id of [blank.id, project.id]) {
+      const history = ctx.projectChat.history(id)
+      expect(history).toEqual([expect.objectContaining({
+        botId: sparkyOf(ctx.bots.list()).id, role: 'assistant',
+        content: 'Studio is first in the routing and merging takeover orders. Change them in Project settings, Routing.',
+      })])
+      expect(isActivity(history[0])).toBe(false)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
 
 describe('what the wizard starts with', () => {
   it('gives the team no power the person did not choose, and seats who is already here', () => {

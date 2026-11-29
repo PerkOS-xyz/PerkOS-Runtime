@@ -11,12 +11,15 @@ import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project } from '../../../shared/contract'
 import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
+import { sparkyOf } from '../../../shared/setup'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
 import { isSafeCheck, readChecks } from '../../core/proof'
 import { isSafeSetup, readSetup } from '../../core/worktree-setup'
 import type {} from '../../core/bots'
+import type {} from '../../core/chats'
 import type {} from '../../core/nodes'
 import type {} from '../../core/orgs'
 import type {} from '../../core/projects'
@@ -58,6 +61,16 @@ export class Desks extends Service {
     ctx.on('bots/changed', discard)
     ctx.on('nodes/changed', discard)
     ctx.on('runtimes/changed', discard)
+    ctx.on('projects/initialized', projectId => {
+      const chats = this.ctx.get('chats')
+      const sparky = sparkyOf(this.ctx.bots.list())
+      if (chats === undefined || sparky === undefined) return
+      const { name } = this.ctx.nodes.self()
+      chats.postOnce(projectChatId(projectId), {
+        id: `takeover-order-${projectId}`, botId: sparky.id, role: 'assistant', at: Date.now(),
+        content: `${name} is first in the routing and merging takeover orders. Change them in Project settings, Routing.`,
+      })
+    })
     this.plugins = config.dataDir === undefined ? undefined : new PluginReadiness(config.dataDir, (dir, lock) => resolveDeskPlugins(dir, lock, this.fetcher))
     this.catalogue = new DeskCatalogue(config.dataDir, config.fetcher ?? fetch, (event, data) => {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
