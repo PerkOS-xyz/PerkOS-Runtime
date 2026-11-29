@@ -356,6 +356,89 @@ it.each([true, false])('handles three isolated project computers with merger con
   }
 })
 
+async function mergeOrder(secondAnswers: () => boolean) {
+  const [former, second, third] = [await machine({ everyMs: 0 }), await machine({ everyMs: 0 }), await machine({ everyMs: 0 })]
+  const laptop = former.ctx.nodes.rename('Laptop')
+  const computers = [former, second, third].map(({ ctx }) => ctx.nodes.self())
+  for (const { ctx } of [former, second, third]) ctx.bots.create({ name: 'Merge agent', role: 'developer', runtime: 'free', model: '', instructions: '' })
+  const made = second.ctx.projects.create({ orgId: second.ctx.orgs.active(), name: 'Project' })
+  second.ctx.projects.setMerger(made.id, { nodeId: laptop.id, agentId: 'merge', name: 'Merge agent on Laptop' })
+  second.ctx.projects.update(made.id, { mergingOrder: computers.map(each => each.id) })
+  const scope = projectScope(made.id)
+  const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+  for (const { ctx } of [former, third]) { ctx.projects.adopt(made); sync(second.ctx, ctx) }
+  const view = (id: string, online: boolean): NodeView => ({ ...computers.find(each => each.id === id)!, state: online ? 'online' : 'offline', url: '', queued: [], linkedAt: 0 })
+  let laptopBack = false
+  const answers = (id: string) => id === computers[1]!.id ? secondAnswers() : id === computers[2]!.id || (id === laptop.id && laptopBack)
+  for (const { ctx } of [former, second, third]) {
+    const self = ctx.nodes.self().id
+    vi.spyOn(ctx.nodes, 'list').mockImplementation(() => computers.filter(each => each.id !== self).map(each => view(each.id, answers(each.id))))
+    vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+      if (method === 'nodes.load') return { series: [] }
+      if (!answers(id)) throw new Error('No answer')
+      return { nodeId: id }
+    })
+  }
+  const notices = (ctx: Context) => questions(ctx, made.id).map(message => message.text)
+  return { former, second, third, made, laptop, computers, sync, notices, returns: () => { laptopBack = true } }
+}
+
+it('makes the next computer in the merge order the merging computer after five minutes, and keeps it when the former returns', async () => {
+  const { former, second, third, made, laptop, computers, sync, notices, returns } = await mergeOrder(() => true)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const watch = (...ctxs: Context[]) => Promise.all(ctxs.map(ctx => ctx.health.watchComputers()))
+  await watch(second.ctx, third.ctx)
+  vi.setSystemTime(start + 5 * 60_000 - 1)
+  await watch(second.ctx, third.ctx)
+  for (const { ctx } of [second, third]) {
+    expect(ctx.projects.merger(made.id)?.nodeId).toBe(laptop.id)
+    expect(notices(ctx)).toEqual([])
+  }
+
+  vi.setSystemTime(start + 5 * 60_000)
+  // The third computer waits while the second, ahead of it in the merge order, still answers.
+  await watch(third.ctx)
+  expect(third.ctx.projects.merger(made.id)?.nodeId).toBe(laptop.id)
+  await watch(second.ctx)
+  const self = computers[1]!
+  expect(second.ctx.projects.merger(made.id)).toEqual({ nodeId: self.id, agentId: expect.any(String), name: `Merge agent on ${self.name}` })
+  const notice = `${self.name} took over merging after Laptop stopped answering. It merges approved pull requests now.`
+  expect(notices(second.ctx)).toEqual([notice])
+  expect(second.ctx.chats.history(sparkyChatId(made.id))).toMatchObject([{ content: notice }])
+
+  sync(second.ctx, third.ctx)
+  sync(second.ctx, former.ctx)
+  returns()
+  vi.setSystemTime(start + 15 * 60_000)
+  await watch(former.ctx, second.ctx, third.ctx)
+  for (const { ctx } of [former, second, third]) expect(ctx.projects.merger(made.id)?.nodeId).toBe(self.id)
+  expect(notices(former.ctx)).toEqual([notice])
+  expect(notices(second.ctx)).toEqual([notice])
+})
+
+it('lets a later computer in the merge order take over only when it checks that every computer before it is silent', async () => {
+  let secondAnswers = true
+  const { second, third, made, computers, notices } = await mergeOrder(() => secondAnswers)
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  await third.ctx.health.watchComputers()
+  vi.setSystemTime(start + 5 * 60_000)
+  await third.ctx.health.watchComputers()
+  expect(third.ctx.projects.merger(made.id)?.nodeId).toBe(computers[0]!.id)
+
+  secondAnswers = false
+  vi.setSystemTime(start + 10 * 60_000 - 1)
+  await third.ctx.health.watchComputers()
+  expect(third.ctx.projects.merger(made.id)?.nodeId).toBe(computers[0]!.id)
+  vi.setSystemTime(start + 10 * 60_000)
+  await third.ctx.health.watchComputers()
+  const self = computers[2]!
+  expect(third.ctx.projects.merger(made.id)?.nodeId).toBe(self.id)
+  expect(notices(third.ctx)).toEqual([`${self.name} took over merging after Laptop stopped answering. It merges approved pull requests now.`])
+  expect(second.ctx.projects.merger(made.id)?.nodeId).toBe(computers[0]!.id)
+})
+
 it('selects the most free capacity from fresh linked reports and announces from the selected router', async () => {
   const { ctx, dir } = await machine()
   const winner = await machine()
