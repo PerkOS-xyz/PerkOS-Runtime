@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 
 const older = { id: 'z', runtime: 'local', free: true, idleSince: 1 }
 const newer = { id: 'a', runtime: 'remote', free: true, idleSince: 2 }
@@ -42,6 +42,26 @@ const input = (patch: Partial<RouteInput> = {}): RouteInput => ({
   statuses: { owner: status('owner', { working: 2, queued: 1 }), dest: status('dest') },
   agents: { owner: [{ id: 'original', runtime: 'local' }] }, promised: {}, refused: new Set(), now,
   ...patch,
+})
+
+const failedStart = task('failed start', {
+  dispatchState: 'failed', firstStartedAt: 2, statusAt: 3, startedBy: 'person',
+})
+
+it('allows reassignment after a Backlog task fails to start without a task folder', () => {
+  expect(canMoveBeforeBuild(failedStart)).toBe(true)
+  expect(canMoveBeforeBuild({ ...failedStart, dispatchState: 'held' })).toBe(false)
+})
+
+it.each<Partial<Task>>([
+  { worktree: '/task' },
+  { branch: 'task-branch' },
+  { attempt: { runNumber: 1, attemptId: 'attempt', runId: 'run', agentId: 'original' } },
+  { changeSize: { files: 1, lines: 2, chars: 40 } },
+  { result: 'The builder made changes.' },
+  { failures: 2 },
+])('refuses to reassign a failed task with recorded work or a task folder (%j)', patch => {
+  expect(canMoveBeforeBuild({ ...failedStart, ...patch })).toBe(false)
 })
 
 it('filters stale project builder lists by the destination runtime’s access levels', () => {

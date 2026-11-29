@@ -294,6 +294,17 @@ export function neverStarted(task: Task): boolean {
     && task.result === undefined && task.failures === undefined
 }
 
+export function canMoveBeforeBuild(task: Task): boolean {
+  if (task.attempt !== undefined || task.worktree !== undefined || task.branch !== undefined
+    || task.diffStart !== undefined || task.diffBase !== undefined || task.changeSize !== undefined
+    || task.editedAt !== undefined || task.editedFiles?.length || task.pr !== undefined
+    || task.result !== undefined || task.failures !== undefined) return false
+
+  // Start puts the task in progress before branch setup. Only a builder run records an attempt.
+  return (task.status === 'Backlog' && (task.dispatchState === 'failed' || neverStarted(task)))
+    || (task.status === 'In progress' && (task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
+}
+
 export function placeNew(input: RouteInput): Array<{
   taskId: string
   from: string

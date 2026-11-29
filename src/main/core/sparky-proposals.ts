@@ -10,7 +10,7 @@ import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { buildAccessNotice } from '../../shared/command-status'
-import { buildAgentExclusion, buildAvailability, buildNodeExclusion, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
+import { buildAgentExclusion, buildAvailability, buildNodeExclusion, canMoveBeforeBuild, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { fileWaits } from '../../shared/file-waits'
 import { projectBuilders } from './runtime'
@@ -457,8 +457,7 @@ export function checkActions(
             if (replacement !== undefined && destination !== undefined) {
               if (task !== undefined && destination.id !== (task.ownerNode ?? computers[0]?.id)) {
                 const original = tasks.find(each => each.id === (created.get(task.id) ?? task.id))
-                const queued = original?.status === 'In progress' && (original.dispatchState === 'queued' || original.dispatchState === 'after_update')
-                if (!queued && (task.status !== 'Backlog' || (original !== undefined && !neverStarted(original)))) {
+                if (original === undefined ? task.status !== 'Backlog' : !canMoveBeforeBuild(original)) {
                   throw new Error(label + ' has already started and cannot be moved to another computer.')
                 }
                 moveLabel = 'Move ' + label + ' to ' + replacement.name + ' on ' + destination.name
