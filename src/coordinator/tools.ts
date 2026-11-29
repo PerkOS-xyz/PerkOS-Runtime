@@ -10,7 +10,7 @@ import { selfRepairScore } from '../shared/self-repair'
 import type { StatFacts } from '../shared/stats'
 import { workload } from './workload'
 import { performanceReport } from './performance'
-import { overview } from './overview'
+import { overview, type CoordinatorBuild } from './overview'
 import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
 import { linkedTimeout } from '../shared/linked-timeout'
@@ -72,7 +72,7 @@ export const tools = [
   tool('wait_for', 'Wait for queued or new milestones. Omit filters or use any for all. Consumes returned events; reconnects with since. Timeout defaults to 60 seconds, maximum 600 seconds. To be told only results and decisions, wait for merged, done, needs-you, question and digest.', { codes: strings, milestones: strings, timeout_ms: { type: 'integer', minimum: 1, maximum: 600000 } }),
 ]
 
-export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>): Promise<unknown> {
+export async function callTool(client: Coordinator, name: string, input: Record<string, unknown>, build?: CoordinatorBuild): Promise<unknown> {
   const spec = tools.find(t => t.name === name)
   if (!spec) throw new Error('Unknown tool. Use tools/list to choose a coordinator tool.')
   for (const key of spec.inputSchema.required) {
@@ -105,7 +105,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     }
     return client.call('routines.save', [input.project, routine])
   }
-  if (name === 'overview') return overview(client)
+  if (name === 'overview') return overview(client, build)
   if (name === 'project_settings') return client.call('projects.getSettings', [input.project])
   if (name === 'cycle_close') return client.call('projects.closeCurrentCycle', [input.project, input.cycle])
   if (name === 'project_set_setting') {
