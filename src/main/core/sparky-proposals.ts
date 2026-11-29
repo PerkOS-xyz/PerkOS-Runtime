@@ -2,7 +2,7 @@ import { taskScope } from './task-scope'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, routineSchedule, type ProposalOutcome, type ProposedAction } from '../../shared/sparky-proposal'
+import { copyNames, FINISH_REVIEW, parseHomeProposal, parseProposal, routineSchedule, type ProposalOutcome, type ProposedAction as SharedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -38,7 +38,50 @@ export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined
     }
   }) ?? announced
 }
-type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause' | 'pin'>>
+type Update = Extract<SharedAction, { kind: 'update' }> & { router?: true }
+export type ProposedAction = Exclude<SharedAction, { kind: 'update' }> | Update
+
+function deskTaskActions(json: string, home: boolean) {
+  const replacements = new Map<number, ProposedAction>()
+  if (json.length > 100_000) return { json, replacements }
+  let raw: unknown
+  try { raw = JSON.parse(json) } catch { return { json, replacements } }
+  if (!Array.isArray(raw) || raw.length > 50) return { json, replacements }
+  const actions = raw.map((entry: unknown, index) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry
+    const action = entry as Record<string, unknown>
+    const { project, ...homeFields } = action
+    const fields = home ? homeFields : action
+    const start = { kind: 'start', task: fields.task }
+    if (home && fields.kind === 'send-back') {
+      replacements.set(index, parseProposal(JSON.stringify([fields]))[0]!)
+    } else if (fields.kind === 'update' && fields.router === true) {
+      // A release only changes the assignment. Validate its target and reject any accompanying edits.
+      const { router: _router, ...target } = fields
+      const [action] = parseProposal(JSON.stringify([{ ...target, kind: 'start' }]))
+      if (action?.kind !== 'start') throw new Error('Choose a task to release.')
+      replacements.set(index, { kind: 'update', task: action.task, router: true })
+    } else return entry
+    // Keep the original indices and let the shared Home parser check project IDs and delegate links.
+    return home ? { ...start, project } : start
+  })
+  return { json: replacements.size === 0 ? json : JSON.stringify(actions), replacements }
+}
+
+export function parseDeskActions(json: string): ProposedAction[] {
+  const parsed = deskTaskActions(json, false)
+  return parseProposal(parsed.json).map((action, index) => parsed.replacements.get(index) ?? action)
+}
+
+export function parseDeskHomeActions(json: string) {
+  const parsed = deskTaskActions(json, true)
+  return parseHomeProposal(parsed.json).map((entry, index) => {
+    const action = parsed.replacements.get(index)
+    return action === undefined ? entry : { projectId: entry.projectId, action, delegate: undefined }
+  })
+}
+
+type Patch = Partial<Omit<TaskDraft, 'projectId' | 'status' | 'healthCause'>>
 export type SettingCall =
   | ['projects.setReview', string, NonNullable<Project['review']>]
   | ['projects.setReviewLimit' | 'projects.setReviewRoundLimit', string, number]
@@ -398,6 +441,18 @@ export function checkActions(
         }
         case 'create':
         case 'update': {
+          if (action.kind === 'update' && action.router === true) {
+            const original = tasks.find(each => each.id === task!.id)
+            if (project.router?.moves !== true) throw new Error('Task routing is off for this project.')
+            if (original === undefined || original.status !== 'Backlog' || original.dispatchState !== undefined || !neverStarted(original)) {
+              throw new Error(label + ' must be waiting in Backlog before its first build.')
+            }
+            Object.assign(task!, { agentId: undefined, ownerNode: computers[0]?.id })
+            return {
+              label: 'Let the routing computer place ' + (task!.code ?? label), details: [], taskId: task!.id,
+              call: ['tasks.update', task!.id, { agentId: '', pin: false }, project.id],
+            }
+          }
           const { name, prompt, acceptance, priority, agent, computer, waits } = action
           const approved = shown?.[index]?.call
           const confirmedCreate = action.kind === 'create' && approved?.[0] === 'tasks.create' ? approved[1] : undefined
