@@ -47,6 +47,23 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimer
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each(['list', 'map'])('shows missing pairs in %s mode and clears them when every pair is linked', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  let notify
+  window.perkos.onEvent = listen => {
+    const previous = notify
+    notify = event => { previous?.(event); listen(event) }
+    return () => {}
+  }
+  const pairs = [{ computers: [nodes[0], nodes[1]] }]
+  window.perkos.nodes.self.mockResolvedValue({ name: 'Here', missingOwnedLinks: pairs })
+  await render()
+  const report = () => container.querySelector('[aria-label="Own computer links"]')
+  expect(report().textContent).toContain('Studio Mac and Laptop · Missing direct link')
+  await act(async () => notify({ type: 'computer', computer: { missingOwnedLinks: [] } }))
+  expect(report()).toBeNull()
+})
+
 it.each(['list', 'map'])('shows link encryption and an identity mismatch in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   await act(async () => root.render(<NodesView nodes={[

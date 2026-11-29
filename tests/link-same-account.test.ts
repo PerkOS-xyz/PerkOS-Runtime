@@ -150,7 +150,7 @@ afterEach(async () => {
  * @param wallet - the wallet it signs in with; none leaves it signed out.
  * @param serve - whether Devices is turned on there, so another computer can reach it.
  */
-async function computer(options: { wallet?: string; serve?: boolean; dataDir?: string; listEveryMs?: number } = {}): Promise<Computer> {
+async function computer(options: { wallet?: string; serve?: boolean; dataDir?: string; listEveryMs?: number; port?: number } = {}): Promise<Computer> {
   const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), 'perkos-link-account-'))
   const ctx = new Context()
   await ctx.plugin(Runtimes)
@@ -166,7 +166,7 @@ async function computer(options: { wallet?: string; serve?: boolean; dataDir?: s
   }
   await ctx.plugin(Account, { dataDir, issuer, authorizeUrl: `${issuer}/authorize`, openUrl: browser, renewEveryMs: 0, listEveryMs: options.listEveryMs ?? 0 })
   if (wallet !== undefined && ctx.account.get() === undefined) await ctx.account.signIn()
-  const port = await freePort()
+  const port = options.port ?? await freePort()
   const machine: Computer = { ctx, dataDir, port, address: `127.0.0.1:${port}` }
   if (options.serve === true) {
     machine.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
@@ -211,6 +211,38 @@ it('links two computers of the same account with no code, and they connect', asy
   // The link's token is in the keychain like any other link's.
   expect(await laptop.ctx.secrets.get(`node/${node.id}`)).toMatch(/^[\w-]{43}$/)
 })
+
+it('introduces two own computers that dialed the same computer and repairs their link when it restarts', async () => {
+  const laptop = await computer({ wallet: JULIA, serve: true })
+  const studio = await computer({ wallet: JULIA, serve: true })
+  const mini = await computer({ wallet: JULIA })
+  const studioId = studio.ctx.nodes.self().id
+  const laptopId = laptop.ctx.nodes.self().id
+  const miniId = mini.ctx.nodes.self().id
+  await linkComputers(studio.ctx.nodes, laptop.remote!, true)
+  await linkComputers(mini.ctx.nodes, laptop.remote!, true)
+  const linked = (id: string) => mini.ctx.nodes.list().some(node => node.id === id && node.state === 'online')
+  await until(() => linked(studioId) && linked(laptopId))
+  await until(() => laptop.ctx.nodes.self().missingOwnedLinks === undefined)
+  expect(letIn(studio)).toMatchObject([{ nodeId: miniId, account: { deviceId: mini.ctx.account.device()?.deviceId } }])
+  expect(JSON.parse(readFileSync(join(mini.dataDir, 'nodes.json'), 'utf8'))).toContainEqual(
+    expect.objectContaining({ id: studioId, account: { deviceId: studio.ctx.account.device()?.deviceId, checkedAt: expect.any(Number) } }),
+  )
+
+  await laptop.remote!.dispose()
+  await laptop.ctx.fiber.dispose()
+  expect(linked(studioId)).toBe(true)
+  await mini.ctx.nodes.unlink(studioId)
+  expect(linked(studioId)).toBe(false)
+  const restarted = await computer({ dataDir: laptop.dataDir, port: laptop.port, serve: true })
+  await until(() => linked(studioId) && linked(laptopId))
+  await until(() => restarted.ctx.nodes.self().missingOwnedLinks === undefined)
+  takeOut(mini)
+  await studio.ctx.account.checkLinks()
+  expect(letIn(studio)).toEqual([])
+  await mini.ctx.account.checkLinks()
+  await until(() => !mini.ctx.nodes.list().some(node => node.id === studioId))
+}, 15_000)
 
 it('links with nothing but what the two computers already hold, when neither can reach PerkOS', async () => {
   const home = await computer({ wallet: JULIA, serve: true })
