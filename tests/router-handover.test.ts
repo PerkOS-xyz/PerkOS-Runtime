@@ -127,6 +127,47 @@ it('assigns an ownerless task to this computer and still will not hand an owned 
   expect(ctx.router.handover(task.id, target, why)).toEqual({ moved: false, reason: 'moved lately' })
 })
 
+it('rechecks the owner, silence and start state before reclaiming a task', () => {
+  const self = ctx.nodes.self()
+  const start = Date.now()
+  const owner = { nodeId: 'laptop', name: 'Laptop', at: start }
+  const link = { id: owner.nodeId, name: owner.name, url: '', linkedAt: start, state: 'offline' as const, queued: [] }
+  const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([link])
+  const reason = { ...why, text: 'Laptop has not answered for at least five minutes.' }
+  const reclaim = () => ctx.router.reclaim(task.id, target, reason, owner)
+  patch({ ownerNode: owner.nodeId, ownerName: owner.name })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(start + 299_999)
+    expect(ctx.router.handover(task.id, target, reason)).toEqual({ moved: false, reason: 'not the owner' })
+    expect(reclaim()).toEqual({ moved: false, reason: 'router moves are off here' })
+    ctx.projects.setRouter(projectId, { nodeId: self.id, name: self.name, moves: true })
+    expect(reclaim()).toEqual({ moved: false, reason: 'owner has not been silent for five minutes' })
+    vi.setSystemTime(start + 300_000)
+
+    nodes.mockReturnValue([{ ...link, state: 'online', lastSeenAt: Date.now() }])
+    expect(reclaim()).toEqual({ moved: false, reason: 'owner has not been silent for five minutes' })
+    nodes.mockReturnValue([link])
+    patch({ ownerNode: 'other' })
+    expect(reclaim()).toEqual({ moved: false, reason: 'owner changed' })
+    patch({ ownerNode: owner.nodeId, firstStartedAt: Date.now() })
+    expect(reclaim()).toEqual({ moved: false, reason: 'started before' })
+    patch({ firstStartedAt: null, pin: { nodeId: owner.nodeId } })
+    expect(reclaim()).toEqual({ moved: false, reason: 'pinned' })
+    expect(ctx.projects.task(task.id)?.ownerNode).toBe(owner.nodeId)
+
+    patch({ pin: null })
+    expect(reclaim()).toEqual({ moved: true })
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      ...target,
+      rebalanceNotice: `Moved from Laptop to Destination, Destination builder: ${reason.text}`,
+      route: { moves: 1, last: [expect.objectContaining({ from: owner.nodeId, fromName: owner.name })] },
+    })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()
   const parent = ctx.projects.createTask({ projectId, name: 'Parent' })

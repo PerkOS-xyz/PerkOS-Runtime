@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 
 const older = { id: 'z', runtime: 'local', free: true, idleSince: 1 }
 const newer = { id: 'a', runtime: 'remote', free: true, idleSince: 2 }
@@ -129,6 +129,36 @@ it.each([
 ] as const)('keeps the task when the reason is %s', (owner, reason) => {
   expect(routeMoves(input({ statuses: { owner, dest: status('dest') } }))).toEqual({
     moves: [], kept: [{ taskId: 'ready', reason }],
+  })
+})
+
+it('routes an unstarted task once its owner has been silent for five minutes', () => {
+  const plan = input({
+    statuses: { dest: status('dest') },
+    ownerAnswers: new Map([['owner', { name: 'Laptop', at: now - OWNER_SILENCE_MS }]]),
+  })
+  expect(routeMoves({ ...plan, now: now - 1 })).toEqual({
+    moves: [], kept: [{ taskId: 'ready', reason: 'owner not answering' }],
+  })
+  expect(routeMoves(plan)).toMatchObject({
+    moves: [{ taskId: 'ready', from: 'owner', to: { nodeId: 'dest' }, text: 'Laptop has not answered for at least five minutes.' }],
+    kept: [],
+  })
+  expect(routeMoves({ ...plan, statuses: { ...plan.statuses, owner: status('owner') } }).kept)
+    .toEqual([{ taskId: 'ready', reason: 'owner can start it' }])
+})
+
+it.each<[Partial<Task>, RouteInput['settings'], string]>([
+  [{ pin: { nodeId: 'owner' } }, {}, 'This task is pinned.'],
+  [{ firstStartedAt: 2 }, {}, 'This task already started.'],
+  [{}, { excluded: ['dest'] }, 'No other computer can take this task.'],
+])('explains why a silent owner keeps a task (%j, %j)', (patch, settings, detail) => {
+  expect(routeMoves(input({
+    board: [task('ready', patch)], settings,
+    statuses: { dest: status('dest') },
+    ownerAnswers: new Map([['owner', { name: 'Laptop', at: now - OWNER_SILENCE_MS }]]),
+  }))).toMatchObject({
+    moves: [], kept: [{ taskId: 'ready', notice: `Waiting for Laptop to answer. ${detail}` }],
   })
 })
 

@@ -3,7 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -85,6 +85,15 @@ export class RouterHand extends Service {
   }
 
   handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult {
+    return this.moveTask(taskId, to, why)
+  }
+
+  /** The local project router can reclaim an unstarted task after a linked owner goes silent. */
+  reclaim(taskId: string, to: HandoverTarget, why: HandoverWhy, owner: { nodeId: string; name: string; at: number }): HandoverResult {
+    return this.moveTask(taskId, to, why, owner)
+  }
+
+  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, silent?: { nodeId: string; name: string; at: number }): HandoverResult {
     const { brakes, bots, nodes, projects, work } = this.ctx
     const self = nodes.self()
     const task = projects.task(taskId)
@@ -95,16 +104,25 @@ export class RouterHand extends Service {
     }
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
-    // A task with no computer has nobody to ask. This computer assigns it.
     const ownerless = task.ownerNode === undefined
-    if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
+    if (silent === undefined) {
+      if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
+    } else {
+      if (project?.router?.nodeId !== self.id || project.router.moves !== true) return refuse('router moves are off here')
+      if (task.ownerNode !== silent.nodeId || silent.nodeId === self.id) return refuse('owner changed')
+      if (why.rule === 'placed') return refuse('placement needs its owner')
+      const link = nodes.list().find(node => node.id === silent.nodeId)
+      if (link === undefined || Date.now() - Math.max(silent.at, link.lastSeenAt ?? -Infinity) < OWNER_SILENCE_MS) {
+        return refuse('owner has not been silent for five minutes')
+      }
+    }
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     const folderRestriction = plainFolderReason(project?.plainFolderHost, to.ownerNode)
     if (folderRestriction !== undefined) return refuse(folderRestriction)
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
-    const agentExclusion = project && (buildAgentExclusion(project, self.id, task.agentId)
+    const agentExclusion = project && (buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId)
       ?? buildAgentExclusion(project, to.ownerNode, to.agentId))
     if (agentExclusion !== undefined) return refuse(agentExclusion)
     if (why.rule === 'placed') {
@@ -128,9 +146,10 @@ export class RouterHand extends Service {
     const route = task.route
     if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
     if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
-    if (!ownerless && to.ownerNode === self.id) return refuse('same computer')
+    if (to.ownerNode === task.ownerNode) return refuse('same computer')
+    const roster = to.agentId !== undefined || silent !== undefined ? this.ctx.get('roster')?.list() : undefined
     if (to.agentId !== undefined) {
-      const node = this.ctx.get('roster')?.list().find(node => node.nodeId === to.ownerNode)
+      const node = roster?.find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
       const blocked = buildAccessNotice((to.ownerNode === self.id ? bots.get(to.agentId) : undefined) ?? agent)
       if (blocked !== undefined) return refuse(blocked)
@@ -143,18 +162,19 @@ export class RouterHand extends Service {
       }
     }
 
-    const runtime = route === undefined
-      ? (task.agentId === undefined ? undefined : bots.get(task.agentId)?.runtime)
-      : route.runtime
+    const sourceAgent = silent === undefined ? bots.get(task.agentId ?? '')
+      : roster?.find(node => node.nodeId === silent.nodeId)?.agents.find(agent => agent.id === task.agentId)
+    const runtime = route === undefined ? sourceAgent?.runtime : route.runtime
     const agentName = to.agentId === undefined ? undefined : to.agentName
     const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
+    const fromName = silent?.name ?? (ownerless ? 'no computer' : self.name)
     const move = {
-      at, from: ownerless ? '' : self.id, fromName: ownerless ? 'no computer' : self.name, to: to.ownerNode, toName: to.ownerName,
+      at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
     }
     projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
-      rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${self.name} to ${where}: ${why.text}`,
+      rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${fromName} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
