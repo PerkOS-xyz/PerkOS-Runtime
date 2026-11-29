@@ -281,8 +281,38 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
   }
 }
 
-/** The task fields a window may set; anything else is dropped. */
-function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
+function projectRelativeFile(path: unknown): path is string {
+  return typeof path === 'string' && path.length <= 300 && path === path.trim()
+    && !/[:\\\x00-\x1f\x7f]/.test(path)
+    && path.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+function coordinatorTaskFiles(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || !Array.from(value).every(projectRelativeFile)) {
+    throw new Error('files must be a list of project-relative paths of up to 300 characters.')
+  }
+  return value
+}
+
+function taskBrief({ name, prompt, acceptance }: Partial<Pick<Task, 'name' | 'prompt' | 'acceptance'>>): string {
+  return [name?.trim().slice(0, 120), prompt?.trim().slice(0, 8000), acceptance?.trim().slice(0, 4000)].join('\n')
+}
+
+function filesNamedInBrief(brief: string): string[] {
+  const mentions = /(?<![\w./:\\@%-])(?:\.\/)?(?:[\w.@-]+\/)*(?:[\w@.-]*\.[a-z][\w-]*|Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE)(?![\w/\\@%-]|\.[\w-])/gi
+  const rootFile = /^(?:Makefile|Dockerfile|Gemfile|Rakefile|Procfile|LICENSE|\.gitignore|\.gitattributes)$|\.(?:[cm]?[jt]sx?|json|mdx?|ya?ml|toml|html?|css|scss|py|rs|go|rb|java|kt|swift|cs|cpp|c|h|sh|sql|vue|svelte|lock|sum)$/i
+  const files = new Set<string>()
+  for (const [mention] of brief.matchAll(mentions)) {
+    const path = mention.replace(/^\.\//, '')
+    // Bare dotted words can be URLs, versions or API names.
+    if (projectRelativeFile(path) && (mention.includes('/') || rootFile.test(path))) files.add(path)
+  }
+  return [...files]
+}
+
+/** The task fields a caller may set; anything else is dropped. */
+function taskPatch(value: unknown, coordinate = false): Partial<Omit<TaskDraft, 'projectId'>> {
   const name = field(value, 'name')
   const prompt = field(value, 'prompt')
   const status = field(value, 'status')
@@ -303,7 +333,7 @@ function taskPatch(value: unknown): Partial<Omit<TaskDraft, 'projectId'>> {
     return { projectId, task }
   })
   const acceptance = field(value, 'acceptance')
-  const files = field(value, 'files')
+  const files = coordinate ? coordinatorTaskFiles(field(value, 'files')) : field(value, 'files')
   return {
     ...(typeof name === 'string' ? { name } : {}),
     ...(typeof prompt === 'string' ? { prompt } : {}),
@@ -1202,7 +1232,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'tasks.create': async value => {
       const projectId = text(field(value, 'projectId'), 'project')
-      const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value) }
+      const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate) }
+      if (coordinate && draft.files === undefined) {
+        const files = filesNamedInBrief(taskBrief(draft))
+        if (files.length > 0) draft.files = files
+      }
       if (draft.ownerNode !== undefined || draft.agentId) {
         await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
       }
@@ -1248,7 +1282,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       })
     },
     'tasks.update': (id, patch, project) => {
-      const update = taskPatch(patch)
+      const update = taskPatch(patch, coordinate)
       const taskId = text(id, 'task')
       const projectId = project === undefined ? undefined : text(project, 'project')
       const task = update.ownerNode !== undefined || (coordinate && update.status !== undefined)
@@ -1257,7 +1291,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (coordinate && update.status !== undefined && update.status !== task?.status) {
         throw new Error("A coordinator cannot change a task's column: start, stop or send it back instead.")
       }
-      const save = (status?: RouterStatus) => taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId, status))
+      const save = (status?: RouterStatus) => {
+        if (coordinate && update.files === undefined
+          && (update.name !== undefined || update.prompt !== undefined || update.acceptance !== undefined)) {
+          const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
+          if (current !== undefined) {
+            const brief = taskBrief({ ...current, ...update })
+            if (brief !== taskBrief(current)) {
+              const files = filesNamedInBrief(brief)
+              if (files.length > 0 || current.files !== undefined) update.files = files
+            }
+          }
+        }
+        return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId, status))
+      }
       if (update.agentId !== undefined || update.ownerNode !== undefined || update.status === 'In progress') {
         const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
         if (current !== undefined) {

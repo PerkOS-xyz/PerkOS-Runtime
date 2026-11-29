@@ -248,6 +248,62 @@ it('lets a coordinator set, read and clear cross-project waits through the task 
     .resolves.toMatchObject({ outsideWaits })
 })
 
+it('lets a coordinator replace or clear the allowed files explicitly', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Checkout' }).id
+  const task = ctx.projects.createTask({ projectId: project, name: 'Fix checkout', files: ['src/old.ts'] })
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const reference = { project, task: task.code }
+  const files = ['src/checkout.ts', 'tests/checkout.test.ts']
+
+  await callTool(client, 'task_update', { ...reference, prompt: 'Update src/cart.ts', files })
+  expect(ctx.projects.task(task.id)?.files).toEqual(files)
+  for (const path of ['../outside.ts', '/tmp/outside.ts', 'src/../../outside.ts', 'C:/outside.ts']) {
+    await expect(callTool(client, 'task_update', { ...reference, files: [path] })).rejects.toThrow('project-relative paths')
+  }
+  expect(ctx.projects.task(task.id)?.files).toEqual(files)
+
+  await callTool(client, 'task_update', { ...reference, files: [] })
+  expect(ctx.projects.task(task.id)?.files).toBeUndefined()
+})
+
+it('refreshes the allowed files from the edited task text and preserves them on other updates', async () => {
+  const { ctx } = await machine()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Checkout' }).id
+  const task = ctx.projects.createTask({
+    projectId: project, name: 'Fix checkout', prompt: 'Update src/old.ts',
+    acceptance: 'Run tests/checkout.test.ts.', files: ['src/old.ts'],
+  })
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const reference = { project, task: task.code }
+
+  await callTool(client, 'task_update', { ...reference, priority: 'High' })
+  expect(ctx.projects.task(task.id)?.files).toEqual(['src/old.ts'])
+
+  await callTool(client, 'task_update', { ...reference, prompt: 'Update `src/checkout.ts` and src/cart.ts.' })
+  expect(ctx.projects.task(task.id)?.files).toEqual(['src/checkout.ts', 'src/cart.ts', 'tests/checkout.test.ts'])
+
+  await callTool(client, 'task_update', { ...reference, prompt: 'Describe the fix', acceptance: '' })
+  expect(ctx.projects.task(task.id)?.files).toBeUndefined()
+})
+
+it('sets the allowed files from the text of a task created by a coordinator', async () => {
+  const { ctx } = await machine()
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Checkout' }).id
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+
+  const created = await callTool(client, 'task_create', {
+    project, name: 'Update package.json', computer: ctx.nodes.self().id,
+    prompt: 'Edit `./src/checkout.ts` and see https://example.com/docs/setup.md for context.',
+    acceptance: 'Run `tests/checkout.test.ts` for src/checkout.ts.',
+  }) as { id: string }
+
+  expect(ctx.projects.task(created.id)?.files).toEqual(['package.json', 'src/checkout.ts', 'tests/checkout.test.ts'])
+})
+
 it('requires agent-management permission and starts a review pass after creating a local reviewer', async () => {
   const { ctx } = await machine()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Reviews' })
