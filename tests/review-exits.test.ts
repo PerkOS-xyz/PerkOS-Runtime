@@ -1,7 +1,55 @@
 import { expect, it } from 'vitest'
-import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
+import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXITS, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
+
+it('keeps the list of exits that wait indefinitely for the person from growing', () => {
+  // Remove entries as they gain an automatic retry or are retired. Never add entries.
+  // Compare matchers because different exits can have the same reason.
+  const allowed = [
+    /^Waiting for you: the builder still declined after a size retry\./,
+    /^Waiting for you: Commit secret check refused changes at\n/,
+    /^Waiting for you: the latest main could not be brought in: /,
+    /^Main conflicted with it again after 3 resolutions\./,
+    /^Merge checks keep failing in tests this task did not change:/,
+    /^(Waiting for you: )?task changed during checks$/,
+    /^(Waiting for you: )?task branch changed during checks$/,
+    /^Both reviewers ran out of time/,
+    /^The reviewer ran out of time twice/,
+    /^Waiting for you: .*network retries exhausted:/i,
+    /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i,
+    /^Multipart review failed\./,
+    /^(Waiting for you: )?GitHub has not cleared this pull request for a merge train$/,
+    /GitHub could not /,
+    /diff too large for every reviewer/i,
+    /Stopped after 3 reviewer rounds/,
+    /Stopped after \d+ reviewer rounds/,
+    /^The reviewer asks you to decide \((spending money|security|product direction|deleting data)\):/,
+    /^The reviewer asks you to look:/,
+    /\d+ changed lines, over the \d+-line limit/,
+    /sensitive path/,
+    /^Needs a manual merge on GitHub:/,
+    /^(Stopped by the person|Review stopped|Merge stopped by the person)\./,
+    /secret scan/,
+    /over the \d+-character limit for automatic merge/,
+    /no project checks configured|dependency setup needs permission/,
+    /no GitHub destination|person review required|only the owner computer may merge|does not target the default branch|pull request identity changed/,
+  ]
+  // The blocked main-moved notice has its own merge retry schedule.
+  const retryingMerge = mergeAgainAfter(MERGE_BASE_MOVED_BLOCK, 0) === undefined
+    ? undefined : REVIEW_EXITS.find(rule => rule.match.test(MERGE_BASE_MOVED_BLOCK))
+  const waiting = REVIEW_EXITS.filter(rule => rule.kind === 'person' && rule !== retryingMerge)
+  expect(waiting.map(rule => String(rule.match)).sort()).toEqual(allowed.map(String).sort())
+
+  // These notices are handled before the rule table is consulted.
+  for (const [notice, reason] of [
+    ['Merge checks take longer than the project allows on Studio.', 'merge checks take longer than the project allows'],
+    ['The builder could not run: Tests.', 'the builder could not run the proof'],
+  ] as const) {
+    expect(reviewExit(notice)).toEqual({ kind: 'person', reason })
+    expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+  }
+})
 
 it.each([
   ['Computer is draining for an app update.', 'the computer is updating', 'The computer is updating. The review retries after the update.'],
