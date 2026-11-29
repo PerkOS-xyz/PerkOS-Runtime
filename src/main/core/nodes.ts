@@ -28,7 +28,7 @@ import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
-import { pinnedPost, PinnedLinkAgent, tlsAddress, WRONG_COMPUTER, WrongComputer } from './link-tls'
+import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
@@ -185,6 +185,40 @@ export function ownComputerLink(permission: LinkPermission | undefined, byAccoun
     && permission.until === undefined && permission.taskLimit === undefined && permission.endedAt === undefined
 }
 
+export interface OwnedPeer {
+  id: string
+  name: string
+  key?: PublicJwk
+  byAccount: boolean
+  url?: string
+  address?: string
+}
+
+export const OWNED_REQUEST = 'link/owned-request'
+export const OWNED_METHODS = ['nodes.ownedPeers', 'nodes.grantOwned', 'nodes.acceptOwned', 'nodes.dropOwned'] as const
+type OwnedMethod = typeof OWNED_METHODS[number]
+export type OwnedCall = (method: OwnedMethod, args: unknown[]) => Promise<unknown>
+type OwnedOptions = { automatic?: true; certificate?: unknown; tlsPort?: number }
+type ComputerName = { id: string; name: string }
+type OwnedPair = { computers: [ComputerName, ComputerName]; unconfirmed?: true }
+interface OwnedReport {
+  peers: ComputerName[]
+  urls: string[]
+  port?: number
+}
+type OwnedRequest = { type: typeof OWNED_REQUEST; id: string; method: OwnedMethod; args: unknown[] }
+
+/** Pairing operations on the local listener, including calls to computers that dialed it. */
+export const ownedListeners = new WeakMap<Context, {
+  peers(): OwnedPeer[]
+  has(id: string): boolean
+  urls(): string[]
+  port(): number | undefined
+  call(id: string): OwnedCall | undefined
+  grant(args: unknown[], automatic?: OwnedOptions, accountRequired?: boolean): Promise<unknown>
+  drop(id: unknown, grant: unknown): boolean
+}>()
+
 /** The fixed "One of my computers" grant, when a payload is exactly that and nothing was added. */
 function ownLinkPermission(value: unknown): LinkPermission | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
@@ -226,7 +260,12 @@ export class Nodes extends Service {
     if (load?.thermalPressure) this.version.thermalPressure = true
     else delete this.version.thermalPressure
     this.ctx.emit('nodes/changed', this.list())
-    this.ctx.emit('nodes/version', { ...this.version, ...this.keyView() })
+    this.publishComputer()
+  }
+
+  private publishComputer(): void {
+    const computer = { ...this.version, ...this.keyView(), missingOwnedLinks: this.missingOwnedLinks }
+    this.ctx.emit('nodes/version', computer)
   }
 
   async checkUpdateFor(folder: string): Promise<void> {
@@ -311,6 +350,15 @@ export class Nodes extends Service {
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
   /** Links made by the account that are paused: the account's list could not be read for too long. */
   private readonly paused = new Set<string>()
+  private ownedTimer?: NodeJS.Timeout
+  private ownedRunning = false
+  private ownedAgain = false
+  private ownedActive = false
+  private repairOwned = false
+  private readonly pairingOwned = new Set<string>()
+  private readonly waitingOwned = new Set<string>()
+  private readonly ownedReports = new Map<string, OwnedReport>()
+  private missingOwnedLinks: OwnedPair[] = []
 
   constructor(ctx: Context, private readonly config: NodesConfig) {
     super(ctx, 'nodes')
@@ -322,6 +370,7 @@ export class Nodes extends Service {
         this.builderWaits.delete(nodeId)
       }
     })
+    ctx.on('remote/changed', () => this.checkOwnedLinks())
     ctx.on('work/activity', (taskId, text, ageMs) => {
       for (const [nodeId, link] of this.links) this.sendActivity(nodeId, link, { type: 'activity', taskId, ...(text === undefined ? {} : { text }), ageMs })
     })
@@ -358,14 +407,20 @@ export class Nodes extends Service {
       let retry: NodeJS.Timeout | undefined
       const start = (): void => {
         if (disposed) return
+        this.ownedActive = true
         void this.connectAll()
+        this.checkOwnedLinks(true)
         void this.deliverLinkEnds()
         retry = setInterval(() => void this.deliverLinkEnds(), this.config.link?.retryMaxMs ?? 15_000).unref()
       }
+      const check = setInterval(() => this.checkOwnedLinks(), 15_000).unref()
       if (this.config.linksReady === undefined) start()
       else void this.config.linksReady.then(start)
       return () => {
         disposed = true
+        this.ownedActive = false
+        clearTimeout(this.ownedTimer)
+        clearInterval(check)
         clearInterval(retry)
         for (const link of this.links.values()) link.stop()
         this.links.clear()
@@ -380,8 +435,9 @@ export class Nodes extends Service {
   }
 
   /** @returns this computer, as linked computers know it. */
-  self(): { id: string; name: string } & ComputerVersion {
-    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true }
+  self(): { id: string; name: string; missingOwnedLinks?: OwnedPair[] } & ComputerVersion {
+    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true,
+      ...(this.missingOwnedLinks.length === 0 ? {} : { missingOwnedLinks: this.missingOwnedLinks }) }
   }
 
   /**
@@ -534,6 +590,162 @@ export class Nodes extends Service {
 
   private changed(): void {
     this.ctx.emit('nodes/changed', this.list())
+    this.checkOwnedLinks()
+  }
+
+  private ownedPeers(): OwnedPeer[] {
+    const peers = new Map((ownedListeners.get(this.ctx.root)?.peers() ?? []).map(peer => [peer.id, peer]))
+    for (const node of this.linked()) {
+      if (node.permissionEnded != null || !ownComputerLink(node.permission)) continue
+      const incoming = peers.get(node.id)
+      peers.set(node.id, { ...incoming, id: node.id, name: node.name, key: node.key ?? incoming?.key,
+        byAccount: node.account !== undefined || incoming?.byAccount === true, url: node.url })
+    }
+    return [...peers.values()].sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  /** Any saved relationship, including a guest link, should be left as the person configured it. */
+  hasOutgoingLink(id: string): boolean {
+    return this.linked().some(node => node.id === id)
+  }
+
+  /** On startup and reconnect, check the pairs that can be introduced over this computer's own links. */
+  checkOwnedLinks(repair = false): void {
+    if (!this.ownedActive) return
+    this.repairOwned ||= repair
+    if (this.ownedRunning) {
+      this.ownedAgain = true
+      return
+    }
+    this.ownedTimer ??= setTimeout(() => {
+      this.ownedTimer = undefined
+      const repair = this.repairOwned
+      this.repairOwned = false
+      this.ownedRunning = true
+      void this.reconcileOwnedLinks(repair).catch((error: unknown) => {
+        this.ctx.get('log')?.write('warn', 'node.check-failed', { data: { reason: reasonOf(error) } })
+      }).finally(() => {
+        this.ownedRunning = false
+        if (this.ownedAgain) {
+          this.ownedAgain = false
+          this.checkOwnedLinks()
+        }
+      })
+    }, 400).unref()
+  }
+
+  private ownedCall(peer: OwnedPeer): OwnedCall | undefined {
+    if (peer.key === undefined) return undefined
+    const link = this.links.get(peer.id)
+    const node = this.linked().find(each => each.id === peer.id)
+    if (link?.open === true && node?.key !== undefined && node.encrypted === true
+      && node.permissionEnded == null && ownComputerLink(node.permission)) {
+      return (method, args) => link.call(method, args, undefined)
+    }
+    return ownedListeners.get(this.ctx.root)?.call(peer.id)
+  }
+
+  private async reconcileOwnedLinks(repair: boolean): Promise<void> {
+    const peers = this.ownedPeers()
+    const calls = new Map(peers.map(peer => [peer.id, this.ownedCall(peer)]))
+    const fresh = new Map<string, OwnedReport>()
+    await Promise.all(peers.map(async peer => {
+      // Silent: an unavailable report leaves the last known topology in place. The next check can retry.
+      const report = await calls.get(peer.id)?.('nodes.ownedPeers', []).catch(() => undefined) as OwnedReport | undefined
+      if (!Array.isArray(report?.peers) || !Array.isArray(report.urls)
+        || report.peers.some(peer => typeof peer?.id !== 'string' || typeof peer.name !== 'string')) return
+      fresh.set(peer.id, report)
+      this.ownedReports.set(peer.id, report)
+    }))
+    if (!this.ownedActive) return
+    const missing: OwnedPair[] = []
+    const direct = new Map(peers.map(peer => [peer.id, peer]))
+    const names = new Map<string, string>([[this.identity.id, this.identity.name]])
+    for (const { id, name } of peers) names.set(id, name)
+    for (const id of this.ownedReports.keys()) if (!direct.has(id)) this.ownedReports.delete(id)
+    for (const report of this.ownedReports.values()) {
+      for (const { id, name } of report.peers) if (id !== this.identity.id && !names.has(id)) names.set(id, name)
+    }
+    const known = [...names].sort(([a], [b]) => a.localeCompare(b))
+    for (const [index, [left, leftName]] of known.entries()) {
+      for (const [right, rightName] of known.slice(index + 1)) {
+        if (left === this.identity.id ? direct.has(right) : right === this.identity.id && direct.has(left)) continue
+        const a = left === this.identity.id ? { peers } : this.ownedReports.get(left)
+        const b = right === this.identity.id ? { peers } : this.ownedReports.get(right)
+        const linkedFromLeft = a?.peers.some(peer => peer.id === right)
+        const linkedFromRight = b?.peers.some(peer => peer.id === left)
+        if ((linkedFromLeft || linkedFromRight) && linkedFromLeft !== false && linkedFromRight !== false) continue
+        const unconfirmed = a === undefined && b === undefined
+        missing.push({ computers: [{ id: left, name: leftName }, { id: right, name: rightName }], ...(unconfirmed ? { unconfirmed: true } : {}) })
+      }
+    }
+    if (JSON.stringify(missing) !== JSON.stringify(this.missingOwnedLinks)) {
+      this.missingOwnedLinks = missing
+      this.publishComputer()
+    }
+    const missingDirect = new Set(missing.flatMap(({ computers: [left, right] }) =>
+      direct.has(left.id) && direct.has(right.id) ? [`${left.id}/${right.id}`] : []))
+    for (const id of this.waitingOwned) if (!missingDirect.has(id)) this.waitingOwned.delete(id)
+    for (const { computers: [left, right] } of missing) {
+      const pair = `${left.id}/${right.id}`
+      if (!missingDirect.has(pair) || (!repair && !this.waitingOwned.has(pair))) continue
+      this.waitingOwned.add(pair)
+      const a = direct.get(left.id)
+      const b = direct.get(right.id)
+      const callA = calls.get(left.id)
+      const callB = calls.get(right.id)
+      const reportA = fresh.get(left.id)
+      const reportB = fresh.get(right.id)
+      if (!this.ownedActive || a?.key === undefined || b?.key === undefined
+        || callA === undefined || callB === undefined || reportA === undefined || reportB === undefined) continue
+      const directions = [
+        { joiner: a, host: b, dial: callA, admit: callB, addresses: this.ownedAddresses(b, reportB) },
+        { joiner: b, host: a, dial: callB, admit: callA, addresses: this.ownedAddresses(a, reportA) },
+      ]
+      for (const { joiner, host, dial, admit, addresses } of directions) {
+        if (addresses.length === 0 || !this.ownedActive) continue
+        try {
+          await this.makeOwnedLink(joiner, host, dial, admit, { addresses, account: a.byAccount || b.byAccount })
+          this.waitingOwned.delete(pair)
+          break
+        } catch (error) {
+          this.ctx.get('log')?.write('info', 'node.check-failed', { data: { left: joiner.id, right: host.id, reason: reasonOf(error) } })
+        }
+      }
+    }
+  }
+
+  private ownedAddresses(peer: OwnedPeer, report: OwnedReport): string[] {
+    if (!validTlsPort(report.port)) return []
+    const observed = peer.address?.replace(/^::ffff:/, '')
+    const address = observed === undefined ? undefined : `http://${observed.includes(':') ? '[' + observed + ']' : observed}:${report.port}`
+    return [...new Set([peer.url, address, ...report.urls].filter((url): url is string => typeof url === 'string'))]
+  }
+
+  async ownedAccountId(id: string, key: unknown, certificate: unknown): Promise<string> {
+    const account = this.ctx.get('account')
+    const peer = await account?.peer(certificate, key)
+    if (peer === undefined || 'refused' in peer || peer.nodeId !== id) {
+      throw new Error('Both computers must still belong to the same PerkOS Cloud account.')
+    }
+    return peer.deviceId
+  }
+
+  /** Only the fixed pairing operations can travel in either direction on an own-computer socket. */
+  async ownedRequest(method: OwnedMethod, args: unknown[], accountRequired: boolean): Promise<unknown> {
+    const listener = ownedListeners.get(this.ctx.root)
+    if (method === 'nodes.ownedPeers') {
+      if (args[0] === true) return (await this.ctx.get('account')?.linking(true))?.certificate
+      return { peers: this.ownedPeers().map(({ id, name }) => ({ id, name })),
+        urls: listener?.urls() ?? [], port: listener?.port() }
+    }
+    if (method === 'nodes.dropOwned') return listener?.drop(args[0], args[1])
+    const options = args[method === 'nodes.grantOwned' ? 3 : 5] as OwnedOptions | undefined
+    if (method === 'nodes.grantOwned') {
+      if (listener === undefined) throw new Error('Turn on access in Settings, Devices first.')
+      return listener.grant(args, options, accountRequired)
+    }
+    return this.acceptOwnedLink(args[0], args[1], args[2], args[3], args[4], options, accountRequired)
   }
 
   /** Start linking and return the number to read at the sharing computer. */
@@ -750,21 +962,50 @@ export class Nodes extends Service {
     if (joinerLink?.open !== true) throw new Error(`${joiner.name} is offline.`)
     if (hostLink?.open !== true) throw new Error(`${host.name} is offline.`)
     if (joiner.key === undefined || host.key === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
-    const granted = await hostLink.call<{ token?: unknown; permission?: unknown; node?: unknown; key?: unknown }>('nodes.grantOwned', [joiner.id, joiner.name, joiner.key], undefined)
-    const permission = ownLinkPermission(granted?.permission)
-    if (permission === undefined || typeof granted?.token !== 'string') {
-      // Silent: the host may already have dropped the half-made link, and the refusal above is what the person reads.
-      await hostLink.call('nodes.dropOwned', [joiner.id], undefined).catch(() => undefined)
-      throw new Error(LINK_GUEST)
-    }
+    return this.makeOwnedLink({ ...joiner, byAccount: false }, { ...host, byAccount: false },
+      (method, args) => joinerLink.call(method, args, undefined), (method, args) => hostLink.call(method, args, undefined))
+  }
+
+  private async makeOwnedLink(joiner: OwnedPeer, host: OwnedPeer, joinerCall: OwnedCall, hostCall: OwnedCall,
+    automatic?: { addresses: string[]; account: boolean }): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
+    const pair = [joiner.id, host.id].sort().join('/')
+    if (this.pairingOwned.has(pair)) throw new Error('These computers are already being linked.')
+    this.pairingOwned.add(pair)
     try {
-      await joinerLink.call('nodes.acceptOwned', [host.url, granted.node, granted.key, granted.token, permission], undefined)
-    } catch (error) {
-      // Silent: taking back the half-made grant must not hide why the other computer refused the link.
-      await hostLink.call('nodes.dropOwned', [joiner.id], undefined).catch(() => undefined)
-      throw error
+      const [joinerCertificate, hostCertificate] = automatic?.account === true
+        ? await Promise.all([joinerCall('nodes.ownedPeers', [true]), hostCall('nodes.ownedPeers', [true])]) : []
+      if (automatic?.account === true && (typeof joinerCertificate !== 'string' || typeof hostCertificate !== 'string')) {
+        throw new Error('Both computers must still belong to the same PerkOS Cloud account.')
+      }
+      const hostOptions = automatic === undefined ? [] : [{ automatic: true, certificate: joinerCertificate }]
+      const granted = await hostCall('nodes.grantOwned', [joiner.id, joiner.name, joiner.key, ...hostOptions]) as
+        { token?: unknown; permission?: unknown; node?: unknown; key?: unknown; deviceId?: unknown; tlsPort?: unknown } | undefined
+      try {
+        const permission = ownLinkPermission(granted?.permission)
+        if (permission === undefined || typeof granted?.token !== 'string') throw new Error(LINK_GUEST)
+        if (automatic !== undefined) {
+          const key = publicJwk(granted.key)
+          if (host.key === undefined || key === undefined || thumbprintOf(key) !== thumbprintOf(host.key)
+            || (granted.node as { id?: unknown } | undefined)?.id !== host.id || !validTlsPort(granted.tlsPort)) throw new Error(KEY_CHANGED)
+        }
+        const options = automatic === undefined ? [] : [{ automatic: true, certificate: hostCertificate, tlsPort: granted.tlsPort }]
+        await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, granted.node, granted.key, granted.token, permission, ...options])
+        this.checkOwnedLinks()
+        return { computers: [{ id: joiner.id, name: joiner.name }, { id: host.id, name: host.name }], permission }
+      } catch (error) {
+        // Do not drop another attempt's grant if one of the computers linked again meanwhile.
+        if (typeof granted?.deviceId === 'string') {
+          await hostCall('nodes.dropOwned', [joiner.id, granted.deviceId]).catch((failure: unknown) => {
+            this.ctx.get('log')?.write('warn', 'node.check-failed', {
+              msg: 'Could not clean up an incomplete computer link.', data: { reason: reasonOf(failure) },
+            })
+          })
+        }
+        throw error
+      }
+    } finally {
+      this.pairingOwned.delete(pair)
     }
-    return { computers: [{ id: joiner.id, name: joiner.name }, { id: host.id, name: host.name }], permission }
   }
 
   /** An outgoing link to one of the person's own computers, or a refusal when it is missing or a guest. */
@@ -789,8 +1030,8 @@ export class Nodes extends Service {
    * @param permission - what it lets this one do there.
    * @returns the new link, as `list` shows it.
    */
-  async acceptOwnedLink(url: unknown, host: unknown, key: unknown, token: unknown, permission: unknown): Promise<NodeView> {
-    const address = nodeAddress(typeof url === 'string' ? url : '')
+  async acceptOwnedLink(url: unknown, host: unknown, key: unknown, token: unknown, permission: unknown,
+    options?: OwnedOptions, accountRequired = false): Promise<NodeView> {
     const offered = publicJwk(key)
     if (offered === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
     const named = typeof host === 'object' && host !== null ? host as { id?: unknown; name?: unknown } : undefined
@@ -801,6 +1042,22 @@ export class Nodes extends Service {
     const grant = ownLinkPermission(permission)
     if (grant === undefined) throw new Error(LINK_GUEST)
     const name = typeof named?.name === 'string' && cleanComputerName(named.name) !== '' ? cleanComputerName(named.name) : 'A computer'
+    const automatic = options?.automatic === true
+    const tlsPort = options?.tlsPort
+    const accountId = automatic && (accountRequired || options.certificate !== undefined)
+      ? await this.ownedAccountId(id, offered, options.certificate) : undefined
+    let address: string
+    if (automatic) {
+      if (!validTlsPort(tlsPort) || !Array.isArray(url)) throw new Error('The encrypted link address is missing.')
+      address = await Promise.any(url.slice(0, 16).map(async candidate => {
+        const address = nodeAddress(typeof candidate === 'string' ? candidate : '')
+        if (await discoverTls(address, offered) !== tlsPort) throw new Error('The encrypted link address changed.')
+        return address
+      })).catch((cause: unknown) => { throw new Error(`Could not reach ${name} on its encrypted link address.`, { cause }) })
+      if (this.hasOutgoingLink(id) || ownedListeners.get(this.ctx.root)?.has(id)) throw new Error('These computers already have a link.')
+    } else {
+      address = nodeAddress(typeof url === 'string' ? url : '')
+    }
     const before = this.linked().find(each => each.id === id)
     if (before?.key !== undefined && !this.sameKey(id, before.key, offered)) {
       this.refuseKey(id)
@@ -809,14 +1066,20 @@ export class Nodes extends Service {
     if (this.adopting.has(id)) throw new Error('This computer is already being linked.')
     this.adopting.add(id)
     try {
+      if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) throw new Error(NOT_LINKED['signed-out'])
       await this.ctx.secrets.set(`node/${id}`, token)
+      if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) {
+        this.ctx.secrets.delete(`node/${id}`)
+        throw new Error(NOT_LINKED['signed-out'])
+      }
       const others = this.linked().filter(each => each.id !== id)
       this.save([...others, {
         id, name, url: address, grant: grantId(tokenHash(token)), linkedAt: before?.linkedAt ?? Date.now(),
         ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }),
         share: before?.share, joinNotices: before?.joinNotices, permission: grant, key: offered,
-        ...(before?.tlsRequired === true ? { tlsRequired: true as const } : {}),
-        tlsPort: before?.tlsPort, encrypted: before?.encrypted,
+        ...(automatic || before?.tlsRequired === true ? { tlsRequired: true as const } : {}),
+        ...(accountId === undefined ? {} : { account: { deviceId: accountId, checkedAt: Date.now() } }),
+        tlsPort: automatic ? tlsPort : before?.tlsPort, encrypted: before?.encrypted,
       }])
     } finally {
       this.adopting.delete(id)
@@ -1189,6 +1452,15 @@ export class Nodes extends Service {
         } : each))
         this.ctx.emit('nodes/event', nodeId, { type: 'activity/link', online: open })
         if (open) {
+          const current = this.linked().find(each => each.id === nodeId)
+          if (encrypted === true && current?.key !== undefined && ownComputerLink(current.permission)) {
+            void link.call('nodes.ownedReady', [], undefined).catch((error: unknown) => {
+              this.ctx.get('log')?.write('debug', 'node.check-failed', {
+                msg: 'Could not announce readiness for computer linking.', data: { reason: reasonOf(error) },
+              })
+            })
+            this.checkOwnedLinks(true)
+          }
           for (const { id, name } of this.linked().find(node => node.id === nodeId)?.joinNotices ?? []) this.sendJoin(nodeId, id, name)
           for (const run of this.ctx.get('work')?.states() ?? []) {
             if (run.activityAt !== undefined) this.sendActivity(nodeId, link, { type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
@@ -1359,7 +1631,25 @@ export class Nodes extends Service {
     this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId, at, ...(text === undefined ? {} : { text }) })
   }
 
-  private receive(nodeId: string, event: CoreEvent, snapshot?: BoardSnapshot): void {
+  private receive(nodeId: string, event: CoreEvent | OwnedRequest, snapshot?: BoardSnapshot): void {
+    if (event.type === OWNED_REQUEST) {
+      const link = this.links.get(nodeId)
+      const node = this.linked().find(each => each.id === nodeId)
+      if (link?.open !== true || node?.key === undefined || node.encrypted !== true || node.permissionEnded != null
+        || !ownComputerLink(node.permission) || typeof event.id !== 'string'
+        || !Array.isArray(event.args) || !OWNED_METHODS.includes(event.method)) return
+      const reply = (result: unknown, error?: string): void => {
+        if (this.links.get(nodeId) !== link) return
+        void link.call('nodes.ownedReply', [event.id, result, error], undefined).catch((failure: unknown) => {
+          this.ctx.get('log')?.write('debug', 'node.check-failed', {
+            msg: 'Could not reply to a computer linking request.', data: { reason: reasonOf(failure) },
+          })
+        })
+      }
+      void this.ownedRequest(event.method, event.args, node.account !== undefined)
+        .then(result => reply(result), (error: unknown) => reply(undefined, reasonOf(error)))
+      return
+    }
     if (event.type === 'link/joined') { this.receiveJoin(event.id, event.name); return }
     if (event.type === 'link/requests' || event.type === 'link/open') return
     if (event.type === 'activity') { this.receiveActivity(nodeId, event); return }

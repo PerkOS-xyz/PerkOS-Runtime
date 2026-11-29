@@ -79,6 +79,28 @@ it('carries a window request to the named computer', async () => {
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
+it.each(['0.1.1233', '0.2.1234'])('reports an overview for coordinator build %s', async version => {
+  const { ctx } = await machine()
+  ctx.nodes.version = { version: '0.2.1234', latestBuild: 1240 }
+  const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const readAppToolNames = vi.fn(async () => ['overview', 'sparky_chat', 'sparky_confirm'])
+  const result = await callTool(client, 'overview', {}, { version, toolNames: ['overview'], readAppToolNames }) as { summary: string }
+
+  if (version === '0.1.1233') {
+    expect(result.summary.split('\n').slice(0, 3)).toEqual([
+      'The PerkOS app (v0.2.1234) is newer than this coordinator (v0.1.1233).',
+      'This coordinator lacks sparky_chat, sparky_confirm.',
+      'Restart the PerkOS coordinator connection to load the current tools.',
+    ])
+    expect(readAppToolNames).toHaveBeenCalledExactlyOnceWith('0.2.1234')
+  } else {
+    expect(result.summary).toMatch(/^Nothing reported needs your decision\./)
+    expect(result.summary).not.toContain('Restart')
+    expect(readAppToolNames).not.toHaveBeenCalled()
+  }
+})
+
 it('refuses assignment and start without a checked project folder in the app and coordinator', async () => {
   const { ctx } = await machine()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Blank' })
