@@ -17,6 +17,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import type { TaskConflict } from '../../shared/contract'
 import { dbSubject, type Transaction } from './db'
 import type {} from './nodes'
 import { timed } from './perf'
@@ -50,6 +51,7 @@ export interface Op {
 }
 
 type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
+export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
 interface ChangedTimes {
   entity: string
   field?: string
@@ -170,6 +172,8 @@ export class OpLog {
   private readonly knownOp: StatementSync
   private readonly opScope: StatementSync
   private readonly insertConflict: StatementSync
+  private readonly deferredSeq = new Map<string, number>()
+  private deferredClock = 0
   constructor(
     private readonly database: DatabaseSync,
     /** This node's id. */
@@ -215,7 +219,16 @@ export class OpLog {
 
   private clock(): number {
     const row = this.database.prepare('SELECT COALESCE(MAX(lamport), 0) AS lamport FROM ops').get() as { lamport: number }
-    return Number(row.lamport)
+    return Math.max(Number(row.lamport), this.deferredClock)
+  }
+
+  private lastOwnSequence(scope: string): number {
+    const seen = this.seen(scope, this.node)
+    const deferred = this.deferredSeq.get(scope) ?? 0
+    if (seen >= deferred) return seen
+    const latest = this.database.prepare('SELECT MAX(seq) AS seq FROM ops WHERE scope = ? AND node = ?')
+      .get(scope, this.node) as { seq: number | null }
+    return Math.max(deferred, latest.seq ?? 0)
   }
 
   private current(scope: string, entity: string, entityId: string, field: string): StateRow | undefined {
@@ -225,7 +238,21 @@ export class OpLog {
   private record(op: OpMetadata, value: string): void {
     const at = this.recordedAt ? [new Date().toISOString()] : []
     this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
-    this.updateVersion.run(op.scope, op.node, op.seq)
+    let contiguous = op.seq
+    const deferred = op.node === this.node ? this.deferredSeq.get(op.scope) : undefined
+    if (deferred !== undefined) {
+      const seen = this.seen(op.scope, op.node)
+      if (op.seq !== seen + 1) return
+      // A recovered record can make newer writes after the rollback contiguous.
+      if (seen < deferred) {
+        const later = this.database.prepare('SELECT seq FROM ops WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq')
+        for (const row of later.iterate(op.scope, op.node, op.seq)) {
+          if (row.seq !== contiguous + 1) break
+          contiguous += 1
+        }
+      }
+    }
+    this.updateVersion.run(op.scope, op.node, contiguous)
   }
 
   private show(op: OpMetadata, value: string): void {
@@ -251,7 +278,7 @@ export class OpLog {
     name(scope, 'A scope'); name(entity, 'An entity'); name(entityId, 'An id')
     return this.transaction(() => {
       const ops: Op[] = []
-      let seq = this.seen(scope, this.node)
+      let seq = this.lastOwnSequence(scope)
       let lamport = this.clock()
       for (const [field, raw] of Object.entries(fields)) {
         if (raw === undefined) continue
@@ -478,15 +505,26 @@ export class OpLog {
     return report
   }
 
-  /** Keep sequence continuity for changes no peer returned during rollback recovery. */
-  reserveLost(ops: readonly Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>[], recovery: string): number {
+  /** Keep the original sequence numbers and clocks available for recovery. */
+  deferRollback(ops: readonly RollbackOp[]): void {
+    for (const { scope, seq, lamport } of ops) {
+      this.deferredSeq.set(scope, Math.max(this.deferredSeq.get(scope) ?? 0, seq))
+      this.deferredClock = Math.max(this.deferredClock, lamport)
+    }
+  }
+
+  missingRollbackOps(ops: readonly RollbackOp[]): RollbackOp[] {
+    return ops.filter(op => this.knownOp.get(op.id) === undefined)
+  }
+
+  /** Keep sequence continuity for changes that can no longer be recovered. */
+  reserveLost(ops: readonly RollbackOp[], recovery: string): number {
     return this.transaction(() => {
       const previous = this.database.prepare('SELECT COUNT(*) AS count FROM ops WHERE node = ? AND entity = ? AND entity_id = ?')
         .get(this.node, ROLLBACK_GAP, recovery) as { count: number }
       let lost = previous.count
-      const stored = this.database.prepare('SELECT entity, entity_id FROM ops WHERE id = ?')
       for (const op of ops) {
-        if (stored.get(op.id) !== undefined) continue
+        if (this.knownOp.get(op.id) !== undefined) continue
         // Peers still need contiguous sequences. The original id also satisfies
         // references from changes that were based on the missing record.
         timed(`db.write.${ROLLBACK_GAP}`, () => this.record({
@@ -653,12 +691,27 @@ export class Oplog extends Service {
     return this.log.apply(scope, incoming, undefined, own)
   }
 
-  reserveLost(ops: Parameters<OpLog['reserveLost']>[0], recovery: string): number {
+  deferRollback(ops: readonly RollbackOp[]): void {
+    this.log.deferRollback(ops)
+  }
+
+  missingRollbackOps(ops: readonly RollbackOp[]): RollbackOp[] {
+    return this.log.missingRollbackOps(ops)
+  }
+
+  reserveLost(ops: readonly RollbackOp[], recovery: string): number {
     return this.log.reserveLost(ops, recovery)
   }
 
   conflicts(scope: string, entity?: string): ConflictView[] {
     return [...this.keep(scope, `conflicts\0${entity ?? ''}`, () => this.log.conflicts(scope, entity))]
+  }
+
+  /** Open project settings conflicts in the same format as task conflicts. */
+  projectConflicts(projectId: string): TaskConflict[] {
+    return this.conflicts(`project:${projectId}`, 'project')
+      .filter(each => each.entityId === projectId)
+      .map(({ id, field, kept, other }) => ({ id, field, kept: kept.value, other: other.value }))
   }
 
   find(entity: string, entityId: string): { scope: string; fields: Record<string, unknown> } | undefined {

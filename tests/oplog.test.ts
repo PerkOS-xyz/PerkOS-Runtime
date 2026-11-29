@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
+import { sharedData } from './shared-data'
 
 const folders: string[] = []
 const tempDir = (): string => {
@@ -117,6 +119,19 @@ describe('the log of one node', () => {
     expect(later?.lamport).toBe(2)
   })
 
+  it('preserves new writes while the earlier sequence is pending rollback recovery', () => {
+    const before = log('node-a')
+    const restored = log('node-a')
+    const [missing] = before.write('global', 'task', 't1', { name: 'Written before rollback' })
+    restored.deferRollback([missing!])
+    const later = restored.write('global', 'task', 't2', { name: 'Written after rollback', status: 'Review' })
+    expect(later.map(op => [op.seq, op.lamport])).toEqual([[2, 2], [3, 3]])
+    expect(restored.vector('global')).toEqual({})
+    expect(restored.apply('global', [missing], undefined, new Map([[missing!.id, missing!.seq]]))).toMatchObject({ applied: 1 })
+    expect(restored.vector('global')).toEqual({ 'node-a': 3 })
+    expect(restored.since('global', {})).toEqual([missing, ...later])
+  })
+
   it('keeps both values when two nodes change one field apart, and every node shows the same one', () => {
     const a = log('node-a')
     const b = log('node-b')
@@ -160,6 +175,31 @@ describe('the log of one node', () => {
     b.apply('global', [renamed])
     expect(b.get('global', 'task', 't1')?.['name']).toBe('Write the menu')
     expect(b.conflicts('global').map(each => each.field)).toEqual(['status'])
+  })
+
+  it('lists a routing computer conflict in the same format as a task conflict', async () => {
+    const ctx = new Context()
+    try {
+      await sharedData(ctx, tempDir())
+      const a = log('node-a')
+      const b = log('node-b')
+      const scope = 'project:p1'
+      const laptop = { nodeId: 'node-a', name: 'Laptop', moves: true }
+      const studio = { nodeId: 'node-b', name: 'Studio', moves: true }
+      a.write(scope, 'project', 'p1', { router: laptop })
+      b.write(scope, 'project', 'p1', { router: studio })
+      a.write(scope, 'task', 't1', { name: 'First draft' })
+      b.write(scope, 'task', 't1', { name: 'Second draft' })
+      ctx.oplog.apply(scope, a.since(scope, {}))
+      ctx.oplog.apply(scope, b.since(scope, {}))
+      expect(ctx.oplog.conflicts(scope, 'task')).toHaveLength(1)
+      expect(ctx.oplog.projectConflicts('p1')).toEqual([
+        { id: expect.any(String), field: 'router', kept: studio, other: laptop },
+      ])
+      const [conflict] = ctx.oplog.projectConflicts('p1')
+      ctx.oplog.resolve(scope, conflict!.id, 'other')
+      expect(ctx.oplog.projectConflicts('p1')).toEqual([])
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('settles a conflict when someone writes the field after seeing it, and keeps the value it was chosen over', () => {

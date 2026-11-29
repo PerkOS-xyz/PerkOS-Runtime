@@ -37,7 +37,7 @@ import type { NodeLink } from '../src/main/core/node-link'
 import type { WebSocket } from 'ws'
 import { Log } from '../src/main/core/log'
 import { backupDatabase } from '../src/main/core/update-backup'
-import { recoverUpdate, UPDATE_RESTORED } from '../src/main/core/update-restore'
+import { pendingRollbackFile, recoverUpdate, UPDATE_RESTORED } from '../src/main/core/update-restore'
 
 const folders: string[] = []
 const tempDir = (): string => {
@@ -358,7 +358,11 @@ describe('shared data between two nodes', () => {
     }
   })
 
-  it.each([true, false])('rolls back a failed schema upgrade and syncs the next change (peer online: %s)', async online => {
+  it.each([
+    { peer: 'online with all changes', online: true, complete: true },
+    { peer: 'online with some changes', online: true, complete: false },
+    { peer: 'offline', online: false, complete: false },
+  ])('rolls back a failed schema upgrade with a peer $peer', async ({ online, complete }) => {
     const { laptop, home, homeId } = await pair()
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Restored board' })
     home.ctx.projects.adopt({ id: project.id, name: project.name })
@@ -370,7 +374,8 @@ describe('shared data between two nodes', () => {
     const [shared] = laptop.ctx.oplog.write(scope, 'task', task.id, { acceptance: 'A peer holds this' })
     if (online) await laptop.ctx.oplogSync.sync(homeId)
     else await home.remote?.disable()
-    const [lost] = laptop.ctx.oplog.write(scope, 'task', task.id, { name: 'Only the failed database holds this' })
+    const [last] = laptop.ctx.oplog.write(scope, 'task', task.id, { name: 'Written before rollback' })
+    if (complete) await laptop.ctx.oplogSync.sync(homeId)
     await laptop.ctx.fiber.dispose()
     machines.splice(machines.indexOf(laptop), 1)
 
@@ -426,26 +431,37 @@ describe('shared data between two nodes', () => {
     })
     expect(deadline.signal.aborted).toBe(online)
     expect(restored.ctx.db.database.prepare('PRAGMA user_version').get()).toEqual({ user_version: oldSchema })
-    expect(restored.ctx.projects.board(project.id)).toEqual(expect.arrayContaining([expect.objectContaining({ id: task.id, name: 'Keep this task' })]))
+    expect(restored.ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: task.id, name: complete ? 'Written before rollback' : 'Keep this task' }),
+    ]))
     expect(restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance).toBe(online ? 'A peer holds this' : undefined)
     expect(existsSync(database.marker)).toBe(false)
-    const changesLost = online ? 1 : 2
+    const changesPending = complete ? 0 : online ? 1 : 2
+    const pendingFile = pendingRollbackFile(laptop.dataDir)
+    if (complete) expect(existsSync(pendingFile)).toBe(false)
+    else {
+      const pending = JSON.parse(await fs.readFile(pendingFile, 'utf8')) as unknown
+      expect(pending).toEqual([expect.objectContaining({
+        peers: [homeId], ops: (online ? [last] : [shared, last]).map(op => expect.objectContaining({ id: op?.id, seq: op?.seq })),
+      })])
+    }
     expect((await restored.ctx.log.query({ eventPrefix: UPDATE_RESTORED })).entries.reverse()).toEqual([
-      expect.objectContaining({ level: 'warn', data: expect.objectContaining({ lost: changesLost }) }),
+      expect.objectContaining({ level: complete ? 'info' : 'warn', data: expect.objectContaining({ lost: 0, pending: changesPending }) }),
     ])
-    await restored.ctx.plugin(Health, { dataDir: restored.dataDir, everyMs: 0 })
-    expect((await restored.ctx.health.report()).updateRollback?.text).toContain(`${changesLost} local log`)
 
     const [next] = restored.ctx.oplog.write(scope, 'task', task.id, { name: 'Edited after rollback' })
-    expect(next?.seq).toBe((lost?.seq ?? 0) + 1)
-    expect(restored.ctx.oplog.since(scope, { [restored.ctx.nodes.self().id]: (shared?.seq ?? 1) - 1 })
-      .find(op => op.id === shared?.id)?.value).toBe(online ? 'A peer holds this' : null)
-    if (!online) await home.remote?.enable()
-    await until(() => restored.ctx.nodes.list()[0]?.state === 'online')
-    await until(() => home.ctx.oplog.get(scope, 'task', task.id)?.name === 'Edited after rollback')
-    const reports = await restored.ctx.oplogSync.sync(homeId)
-    expect(reports.every(report => report.pushed.waiting === 0 && report.pushed.refused === 0)).toBe(true)
-    expect(home.ctx.oplog.get(scope, 'task', task.id)?.name).toBe('Edited after rollback')
+    expect(next?.seq).toBe((last?.seq ?? 0) + 1)
+    const since = restored.ctx.oplog.since(scope, { [restored.ctx.nodes.self().id]: (shared?.seq ?? 1) - 1 })
+    expect(since.find(op => op.id === shared?.id)?.value).toBe(online ? 'A peer holds this' : undefined)
+    expect(since.find(op => op.id === last?.id)).toEqual(complete ? last : undefined)
+    if (complete) {
+      const reports = await restored.ctx.oplogSync.sync(homeId)
+      expect(reports.every(report => report.pushed.waiting === 0 && report.pushed.refused === 0)).toBe(true)
+      expect(home.ctx.oplog.get(scope, 'task', task.id)?.name).toBe('Edited after rollback')
+    } else {
+      await restored.ctx.plugin(Health, { dataDir: restored.dataDir, everyMs: 0 })
+      expect((await restored.ctx.health.report()).updateRollback?.text).toContain('pending recovery')
+    }
   }, 15_000)
 
   it('keeps the three latest commit snapshots and preserves the board in each', async () => {

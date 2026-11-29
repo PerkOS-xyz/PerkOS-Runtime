@@ -4,17 +4,27 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as wait } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { BY_ITSELF } from '../../shared/initiator'
-import type { Op } from './oplog'
+import type { RollbackOp } from './oplog'
 import { linkGrants, sharesLog } from '../link-permission'
 import { pullOps } from './oplog-sync'
-import { readJson } from './store'
+import { readJson, writeJson } from './store'
 import { restoreMarker } from './update-backup'
 
-type LostOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
+interface PendingRollback {
+  recovery: string
+  before: string
+  peers: string[]
+  ops: RollbackOp[]
+}
+
+export const pendingRollbackFile = (dataDir: string): string => join(dataDir, 'update-restore-pending.json')
 export const UPDATE_RESTORED = 'update.database_restored'
 
 /** Finish rollback before any service can write into the restored log. */
 export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void> {
+  const pendingFile = pendingRollbackFile(dataDir)
+  const saved = readJson(pendingFile, []) as PendingRollback[]
+  for (const entry of saved) ctx.oplog.deferRollback(entry.ops)
   const marker = restoreMarker(dataDir)
   const restore = readJson(marker, null) as { discarded: string; before: string } | null
   if (restore === null) return
@@ -23,25 +33,29 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
     throw new Error('Invalid database rollback marker.')
   }
   const node = ctx.nodes.self().id
-  const pending = new Map<string, LostOp[]>()
+  const pending = new Map<string, RollbackOp[]>()
   // Read the failed version's log without running any of its schema migrations.
   const discarded = new DatabaseSync(restore.discarded, { readOnly: true })
   try {
-    const scopes = discarded.prepare('SELECT scope, seq FROM versions WHERE node = ?').all(node) as Array<{ scope: string; seq: number }>
+    const scopes = discarded.prepare('SELECT DISTINCT scope FROM ops WHERE node = ?').all(node) as Array<{ scope: string }>
     const newer = discarded.prepare('SELECT id, scope, seq, lamport, at FROM ops WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq')
-    for (const { scope, seq } of scopes) {
+    for (const { scope } of scopes) {
       const seen = ctx.oplog.vector(scope)[node] ?? 0
-      if (seq > seen) pending.set(scope, newer.all(scope, node, seen) as LostOp[])
+      const missing = ctx.oplog.missingRollbackOps(newer.all(scope, node, seen) as RollbackOp[])
+      if (missing.length > 0) pending.set(scope, missing)
     }
   } finally {
     discarded.close()
   }
 
-  if (pending.size > 0 && ctx.nodes.list().length > 0) {
+  const candidates = [...pending.values()].flat()
+  ctx.oplog.deferRollback(candidates)
+  let peers = ctx.nodes.list()
+  const linked = peers.map(peer => peer.id)
+  if (candidates.length > 0 && linked.length > 0) {
     const signal = AbortSignal.timeout(10_000)
     // Node links start asynchronously. Limit time spent starting reads,
     // then let any outstanding RPC finish under the link's own timeout.
-    let peers = ctx.nodes.list()
     for (let attempt = 0; attempt < 15 && peers.some(peer => peer.state !== 'online'); attempt++) {
       await wait(200)
       peers = ctx.nodes.list()
@@ -59,10 +73,23 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
       }
     }))
   }
-  const lost = ctx.oplog.reserveLost([...pending.values()].flat(), recovery)
-  const msg = lost === 0 ? 'The update rolled back and restored the database.'
-    : `The update rolled back and ${lost} local log ${lost === 1 ? 'change was' : 'changes were'} lost because linked computers did not return them.`
-  ctx.log.write(lost === 0 ? 'info' : 'warn', UPDATE_RESTORED, { msg, data: { lost, recovery, before: restore.before } })
+  const missing = ctx.oplog.missingRollbackOps(candidates)
+  const waiting = linked.length === 0 ? [] : missing
+  const previous = saved.filter(entry => entry.recovery !== recovery)
+  if (waiting.length > 0 || previous.length < saved.length) {
+    if (waiting.length > 0) previous.push({ recovery, before: restore.before, peers: linked, ops: waiting })
+    writeJson(pendingFile, previous)
+  }
+  const lost = linked.length === 0 ? ctx.oplog.reserveLost(missing, recovery) : 0
+  const count = waiting.length
+  const msg = count > 0
+    ? `The update rolled back and ${count} local log ${count === 1 ? 'change is' : 'changes are'} pending recovery from linked computers.`
+    : lost > 0
+      ? `The update rolled back and ${lost} local log ${lost === 1 ? 'change was' : 'changes were'} lost because there were no linked computers.`
+      : 'The update rolled back and restored the database.'
+  ctx.log.write(lost > 0 || count > 0 ? 'warn' : 'info', UPDATE_RESTORED, {
+    msg, data: { lost, pending: count, recovery, before: restore.before },
+  })
   ctx.log.flush()
   rmSync(marker)
 }

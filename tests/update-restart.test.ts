@@ -1,11 +1,25 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, expect, it, vi } from 'vitest'
 import { spawn } from 'node:child_process'
-import { closeSync, openSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { openDatabase, transactor } from '../src/main/core/db'
+import { Log } from '../src/main/core/log'
+import { OpLog } from '../src/main/core/oplog'
+import { writeJson } from '../src/main/core/store'
+import { restoreMarker } from '../src/main/core/update-backup'
+import { pendingRollbackFile, recoverUpdate } from '../src/main/core/update-restore'
 import { restartAfterUpdate } from '../src/main/update-restart'
+import { sharedData } from './shared-data'
 
-vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
-vi.mock('node:fs', () => ({ openSync: vi.fn(() => 42), closeSync: vi.fn() }))
+vi.mock('node:child_process', async importOriginal => ({
+  ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn(),
+}))
+vi.mock('node:fs', async importOriginal => ({
+  ...await importOriginal<typeof import('node:fs')>(), openSync: vi.fn(() => 42), closeSync: vi.fn(),
+}))
 afterEach(() => vi.clearAllMocks())
 
 it('restarts dev detached with the same PATH and log output, without app.relaunch', async () => {
@@ -95,3 +109,52 @@ it('waits for the old PID, folder owner and port before launching', async () => 
   // The built files, not the development server.
   expect(launched).toEqual(['npm run start'])
 })
+
+it.each(['offline peer', 'no peers'])('recovers the rolled-back log with %s', async links => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-update-restore-'))
+  const ctx = new Context()
+  const restarted = new Context()
+  try {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Log, { dataDir })
+    const node = ctx.nodes.self().id
+    const before = 'a'.repeat(40)
+    const recovery = 'rolled-back-abcd.db'
+    mkdirSync(join(dataDir, 'backups'))
+    const discarded = join(dataDir, 'backups', recovery)
+    const failed = openDatabase(discarded)
+    const [missing] = new OpLog(failed, node, transactor(failed)).write('global', 'task', 't1', { name: 'Written before rollback' })
+    failed.close()
+    writeJson(restoreMarker(dataDir), { discarded, before })
+    if (links === 'offline peer') {
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'peer', name: 'Peer', state: 'offline', url: 'ws://peer', linkedAt: 1, queued: [] }])
+    }
+
+    await recoverUpdate(ctx, dataDir)
+    expect(existsSync(restoreMarker(dataDir))).toBe(false)
+    const pendingFile = pendingRollbackFile(dataDir)
+    if (links === 'no peers') {
+      expect(existsSync(pendingFile)).toBe(false)
+      expect(ctx.oplog.since('global', {})).toEqual([
+        expect.objectContaining({ id: missing!.id, seq: 1, entity: 'update-rollback-gap', field: 'lost' }),
+      ])
+      expect(ctx.oplog.vector('global')).toEqual({ [node]: 1 })
+      return
+    }
+
+    expect(ctx.oplog.since('global', {})).toEqual([])
+    const { id, scope, seq, lamport, at } = missing!
+    expect(JSON.parse(readFileSync(pendingFile, 'utf8'))).toEqual([
+      { recovery, before, peers: ['peer'], ops: [{ id, scope, seq, lamport, at }] },
+    ])
+    await sharedData(restarted, dataDir)
+    await recoverUpdate(restarted, dataDir)
+    expect(restarted.oplog.since('global', {})).toEqual([])
+    expect(restarted.oplog.write('global', 'task', 't2', { name: 'Written after restart' })).toMatchObject([{ seq: 2 }])
+    expect(restarted.oplog.vector('global')).toEqual({})
+  } finally {
+    await restarted.fiber.dispose()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+}, 10_000)
