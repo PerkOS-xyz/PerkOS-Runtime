@@ -1,6 +1,6 @@
 async function prepare({ contents, view }) {
   await contents.executeJavaScript(`(async () => {
-    const button = document.querySelector('.project-notifications-button')
+    const button = document.querySelector('.topbar .project-notifications-button')
     const tabs = document.querySelector('.desk-center-tabs')
     const status = document.querySelector('.board-builder-idle')
     const columns = document.querySelector('.board-columns')
@@ -27,6 +27,6 @@ export default ['closed', 'open'].map(state => ({
   name: `board-notifications-${state}`,
   component: 'ShotBoard',
   query: { shot: 'board', notifications: 'true' },
-  ready: '[data-shot-ready] .project-notifications-button[aria-label="37 items need you"]',
+  ready: '[data-shot-ready] .topbar .project-notifications-button[aria-label="37 items need you"]',
   prepare,
 }))

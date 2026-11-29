@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react'
+import type { CSSProperties, ReactNode, Ref } from 'react'
 import { Activity, Globe, Inbox, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -34,7 +34,7 @@ const plural = (count: number, one: string, many = `${one}s`): string => `${coun
  * opens a menu to go to a sibling or make a new one; switching business keeps
  * the section and leaves the other business's project or agent behind.
  */
-export function TopBar({ place, computer, orgs, activeOrg, projects, project, agents, agent, sparky, summary, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onProjectSettings, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
+export function TopBar({ place, computer, orgs, activeOrg, projects, project, agents, agent, sparky, summary, notifications, notificationsRef, onBusiness, onNewBusiness, onRenameBusiness, onProjects, onProject, onProjectSettings, onNewProject, onAgents, onAgent, onNewAgent, onSparky }: {
   place: Place
   /** On another computer's agent: where, such as "Builder on Mac Studio". */
   computer?: string
@@ -47,6 +47,8 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
   agent: Bot | undefined
   sparky: Bot | undefined
   summary: HomeSummary | undefined
+  notifications?: ReactNode
+  notificationsRef?: Ref<HTMLDivElement> | undefined
   onBusiness: (orgId: string) => void
   onNewBusiness: () => void
   onRenameBusiness: (org: Org) => void
@@ -145,6 +147,8 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
           Ask {sparky.name}
         </button>
       )}
+      {(notifications !== undefined || notificationsRef !== undefined) &&
+        <div className="topbar-notifications" ref={notificationsRef}>{notifications}</div>}
     </header>
   )
 }
