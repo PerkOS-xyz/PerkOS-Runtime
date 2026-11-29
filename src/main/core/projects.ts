@@ -240,6 +240,9 @@ export type WorkRecord = Partial<{
 
 /** Who does a task: an agent and the computer it is on. */
 type Assignee = { agentId: string | null; agentName: string | null; ownerNode: string | null; ownerName: string | null }
+type RouterChoice = NonNullable<Project['router']>
+interface RouterTakeover { id: string; formerNodeId: string; formerName: string }
+
 function pinFields(choice: boolean | undefined, changed: boolean, assignment: { ownerNode?: string | null; agentId?: string | null }, by?: Initiator): Record<string, unknown> {
   if (choice === undefined && !changed) return {}
   const person = by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
@@ -719,11 +722,37 @@ export class Projects extends Service {
   }
 
   router(id: string): Project['router'] {
-    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['router'] as Project['router']
-    return value && typeof value.nodeId === 'string' && typeof value.name === 'string' ? { ...value, moves: value.moves === true } : undefined
+    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['router'] as (RouterChoice & { takeover?: RouterTakeover }) | undefined
+    if (!value || typeof value.nodeId !== 'string' || typeof value.name !== 'string') return undefined
+    const { takeover: _takeover, ...router } = value
+    return { ...router, moves: router.moves === true }
   }
 
-  setRouter(id: string, router: NonNullable<Project['router']> | null): Project {
+  routerTakeover(id: string): RouterTakeover | undefined {
+    const value = field(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['router'], 'takeover')
+    const takeoverId = field(value, 'id')
+    const formerNodeId = field(value, 'formerNodeId')
+    const formerName = field(value, 'formerName')
+    if (typeof takeoverId === 'string' && typeof formerNodeId === 'string' && typeof formerName === 'string') {
+      return { id: takeoverId, formerNodeId, formerName }
+    }
+    return undefined
+  }
+
+  takeOverRouter(id: string, formerNodeId: string, winner: Pick<RouterChoice, 'nodeId' | 'name'>): void {
+    const router = this.router(id)
+    if (router?.nodeId !== formerNodeId || winner.nodeId === formerNodeId) return
+    // Computers electing the same successor to this choice share one announcement.
+    const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'router').get(id)
+    const takeoverId = createHash('sha256').update(JSON.stringify([formerNodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
+    this.saveRouter(id, { ...router, nodeId: winner.nodeId, name: winner.name }, { id: takeoverId, formerNodeId, formerName: router.name })
+  }
+
+  setRouter(id: string, router: RouterChoice | null): Project {
+    return this.saveRouter(id, router)
+  }
+
+  private saveRouter(id: string, router: RouterChoice | null, takeover?: RouterTakeover): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (router && this.isLocalOnly(id) && (router.moves || router.nodeId !== this.ctx.nodes.self().id)) {
       throw new Error('This board uses its assigned seats on this computer.')
@@ -741,6 +770,8 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(id), PROJECT, id, {
       router: router === null ? null : {
         nodeId: router.nodeId, name: router.name, moves: router.moves === true,
+        // Keep the announcement attached to the same shared write as the routing choice.
+        ...(takeover === undefined ? {} : { takeover }),
         ...(router.settings === undefined ? {} : { settings: {
           ...(excluded === undefined ? {} : { excluded: [...new Set(excluded)] }),
           ...(builders === undefined ? {} : { builders: [...new Set(builders)] }),
