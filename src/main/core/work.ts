@@ -132,6 +132,7 @@ const TIDY_FIRST_MS = 90_000
 /** Failed runs in a row before a board that runs on its own stops trying a task. */
 export const RETRIES = 2
 const EDIT_RETRIES = 2
+const EDIT_HANDOFF_RETRY = EDIT_RETRIES + 1
 /** The most tasks one plan proposes. */
 const PLAN_LIMIT = 8
 const PRIORITIES: readonly TaskPriority[] = ['High', 'Medium', 'Low']
@@ -2202,7 +2203,8 @@ export class Work extends Service {
   private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
     const retrying = resumed && task.connectionRetry !== undefined
     const keepError = retrying || (resumed && this.movingBuild(task))
-    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries: null }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: keepError ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    const editRetries = task.dispatchState === 'command_retry' && task.editRetries === EDIT_HANDOFF_RETRY ? task.editRetries : null
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: keepError ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
   }
 
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
@@ -6320,6 +6322,11 @@ export class Work extends Service {
           this.ctx.projects.record(taskId, { dispatchState: 'queued', editRetries: retries + 1, connectionRetry: null })
           run.retryBuild = true
         } else {
+          if (retries === EDIT_RETRIES) {
+            // Count the handoff as the final retry so refusing builders cannot pass the task back and forth.
+            const retry = this.ctx.projects.record(taskId, { editRetries: EDIT_HANDOFF_RETRY, connectionRetry: null })
+            if (await this.replaceBuilder(retry, project, run.controller.signal) || !this.isCurrentBuilderTask(retry)) return
+          }
           const question = 'The builder still could not edit the files after two retries. How would you like to continue?'
           const stopped = this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: question })
           const coordinator = this.ctx.get('coordinator')
@@ -6559,36 +6566,44 @@ export class Work extends Service {
 
   private readonly commandRetries = new Set<string>()
 
+  private isCurrentBuilderTask(task: Task): boolean {
+    if (this.gone()) return false
+    const latest = this.ctx.projects.task(task.id)
+    return latest !== undefined && latest.status === task.status && latest.dispatchState === task.dispatchState && latest.agentId === task.agentId
+      && latest.attempt?.runId === task.attempt?.runId && this.ctx.projects.owns(latest)
+  }
+
+  private async replaceBuilder(task: Task, project: Project, signal: AbortSignal): Promise<boolean> {
+    if (!this.isCurrentBuilderTask(task) || this.ctx.projects.boardColumns(task.projectId)) return false
+    const replacement = await this.pickAgent(task.id, false, signal)
+      .catch(this.caught('work.step', 'work.ts pick replacement builder', undefined, { taskId: task.id }))
+    if (replacement !== undefined) return true
+    signal.throwIfAborted()
+    if (!this.isCurrentBuilderTask(task)) return false
+    const moved = await this.ctx.get('scheduler')?.moveWithoutCommands(task, project, signal)
+    signal.throwIfAborted()
+    return moved === true
+  }
+
   async retryWithoutCommands(task: Task, agent: Bot, project: Project, signal = AbortSignal.timeout(125_000), runId: string = randomUUID()): Promise<void> {
     if (this.commandRetries.has(task.id)) return
     this.commandRetries.add(task.id)
-    const current = (): Task | undefined => {
-      if (this.gone()) return undefined
-      const latest = this.ctx.projects.task(task.id)
-      return latest?.status === task.status && latest.dispatchState === task.dispatchState && latest.agentId === agent.id
-        && latest.attempt?.runId === task.attempt?.runId && this.ctx.projects.owns(latest) ? latest : undefined
-    }
     try {
-      if (!current()) return
+      if (task.agentId !== agent.id || !this.isCurrentBuilderTask(task)) return
       if (this.ctx.projects.boardColumns(task.projectId)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: agent.name + ' cannot run commands.' })
         journalCommandRepair(this.ctx, task, runId, agent, false)
         return
       }
-      const replacement = await this.pickAgent(task.id, false, signal)
-        .catch(this.caught('work.step', 'work.ts pick replacement builder', undefined, { taskId: task.id }))
-      if (replacement !== undefined) {
-        journalCommandRepair(this.ctx, task, runId, agent, true)
-        if (replacement.dispatchState === 'command_retry' && !this.runs.has(task.id)) this.start(replacement.id, { kind: 'sparky' })
-        return
-      }
-      signal.throwIfAborted()
-      if (!current()) return
-      const moved = await this.ctx.get('scheduler')?.moveWithoutCommands(task, project, signal)
-      signal.throwIfAborted()
+      const replaced = await this.replaceBuilder(task, project, signal)
       if (this.gone()) return
-      if (moved) journalCommandRepair(this.ctx, task, runId, agent, true)
-      else if (current()) {
+      if (replaced) {
+        journalCommandRepair(this.ctx, task, runId, agent, true)
+        const replacement = this.ctx.projects.task(task.id)
+        if (replacement?.dispatchState === 'command_retry' && this.ctx.projects.owns(replacement) && !this.runs.has(task.id)) {
+          this.start(replacement.id, { kind: 'sparky' })
+        }
+      } else if (this.isCurrentBuilderTask(task)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: `${agent.name} cannot run commands.` })
         if (task.commandBlockId !== runId) journalCommandRepair(this.ctx, task, runId, agent, false)
       }
