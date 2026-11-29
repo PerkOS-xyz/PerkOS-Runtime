@@ -121,7 +121,8 @@
     "fsevents": true,
     "protobufjs": true,
     "@deepseek-ai/dsh-subprocess-local": true,
-    "@google/genai": false
+    "@google/genai": false,
+    "electron-winstaller": false
   },
   "overrides": {
     "undici@8": "8.12.4",
