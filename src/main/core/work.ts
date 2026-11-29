@@ -7,7 +7,7 @@ import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legac
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
 import type { UpdateRelaunch } from './auto-update'
 import { connectionDrop, connectionRetryNotice, CONNECTION_REST_MS, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
-import { FOLDER_WAIT_SUFFIX, type WorkRecord } from './projects'
+import { isFolderWait, type WorkRecord } from './projects'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
 import { journalIdentity, RunJournal } from './run-journal'
@@ -212,6 +212,7 @@ interface Run {
 type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
+type BuildFolder = { path: string; worktree?: string }
 
 function smallDocumentationTask(task: Task, project: Project, attempt: NonNullable<Task['attempt']>): boolean {
   const file = task.files?.[0]
@@ -247,7 +248,7 @@ function limitSummary(limits: ReturnType<typeof buildLimits>): string {
   return `This project merges a change by itself only up to ${number(limits.lines)} changed lines (lines added plus removed, tests included) and ${number(limits.characters)} characters of diff.${limits.reviewBudget === undefined ? '' : ` The largest reviewer reads ${number(limits.reviewBudget)} characters.`}`
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number; canSplit?: boolean }): ContextPart[] {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; plainFolder?: boolean; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number; canSplit?: boolean }): ContextPart[] {
   const { project, business, task, checkLabels = [] } = input
   const hasTests = checkLabels.includes('Tests')
   const workInstructions = hasTests
@@ -297,7 +298,7 @@ export function workContext(input: { project: Project; business: string; task: T
   return notes.concat({
     name: 'Task scope', priority: 1, required: true,
     text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
-  }, buildLimits(project).lines === 0 ? [] : [
+  }, input.plainFolder || buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
       text: [limitSummary(buildLimits(project, input.reviewBudget)),
@@ -324,10 +325,10 @@ export function workContext(input: { project: Project; business: string; task: T
     input.rules ?? '',
     input.knowledge ?? '',
     input.shots ? 'For layout proof, add .perkos/proof/shots/01-<task-code>.json with up to 8 shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The app captures only the first 8 entries in filename order. Use a unique task code and the 90-inherited- prefix for retained proof groups. Keep registry proof in 90-inherited-00-capture-registry.json. The old name 01-capture-registry.json is reserved and sorts at the same inherited position, after task proof. The app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
-    APP_OWNS_GIT,
+    input.plainFolder ? 'Work directly in the project folder. Approval completes the task without a branch, commit or pull request.' : APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
-      : `You work in the project's folder ${input.folder}. Do the task there now: ${workInstructions} Keep any proof files in .perkos/proof/. If the task limits edits to specific files, put evidence in your reply unless the task or the app explicitly asks for a proof file. Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files. After you finish, ${checkInstructions}, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
+      : `You work in the project's folder ${input.folder}. Do the task there now: ${workInstructions} Keep any proof files in .perkos/proof/. If the task limits edits to specific files, put evidence in your reply unless the task or the app explicitly asks for a proof file.${input.plainFolder ? '' : ' Never copy files from main and do not merge it yourself: when the latest main conflicts with your work, the app merges it into this folder and asks you to resolve the conflict markers in the files.'} After you finish, ${checkInstructions}, so do not give suite totals from your own run as the result. If a test fails only for you (your sandbox can block terminals, file watchers and windows), name it and say why. Reply with a short summary for review: what you changed, how you checked it, and anything left to do. Do not ask questions; state any assumption in one line at the end.`,
   ].map((text, i) => ({
     name: i === 8 ? 'Knowledge' : i === 7 ? 'Project rules' : i === 6 ? 'Earlier review notes' : i < 2 ? 'Briefs' : 'Current request',
     priority: i === 8 ? 4 : i === 7 ? 2 : i === 6 ? 2 : i < 2 ? 3 : 1,
@@ -807,7 +808,7 @@ export class Work extends Service {
           this.startTask(taskId, undefined, true)
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
-          this.ctx.projects.recordBuild(taskId, reason.endsWith(FOLDER_WAIT_SUFFIX)
+          this.ctx.projects.recordBuild(taskId, isFolderWait(reason)
             ? { status: 'Backlog', dispatchState: null, waitNotice: reason }
             : { status: 'Backlog', dispatchState: 'held', error: reason })
         }
@@ -1019,7 +1020,7 @@ export class Work extends Service {
   private busyOutsideMergeAndReview(ignoreQueued = false): boolean {
     return this.freshChecks.size > 0 || this.editOperations.size > 0 || this.shipping.size > 0 || this.retryingPullRequests.size > 0
       || [...this.runs.values()].some(run => !run.review
-        && (run.state.state !== 'queued' || (!ignoreQueued && !run.state.text?.endsWith(FOLDER_WAIT_SUFFIX))))
+        && (run.state.state !== 'queued' || (!ignoreQueued && !isFolderWait(run.state.text))))
   }
 
   private mergeTurnParked(id: string): boolean {
@@ -1869,7 +1870,7 @@ export class Work extends Service {
     let queued = 0
     for (const run of this.runs.values()) {
       if (run.state.state === 'queued') {
-        if (!run.review && !run.state.text?.endsWith(FOLDER_WAIT_SUFFIX)) queued += 1
+        if (!run.review && !isFolderWait(run.state.text)) queued += 1
       } else if (run.review) reviews += 1
       else agents += 1
     }
@@ -2051,7 +2052,8 @@ export class Work extends Service {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
-    if (!this.ctx.projects.readyFolder(task.projectId)) {
+    const checkout = this.ctx.projects.readyFolder(task.projectId)
+    if (checkout === undefined) {
       const reason = this.ctx.projects.folderWait(task.projectId)
       if (task.waitNotice !== reason) this.ctx.projects.record(taskId, { waitNotice: reason })
       throw new Error(reason)
@@ -2113,8 +2115,7 @@ export class Work extends Service {
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
     const defer = this.ctx.nodes.updater?.holdingStarts === true
-    const projectFolder = this.ctx.projects.project(task.projectId)?.folder
-    const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && projectFolder !== undefined
+    const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
       && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
     if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
       this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.' }, by)
@@ -2490,6 +2491,17 @@ export class Work extends Service {
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
     const worktree = task.worktree
+    if (reviewer && worktree === undefined && this.currentReviewerApproval(task)) {
+      const checkout = this.ctx.projects.readyFolder(task.projectId)
+      if (checkout !== undefined && checkout.common === undefined) {
+        this.ctx.projects.recordApproval(task, by)
+        const done = this.done(this.ctx.projects.record(taskId, {
+          status: 'Done', feedback: null, error: null, reviewNotice: null, approvalBy: 'reviewer', journalDecision: 'approved',
+        }, by, { via: 'none' }))
+        this.ctx.get('projectChat')?.report(done)
+        return done
+      }
+    }
     if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
       if (reviewer) return task
       this.ctx.projects.recordApproval(task, by)
@@ -4192,6 +4204,7 @@ export class Work extends Service {
 
   private async reviewPass(): Promise<void> {
     if (this.gone() || this.braked() || this.ctx.nodes.updater?.applying) return
+    const self = this.ctx.nodes.self().id
     for (const project of this.ctx.projects.list()) {
       const workflow = this.ctx.projects.boardColumns?.(project.id) !== undefined
       const reviews = this.ctx.projects.reviewSummaries(project.id)
@@ -4365,7 +4378,7 @@ export class Work extends Service {
           // A look is a report for after the merge, not a question: the person is not asked and the merge goes on.
           if (look !== undefined) this.ctx.get('log')?.write('info', 'review.look_approved', { projectId: project.id, taskId: task.id, taskCode: task.code, reviewId: record.id, msg: look.note, data: { reviewId: record.id, look: look.note } })
           // Consume the attempt before any asynchronous work: only its owner ships it once.
-          if (!task.worktree || this.merging.has(task.id)) continue
+          if (this.merging.has(task.id) || (!task.worktree && project.plainFolderHost !== self)) continue
           if (task.pushRepo === undefined) {
             void this.approve(task.id, true).catch(this.caught('work.review', 'work.ts reviewer approval without push destination', undefined, { taskId: task.id }))
             continue
@@ -5115,7 +5128,7 @@ export class Work extends Service {
   /** @returns whether the agent works a task now, or has one ready to run. */
   busy(agentId: string): boolean {
     return [...this.runs.values()].some(run => run.state.agentId === agentId
-      && !(run.state.state === 'queued' && run.state.text?.endsWith(FOLDER_WAIT_SUFFIX)))
+      && !(run.state.state === 'queued' && isFolderWait(run.state.text)))
       || [...this.planning.values()].some(run => run.agentId === agentId)
   }
 
@@ -5325,7 +5338,7 @@ export class Work extends Service {
     if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
     else {
       try { this.start(taskId, from) } catch (error) {
-        if (!(error instanceof Error && error.message.endsWith(FOLDER_WAIT_SUFFIX))) throw error
+        if (!(error instanceof Error && isFolderWait(error.message))) throw error
         this.ctx.projects.record(taskId, { status: 'Backlog', waitNotice: error.message }, from)
       }
     }
@@ -5478,8 +5491,8 @@ export class Work extends Service {
         }
         continue
       }
-      if (task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX)) this.ctx.projects.record(id, { waitNotice: null })
-      if (run.state.text?.endsWith(FOLDER_WAIT_SUFFIX)) {
+      if (isFolderWait(task.waitNotice)) this.ctx.projects.record(id, { waitNotice: null })
+      if (isFolderWait(run.state.text)) {
         run.state.text = ''
         this.push(true)
       }
@@ -5654,11 +5667,10 @@ export class Work extends Service {
     let identity: RuntimeIdentity = { model: '' }
     const start = async (): Promise<void> => {
       run.state.state = 'working'
-      let worktree: string | undefined
+      let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
-        const prepared = await this.prepareBuild(task, run)
-        if (prepared === undefined) return
-        worktree = prepared.worktree
+        buildFolder = await this.prepareBuild(task, run)
+        if (buildFolder === undefined) return
         if (run.preflightInBacklog) {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
@@ -5730,8 +5742,8 @@ export class Work extends Service {
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
       this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
-      if (agent !== undefined && picked !== undefined && attempt !== undefined) {
-        await this.work(run, attempt, agent, picked, worktree, journalRun, update => { identity = update }, () => { failed = true })
+      if (agent !== undefined && picked !== undefined && attempt !== undefined && buildFolder !== undefined) {
+        await this.work(run, attempt, agent, picked, buildFolder, journalRun, update => { identity = update }, () => { failed = true })
       } else { failed = true }
     }
     void start().catch(error => {
@@ -5794,7 +5806,7 @@ export class Work extends Service {
     })
   }
 
-  private async prepareBuild(task: Task, run: Run): Promise<{ worktree: string } | undefined> {
+  private async prepareBuild(task: Task, run: Run): Promise<BuildFolder | undefined> {
     const { id, projectId } = task
     const { signal } = run.controller
     const folder = this.ctx.projects.project(projectId)?.folder
@@ -5852,6 +5864,7 @@ export class Work extends Service {
     const dependency = this.dependencyNotice(task)
     if (dependency !== undefined) return wait(dependency)
     if (folder === undefined || projectCheckout === undefined) return wait(this.ctx.projects.folderWait(projectId))
+    if (projectCheckout.common === undefined) return { path: projectCheckout.path }
     try {
       const repo = await gitStatus(folder)
       if (!current() || signal.aborted) return
@@ -5925,7 +5938,7 @@ export class Work extends Service {
       const newWait = this.dependencyNotice(ready)
       if (newWait !== undefined) return wait(newWait)
       if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
-      return { worktree }
+      return { path: folder, worktree }
     } catch (error) {
       if (error instanceof CommitSecretError) {
         const file = error.matches[0]!.path
@@ -5971,7 +5984,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, worktree: string | undefined, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -5987,15 +6000,12 @@ export class Work extends Service {
     try {
       const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id) ?? ''
       const checkout = this.ctx.projects.readyFolder(project.id)
-      if (checkout === undefined) {
+      if (checkout === undefined || (worktree === undefined ? checkout.path !== path || checkout.common !== undefined
+        : folderRepository(worktree)?.common !== checkout.common || checkout.common === undefined)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
-      if (worktree === undefined || folderRepository(worktree)?.common !== checkout.common) {
-        this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
-        return
-      }
-      const folder = worktree
+      const folder = worktree ?? path
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = await readChecks(folder, checkout.path).catch(() => [])
@@ -6018,7 +6028,7 @@ export class Work extends Service {
         return
       }
       // Setup reads the checked checkout configuration and runs in the task worktree.
-      await runWorktreeSetup({ projectRoot: checkout.path, worktreePath: folder, signal: seatTools?.signal ?? run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
+      if (worktree !== undefined) await runWorktreeSetup({ projectRoot: checkout.path, worktreePath: worktree, signal: seatTools?.signal ?? run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
       if (this.gone()) return
       const shots = await hasShotScript(folder)
       if (this.gone()) return
@@ -6026,14 +6036,14 @@ export class Work extends Service {
       const reviewBudget = await this.largestReviewBudget(promptTask, project)
       const limits = buildLimits(project, reviewBudget)
       // Silent: a tree that cannot be read only means the run is not compared with one; nothing is lost.
-      const before = await reviewedTree(folder).catch(() => undefined)
+      const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
-      const canSplit = task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
-      const context = workContext({ canSplit, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), folder })
+      const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), folder })
       const latestCheckout = this.ctx.projects.readyFolder(project.id)
       if (latestCheckout?.path !== checkout.path || latestCheckout.common !== checkout.common
-        || folderRepository(folder)?.common !== checkout.common) {
+        || (worktree !== undefined && folderRepository(worktree)?.common !== checkout.common)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
@@ -6175,7 +6185,7 @@ export class Work extends Service {
       const finished = this.ctx.projects.task(taskId)
       if (finished?.status !== 'In progress' || finished.agentId !== agent.id || !this.ctx.projects.owns(finished)) return
       let sizeNotice: string | undefined
-      const empty = worktree === undefined || changeSize?.files === 0
+      const empty = changeSize?.files === 0
       if (proposal?.action === 'split' && (empty || changeSize !== undefined) && canSplit) {
         const note = empty ? `The builder judged the task too large before editing. ${limitSummary(limits)}`
           : `The builder handed in a first part: ${changeSize!.chars} characters, ${changeSize!.lines} changed lines, ${changeSize!.files} files.`
@@ -6203,15 +6213,14 @@ export class Work extends Service {
       }
       // The project's own checks run on the work before the person sees it.
       // Match evidence from configured checks and captures, with capture metadata for this attempt.
-      const checkFolder = worktree ?? (neededProof.length ? folder : undefined)
-      const checked = checkFolder === undefined ? undefined : await this.check(run, checkFolder, project, checkFields, {
+      const checked = await this.check(run, folder, project, checkFields, {
         taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
         attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
-      })
+      }, worktree !== undefined)
       if (this.gone()) return
-      const proof = checked === undefined ? undefined : [...merge, ...checked]
+      const proof = [...merge, ...checked]
       if (proposal === undefined) {
-        const mismatches = await resultMismatches(answer, worktree, checked ?? [])
+        const mismatches = await resultMismatches(answer, worktree, checked)
         if (this.gone()) return
         run.controller.signal.throwIfAborted()
         const current = this.ctx.projects.task(taskId)
@@ -6224,7 +6233,7 @@ export class Work extends Service {
             status: repeated ? 'Backlog' : 'In progress', dispatchState: repeated ? 'held' : 'queued',
             journalDecision: 'sent-back', feedbackBy: 'sparky', feedback, result: answer.trim(),
             sendBackNotes: [...(current.sendBackNotes ?? []), feedback.slice(0, 4000)].slice(-8),
-            error: repeated ? feedback : null, ...(proof === undefined ? {} : { proof }),
+            error: repeated ? feedback : null, proof,
           })
           if (!repeated) run.retryBuild = true
           return
@@ -6244,7 +6253,7 @@ export class Work extends Service {
       if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
         ...issue,
-        path: checked?.some(check => suppliesBlockedProof(check, issue.command)) ? 'app' : 'person',
+        path: checked.some(check => suppliesBlockedProof(check, issue.command)) ? 'app' : 'person',
       }))
       const personNotice = project.review !== 'reviewer' ? blockedProofNotice(blockedProof) : undefined
       const notice = sizeNotice ?? personNotice
@@ -6253,7 +6262,7 @@ export class Work extends Service {
         ...(ready.feedbackBy === 'sparky' && ready.feedback?.startsWith(RESULT_MISMATCH) ? { feedback: null, feedbackBy: null } : {}),
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
         ...(notice === undefined ? (ready.reviewNotice === PERSON_SENT_BACK ? { reviewNotice: null } : {}) : { reviewNotice: notice, reviewRetry: null }),
-        ...(proof === undefined ? {} : { proof }),
+        proof,
       }, { kind: 'agent', agentId: agent.id })
       for (const issue of blockedProof) {
         this.ctx.get('log')?.write('info', 'review.blocked_proof', { ...taskJournal(reviewed), data: { ...issue } })
@@ -6472,7 +6481,7 @@ export class Work extends Service {
    * Run the project's checks on a task's worktree, showing each on its card.
    * A check list that cannot be read is a failed check, not lost work.
    */
-  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun): Promise<TaskProof[]> {
+  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun, repository: boolean): Promise<TaskProof[]> {
     // An empty check pass need not wait behind a runtime update that is waiting for this build to finish.
     // Silent: runChecks reports an unreadable check list during the normal check pass.
     const checks = await readChecks(worktree, project.folder).catch(() => undefined)
@@ -6487,7 +6496,7 @@ export class Work extends Service {
       }, async ({ workers }) => {
         let proof: TaskProof[]
         // Silent: without a tree the proof is kept unpinned, so it is checked again later; nothing is lost.
-        const tree = await reviewedTree(worktree).catch(() => undefined)
+        const tree = repository ? await reviewedTree(worktree).catch(() => undefined) : undefined
         let suiteFailed = false
         try {
           const projectRoot = project.folder
@@ -6505,7 +6514,7 @@ export class Work extends Service {
           }
           const local = {
             folder: worktree,
-            cache: this.checkCache,
+            cache: repository ? this.checkCache : undefined,
             proofProducer: 'build' as const,
             expectedTree: tree,
             checkMinutes: project.checkMinutes,

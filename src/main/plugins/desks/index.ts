@@ -10,7 +10,7 @@
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project } from '../../../shared/contract'
-import { type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
@@ -22,7 +22,6 @@ import type {} from '../../core/orgs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
-import { socialVideoDesk, socialVideoTags } from './releases'
 import { DeskCatalogue } from './catalogue'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
@@ -44,7 +43,6 @@ export const AT_THE_COMPUTER = 'Who merges, merging after approval and what happ
 export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
-  private readonly releaseDesks = new Map<string, Promise<Desk>>()
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
   private readonly activations: PluginActivations
@@ -215,21 +213,9 @@ export class Desks extends Service {
     }
   }
 
-  socialVideoReleases(): Promise<string[]> {
-    return socialVideoTags(this.fetcher)
-  }
-
-  chosenDesk(id: string, version?: number): Desk | Promise<Desk> {
-    if (!id.startsWith('social-video@')) return this.get(id, version)
-    let desk = this.releaseDesks.get(id)
-    if (!desk) {
-      desk = socialVideoDesk(this.fetcher, id.slice('social-video@'.length)).catch(error => {
-        this.releaseDesks.delete(id)
-        throw error
-      })
-      this.releaseDesks.set(id, desk)
-    }
-    return desk
+  chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
+    const desk = this.get(id, version)
+    return desk.repository && typeof desk.release === 'string' ? this.catalogue.openRelease(desk, desk.repository, refreshRelease) : desk
   }
 
   picker(): Promise<DeskPickerCatalogue> {
@@ -280,16 +266,20 @@ export class Desks extends Service {
    * @returns the project, and the agents made for its seats.
    * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
    */
-  async create(input: { deskId: string; version?: number; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
-    const desk = await this.chosenDesk(input.deskId)
-    if (input.version !== undefined && desk.version !== input.version) throw new Error('This desk has changed. Open the desk again to start a project.')
+  async create(input: { deskId: string; version?: number; release?: DeskRelease; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
+    const desk = await this.chosenDesk(input.deskId, undefined, false)
+    const release = typeof desk.release === 'object' ? desk.release : undefined
+    if ((input.version !== undefined && desk.version !== input.version) ||
+      (input.release !== undefined && (input.release.tag !== release?.tag || input.release.commit !== release?.commit))) {
+      throw new Error('This desk has changed. Open the desk again to start a project.')
+    }
     let answers: DeskAnswers
     try {
       answers = checkAnswers(desk, input.answers)
     } catch (error) {
       throw error instanceof DeskError ? new Error(error.message) : error
     }
-    if (desk.release && desk.pluginsLock && this.plugins) await this.plugins.resolveLock(desk.pluginsLock)
+    if (release && desk.pluginsLock && this.plugins) await this.plugins.resolveLock(desk.pluginsLock)
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
     if (desk.columns) {
@@ -319,7 +309,7 @@ export class Desks extends Service {
     const self = this.ctx.nodes.self()
     const made: Bot[] = []
     const goal = [answerFor(desk, answers, 'project.goal'), ...desk.steps.flatMap(step => step.questions.flatMap(question =>
-      (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith('social-video.') && answers.values[question.id]
+      (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith(DESK_CONTEXT_PREFIX) && answers.values[question.id]
         ? [`${question.label}: ${answers.values[question.id]}`] : []))].filter(Boolean).join('\n')
     const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal }, desk.columns !== undefined)
     try {

@@ -25,7 +25,7 @@ import { waitingFor } from '../../shared/tasks'
 
 export { waitingFor }
 import type {} from './nodes'
-import { FOLDER_WAIT_SUFFIX } from './projects'
+import { isFolderWait } from './projects'
 import type {} from './work'
 
 declare module '@deepseek-ai/cordis' {
@@ -181,7 +181,7 @@ export class Scheduler extends Service {
           : supportsRemoteAccess(project, remote, bot.runtime, remote?.agents.find(agent => agent.id === bot.id && agent.runtime === bot.runtime)?.accessLevels))
         && !(local && this.ctx.work.busy(bot.id))
         && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
-        && !states.some(state => state.agentId === bot.id && !(state.state === 'queued' && state.text?.endsWith(FOLDER_WAIT_SUFFIX)))
+        && !states.some(state => state.agentId === bot.id && !(state.state === 'queued' && isFolderWait(state.text)))
         && !reservations.has(bot.id))
         .flatMap(bot => {
           const reason = buildAgentExclusion(project, computer.id, bot.id)
@@ -283,7 +283,7 @@ export class Scheduler extends Service {
         continue
       }
       for (const task of waitingHere) {
-        if (task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX)) this.ctx.projects.record(task.id, { waitNotice: null })
+        if (isFolderWait(task.waitNotice)) this.ctx.projects.record(task.id, { waitNotice: null })
       }
       const waiting = waitingFor(board)
       for (const task of board) {
@@ -429,7 +429,7 @@ export class Scheduler extends Service {
           // A task that cannot start here waits for the person instead of being tried on every look.
           if (this.ctx.projects.task(task.id)?.ownerNode === self) {
             const reason = error instanceof Error ? error.message : String(error)
-            this.ctx.projects.record(task.id, reason.endsWith(FOLDER_WAIT_SUFFIX)
+            this.ctx.projects.record(task.id, isFolderWait(reason)
               ? { waitNotice: reason } : { dispatchState: 'failed', error: reason })
           }
         }

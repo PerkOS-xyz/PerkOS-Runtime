@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { HomeWorkload } from '../../../shared/contract'
-import { BUILD_AGENT_EXCLUDED, whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, PLAIN_FOLDER_ELSEWHERE, whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
 import { builderAllowance } from '../builder-allowance'
 import { builderHoldLine } from './builderHoldLine'
 
@@ -46,6 +46,7 @@ function takesLine(code: DestinationReason | null | undefined, project?: string)
     excluded: `excluded from ${project}`,
     'merger never builds': `it merges ${project} and never builds`,
     'no folder': `${project} has no folder there`,
+    [PLAIN_FOLDER_ELSEWHERE]: PLAIN_FOLDER_ELSEWHERE,
     'held there': `${project} holds new tasks there`,
     'no builder': project === undefined ? 'no builder there' : `no builder for ${project} there`,
     'on trial': 'on trial, one moved task at a time until one is Done',

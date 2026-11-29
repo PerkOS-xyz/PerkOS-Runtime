@@ -95,7 +95,7 @@ it('preserves the protected call lists', () => {
     'projects.setFolderPath', 'projects.clearFolder', 'projects.folderStart', 'projects.folderJob', 'projects.folderCancel', 'projects.folderDecide',
     'chats.setFolderPath', 'chats.clearFolder',
     'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
-    'desks.create', 'desks.socialVideoReleases', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
+    'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'projects.shareRepository',

@@ -2,9 +2,12 @@ import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { CoreEvent } from '../src/shared/contract'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CoreEvent, Task } from '../src/shared/contract'
+import { PLAIN_FOLDER_ELSEWHERE } from '../src/shared/routing'
+import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
+import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
@@ -12,7 +15,10 @@ import { Projects } from '../src/main/core/projects'
 import { sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Scheduler } from '../src/main/core/scheduler'
 import { Work } from '../src/main/core/work'
+import { Desks } from '../src/main/plugins/desks'
+import * as router from '../src/main/plugins/router'
 import { CLAUDE_ASK_TOOLS, CLAUDE_CODE, CODEX, type ReadState, unwrapShell } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 let dataDir: string
@@ -188,6 +194,44 @@ describe('a project in a folder', () => {
     const again = ctx.projects.createTask({ projectId: project.id, name: 'About page', agentId: coderBot.id })
     expect(() => ctx.work.start(again.id)).toThrow('Choose it in the project’s Folders.')
     expect(ctx.projects.task(again.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining('Choose it in the project’s Folders.') })
+  })
+
+  it('lets the local router and scheduler assign and run a plain-folder task and refuses a linked assignment', async () => {
+    await ctx.plugin(Brakes)
+    await ctx.plugin(router, { dataDir })
+    await ctx.plugin(Desks)
+    const self = ctx.nodes.self()
+    const linked = { id: 'linked', name: 'Studio', state: 'online' as const, url: '', queued: [], linkedAt: 0 }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([linked])
+    const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(true)
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      const { project, agents } = await ctx.desks.create({
+        deskId: 'theme-studio', orgId: ctx.orgs.defaultOrg().id, atTheWindow: true,
+        answers: {
+          values: { folder: repo, name: 'Theme Studio', goal: 'Make a dark café theme without a logo.' },
+          seats: { designer: { create: { name: 'Designer', runtime: 'coder' } }, reviewer: { create: { name: 'Reviewer', runtime: 'coder' } } },
+          power: { 'project.review': 'person' },
+        },
+      })
+      const builder = agents.find(agent => agent.role === 'builder')!
+      const { handlers } = api
+      const draft = { projectId: project.id, name: 'Create a theme' }
+      await expect(handlers['tasks.create']!({ ...draft, ownerNode: linked.id })).rejects.toThrow(PLAIN_FOLDER_ELSEWHERE)
+      expect(call).not.toHaveBeenCalled()
+      expect(ctx.router.overview().projects[0]?.whyNot[linked.id]).toBe(PLAIN_FOLDER_ELSEWHERE)
+      expect(ctx.router.status().projects[project.id]?.folder).toBe(true)
+
+      const task = await handlers['tasks.create']!({ ...draft, ownerNode: self.id }) as Task
+      expect(task.agentId).toBeUndefined()
+      await ctx.plugin(Scheduler)
+      await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(requests.at(-1)?.workspace?.folder).toBe(realpathSync(repo))
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: self.id, agentId: builder.id })
+      const done = await handlers['tasks.approve']!(task.id) as Task
+      expect(done.status).toBe('Done')
+      expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
+    } finally { api.dispose() }
   })
 })
 

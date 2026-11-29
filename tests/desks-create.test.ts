@@ -158,16 +158,20 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
   const lock = readFileSync(fixture('plugins.lock'), 'utf8')
   const tag = 'v0.1.0'
   const commit = '7'.repeat(40)
+  const deskId = 'social-video'
   const releaseRepo = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
   const releaseApi = `https://api.github.com/repos/${releaseRepo}`
   const releaseFiles = `https://raw.githubusercontent.com/${releaseRepo}/${commit}`
   const assets = new Map(['ffmpeg', 'impeccable'].map(id => [
     `${PLUGIN_CATALOGUE_SOURCE}/releases/download/${id}@0.1.0/plugin.zip`, readFileSync(fixture(`${id}.zip`)),
   ]))
+  const catalogue = deskApi([{ ...development, id: deskId, name: 'Social Video', repository: `https://github.com/${releaseRepo}`, release: tag }])
   const fetcher: typeof fetch = async url => {
     const address = String(url)
+    if (address.startsWith('https://api.perkos.xyz/desk-templates')) return catalogue(url)
+    if (address === `${releaseApi}/releases?per_page=20`) return Response.json([{ tag_name: tag, draft: false }])
     if (address === `${releaseApi}/releases/tags/${tag}`) return Response.json({ tag_name: tag, draft: false })
-    if (address === `${releaseApi}/commits/${tag}`) return Response.json({ sha: commit })
+    if (address === `${releaseApi}/commits/tags/${tag}`) return Response.json({ sha: commit })
     if (address === `${releaseFiles}/desk.json`) return new Response(deskJson)
     if (address === `${releaseFiles}/plugins.lock`) return new Response(lock)
     const asset = assets.get(address)
@@ -246,7 +250,7 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
     ctx.effect(() => ctx.runtimes.add(runtime))
     await ctx.plugin(Chats, { dataDir })
     await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-    const deskId = `social-video@${tag}`
+    expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: deskId, name: 'Social Video' })])
     const desk = await ctx.desks.chosenDesk(deskId)
     const { project } = await ctx.desks.create({ deskId, orgId: ctx.orgs.active(), atTheWindow: true,
       answers: {
@@ -322,13 +326,84 @@ function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find
   return vi.fn<typeof fetch>(async url => {
     const id = String(url).split('/').at(-1)!
     return id === 'desk-templates'
-      ? Response.json({ ok: true, format: 1, desks: list.map(deskCard) })
+      ? Response.json({ ok: true, format: 1, desks: list.map(desk => ({ ...deskCard(desk), repository: desk.repository, release: desk.release })) })
       : Response.json({ ok: true, desk: detail(id) })
   })
 }
 
 describe('reading the PerkOS catalogue', () => {
-  it.skipIf(process.platform === 'win32')('installs one Social Video release and activates only each seat’s available tools', async () => {
+  it('installs the newest published desk when the catalogue tag hint is missing', async () => {
+    const path = 'PerkOS-xyz/PerkOS-Desk-Research'
+    const api = `https://api.github.com/repos/${path}`
+    const repositoryUrl = `https://github.com/${path}`
+    const listing = { ...development, id: 'research', name: 'Research', repository: repositoryUrl, release: 'v9.9.9' }
+    const empty = { ...listing, id: 'archive', repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Archive' }
+    const invalid = { ...listing, id: 'outside', repository: 'https://github.com/Other/PerkOS-Desk-Outside' }
+    const descriptor = { ...development, id: listing.id, name: listing.name, version: 3 }
+    const lock = JSON.stringify({ source: PLUGIN_CATALOGUE_SOURCE, plugins: {} })
+    const tag = 'v1.10.0'
+    const release = { tag, commit: '1'.repeat(40) }
+    let commit = release.commit
+    let deskFile = descriptor
+    let lockFile = lock
+    // Source metadata can live on the cards alone.
+    const catalogue = deskApi([listing, empty, invalid], id => ({ ...descriptor, id, version: listing.version }))
+    const fetcher = vi.fn<typeof fetch>(async url => {
+      const address = String(url)
+      if (address.startsWith('https://api.perkos.xyz/desk-templates')) return catalogue(url)
+      if (address === 'https://api.github.com/repos/PerkOS-xyz/PerkOS-Desk-Archive/releases?per_page=20') return Response.json([])
+      if (address === `${api}/releases?per_page=20`) return Response.json([
+        { tag_name: 'v4.0.0', draft: true },
+        { tag_name: 'v3.0.0-preview', draft: false },
+        { tag_name: 'v1.2.0', draft: false, published_at: '2026-11-01T12:00:00Z' },
+      ], { headers: { Link: `<${api}/releases?per_page=20&page=2>; rel="next"` } })
+      if (address === `${api}/releases?per_page=20&page=2`) return Response.json([
+        { tag_name: tag, draft: false, published_at: '2026-11-02T12:00:00Z' },
+      ])
+      if (address === `${api}/releases/tags/${tag}`) return Response.json({ tag_name: tag, draft: false })
+      if (address === `${api}/commits/tags/${tag}`) return Response.json({ sha: commit })
+      if (address === `https://raw.githubusercontent.com/${path}/${commit}/desk.json`) return Response.json(deskFile)
+      if (address === `https://raw.githubusercontent.com/${path}/${commit}/plugins.lock`) return new Response(lockFile)
+      throw new Error(`Unexpected request ${address}`)
+    })
+    const ctx = await core(undefined, fetcher)
+    const journal = vi.spyOn(ctx.log, 'write')
+    const windowApi = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
+    const client = buildApi(call, () => () => {})
+    try {
+      expect(await client.desks.picker()).toEqual({ desks: [deskCard(listing), { ...deskCard(empty), unavailable: 'No published release.' }] })
+      expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('repository') } })
+      expect(fetcher.mock.calls.every(([url]) => !String(url).includes('/repos/Other/'))).toBe(true)
+      await expect(client.desks.get(empty.id)).rejects.toThrow('No published release.')
+      await expect(client.desks.get(invalid.id)).rejects.toThrow('This computer does not have that desk.')
+      expect(windowApi.handlers).not.toHaveProperty('desks.socialVideoReleases')
+
+      deskFile = { ...descriptor, id: 'wrong-desk' }
+      await expect(client.desks.get(listing.id)).rejects.toThrow('does not match its public desk listing')
+      deskFile = descriptor
+      lockFile = '{}'
+      await expect(client.desks.get(listing.id)).rejects.toThrow('pluginsLock')
+      lockFile = lock
+      const opened = await client.desks.get(listing.id)
+      expect(opened).toMatchObject({ ...descriptor, repository: repositoryUrl, release, pluginsLock: lock })
+      const input = { deskId: opened.id, version: opened.version, release, orgId: ctx.orgs.active(),
+        answers: { values: { name: 'Research project', folder: plainFolder(), goal: 'Study the data.' },
+          seats: { builder: { create: { name: 'Researcher', runtime: 'fake' } } }, power: {} } }
+      commit = '2'.repeat(40)
+      await expect(client.desks.create(input)).rejects.toThrow('This desk has changed.')
+      expect(ctx.projects.list()).toEqual([])
+      commit = release.commit
+      const { project } = await client.desks.create(input)
+      expect(project.desk?.descriptor).toEqual(opened)
+      expect(fetcher.mock.calls.every(([url]) => !String(url).includes(listing.release))).toBe(true)
+    } finally {
+      windowApi.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('installs a repository release and activates only each seat’s available tools', async () => {
     const dataDir = catalogueFolder()
     const folder = plainFolder()
     const origin = repository()
@@ -364,7 +439,7 @@ case "$1" in
 esac
 `, { mode: 0o700 })
     const descriptor = {
-      ...development, id: 'social-video', name: 'Social Video', version: '0.1.0',
+      ...development, id: 'edit-studio', name: 'Edit Studio', version: '0.1.0',
       seats: [
         { id: 'editor', role: 'builder', name: 'Editor', uses: ['video.trim'] },
         { id: 'writer', role: 'builder', name: 'Writer', uses: [] },
@@ -375,13 +450,18 @@ esac
         { id: 'app-window', kind: 'text', fills: 'appWindow', label: 'Window', required: true },
       ] }],
     }
+    const repositoryUrl = 'https://github.com/PerkOS-xyz/PerkOS-Desk-Edit-Studio'
+    const api = 'https://api.github.com/repos/PerkOS-xyz/PerkOS-Desk-Edit-Studio'
+    const raw = `https://raw.githubusercontent.com/PerkOS-xyz/PerkOS-Desk-Edit-Studio/${commit}`
+    const catalogue = deskApi([{ ...development, id: descriptor.id, name: descriptor.name, repository: repositoryUrl, release: tag }])
     const fetcher = vi.fn<typeof fetch>(async url => {
       const path = String(url)
-      if (path.endsWith('/releases?per_page=20')) return Response.json([{ tag_name: tag, draft: false }])
-      if (path.endsWith(`/releases/tags/${tag}`)) return Response.json({ tag_name: tag, draft: false })
-      if (path.endsWith(`/commits/${tag}`)) return Response.json({ sha: commit })
-      if (path.endsWith(`/${commit}/desk.json`)) return Response.json(descriptor)
-      if (path.endsWith(`/${commit}/plugins.lock`)) return new Response(lock)
+      if (path.startsWith('https://api.perkos.xyz/desk-templates')) return catalogue(url)
+      if (path === `${api}/releases?per_page=20`) return Response.json([{ tag_name: tag, draft: false }])
+      if (path === `${api}/releases/tags/${tag}`) return Response.json({ tag_name: tag, draft: false })
+      if (path === `${api}/commits/tags/${tag}`) return Response.json({ sha: commit })
+      if (path === `${raw}/desk.json`) return Response.json(descriptor)
+      if (path === `${raw}/plugins.lock`) return new Response(lock)
       throw new Error(`Unexpected request ${path}`)
     })
     const ctx = await core(dataDir, fetcher)
@@ -393,8 +473,8 @@ esac
       ctx.effect(() => ctx.runtimes.add(runtime))
       await ctx.plugin(Chats, { dataDir })
       await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-      expect(await ctx.desks.socialVideoReleases()).toEqual([tag])
-      const selector = `social-video@${tag}`
+      expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: descriptor.id, name: descriptor.name })])
+      const selector = descriptor.id
       expect(await ctx.desks.chosenDesk(selector)).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
       const { project } = await ctx.desks.create({ deskId: selector, version: 1, orgId: ctx.orgs.active(), atTheWindow: true,
         answers: { values: { 'project-name': 'Video', 'product-folder': folder, 'app-window': 'Fixture window' },
