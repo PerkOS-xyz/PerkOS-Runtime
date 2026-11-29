@@ -487,7 +487,7 @@ export class RemoteAccess {
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.linkRouter === true ? { linkRouter: true } : {}),
-        } : { peer: nodeId }),
+        } : { peer: nodeId, ...(paired?.account === undefined ? {} : { sameAccount: true }) }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
         },

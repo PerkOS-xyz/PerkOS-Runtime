@@ -99,6 +99,8 @@ export interface ApiHost {
   buildTasks?: boolean
   /** With `scope` coordinate: the person let this device link computers and choose the router (Settings, Devices). */
   linkRouter?: boolean
+  /** With `peer`: this linked computer was let in by the account, so the same person owns it. */
+  sameAccount?: boolean
   workProjectId?: string
   deviceId?: string
   /** The name a paired phone or browser was given, for the journal of who set a step going. */
@@ -167,6 +169,8 @@ export const COORDINATOR_AGENT_CALLS: ReadonlySet<string> = new Set(['bots.creat
 export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'dailyTokens', 'instructions'] as const
 
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
+export const COORDINATOR_NO_ROUTER = 'This coordinator may not choose another computer as router. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
+export const ROUTER_FROM_OWN_COMPUTER = 'Only a linked computer of the same person, allowed to change folders and settings, can ask this computer to route a project.'
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
 const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
@@ -999,6 +1003,31 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         projectId: project.id, by, data: { field: action.field, value: action.value },
       })
       return projectSettings(updated)
+    },
+    // A coordinator the person let link computers chooses another linked computer as router: that computer takes it.
+    'projects.routeTo': async (id, node) => {
+      requireCoordinator()
+      if (!paired || host.linkRouter !== true) throw new Error(COORDINATOR_NO_ROUTER)
+      const project = projectForAction(id)
+      const nodeId = text(node, 'computer')
+      const self = ctx.nodes.self()
+      let result: unknown
+      if (nodeId === self.id) result = projectSettings(projectActions['projects.setRouter'](project.id, { here: true }) as Project)
+      else {
+        if (!ctx.nodes.list().some(each => each.id === nodeId)) throw new Error('Choose a computer linked to this one.')
+        result = await ctx.nodes.call(nodeId, 'projects.takeRouter', [project.id], through())
+      }
+      ctx.get('log')?.write('info', 'project.setting_changed', { projectId: project.id, by, data: { field: 'router', value: nodeId } })
+      return result
+    },
+    // The computer asked to route: only another computer of the same person, allowed to change folders and settings.
+    'projects.takeRouter': id => {
+      const grant = host.peer === undefined ? undefined : linkGrants.get(ctx.root)?.(host.peer)
+      if (host.peer === undefined || host.sameAccount !== true || grant === undefined || agent || viewOnly
+        || !linkCall(ctx, grant, 'projects.takeRouter', [id]).allowed || !grant.may.includes('change folders and settings')) {
+        throw new Error(ROUTER_FROM_OWN_COMPUTER)
+      }
+      return projectSettings(projectActions['projects.setRouter'](text(id, 'project'), { here: true }) as Project)
     },
     'projects.closeCurrentCycle': (id, number) => {
       requireCoordinator()
