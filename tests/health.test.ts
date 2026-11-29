@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
@@ -31,6 +32,9 @@ import { freePort } from './free-port'
 import { legacyComputer, linkComputers } from './link-fixture'
 import { projectWithCheckout, sharedData } from './shared-data'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
+
+const focusedWindow = vi.hoisted(() => vi.fn())
+vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [], getFocusedWindow: focusedWindow } }))
 
 // Each machine opens a SQLite database and replays its journal on disk.
 vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
@@ -80,6 +84,57 @@ it('reads local main-thread warnings from the journal for Health', async () => {
   ctx.log.write('warn', MAIN_THREAD_BUSY, { data })
   expect((await ctx.health.report()).mainThreadWarnings).toEqual([{ ...data, at: expect.any(Number) }])
   expect((await ctx.health.report(Date.now() + 86_401_000)).mainThreadWarnings).toEqual([])
+})
+
+it('uses local journal samples to open, update and clear memory warnings on an idle project', async () => {
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-28T12:00:00Z') })
+  const { ctx } = await machine({ everyMs: 0 })
+  const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Idle project' })
+  const name = ctx.nodes.self().name
+  let view = 'Sparky PM'
+  const executeJavaScriptInIsolatedWorld = vi.fn(async (_world: number, [{ code }]: [{ code: string }]) => runInNewContext(code, {
+    document: { querySelector: (selector: string) => {
+      if (selector === '.app') return {}
+      if (selector === 'main.board:not([inert]) .desk-chat-switch button[aria-pressed="true"]') return { textContent: view }
+      return null
+    } },
+  }))
+  focusedWindow.mockReturnValue({
+    isDestroyed: () => false,
+    webContents: { isLoadingMainFrame: () => false, isCrashed: () => false, executeJavaScriptInIsolatedWorld },
+  })
+  const electron = Object.getOwnPropertyDescriptor(process.versions, 'electron')
+  Object.defineProperty(process.versions, 'electron', { value: 'test', configurable: true })
+  const sample = async (rssMb: number, memoryMb: number) => {
+    ctx.log.write('info', 'node.load', { data: { main: { rssMb }, window: { memoryMb } } })
+    await ctx.health.watchComputers()
+    vi.setSystemTime(Date.now() + 60_000)
+    return questions(ctx, made.id)
+  }
+  try {
+    expect(await sample(1_500, 500)).toEqual([])
+    for (let minute = 0; minute < 5; minute++) expect(await sample(2_600, 1_800)).toEqual([])
+    expect(executeJavaScriptInIsolatedWorld).not.toHaveBeenCalled()
+    const warned = await sample(2_600, 1_800)
+    expect(warned).toHaveLength(2)
+    expect(warned).toEqual(expect.arrayContaining([
+      expect.objectContaining({ text: expect.stringContaining(`The window process on ${name} is using 1.89 GB of memory. The open view was Sparky PM.`) }),
+      expect.objectContaining({ text: expect.stringContaining(`The main process on ${name} is using 2.73 GB of memory. The open view was Sparky PM.`) }),
+    ]))
+
+    view = 'Project chat'
+    const mainNotice = warned.find(message => message.text.includes('main process'))!
+    expect(await sample(2_700, 500)).toMatchObject([{
+      id: mainNotice.id,
+      text: expect.stringContaining(`The main process on ${name} is using 2.83 GB of memory. The open view was Project chat.`),
+    }])
+    expect(await sample(1_500, 500)).toEqual([])
+    expect((await ctx.health.report()).problems.map(problem => problem.over)).toEqual([true, true])
+  } finally {
+    if (electron === undefined) Reflect.deleteProperty(process.versions, 'electron')
+    else Object.defineProperty(process.versions, 'electron', electron)
+    focusedWindow.mockReset()
+  }
 })
 
 it('watches a silent computer across versions and settles after five minutes answering', async () => {

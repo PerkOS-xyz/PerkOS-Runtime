@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
-import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
+import { linkGrants } from '../src/main/link-permission'
+import { LINK_ACTIONS } from '../src/shared/contract'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
@@ -775,5 +777,79 @@ describe('project rules', () => {
     const journal = async (agentId: string) => (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId })).entries.map(entry => entry.data)
     expect(await journal(builder.id)).toEqual([rulesSent])
     expect(await journal(reviewer.id)).toEqual([rulesSent])
+  })
+})
+
+describe('choosing a linked computer as project router', () => {
+  const coordinatorTools = (ctx: Context, linkRouter?: boolean): CoordinatorClient => {
+    const { handlers } = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', ...(linkRouter ? { linkRouter } : {}) })
+    return { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  }
+  const studio = { id: 'studio', name: 'Mac Studio', url: 'https://studio.test', state: 'online' as const, linkedAt: 0, queued: [] }
+  const route = (project: string, value: unknown) => ({ project, field: 'router', value })
+
+  it('forwards the choice to the linked computer when the device switch is on', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
+    const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ project: project.id, router: { nodeId: 'studio', name: 'Mac Studio' } })
+    await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, { nodeId: 'studio' })))
+      .resolves.toMatchObject({ router: { nodeId: 'studio' } })
+    expect(call).toHaveBeenCalledExactlyOnceWith('studio', 'projects.takeRouter', [project.id], expect.objectContaining({ scope: 'coordinate' }))
+  })
+
+  it('refuses with the switch off, for a computer that is not linked, and for anything but a node ID', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
+    const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
+    await expect(callTool(coordinatorTools(ctx), 'project_set_setting', route(project.id, { nodeId: 'studio' })))
+      .rejects.toThrow('May link computers and choose the router')
+    await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, { nodeId: 'stranger' })))
+      .rejects.toThrow('Choose a computer linked to this one.')
+    for (const value of [{}, { nodeId: '' }, { nodeId: 'studio', moves: true }]) {
+      await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, value))).rejects.toThrow('Choose the router')
+    }
+    expect(call).not.toHaveBeenCalled()
+    expect(ctx.projects.router(project.id)).toBeUndefined()
+  })
+
+  it('keeps here and nobody working without the switch', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
+    const client = coordinatorTools(ctx)
+    await callTool(client, 'project_set_setting', route(project.id, 'here'))
+    expect(ctx.projects.router(project.id)).toMatchObject({ nodeId: ctx.nodes.self().id })
+    await callTool(client, 'project_set_setting', route(project.id, 'nobody'))
+    expect(ctx.projects.router(project.id)).toBeUndefined()
+    await expect(callTool(client, 'project_set_setting', route(project.id, 'elsewhere'))).rejects.toThrow('Invalid value')
+  })
+
+  it('takes the router only from a linked computer of the same person that may change settings', async () => {
+    const { ctx } = await machine()
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
+    const may = (...allowed: string[]) => ({ agents: 'all' as const, projects: 'all' as const, may: allowed as never, completed: 0, givenAt: 0, givenBy: 'Test' })
+    const grants = new Map<string, ReturnType<typeof may> & { endedAt?: number }>([
+      ['full', may(...LINK_ACTIONS)], ['look', may('see state')], ['ended', { ...may(...LINK_ACTIONS), endedAt: 1 }],
+      ['partial', { ...may(...LINK_ACTIONS), projects: [project.id] as never }],
+    ])
+    linkGrants.set(ctx.root, nodeId => grants.get(nodeId))
+    const asking = { for: { kind: 'coordinator' as const, name: 'Planner' }, scope: 'coordinate' as const }
+    const take = (host: Record<string, unknown>) => createApi(ctx, { ...apiHost, local: false, ...host } as never).handlers['projects.takeRouter']!(project.id)
+    const refusals: Array<Record<string, unknown>> = [
+      { scope: 'coordinate', linkRouter: true },
+      { peer: 'full', asking },
+      { peer: 'look', sameAccount: true, asking },
+      { peer: 'ended', sameAccount: true, asking },
+      { peer: 'partial', sameAccount: true, asking },
+      { peer: 'unknown', sameAccount: true, asking },
+      { peer: 'full', sameAccount: true, asking: { for: { kind: 'agent', agentId: 'a' }, scope: 'coordinate' } },
+      { peer: 'full', sameAccount: true, asking: { ...asking, scope: 'view' } },
+    ]
+    for (const host of refusals) expect(() => take(host), JSON.stringify(host)).toThrow()
+    expect(() => take(refusals[1]!)).toThrow(ROUTER_FROM_OWN_COMPUTER)
+    expect(ctx.projects.router(project.id)).toBeUndefined()
+    expect(take({ peer: 'full', sameAccount: true, asking })).toMatchObject({ router: { nodeId: ctx.nodes.self().id } })
+    expect(ctx.projects.router(project.id)).toMatchObject({ nodeId: ctx.nodes.self().id })
   })
 })

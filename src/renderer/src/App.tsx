@@ -490,14 +490,19 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     if (projectId !== undefined) loadBoard(projectId)
   }, [projectId])
 
-  const mergeHistoryVersion = tasks.map(task => task.mergeRequest?.mergedAt ?? '').join(',')
+  // The team history can synthesize merge notices from the board. Ignore unmerged tasks and board order.
+  const mergeHistoryVersion = useMemo(() => projectSpeaker === undefined ? tasks.flatMap(task =>
+    task.mergeRequest?.mergedAt === undefined ? [] : [`${task.id}:${task.mergeRequest.mergedAt}`]
+  ).sort().join(',') : '', [tasks, projectSpeaker])
   useEffect(() => {
     setProjectHistory([])
+  }, [projectId, projectSpeaker])
+  useEffect(() => {
     if (projectId === undefined) return
     let alive = true
     window.perkos.projects.chat.history(projectId, projectSpeaker).then(
       messages => { if (alive) setProjectHistory(messages) },
-      () => { if (alive) setProjectHistory([]) },
+      () => undefined,
     )
     return () => {
       alive = false
@@ -526,7 +531,9 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   }, [screen, navigateRail])
 
   // The agents of the open business, and Sparky, who works for all of them.
-  const agents = bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId)
+  const agents = useMemo(() => bots.filter(item => item.orgId === undefined || item.orgId === activeOrgId), [bots, activeOrgId])
+  const sparky = sparkyOf(bots)
+  const projectTeam = useMemo(() => agents.filter(item => item.id !== sparky?.id), [agents, sparky?.id])
   const answeringAgents = useMemo(() => new Set(answeringByChat.values()), [answeringByChat])
   const localAgentActivity = { loads: summary?.agents ?? [], work, live: answeringAgents }
   const brakes = useEmergencyStop()
@@ -561,7 +568,6 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   ]
 
   // Home: Sparky's conversation. Everywhere: a fresh summary whenever the work changes, for Home, the overviews and the path on top.
-  const sparky = sparkyOf(bots)
   // The first day lasts while there is no project, on this computer or on a linked one. The list read at launch says
   // so before Home shows, so that no start changes under the pointer; Home's summary, which arrives later, only
   // corrects a list that could not be read.
@@ -1213,7 +1219,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
                 onVisible={showProjectChat}
                 project={project}
                 sparky={sparky}
-                team={agents.filter(item => item.id !== sparky?.id)}
+                team={projectTeam}
                 tasks={tasks}
                 work={work.filter(run => run.projectId === project.id)}
                 speaker={projectSpeaker}

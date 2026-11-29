@@ -1,5 +1,5 @@
 import type { RunAssignment } from '../../../shared/work-assignments'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
 import { Activity, Users } from 'lucide-react'
 import { REVIEW_ROUND_CAP } from '../../../shared/review'
@@ -43,10 +43,13 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   const withTask = members.map(bot => ({ bot, task: tasks.find(task => task.agentId === bot.id && task.status !== 'Done') })).find(item => item.task !== undefined)
   const reviewing = agent === undefined ? [] : tasks.filter(task => task.reviews?.some(review => review.agentId === agent.id && review.id === task.reviewAttempt))
   const who = agent ?? sparky
+  const teamChat = agent === undefined
+  // Author lookup uses the roster. Only the tabs need to follow board assignments.
+  const authors = useMemo(() => sparky === undefined ? team : [sparky, ...team], [sparky, team])
   // What the app did (merges, retries, send backs) stays out of the conversation until the person asks for it.
   const [showActivity, setShowActivity] = useState(false)
-  const activity = agent === undefined ? history.filter(isActivity) : []
-  const shown = agent !== undefined || showActivity ? history : history.filter(message => !isActivity(message))
+  const activity = useMemo(() => teamChat ? history.filter(isActivity) : [], [history, teamChat])
+  const shown = useMemo(() => teamChat && !showActivity ? history.filter(message => !isActivity(message)) : history, [history, teamChat, showActivity])
   const tabsRef = useRef<HTMLDivElement>(null)
   const [overflow, setOverflow] = useState({ left: false, right: false, before: 0, after: 0 })
   const tabLayout = JSON.stringify(members.map(bot => [bot.id, bot.name, tasks.filter(task => task.agentId === bot.id).length]))
@@ -149,7 +152,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
               multilineComposer
               liveTalk
               speaker={who}
-              {...(agent === undefined ? { team: [who, ...members] } : {})}
+              team={teamChat ? authors : undefined}
               lead={reviewing.map(task => <p key={task.id} className="board-card-live">Reviewing {task.name} · round {task.reviews?.find(review => review.id === task.reviewAttempt)?.round} of {task.reviewRoundLimit ?? project.reviewRoundLimit ?? REVIEW_ROUND_CAP}</p>)}
               history={shown}
               live={live}
