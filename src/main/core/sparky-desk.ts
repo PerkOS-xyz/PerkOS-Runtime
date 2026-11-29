@@ -472,7 +472,7 @@ export class SparkyDesk extends Service {
     super(ctx, 'sparkyDesk')
     this.readFile = join(config.dataDir, 'sparky-read.json')
     this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
-    this.requests = new SparkyRequests(config.dataDir)
+    this.requests = new SparkyRequests(config.dataDir, ctx.oplog)
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
     const sparky = sparkyOf(ctx.bots.list())
