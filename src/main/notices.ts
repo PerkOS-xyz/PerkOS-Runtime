@@ -1,6 +1,6 @@
 /**
  * What the operating system tells the person, decided without Electron so it
- * can be tested: work ready for review and the lead Sparky's questions, on
+ * can be tested: work ready for review and Sparky's questions, on
  * every computer of a project. The computer that links the others (the
  * person's own) tells about all of them; any other tells about its own.
  */
@@ -11,6 +11,7 @@ import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, review
 import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 import { latestSendBackReason } from '../shared/review-reasons'
+import type { CoordinationMessageView } from './core/coordinator'
 
 export interface Notice {
   key: string
@@ -29,10 +30,12 @@ function sendBackReason(task: Task): string | undefined {
 export type WaitingKind = 'review' | 'questions' | 'stopped' | 'conflicts'
 
 /** The current work only the person can settle, grouped into one project notice. */
-export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessage[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind; commandAttempt?: string }> } {
+export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], 'told' | 'seeding'> & { messages: readonly CoordinationMessageView[]; autoRun?: boolean | undefined; reviewLimit?: number | undefined; merger?: Project['merger'] | undefined; prefs?: NoticePrefs | undefined }): { notice: Notice | undefined; count: number; held: boolean; taskIds: string[]; items: Array<{ id: string; kind: WaitingKind; commandAttempt?: string }> } {
   const prefs = input.prefs ?? DEFAULT_NOTICE_PREFS
-  // A stop is the lead Sparky's to decide while its escalation is open; it is the person's after that, as a question or not.
-  const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true && message.taskId !== undefined).map(message => message.taskId))
+  const now = Date.now()
+  // A message without a deadline field still uses its original routing.
+  const deciding = new Set(input.messages.filter(message => message.to === 'lead' && message.ok !== true
+    && (message.leadDeadline === undefined || (message.leadDeadline !== null && message.leadDeadline > now))).map(message => message.taskId))
   const byId = new Map(input.tasks.map(task => [task.id, task]))
   const texts = new Map(input.messages.map(message => [message.id, message.text.replace(/\s+/g, ' ').trim().slice(0, 160)]))
   // Each waiting task once, by id, whatever makes it wait.
@@ -139,7 +142,7 @@ export function reviewNotices(input: { projectId: string; projectName: string; t
   return notices
 }
 
-/** @returns notices for the lead Sparky's questions to the person that were not told yet; one about a task starts with its code. */
+/** @returns notices for new questions to the person; one about a task starts with its code. */
 export function questionNotices(input: { projectId: string; projectName: string; messages: readonly CoordinationMessage[]; self: string; hub: boolean; told: Told; seeding: boolean; tasks?: ReadonlyArray<Pick<Task, 'id' | 'code'>> }): Notice[] {
   const { projectId, projectName, messages, self, hub, told, seeding, tasks = [] } = input
   return messages.flatMap(message => {

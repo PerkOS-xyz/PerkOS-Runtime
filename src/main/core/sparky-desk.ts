@@ -54,7 +54,7 @@ import { explainTaskStop, taskStop } from './task-stop'
 import { isPullRequestFailureNotice, PR_DIAGNOSIS, PR_RETRY, type PullRequestDiagnosis } from './pull-request-retry'
 import type {} from './bots'
 import type { ChatThread, ReadOnlyFollowUp } from './chats'
-import type {} from './coordinator'
+import type { CoordinationMessageView } from './coordinator'
 import type {} from './knowledge'
 import type {} from './live'
 import type {} from './nodes'
@@ -570,22 +570,28 @@ export class SparkyDesk extends Service {
       const project = this.ctx.projects.list().find(each => projectChatId(each.id) === event.chatId)
       if (project !== undefined) this.queue(project.id, { what: 'sparky', name: 'Sparky', line: event.message.content.slice(0, 600), key: `note:${event.turnId}` })
     })
-    // And what the lead's Sparky decided on its own: a rethink, a split, another agent.
-    ctx.on('coordination/changed', (projectId, lead, messages) => {
+    // Show stopped work when the lead's turn ends, and report Sparky's decisions.
+    const reportCoordination = (projectId: string, messages: CoordinationMessageView[]): void => {
       for (const message of messages) {
-        if (message.kind === 'question' && message.to === 'person' && message.ok !== true
-          && message.action === undefined && message.taskId !== undefined && lead?.holder === message.from) {
+        const question = message.kind === 'question' && message.to === 'person' && message.action === undefined
+        const escalation = message.kind === 'escalation' && (message.leadDeadline === null || message.to === 'person')
+        if (message.ok !== true && message.taskId !== undefined && (escalation || question)) {
           const task = this.ctx.projects.task(message.taskId, projectId)
           if (task?.dispatchState === 'failed') {
             const stop = this.taskStop(task)
-            if (stop !== undefined) this.reportTaskStop(projectId, { taskId: task.id, key: stop.key }, true)
+            if (stop !== undefined) this.reportTaskStop(projectId, { taskId: task.id, key: stop.key }, question)
           }
         }
         if (!decidedBySparky(message) || message.ts < this.startedAt) continue
         const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId)
         this.queue(projectId, { what: 'sparky', ...(task === undefined ? { name: 'Sparky' } : { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name }), line: `${task === undefined ? '' : `${taskLabel(task)}: `}${message.answer}`.slice(0, 600), key: `decided:${message.id}` })
       }
-    })
+    }
+    ctx.on('coordination/changed', (projectId, _lead, messages) => reportCoordination(projectId, messages))
+    const coordinator = ctx.get('coordinator')
+    if (coordinator !== undefined) {
+      for (const project of ctx.projects.list()) reportCoordination(project.id, coordinator.messages(project.id))
+    }
   }
 
   private taskStop(task: Task) {
@@ -2624,7 +2630,7 @@ export class SparkyDesk extends Service {
     const kind = task === undefined ? undefined : this.taskStop(task)?.kind
     if (task === undefined || kind === undefined) return
     if (task.dispatchState === 'failed' && task.commandBlockId === undefined && !handedToPerson
-      && this.ctx.get('coordinator')?.lead(projectId) !== undefined) return
+      && this.ctx.get('coordinator')?.messages(projectId).some(message => message.taskId === task.id && typeof message.leadDeadline === 'number')) return
     const chatId = sparkyChatId(projectId)
     const id = 'task-stop-' + stop.key
     const history = this.ctx.chats.history(chatId)
