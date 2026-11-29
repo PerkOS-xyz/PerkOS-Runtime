@@ -1,6 +1,6 @@
-import { waitingForSparky } from '../../../shared/sparky-recovery'
+import { type SparkyFailure, waitingForSparky } from '../../../shared/sparky-recovery'
 import { SparkyRecoveryAction, type SparkyRecoveryControls } from './SparkyRecovery'
-import { Fragment, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, Fragment, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, AudioLines, ChevronDown, ChevronUp, Square, Volume2, VolumeX, X } from 'lucide-react'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
@@ -113,6 +113,13 @@ export function AnswerText({ text }: { text: string }) {
 function ReplyText({ text, bubble }: { text: string; bubble: boolean }) {
   const answer = <AnswerText text={text} />
   return bubble ? <div className="msg-reply">{answer}</div> : answer
+}
+
+const RecoveryControls = createContext<SparkyRecoveryControls | undefined>(undefined)
+
+function SavedRecoveryAction({ failure, requestId }: { failure: SparkyFailure; requestId: string }) {
+  const controls = useContext(RecoveryControls)
+  return <SparkyRecoveryAction failure={failure} requestId={requestId} controls={controls} />
 }
 
 /**
@@ -281,14 +288,14 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
               {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
-                && <SparkyRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} controls={sparkyRecovery} />}
+                && <SavedRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} />}
               {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
             </div>
           </div>
         </Fragment>
       )
     })
-  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selectedIndex, sparkyRecovery, firstVisible, endVisible, waiting])
+  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selectedIndex, firstVisible, endVisible, waiting])
 
   const searchInProgress = useRef(searching)
   searchInProgress.current = searching
@@ -376,7 +383,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
         {lead}
         {history.length === 0 && live === undefined && empty}
         {!searching && latestStart > 0 && <button type="button" className="ghost chat-show-earlier" onClick={showEarlier}>Show earlier messages</button>}
-        {settled}
+        <RecoveryControls.Provider value={sparkyRecovery}>{settled}</RecoveryControls.Provider>
         {live !== undefined && (
           <div className="msg-row">
             <AgentOrb name={liveAuthor.name} role={liveAuthor.role} {...faceOf(liveAuthor)} size={compact ? 26 : 30} thinking />

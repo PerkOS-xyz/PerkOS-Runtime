@@ -9,6 +9,8 @@ import { ProjectChat } from '../src/renderer/src/work/ProjectChat'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { Toasts } from '../src/renderer/src/Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from '../src/renderer/src/work/board-on-screen'
+import * as timestamps from '../src/renderer/src/chat/message-time'
+import * as recap from '../src/shared/recap'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => <div>Knowledge content</div> }))
@@ -42,6 +44,8 @@ const button = label => [...host.querySelectorAll('button')].find(node => node.t
 const left = () => host.querySelector('.desk-left')
 const right = () => host.querySelector('.desk-right')
 const switchTo = label => [...right().querySelectorAll('.desk-chat-switch button')].find(node => node.firstChild.textContent === label)
+const renderSparky = tasks => act(async () => root.render(<SparkyPanel project={project} sparky={sparky} tasks={tasks}
+  computers={1} onRead={() => {}} onNotice={() => {}} sparkyRecovery={{ retry: () => {} }} />))
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -67,6 +71,8 @@ afterEach(async () => {
   await act(async () => root.unmount())
   host.remove()
   localStorage.clear()
+  vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -144,6 +150,104 @@ it('shows project notices only when its board and right panel are out of view', 
 })
 
 const lastTask = { id: 'run', code: 'SHOP-7', projectId: 'shop', name: 'Count beans', status: 'Done', priority: 'Medium', createdAt: 0, updatedAt: 0 }
+const proposal = {
+  id: 'proposal', role: 'assistant', at: 304, content: 'Review the release checks',
+  card: { kind: 'proposal', available: true, intro: '', rows: [{ label: 'Review the release checks', details: [] }] },
+}
+const pinnedProposal = () => host.querySelector('[aria-label="Pinned proposal"]')
+const advance = ms => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+
+it('keeps 300 news cards and the done and proposal cards stable across five board changes', async () => {
+  vi.stubGlobal('runtimeLifecycle', {})
+  const items = [{ what: 'sparky', name: 'Sparky', line: 'Board news' }]
+  // NewsCard maps its items whenever it renders.
+  const drawNews = vi.spyOn(items, 'map')
+  const formatTime = vi.spyOn(timestamps, 'messageTime')
+  const formatAge = vi.spyOn(recap, 'agoText')
+  const news = Array.from({ length: 300 }, (_, index) => ({ id: `news-${index}`, role: 'assistant', at: index + 1,
+    content: 'Board news', card: { kind: 'news', items } }))
+  const done = { id: 'done', role: 'assistant', at: 301, content: 'Approved the task',
+    card: { kind: 'done', action: 'approve', taskIds: [lastTask.id] } }
+  const status = { id: 'status', role: 'assistant', at: 302, content: 'Where it stands', card: { kind: 'status', status: {
+    at: 302, merged: [], running: [], groups: [{ decision: 'look', label: 'Look', more: 0,
+      items: [{ taskId: lastTask.id, name: lastTask.name, reason: 'Check the result' }] }],
+  } } }
+  api.projects.sparky.history = vi.fn().mockResolvedValue([...news, done, status, proposal])
+
+  await renderSparky([lastTask])
+  await click(button('Show earlier messages'))
+  expect(host.querySelectorAll('.sparky-news')).toHaveLength(300)
+  expect(drawNews.mock.calls.length).toBeGreaterThanOrEqual(300)
+  expect(host.querySelector('.sparky-done').textContent).toBe(done.content)
+  expect(host.querySelector('[aria-label="Proposed actions"]')).not.toBeNull()
+  expect(pinnedProposal()).not.toBeNull()
+  expect(button('Approve')).toBeUndefined()
+  drawNews.mockClear()
+  formatTime.mockClear()
+  formatAge.mockClear()
+
+  for (let change = 1; change <= 5; change++) {
+    await renderSparky([{ ...lastTask, updatedAt: change, status: 'Review' }])
+    expect(button('Approve').closest('.sparky-status')).not.toBeNull()
+  }
+
+  expect(drawNews.mock.calls).toHaveLength(0)
+  expect(formatTime).not.toHaveBeenCalled()
+  expect(formatAge).not.toHaveBeenCalled()
+})
+
+it('reads pinned proposal history once across five quick board changes and coalesces a trailing check', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('runtimeLifecycle', {})
+  const history = vi.fn().mockResolvedValue([proposal])
+  api.projects.sparky.history = history
+  await renderSparky([lastTask])
+  expect(pinnedProposal()).not.toBeNull()
+  expect(history).toHaveBeenCalledOnce()
+  history.mockClear()
+
+  for (let change = 1; change <= 5; change++) await renderSparky([{ ...lastTask, updatedAt: change }])
+  expect(history).toHaveBeenCalledExactlyOnceWith(project.id)
+
+  history.mockResolvedValue([{ ...proposal, card: { ...proposal.card, available: false } }])
+  await advance(9_999)
+  expect(history).toHaveBeenCalledOnce()
+  expect(pinnedProposal()).not.toBeNull()
+  await advance(1)
+  expect(history).toHaveBeenCalledTimes(2)
+  expect(pinnedProposal()).toBeNull()
+})
+
+it('waits for a pending proposal history read even after ten seconds have passed', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('runtimeLifecycle', {})
+  const history = vi.fn().mockResolvedValue([proposal])
+  api.projects.sparky.history = history
+  await renderSparky([lastTask])
+  expect(pinnedProposal()).not.toBeNull()
+  history.mockClear()
+
+  let finishRead
+  history.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+  await renderSparky([{ ...lastTask, updatedAt: 1 }])
+  expect(history).toHaveBeenCalledOnce()
+  await renderSparky([{ ...lastTask, updatedAt: 2 }])
+  await advance(12_000)
+  await renderSparky([{ ...lastTask, updatedAt: 3 }])
+  expect(history).toHaveBeenCalledOnce()
+
+  // Reopening loads the transcript. Its next board-triggered check still waits for the earlier one.
+  await act(async () => root.render(null))
+  await renderSparky([{ ...lastTask, updatedAt: 3 }])
+  expect(pinnedProposal()).not.toBeNull()
+  history.mockClear()
+  await renderSparky([{ ...lastTask, updatedAt: 4 }])
+  expect(history).not.toHaveBeenCalled()
+
+  await act(async () => finishRead([proposal]))
+  expect(history).toHaveBeenCalledExactlyOnceWith(project.id)
+})
+
 const routine = { id: 'stock', projectId: 'shop', name: 'Stock check', prompt: 'Count beans', agentId: 'codex',
   ownerNode: 'studio', enabled: true, every: { kind: 'hours', hours: 6 }, createdAt: 0, lastRunAt: 60_000, lastTaskId: lastTask.id }
 
