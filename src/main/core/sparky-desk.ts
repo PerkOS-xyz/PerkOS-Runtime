@@ -1911,6 +1911,7 @@ export class SparkyDesk extends Service {
   private async propose(scope: string, message: ChatMessage, id: string, allowed: boolean, held: ReadonlyMap<string, PeerStatus>, request: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp, home = false, asking: Asking | null = null, fix?: ProposalWindow['fix'], retry?: DelegateRetry): Promise<ChatMessage> {
     const { text, json } = splitProposal(message.content)
     if (retry === undefined && (json === undefined || message.partial === true || !allowed)) return { ...message, content: text }
+    const replyText = retry === undefined ? text : ''
     const parse = (json: string) => home ? { entries: parseHomeProposal(json) } : { actions: parseProposal(json) }
     let firstReason: string | undefined
     try {
@@ -1943,8 +1944,11 @@ export class SparkyDesk extends Service {
       const actions = parsed.actions ?? homeActions!.map(({ action }) => action)
       const notes = expanded?.notes ?? []
       const existingHandoff = parsed.entries?.some(entry => entry.delegate?.mode === 'existing') === true
-      if (actions.length === 0) return { ...message, content: existingHandoff && notes.length > 0
-        ? notes.join('\n\n') : ['No proposal was made.', ...notes].join('\n\n') }
+      if (actions.length === 0) {
+        const explanations = existingHandoff && notes.length > 0 ? notes : ['No proposal was made.', ...notes]
+        const intro = existingHandoff && expanded?.missingProjects.length === 0 ? '' : replyText
+        return { ...message, content: [intro, ...explanations].filter(Boolean).join('\n\n') }
+      }
       const peers = await this.currentPeers(held, asking)
       const [action] = actions
       if (actions.length === 1 && action?.kind === 'create' && action.acceptance !== undefined) {
@@ -2073,8 +2077,9 @@ export class SparkyDesk extends Service {
     } catch (error) {
       if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
       const reason = error instanceof Error ? error.message : String(error)
-      const content = firstReason === undefined ? reason : 'First attempt. ' + firstReason + '\n\nSecond attempt. ' + reason
-      return { ...message, content: (retry === undefined ? 'No proposal was made. ' : 'Could not update the proposal. ') + content }
+      const details = firstReason === undefined ? reason : 'First attempt. ' + firstReason + '\n\nSecond attempt. ' + reason
+      const refusal = (retry === undefined ? 'No proposal was made. ' : 'Could not update the proposal. ') + details
+      return { ...message, content: [replyText, refusal].filter(Boolean).join('\n\n') }
     }
   }
 

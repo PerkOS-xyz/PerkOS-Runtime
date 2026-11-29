@@ -2232,6 +2232,47 @@ describe('Sparky proposals', () => {
     }
   }
 
+  it.each(['Home', 'project'])('keeps the full %s reply above the reason a task move was refused', async chat => {
+    const ctx = await core(true)
+    try {
+      const { project, task } = stuck(ctx)
+      linkPeer(ctx)
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const intro = 'Checkout is waiting on review.\n\nThe rest of the work can continue here.'
+      const action = { kind: 'update', task: task.code, computer: peer.id, agent: 'codex' }
+      const request = 'Give me the whole picture and move Checkout page to Omarchy.'
+      const home = chat === 'Home'
+      answer = intro + '\nPROPOSE: ' + JSON.stringify([home ? { ...action, project: project.id } : action])
+      const { turnId } = (home ? api['home.send']!(request) : api['projects.sparky.send']!(project.id, request)) as { turnId: string }
+      const reply = () => ((home ? api['chats.history']!(sparkyOf(ctx.bots.list())!.id)
+        : api['projects.sparky.history']!(project.id)) as ChatMessage[]).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      expect(reply()?.content).toBe(intro + '\n\nNo proposal was made. Action 1: '
+        + task.code + ' Checkout page has already started and cannot be moved to another computer.')
+      expect(reply()?.card).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.ownerNode).toBe(task.ownerNode)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps the usual reply and confirmation card when all actions pass validation', async () => {
+    const ctx = await core()
+    try {
+      const { project, task } = stuck(ctx)
+      const intro = 'Checkout is in review.\n\nHere are the planning changes I suggest.'
+      const { id } = await offer(ctx, project.id, [
+        { kind: 'update', task: task.code, priority: 'High' },
+        { kind: 'create', name: 'Menu' },
+      ], intro)
+      const reply = ctx.sparkyDesk.history(project.id).find(message => message.id === id)
+      const change = 'Change ' + task.code + ' Checkout page'
+      expect(reply?.content).toBe(`${intro}\n\n${change}. Create Menu. Say yes or choose Do it to confirm.`)
+      expect(reply?.card).toMatchObject({ kind: 'proposal', intro, available: true, rows: [
+        { label: change, details: ['Priority: High'] },
+        { label: 'Create Menu', details: [] },
+      ] })
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('keeps an older Home proposal confirmable across unrelated replies and other proposals', async () => {
     const ctx = await core()
     try {
@@ -2420,7 +2461,7 @@ describe('Sparky proposals', () => {
       const failed = 'Admin console: its Sparky PM did not write its part (The action list is not valid JSON.).'
       const apiFailed = 'Desk API: its Sparky PM did not write its part (no proposal in the reply).'
       if (!apiAnswered) {
-        expect(proposal.reply?.content).toBe('No proposal was made.\n\n' + (consoleAnswered
+        expect(proposal.reply?.content).toBe('Here is what I suggest.\n\nNo proposal was made.\n\n' + (consoleAnswered
           ? apiFailed + '\n\nAdmin console: tasks are held until Desk API has a complete proposal.'
           : failed + '\n\n' + apiFailed))
         expect(proposal.reply?.card).toBeUndefined()
@@ -3014,8 +3055,7 @@ describe('Sparky proposals', () => {
         { project: project.id, ...forbidden },
       ], 'Please make these changes.', 'I put the changes on a proposal card.')
       expect(proposal.reply?.card).toBeUndefined()
-      expect(proposal.reply?.content).toMatch(/^No proposal was made\. /)
-      expect(proposal.reply?.content).not.toContain('I put the changes on a proposal card.')
+      expect(proposal.reply?.content).toMatch(/^I put the changes on a proposal card\.\n\nNo proposal was made\. /)
       await expect(proposal.decide(true)).rejects.toThrow('no longer available')
       expect(ctx.projects.board(project.id)).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
