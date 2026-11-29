@@ -19,6 +19,19 @@ export interface NeedsYouItem {
   action: 'open' | 'open-pull-request'
 }
 
+interface NeedsYouOptions {
+  owner?: string | undefined
+  waitingIds?: ReadonlySet<string>
+  activeIds?: ReadonlySet<string>
+  /** Include holds in alerts, since a hold can clear without a person's decision. */
+  includeHeld?: boolean
+  /** Use fixed reasons for reports that must omit free-form text. */
+  publicReasons?: boolean
+  /** A surface with fixed reasons can still offer the pull request action. */
+  includePullRequests?: boolean
+  repairsToday?: number | undefined
+}
+
 export function isStoppedTask(task: Partial<Pick<Task, 'status' | 'dispatchState' | 'reviewNotice'>>): boolean {
   return task.status !== undefined && task.status !== 'Done' && (task.dispatchState === 'failed' || task.dispatchState === 'held'
     || (task.status === 'Review' && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
@@ -30,11 +43,11 @@ export function waitingTasksLine(count: number): string {
   return count === 1 ? '1 task waits behind it' : `${count} tasks wait behind it`
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, board: readonly Task[], waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, board: readonly Task[], waiting: boolean, { publicReasons, includeHeld }: NeedsYouOptions, today: number): string | undefined {
   if (task.conflicts?.length) return 'Changed on two computers'
   if (task.status === 'Done') return undefined
   if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
-  if (task.dispatchState === 'held') {
+  if (task.dispatchState === 'held' && includeHeld) {
     if (splitParts(task, board).length > 0) return undefined
     return !publicReasons && task.error ? 'Held: ' + task.error : 'Task held'
   }
@@ -64,16 +77,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfter
 }
 
 /** One item per task or standalone question, with blockers first and age breaking ties. */
-export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
-  owner?: string | undefined
-  waitingIds?: ReadonlySet<string>
-  activeIds?: ReadonlySet<string>
-  /** Use fixed reasons for reports that must omit free-form text. */
-  publicReasons?: boolean
-  /** A surface with fixed reasons can still offer the pull request action. */
-  includePullRequests?: boolean
-  repairsToday?: number | undefined
-} = {}): NeedsYouItem[] {
+export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: NeedsYouOptions = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
   const today = options.repairsToday ?? repairsToday(tasks, Date.now())
   const byId = new Map(tasks.map(task => [task.id, task]))
@@ -102,7 +106,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   }
   for (const task of tasks) {
     const question = questions.get(task.id)
-    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today)
+    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true, options, today)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue

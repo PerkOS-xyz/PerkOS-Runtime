@@ -42,7 +42,7 @@ export function waitingNotice(input: Omit<Parameters<typeof reviewNotices>[0], '
   const found = new Map<string, { kind: WaitingKind; reason: string; waitingTasks: number }>()
   let questionsCount = 0
   const selfRepair = input.review !== 'person' && input.sparky !== false
-  for (const item of needsYou({ id: input.projectId, selfRepair, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self })) {
+  for (const item of needsYou({ id: input.projectId, selfRepair, ...(input.merger === undefined ? {} : { merger: input.merger }) }, input.tasks, input.messages, { owner: input.hub ? undefined : input.self, includeHeld: true })) {
     if (item.taskId === undefined) { if (prefs.questions) questionsCount++; continue }
     const task = byId.get(item.taskId)
     const question = item.questionId === undefined ? undefined : texts.get(item.questionId)

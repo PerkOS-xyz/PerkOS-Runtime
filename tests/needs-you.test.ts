@@ -73,7 +73,7 @@ it.each([
     task('free', { status: 'Backlog', parents: ['done'] }),
   ]
   const board = [older, blocker, ...waits]
-  expect(needsYou(project, board).map(item => [item.taskId, item.reason, item.waitingTasks])).toEqual([
+  expect(needsYou(project, board, [], { includeHeld: true }).map(item => [item.taskId, item.reason, item.waitingTasks])).toEqual([
     ['blocker', `${reason} · 3 tasks wait behind it`, 3], ['older', 'Ready for your review', undefined],
   ])
   const input = { projectId: 'p', projectName: 'Project', self: 'local', hub: true, messages: [] }
@@ -90,7 +90,11 @@ it('includes holds without dependents and keeps a split with live parts out of t
   const tasks = [held, split, task('part', { status: 'Backlog' })]
   const input = { projectId: 'p', projectName: 'Project', self: 'local', hub: true, messages: [], tasks }
   expect(waitingNotice(input)).toMatchObject({ count: 1, taskIds: ['held'], notice: { body: 'Held: The agent changed' } })
-  expect(needsYou(project, tasks, [], { publicReasons: true })[0]?.reason).toBe('Task held')
+  expect(needsYou(project, tasks, [], { includeHeld: true, publicReasons: true })[0]?.reason).toBe('Task held')
+  expect(needsYou(project, tasks)).toEqual([])
+  expect(needsYou(project, tasks, [question('hold-question', { taskId: held.id })])).toMatchObject([
+    { taskId: held.id, questionId: 'hold-question', reason: 'Which option?' },
+  ])
 })
 
 it('leaves out checks, reviewer and agent work, dependencies, automatic merges and old merge requests', () => {
