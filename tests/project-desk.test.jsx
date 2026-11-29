@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { act, useState, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { App } from '../src/renderer/src/App'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { SparkyPanel } from '../src/renderer/src/work/SparkyPanel'
 import { ProjectChat } from '../src/renderer/src/work/ProjectChat'
@@ -17,6 +18,8 @@ vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: (
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/work/CodeView', () => ({ CodeView: ({ text, path }) => <pre aria-label={`Contents of ${path}`}>{text}</pre> }))
 vi.mock('../src/renderer/src/work/Dialogs', () => ({ STATUSES: ['Backlog', 'In progress', 'Review', 'Done'], TaskDialog: ({ task }) => <div role="dialog">{task?.name}</div> }))
+vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
+vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 
 const noop = () => {}
 const project = { id: 'shop', name: 'Coffee shop', goal: 'Sell beans', folder: '/work/shop' }
@@ -156,6 +159,85 @@ const proposal = {
 }
 const pinnedProposal = () => host.querySelector('[aria-label="Pinned proposal"]')
 const advance = ms => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+
+it('pages 2,000 saved project messages and leaves them settled across 50 board changes', async () => {
+  vi.useFakeTimers()
+  const business = { id: 'coffee', name: 'Coffee' }
+  const shown = { ...project, orgId: business.id }
+  const start = Date.UTC(2026, 10, 16)
+  const messages = Array.from({ length: 2_000 }, (_, index) => ({
+    id: `message-${index + 1}`, role: 'assistant', botId: agent.id, at: start + index,
+    content: `Saved message ${index + 1}`,
+  }))
+  const history = vi.fn(async () => structuredClone(messages))
+  const listeners = new Set()
+  Object.assign(api, {
+    onEvent: listener => { listeners.add(listener); return () => listeners.delete(listener) },
+    nodes: { self: async () => ({ id: 'studio', name: 'Studio' }), list: async () => [] },
+    bots: { list: async () => [sparky, agent] },
+    runtimes: { list: async () => [] },
+    connections: { list: async () => [] },
+    folders: { info: async () => ({}) },
+    profile: { get: async () => ({ name: 'You', introduced: true }) },
+    orgs: { list: async () => ({ orgs: [business], activeOrgId: business.id }), setActive: async () => {} },
+    tasks: { work: async () => [], snapshot: async () => ({ type: 'tasks', projectId: shown.id, tasks: [] }) },
+    checks: { list: async () => [] },
+    chats: { live: async () => [], history: async () => [] },
+    brakes: { get: async () => ({ stopped: false }) },
+    home: { summary: async () => ({ projects: [], chats: [], agents: [], actions: [], review: [] }) },
+  })
+  Object.assign(api.projects, { list: async () => [shown], overview: async () => [], chat: { history } })
+  localStorage.setItem('perkos.updateProject', JSON.stringify({ id: shown.id, orgId: business.id }))
+  await act(async () => root.render(<App />))
+  await advance(10_000)
+  await click(switchTo('Project chat'))
+
+  const transcript = () => right().querySelector('.room .transcript')
+  const rows = () => [...transcript().querySelectorAll('.msg-row')]
+  const initialRows = rows().length
+  const initialNodes = host.querySelectorAll('*').length
+  const formatTime = vi.spyOn(timestamps, 'messageTime')
+  history.mockClear()
+  const updateBoard = tasks => act(async () => {
+    for (const listener of listeners) listener({ type: 'tasks', projectId: shown.id, tasks })
+  })
+  for (let change = 1; change <= 50; change++) {
+    await updateBoard([{ ...lastTask, agentId: agent.id, name: `Board change ${change}`, updatedAt: change }])
+  }
+
+  const redraws = formatTime.mock.calls.filter(([at]) => at >= start && at < start + messages.length).length
+  console.info(`Project Chat with ${messages.length} saved messages: ${initialRows} visible rows, ${initialNodes} page elements, ${redraws} settled redraws and ${history.mock.calls.length} history reads across 50 board changes`)
+  expect(host.querySelector('.board-columns').textContent).toContain('Board change 50')
+  expect(initialRows).toBe(200)
+  expect(redraws).toBe(0)
+  expect(history).not.toHaveBeenCalled()
+  expect(rows()[0].textContent).toContain('Saved message 1801')
+  expect(rows().at(-1).textContent).toContain('Saved message 2000')
+
+  await click(button('Show earlier messages'))
+  expect(rows()).toHaveLength(400)
+  expect(rows()[0].textContent).toContain('Saved message 1601')
+
+  const added = { ...lastTask, id: 'added', code: 'SHOP-8', status: 'Backlog' }
+  formatTime.mockClear()
+  await updateBoard([lastTask, added])
+  expect(history).not.toHaveBeenCalled()
+  expect(formatTime).not.toHaveBeenCalled()
+  expect(rows()).toHaveLength(400)
+
+  const mergedAt = start + messages.length
+  history.mockResolvedValueOnce([...messages, { role: 'assistant', source: 'PerkOS Runtime', content: 'SHOP-8 merged', at: mergedAt }])
+  await updateBoard([lastTask, { ...added, status: 'Done', mergeRequest: {
+    id: 'merge', pr: 'https://github.com/example/coffee/pull/8', head: 'head', state: 'merged', summary: '', mergedAt, mergedBy: 'PerkOS Runtime',
+  } }])
+  expect(history).toHaveBeenCalledExactlyOnceWith(shown.id, undefined)
+  expect(host.querySelector('.room-activity b')?.textContent).toBe('1')
+  expect(rows()).toHaveLength(400)
+
+  await click(button('Show earlier messages'))
+  expect(rows()).toHaveLength(600)
+  expect(rows()[0].textContent).toContain('Saved message 1401')
+})
 
 it('keeps 300 news cards and the done and proposal cards stable across five board changes', async () => {
   vi.stubGlobal('runtimeLifecycle', {})
