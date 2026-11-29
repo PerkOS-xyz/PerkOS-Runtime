@@ -1,10 +1,32 @@
+import { buildNumber } from '../shared/build-version'
 import type { Project } from '../shared/contract'
 import type { SparkyStatus } from '../shared/sparky-status'
 import type { Coordinator } from './client'
 import { readComputers } from './workload'
 
-export async function overview(client: Pick<Coordinator, 'call'>) {
-  const [{ readings }, projectResults] = await Promise.all([
+export interface CoordinatorBuild {
+  version: string | undefined
+  toolNames: readonly string[]
+  readAppToolNames(version: string): Promise<readonly string[] | undefined>
+}
+
+async function updateNotice(build: CoordinatorBuild | undefined, appVersion: string | undefined): Promise<string | undefined> {
+  if (build === undefined || appVersion === undefined) return
+  const started = buildNumber(build.version)
+  const current = buildNumber(appVersion)
+  if (started === undefined || current === undefined || current <= started) return
+
+  const appTools = await build.readAppToolNames(appVersion)
+  const missing = appTools?.filter(name => !build.toolNames.includes(name))
+  return [
+    `The PerkOS app (v${appVersion}) is newer than this coordinator (v${build.version}).`,
+    missing === undefined ? 'Could not read the app’s current tool list.' : missing.length ? `This coordinator lacks ${missing.join(', ')}.` : '',
+    'Restart the PerkOS coordinator connection to load the current tools.',
+  ].filter(Boolean).join('\n')
+}
+
+export async function overview(client: Pick<Coordinator, 'call'>, build?: CoordinatorBuild) {
+  const [{ nodes, readings }, projectResults] = await Promise.all([
     readComputers(client, false),
     client.call<Array<Pick<Project, 'id' | 'name'>>>('projects.list').then(projects =>
       Promise.all(projects.map(async ({ id, name }) => {
@@ -16,6 +38,7 @@ export async function overview(client: Pick<Coordinator, 'call'>) {
         }
       }))),
   ])
+  const notice = await updateNotice(build, nodes[0]?.version)
   const statuses = projectResults.flatMap(({ project, status }) => status === undefined ? [] : [{ project, status }])
   const unavailableProjects = projectResults.flatMap(({ project, reason }) => reason === undefined ? [] : [{ ...project, reason }])
   const computers = readings.map(({ id, name, online, lastSeenAt, loadPerCorePercent, builderSlots, reason, errors }) => ({
@@ -50,7 +73,7 @@ export async function overview(client: Pick<Coordinator, 'call'>) {
     offline.length === 0 ? (computers.length === 0 ? 'There are no computers to report.' : 'All computers are online.') : `Offline computers include ${offline.slice(0, 3).map(({ name }) => name).join(', ')}${offline.length > 3 ? ` and ${offline.length - 3} more` : ''}.`,
     lastMerges.length === 0 ? 'There are no merges to report.' : `The latest merge was ${lastMerges[0]!.code ?? lastMerges[0]!.name}.`,
   ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
-  return { summary, needsPerson, running, stuck, computers, lastMerges, unavailableProjects,
+  return { summary: notice === undefined ? summary : `${notice}\n\n${summary}`, needsPerson, running, stuck, computers, lastMerges, unavailableProjects,
     failures: statuses.map(({ project, status }) => ({ project, summary: status.failures })),
   }
 }

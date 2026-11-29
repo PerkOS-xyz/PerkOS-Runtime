@@ -1,6 +1,10 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { createInterface } from 'node:readline'
 import { Coordinator } from './client'
+import type { CoordinatorBuild } from './overview'
 import { callTool, tools } from './tools'
 
 const instructions = [
@@ -11,7 +15,36 @@ const instructions = [
 
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 
-export function startMcp(client: Coordinator, input: Readable, output: Writable): ReturnType<typeof createInterface> {
+function previousToolList(file: string | undefined): string | undefined {
+  if (file === undefined) return undefined
+  try {
+    const saved = readFileSync(file, 'utf8')
+    if (/^[0-9a-f]{64}$/.test(saved)) return saved
+  } catch {
+    // A first connection may have no previous tool list.
+  }
+}
+
+function saveToolList(file: string, signature: string): void {
+  const temporary = `${file}.${randomUUID()}.tmp`
+  try {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    writeFileSync(temporary, signature, { mode: 0o600, flag: 'wx' })
+    renameSync(temporary, file)
+  } catch {
+    // Tool discovery remains available if the profile cannot be written.
+    try { rmSync(temporary, { force: true }) } catch { /* Best effort. */ }
+  }
+}
+
+export function startMcp(client: Coordinator, input: Readable, output: Writable,
+  { build, toolListFile }: { build?: CoordinatorBuild; toolListFile?: string } = {},
+): ReturnType<typeof createInterface> {
+  const signature = createHash('sha256').update(JSON.stringify(tools.toSorted((a, b) => a.name.localeCompare(b.name, 'en')))).digest('hex')
+  const previous = previousToolList(toolListFile)
+  const listChanged = previous !== undefined && previous !== signature
+  let initializing = false
+  let initialized = false
   const lines = createInterface({ input })
   lines.on('line', line => { void handle(line) })
   lines.on('close', () => { client.close() })
@@ -19,17 +52,25 @@ export function startMcp(client: Coordinator, input: Readable, output: Writable)
     let msg: { id?: number | string; method?: string; params?: { protocolVersion?: string; name?: string; arguments?: Record<string, unknown> } }
     try { msg = JSON.parse(line) } catch { reply(null, undefined, { code: -32700, message: 'Send one JSON-RPC message per line.' }); return }
     if (!msg || typeof msg !== 'object') { reply(null, undefined, { code: -32600, message: 'Send a JSON-RPC request.' }); return }
-    if (msg.id === undefined) return
+    if (msg.id === undefined) {
+      if (msg.method === 'notifications/initialized' && initializing && !initialized) {
+        initialized = true
+        if (listChanged) output.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) + '\n')
+        if (toolListFile !== undefined && previous !== signature) saveToolList(toolListFile, signature)
+      }
+      return
+    }
     if (msg.method === 'initialize') {
+      initializing = true
       const requested = msg.params?.protocolVersion
       const protocolVersion = requested !== undefined && versions.includes(requested) ? requested : versions[0]
-      reply(msg.id, { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'perkos-coordinator', version: '1' }, instructions })
+      reply(msg.id, { protocolVersion, capabilities: { tools: listChanged ? { listChanged: true } : {} }, serverInfo: { name: 'perkos-coordinator', version: build?.version ?? '1' }, instructions })
     } else if (msg.method === 'ping') reply(msg.id, {})
     else if (msg.method === 'tools/list') reply(msg.id, { tools })
     else if (msg.method === 'tools/call') {
       try {
         const name = msg.params?.name ?? ''
-        const value = await callTool(client, name, msg.params?.arguments ?? {})
+        const value = await callTool(client, name, msg.params?.arguments ?? {}, build)
         const content = name === 'task_capture' && typeof value === 'string'
           ? { type: 'image', mimeType: 'image/png', data: value }
           : { type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }
