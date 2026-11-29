@@ -5988,9 +5988,12 @@ export class Work extends Service {
       if (changedWait !== undefined) return wait(changedWait)
       const readyCheckout = this.ctx.projects.readyFolder(projectId)
       if (readyCheckout?.path !== folder || readyCheckout.common !== projectCheckout.common) return wait(this.ctx.projects.folderWait(projectId))
+      // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
+      const foreign = latest.worktree !== undefined && latest.worktree !== join(this.dataDir, 'worktrees', projectId, id) && !existsSync(latest.worktree)
+      if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
       const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
-        repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8),
-        name: latest.name, branch: latest.branch, savedPath: latest.worktree, savedStart: latest.diffStart, startAt: base,
+        repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
+        ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base,
       })
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
@@ -6032,8 +6035,17 @@ export class Work extends Service {
           }
           if (!current() || signal.aborted) return
           if (commitSecretLocations === undefined) {
-            const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
+            let result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
             if (!current() || signal.aborted) return
+            if (result.kind === 'dirty' && retained) {
+              // A run that was stopped, moved or cut short leaves its edits behind: keep them on the task branch,
+              // where the builder goes on from them and the review sees them. The commit secret check still applies.
+              await gitRecordTaskWork(worktree, branch, 'Keep the work of an interrupted run')
+              if (!current() || signal.aborted) return
+              this.ctx.get('log')?.write('info', 'task.kept_interrupted_work', { ...taskJournal(task), msg: 'Kept the edits of an interrupted run on the task branch.' })
+              result = await gitMergeBase(worktree, true, base.commit, retained)
+              if (!current() || signal.aborted) return
+            }
             if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
             if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
             this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })

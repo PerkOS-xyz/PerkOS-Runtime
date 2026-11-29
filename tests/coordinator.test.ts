@@ -127,6 +127,24 @@ it('refuses assignment and start without a checked project folder in the app and
   expect(ctx.work.states()).toEqual([])
 })
 
+it('leaves agents and computers kept out of building off the team Sparky chooses from', async () => {
+  const { ctx } = await machine()
+  const claude = ctx.bots.create({ ...agent, name: 'Claude' })
+  const codex = ctx.bots.create({ ...agent, name: 'Codex' })
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Kept out' })
+  const self = ctx.nodes.self().id
+  const names = () => ctx.coordinator.team(ctx.projects.project(project.id)!).roster.find(node => node.nodeId === self)?.agents.map(each => each.name)
+  expect(names()).toEqual(expect.arrayContaining(['Claude', 'Codex']))
+
+  ctx.projects.update(project.id, { excludedBuildAgents: [self + ':' + claude.id] })
+  expect(names()).toContain('Codex')
+  expect(names()).not.toContain('Claude')
+  expect(codex.id).toBeDefined()
+
+  ctx.projects.update(project.id, { excludedBuildAgents: [], excludedBuildNodes: [self] })
+  expect(names()).toEqual([])
+})
+
 it('refuses incompatible assignments from the app and task_update without changing the task', async () => {
   const { ctx } = await machine()
   const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Plugins' })
