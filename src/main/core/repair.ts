@@ -28,9 +28,12 @@ import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, wai
 import { sparkyOf } from '../../shared/setup'
 import { wasMerged } from '../../shared/leftover'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
+import { isStoppedTask } from '../../shared/needs-you'
+import { splitParts } from '../../shared/tasks'
 import type { Initiator } from '../../shared/initiator'
 import { git, type TaskPushRepair } from './git'
 import { projectScope, TASK } from './board'
+import { outsideWaitTarget } from './outside-waits'
 import type {} from './bots'
 import type {} from './chats'
 import type {} from './coordinator'
@@ -65,7 +68,7 @@ export interface RepairConfig {
 export const STUCK_MS = REVIEW_EXIT_WAIT_MS
 /** How long nobody may be able to review before the person is asked. */
 export const NO_REVIEWER_MS = 2 * 60 * 60_000
-/** How long a parent may be stuck before its child asks to drop the wait. */
+/** How long a dependency may stay stopped before the waiting task asks the person. */
 export const PARENT_STUCK_MS = 2 * 60 * 60_000
 /** Repairs per task in one app version. */
 export const PER_TASK = REPAIR_PER_TASK
@@ -73,6 +76,9 @@ export const PER_TASK = REPAIR_PER_TASK
 export { REPAIR_PER_DAY as PER_DAY }
 const DAY = 24 * 60 * 60_000
 const MESSAGE = 'coordination'
+const WAIT_QUESTION = 'Waiting on a stopped task: '
+const STOP_FIELDS = ['status', 'dispatchState', 'reviewNotice'] as const
+type StopState = Partial<Pick<Task, typeof STOP_FIELDS[number]>>
 
 /** Journal the size question when a builder cannot split again. */
 export function recordSizeRepair(ctx: Context, task: Task, detail?: string): void {
@@ -146,7 +152,8 @@ export class Repair extends Service {
   private async look(): Promise<void> {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
-    for (const project of this.ctx.projects.list()) {
+    const projects = this.ctx.projects.list()
+    for (const project of projects) {
       // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
       this.ctx.get('coordinator')?.finishSplits(project.id)
       this.ctx.get('coordinator')?.settle(project.id)
@@ -172,9 +179,9 @@ export class Repair extends Service {
             await this.stuckReview(project, task, noticeAt, budget, now)
           }
         }
-        if (project.selfRepair !== false && task.status === 'Backlog' && (task.parents?.length ?? 0) > 0) this.stuckParents(task, board, noticeAt, now)
       }
     }
+    this.askAboutWaits(projects, self, Date.now())
   }
 
   private async repairMergeCard(project: Project, task: Task, now: number): Promise<void> {
@@ -418,19 +425,91 @@ export class Repair extends Service {
     }
   }
 
-  /** A task that waits for a parent stuck in Review for hours asks whether to drop the wait, once. */
-  private stuckParents(task: Task, board: readonly Task[], noticeAt: Map<string, string>, now: number): void {
-    for (const parentId of task.parents ?? []) {
-      const parent = board.find(each => each.id === parentId)
-      if (parent === undefined || parent.status !== 'Review' || parent.reviewNotice === undefined || reviewExit(parent.reviewNotice).kind === 'none') continue
-      const since = Date.parse(noticeAt.get(parent.id) ?? '')
-      if (!Number.isFinite(since) || now - since < PARENT_STUCK_MS) continue
-      const version = this.version()
-      const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
-      const signature = repairSignature(task.id, 'drop-wait', parent.id)
-      if (repair.done.includes(signature) || (task.repair !== undefined && repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id, task.repair.version)))) continue
-      this.askPerson(task, repair, signature, `Waits for ${label(parent)}, stuck in Review for ${hours(now - since)}`, { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id }, `${parent.reviewNotice}\n\nDrop the wait so it can start?`, { reason: 'waits for a stuck task', since })
+  /** After repairs finish, ask once from the computer that owns the waiting task. */
+  private askAboutWaits(projects: readonly Project[], self: string, now: number): void {
+    const coordinator = this.ctx.get('coordinator')
+    if (coordinator === undefined) return
+    const projectIds = new Set(projects.map(project => project.id))
+    const times = new Map<string, Map<string, number>>()
+    const version = this.version()
+    for (const project of projects) {
+      const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+      const open = new Map(coordinator.messages(project.id).filter(message => message.from === self && message.ok !== true
+        && message.kind === 'question' && message.to === 'person' && message.taskId !== undefined
+        && (message.action?.kind === 'drop-wait' || (message.action === undefined && message.text.startsWith(WAIT_QUESTION))))
+        .map(message => [message.taskId, message]))
+      for (const task of board.values()) {
+        if (task.ownerNode !== self) continue
+        const question = open.get(task.id)
+        const canAsk = project.selfRepair !== false && task.status === 'Backlog'
+          && (Boolean(task.parents?.length) || Boolean(task.outsideWaits?.length))
+        if (!canAsk && question === undefined) continue
+        const targets: { parent: Task; name: string }[] = []
+        if (task.status === 'Backlog' && (project.selfRepair !== false || question !== undefined)) {
+          for (const id of task.parents ?? []) {
+            const parent = board.get(id)
+            if (parent !== undefined) targets.push({ parent, name: label(parent) })
+          }
+          for (const wait of task.outsideWaits ?? []) {
+            const parent = outsideWaitTarget(this.ctx, projectIds, wait)
+            if (parent !== undefined && parent !== 'unknown') targets.push({ parent, name: wait.label })
+          }
+        }
+        const stopped = targets.filter(({ parent }) => isStoppedTask(parent)
+          && (parent.dispatchState !== 'held' || splitParts(parent, this.ctx.projects.board(parent.projectId)).length === 0))
+        if (question !== undefined) {
+          const action = question.action
+          if (stopped.some(({ parent, name }) => action?.kind === 'drop-wait' ? parent.id === action.parentId : question.text === waitQuestion(name))) continue
+          coordinator.close(project.id, question.id, 'The task no longer waits on that stop.')
+        }
+        if (!canAsk || stopped.length === 0) continue
+        const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+        for (const { parent, name } of stopped) {
+          let inProject = times.get(parent.projectId)
+          if (inProject === undefined) {
+            inProject = this.stopTimes(parent.projectId)
+            times.set(parent.projectId, inProject)
+          }
+          const since = inProject.get(parent.id)
+          if (since === undefined || now - since < PARENT_STUCK_MS) continue
+          const signature = repairSignature(task.id, 'drop-wait', parent.id, String(since))
+          if (repair.done.includes(signature) || repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id))
+            || (task.repair !== undefined && repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id, task.repair.version)))) continue
+          // The existing button removes same-project waits on tasks in Review.
+          const canDrop = parent.projectId === project.id && parent.status === 'Review'
+          const reason = parent.dispatchState === 'failed' || parent.dispatchState === 'held' ? parent.error : parent.reviewNotice
+          this.askPerson(task, repair, signature,
+            canDrop ? `Waits for ${name}, stuck in Review for ${hours(now - since)}` : waitQuestion(name),
+            canDrop ? { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id } : undefined,
+            [reason, canDrop ? 'Drop the wait so it can start?' : 'To let this task start, open it and remove this dependency.'].filter(Boolean).join('\n\n'),
+            { reason: 'waits for a stuck task', since })
+          break
+        }
+      }
     }
+  }
+
+  /** Replay the stop fields so wording changes and app restarts keep the same clock. */
+  private stopTimes(projectId: string): Map<string, number> {
+    const histories = new Map<string, Map<number, StopState>>()
+    for (const field of STOP_FIELDS) {
+      for (const { entityId, at, value } of this.ctx.oplog.history(projectScope(projectId), TASK, field)) {
+        const history = histories.get(entityId) ?? new Map<number, StopState>()
+        history.set(at, { ...history.get(at), [field]: value ?? undefined })
+        histories.set(entityId, history)
+      }
+    }
+    const times = new Map<string, number>()
+    for (const [id, history] of histories) {
+      const state: StopState = {}
+      let since: number | undefined
+      for (const [at, patch] of [...history].sort(([a], [b]) => a - b)) {
+        Object.assign(state, patch)
+        since = isStoppedTask(state) ? since ?? at : undefined
+      }
+      if (since !== undefined) times.set(id, since)
+    }
+    return times
   }
 
   /** Reviews the person asked for on a computer that does not own the task. */
@@ -501,6 +580,10 @@ function capitalize(text: string): string {
 
 function label(task: Task): string {
   return `${task.code ?? 'A task'} ${task.name}`
+}
+
+function waitQuestion(name: string): string {
+  return `${WAIT_QUESTION}${name}. Keep waiting?`
 }
 
 function hours(ms: number): string {

@@ -1,5 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { Task } from '../../shared/contract'
 import { projectScope, TASK } from './board'
+
+/** Resolve the live task, distinguishing a deleted task from an unavailable project. */
+export function outsideWaitTarget(ctx: Context, projects: ReadonlySet<string>, wait: NonNullable<Task['outsideWaits']>[number]): Task | 'unknown' | undefined {
+  return projects.has(wait.projectId) ? ctx.projects.task(wait.taskId, wait.projectId) : 'unknown'
+}
 
 export function watchOutsideWaits(ctx: Context): void {
   ctx.effect(() => {
@@ -14,9 +20,8 @@ export function watchOutsideWaits(ctx: Context): void {
             const previous = task.outsideWaits
             let completedLabel: string | undefined
             const outsideWaits = previous.flatMap(wait => {
-              const status = projects.has(wait.projectId)
-                ? ctx.projects.task(wait.taskId, wait.projectId)?.status
-                : 'unknown'
+              const target = outsideWaitTarget(ctx, projects, wait)
+              const status = target === 'unknown' ? target : target?.status
               if (status === undefined) return []
               if (status === wait.status) return [wait]
               if (status === 'Done') completedLabel = wait.label

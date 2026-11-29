@@ -2,7 +2,7 @@ import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
 import { canRepairTask, isMergeBaseMoved, MERGE_TURN_STOP, isWorkRetryNotice, personApprovalLine, repairsToday, reviewExit } from './review-exits'
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
-import { waitingFor } from './tasks'
+import { splitParts, waitingFor } from './tasks'
 
 export interface NeedsYouItem {
   mergeStall?: true
@@ -12,16 +12,32 @@ export interface NeedsYouItem {
   name: string
   projectId: string
   reason: string
+  waitingTasks?: number
   ownerNode?: string
   since: number
   pr?: string
   action: 'open' | 'open-pull-request'
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
+export function isStoppedTask(task: Partial<Pick<Task, 'status' | 'dispatchState' | 'reviewNotice'>>): boolean {
+  return task.status !== undefined && task.status !== 'Done' && (task.dispatchState === 'failed' || task.dispatchState === 'held'
+    || (task.status === 'Review' && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
+      && personApprovalLine(task) === undefined && !isWorkRetryNotice(task.reviewNotice)
+      && (task.reviewNotice === 'Sparky asked you about it.' || reviewExit(task.reviewNotice).kind !== 'none')))
+}
+
+export function waitingTasksLine(count: number): string {
+  return count === 1 ? '1 task waits behind it' : `${count} tasks wait behind it`
+}
+
+function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, board: readonly Task[], waiting: boolean, publicReasons: boolean, today?: number): string | undefined {
   if (task.conflicts?.length) return 'Changed on two computers'
-  if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
   if (task.status === 'Done') return undefined
+  if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
+  if (task.dispatchState === 'held') {
+    if (splitParts(task, board).length > 0) return undefined
+    return !publicReasons && task.error ? 'Held: ' + task.error : 'Task held'
+  }
   if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'reviewer' && task.reviewNotice?.startsWith(MERGE_TURN_STOP)) {
     return publicReasons ? 'Merge checks take longer than the project allows' : task.reviewNotice
   }
@@ -47,7 +63,7 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfter
   return notice?.replace(/^Waiting for you:\s*/i, '').replace(/\s*The person needs to review( this task)?\.?$/i, '').replace(/\.$/, '') || 'Ready for your review'
 }
 
-/** One item per task or standalone question, oldest first. */
+/** One item per task or standalone question, with blockers first and age breaking ties. */
 export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: {
   owner?: string | undefined
   waitingIds?: ReadonlySet<string>
@@ -62,6 +78,15 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   const today = options.repairsToday ?? repairsToday(tasks, Date.now())
   const byId = new Map(tasks.map(task => [task.id, task]))
   const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+  const dependents = new Map<string, string[]>()
+  for (const task of tasks) {
+    if (task.status === 'Done') continue
+    for (const id of task.parents ?? []) {
+      const children = dependents.get(id) ?? []
+      children.push(task.id)
+      dependents.set(id, children)
+    }
+  }
   const questions = new Map<string, CoordinationMessage>()
   const items: NeedsYouItem[] = []
   for (const message of messages) {
@@ -77,7 +102,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   }
   for (const task of tasks) {
     const question = questions.get(task.id)
-    const boardReason = taskReason(project, task, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today)
+    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true, publicReasons, today)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue
@@ -87,16 +112,27 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
     const since = Math.max(task.statusAt ?? -Infinity, latestReview?.finishedAt ?? -Infinity, question?.ts ?? -Infinity)
     const pr = task.pr ?? task.mergeRequest?.pr
     const manual = Boolean(pr) && boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined
+    const waitingTasks = isStoppedTask(task) ? countWaiting(task.id, dependents) : 0
+    const suffix = waitingTasks > 0 ? ` · ${waitingTasksLine(waitingTasks)}` : ''
     items.push({
       taskId: task.id, name: task.name, projectId: project.id,
       ...(task.code === undefined ? {} : { code: task.code }),
       ...(taskOwner === undefined ? {} : { ownerNode: taskOwner }),
       ...(question === undefined ? {} : { questionId: question.id }),
-      reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160),
+      reason: reason.replace(/\s+/g, ' ').trim().slice(0, 160 - suffix.length) + suffix,
+      ...(waitingTasks > 0 ? { waitingTasks } : {}),
       since: Number.isFinite(since) ? since : task.updatedAt,
       action: manual ? 'open-pull-request' : 'open',
       ...(manual && pr && (!publicReasons || options.includePullRequests) ? { pr } : {}),
     })
   }
-  return items.sort((a, b) => a.since - b.since)
+  return items.sort((a, b) => (b.waitingTasks ?? 0) - (a.waitingTasks ?? 0) || a.since - b.since)
+}
+
+function countWaiting(taskId: string, dependents: ReadonlyMap<string, readonly string[]>): number {
+  const seen = new Set([taskId])
+  for (const id of seen) {
+    for (const child of dependents.get(id) ?? []) seen.add(child)
+  }
+  return seen.size - 1
 }
