@@ -1080,19 +1080,22 @@ it('widens an unchanged scope stop once and reports any further blocker', async 
     const prompts: string[] = []
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      yield JSON.stringify({ action: 'missing_allowed_file', file: prompts.length === 1 ? 'caller.ts' : 'other.ts' })
+      yield prompts.length === 1
+        ? 'I traced the change first.\n' + JSON.stringify({ action: 'missing_allowed_file', files: ['caller.ts', 'helper.ts'] })
+        : JSON.stringify({ action: 'missing_allowed_file', file: 'other.ts' })
     }
 
     ctx.work.start(item.id)
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
     expect(prompts).toHaveLength(2)
     expect(prompts[0]).toContain('["shared.ts"]')
-    expect(prompts[1]).toContain('["shared.ts","caller.ts"]')
+    expect(prompts[0]).toContain('"files":["relative/path"')
+    expect(prompts[1]).toContain('["shared.ts","caller.ts","helper.ts"]')
     expect(ctx.projects.task(item.id)).toMatchObject({
-      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts'],
+      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts', 'helper.ts'],
       error: expect.stringContaining('still needs other.ts'),
     })
-    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('added it to the allowed files'))
+    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('caller.ts, helper.ts. The app added them to the allowed files'))
   } finally { await ctx.fiber.dispose() }
 })
 
