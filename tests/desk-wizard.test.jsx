@@ -175,6 +175,7 @@ describe('the wizard in the window', () => {
     await act(async () => {})
     expect([...container.querySelectorAll('.desk-card b')].map(each => each.textContent)).toEqual(['Development', 'Theme Studio', 'Blank project'])
     expect(container.querySelector('.desk-card small').textContent).toBe('Public')
+    expect(button('Browse Social Video releases')).toBeUndefined()
     expect(container.querySelector('[role="status"]').textContent).toBe(`Showing the desks from ${new Date(2026, 10, 20).toLocaleDateString()}. Could not reach PerkOS just now.`)
     await act(async () => { container.querySelectorAll('.desk-card')[1].click() })
     expect(picked).toHaveBeenCalledExactlyOnceWith('theme-studio')
@@ -182,14 +183,24 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
-  it('selects the published Social Video tag the person picks', async () => {
-    window.perkos.desks.socialVideoReleases = vi.fn(async () => ['v0.2.0', 'v0.1.0'])
+  it('offers repository desks as cards and disables one with no published release', async () => {
+    const fromRepository = deskCard(readDesk({ ...desk, id: 'research', name: 'Research',
+      repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Research', release: 'v1.0.0' }))
+    window.perkos.desks.picker = async () => ({ desks: [
+      fromRepository,
+      { ...fromRepository, id: 'archive', name: 'Archive', unavailable: 'No published release.' },
+    ] })
     const picked = vi.fn()
     await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />) })
-    await click('Browse Social Video releases')
-    await click('Social Video v0.1.0')
-    expect(window.perkos.desks.socialVideoReleases).toHaveBeenCalledOnce()
-    expect(picked).toHaveBeenCalledExactlyOnceWith('social-video@v0.1.0')
+    const [archive, research] = container.querySelectorAll('.desk-card')
+    expect(archive.querySelector('b').textContent).toBe('Archive')
+    expect(archive.textContent).toContain('No published release.')
+    expect(archive.disabled).toBe(true)
+    await act(async () => { archive.click() })
+    expect(picked).not.toHaveBeenCalled()
+    expect(research.querySelector('b').textContent).toBe('Research')
+    await act(async () => { research.click() })
+    expect(picked).toHaveBeenCalledExactlyOnceWith('research')
   })
 
   const catalogueNames = ['Analytics', 'Design', 'Engineering', 'Finance', 'Operations', 'Research', 'Support']

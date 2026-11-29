@@ -126,7 +126,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'projects.folderStart', 'projects.folderJob', 'projects.folderCancel', 'projects.folderDecide', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.socialVideoReleases', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
 ])
 
 /**
@@ -781,7 +781,6 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
-    'desks.socialVideoReleases': () => ctx.desks.socialVideoReleases(),
     'desks.picker': () => ctx.desks.picker(),
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
@@ -807,7 +806,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
       const version = field(value, 'version')
-      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined, orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined })
+      const selected = field(value, 'release')
+      const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
+      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
+        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined })
     },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)

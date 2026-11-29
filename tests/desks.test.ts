@@ -9,6 +9,48 @@ const changed = (change: (desk: any) => void): unknown => { const desk = file();
 const question = (desk: any, id: string): any => desk.steps.flatMap((step: any) => step.questions).find((each: any) => each.id === id)
 const refuses = (value: unknown): string => { try { readDesk(value) } catch (error) { if (error instanceof DeskError) return error.message; throw error } return 'read' }
 
+describe('public desk repository metadata', () => {
+  const repository = 'https://github.com/PerkOS-xyz/PerkOS-Desk-Research'
+  const release = 'v1.2.3'
+
+  it('preserves a tag hint and an exact release across serialization', () => {
+    for (const selection of [release, { tag: release, commit: 'a'.repeat(40) }]) {
+      const descriptor = { ...file(), repository, release: selection }
+      expect(parseDownloadedDesk(serializeDeskForPublish(descriptor))).toMatchObject({ repository, release: selection })
+    }
+  })
+
+  it.each([
+    'https://github.com/Someone/PerkOS-Desk-Research',
+    'https://github.com/PerkOS-xyz/Research',
+    'https://github.com/PerkOS-xyz/PerkOS-Desk-',
+    'https://github.com/PerkOS-xyz/PerkOS-Desk-Research/tree/main',
+    'https://github.com/PerkOS-xyz/PerkOS-Desk-Research?other=1',
+    'https://github.com.example.org/PerkOS-xyz/PerkOS-Desk-Research',
+    'http://github.com/PerkOS-xyz/PerkOS-Desk-Research',
+  ])('refuses an invalid repository URL %s', invalid => {
+    expect(() => readDesk({ ...file(), repository: invalid, release })).toThrow(/^repository:/)
+  })
+
+  it('requires a valid tag for a public repository and a repository for an unresolved tag', () => {
+    expect(() => readDesk({ ...file(), repository, release: 'v1.2.3-preview' })).toThrow(/^release:/)
+    expect(() => readDesk({ ...file(), repository })).toThrow(/^release:/)
+    expect(() => readDesk({ ...file(), release })).toThrow(/^release:/)
+    expect(() => readDesk({ ...file(), repository, release, tier: 'account' })).toThrow(/^repository:/)
+  })
+
+  it('reads setup answers from a previously installed release', () => {
+    const installed = changed(each => {
+      each.id = 'research'
+      each.release = { tag: release, commit: 'a'.repeat(40) }
+      question(each, 'goal').fills = 'research.topic'
+    })
+    const found = readDesk(installed)
+    expect(question(found, 'goal').fills).toBe('project.context.topic')
+    expect(parseDownloadedDesk(serializeDeskForPublish(found))).toEqual(found)
+  })
+})
+
 describe('reading a desk theme', () => {
   const theme = { name: 'Cafe', scheme: 'dark', version: 1, tokens: { '--bg-rgb': '#23160e', '--radius': '6px' } }
 

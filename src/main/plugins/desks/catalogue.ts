@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { type Desk, type DeskPickerCatalogue, deskCard, readDesk } from '../../../shared/desks'
 import { readJson, writeJson } from '../../core/store'
 import { CATALOGUE_INTERVAL, DeskRateLimit, readPublicCatalogue, reasonOf, record } from './catalogue-api'
+import { latestDeskRelease, readDeskRelease } from './releases'
 import snapshot from './public-snapshot.json'
 
 type DeskEvent = 'desks.read' | 'desks.read_failed' | 'desks.rejected'
@@ -13,6 +14,8 @@ interface SavedCatalogue {
   previous: Desk[]
 }
 
+const NO_RELEASE = 'No published release.'
+
 export class DeskCatalogue {
   private saved: SavedCatalogue
   private readonly file: string | undefined
@@ -21,6 +24,7 @@ export class DeskCatalogue {
   private pending: Promise<void> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   private failed = false
+  private readonly releaseChecks = new Map<string, { expires: number; tag: Promise<string | undefined> }>()
 
   constructor(dataDir: string | undefined, private readonly fetcher: typeof fetch,
     private readonly journal: (event: DeskEvent, data: Record<string, unknown>) => void) {
@@ -70,7 +74,31 @@ export class DeskCatalogue {
     // Once a request has failed, retry in the background while the kept desks stay usable.
     const refresh = this.refresh()
     if (!this.failed) await refresh
-    return { desks: this.saved.desks.map(deskCard), ...(this.failed ? { offlineSince: this.saved.readAt } : {}) }
+    const desks = await Promise.all(this.saved.desks.map(async desk => {
+      const card = deskCard(desk)
+      if (!desk.repository) return card
+      try {
+        return await this.latestRelease(desk.repository) ? card : { ...card, unavailable: NO_RELEASE }
+      } catch (error) {
+        return { ...card, unavailable: reasonOf(error) }
+      }
+    }))
+    return { desks, ...(this.failed ? { offlineSince: this.saved.readAt } : {}) }
+  }
+
+  private latestRelease(repository: string, refresh = false): Promise<string | undefined> {
+    const now = Date.now()
+    const kept = this.releaseChecks.get(repository)
+    if (!refresh && kept && now < kept.expires) return kept.tag
+    const tag = latestDeskRelease(this.fetcher, repository, this.abort.signal)
+    this.releaseChecks.set(repository, { expires: now + CATALOGUE_INTERVAL, tag })
+    return tag
+  }
+
+  async openRelease(desk: Desk, repository: string, refresh: boolean): Promise<Desk> {
+    const tag = await this.latestRelease(repository, refresh)
+    if (!tag) throw new Error(NO_RELEASE)
+    return readDeskRelease(this.fetcher, desk, repository, tag, this.abort.signal)
   }
 
   private refresh(): Promise<void> | undefined {
@@ -96,6 +124,9 @@ export class DeskCatalogue {
       const saved = { readAt: Date.now(), desks, previous: [...previous.values()] }
       if (this.file !== undefined) writeJson(this.file, saved)
       this.saved = saved
+      for (const repository of this.releaseChecks.keys()) {
+        if (!desks.some(desk => desk.repository === repository)) this.releaseChecks.delete(repository)
+      }
       this.nextRead = saved.readAt + CATALOGUE_INTERVAL
       this.failed = false
       this.journal('desks.read', { count: desks.length, from: 'api' })

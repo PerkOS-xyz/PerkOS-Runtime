@@ -70,24 +70,9 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
   onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void
   getCatalogue?: () => Promise<DeskPickerCatalogue>
 }) {
-  const onDevice = useOnDevice()
   const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
   const [error, setError] = useState<string>()
   const [search, setSearch] = useState('')
-  const [releaseTags, setReleaseTags] = useState<string[]>()
-  const [releaseError, setReleaseError] = useState<string>()
-  const [loadingReleases, setLoadingReleases] = useState(false)
-  async function loadReleases() {
-    setLoadingReleases(true)
-    setReleaseError(undefined)
-    try {
-      setReleaseTags(await window.perkos.desks.socialVideoReleases())
-    } catch (failure) {
-      setReleaseError(reason(failure))
-    } finally {
-      setLoadingReleases(false)
-    }
-  }
   useEffect(() => {
     let live = true
     let timer: ReturnType<typeof setTimeout>
@@ -125,19 +110,13 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
           </div>
         )}
         {canSearch && visibleDesks.length === 0 && <p className="dialog-lead" role="status">No desk matches. Try another word, or start a blank project.</p>}
-        {!onDevice && getCatalogue === loadCatalogue && <div className="field">
-          <button type="button" className="ghost" disabled={loadingReleases} onClick={() => void loadReleases()}>Browse Social Video releases</button>
-          {releaseError && <p role="alert">{releaseError}</p>}
-          {releaseTags?.length === 0 && <p role="status">Social Video has no published releases.</p>}
-          {releaseTags?.map(tag => <button type="button" className="ghost" key={tag} onClick={() => onPick(`social-video@${tag}`)}>Social Video {tag}</button>)}
-        </div>}
         <ul className="desk-cards" aria-busy={catalogue === undefined && error === undefined}>
           {visibleDesks.map(desk => (
             <li key={desk.id}>
-              <button type="button" className="desk-card" onClick={() => onPick(desk.id)}>
+              <button type="button" className="desk-card" disabled={desk.unavailable !== undefined} onClick={() => onPick(desk.id)}>
                 <span className="desk-card-head"><b>{desk.name}</b><small>{TIER[desk.tier]}</small></span>
                 <span className="desk-card-text">{desk.description}</span>
-                <span className="desk-card-foot">Starts with {desk.seats === 1 ? '1 seat' : `${desk.seats} seats`} and Sparky</span>
+                <span className="desk-card-foot">{desk.unavailable ?? `Starts with ${desk.seats === 1 ? '1 seat' : `${desk.seats} seats`} and Sparky`}</span>
               </button>
             </li>
           ))}
@@ -252,7 +231,8 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
     setBusy(true)
     setError(undefined)
-    window.perkos.desks.create({ deskId: desk.release ? deskId : desk.id, version: desk.version, orgId: org.id, answers: answersOf(desk, state, !onDevice) })
+    window.perkos.desks.create({ deskId: desk.id, version: desk.version, orgId: org.id,
+      ...(typeof desk.release === 'object' ? { release: desk.release } : {}), answers: answersOf(desk, state, !onDevice) })
       .then(made => onCreated(made.project), (failure: unknown) => setError(reason(failure)))
       .finally(() => setBusy(false))
   }
