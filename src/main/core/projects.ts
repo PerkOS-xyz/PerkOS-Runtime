@@ -787,8 +787,34 @@ export class Projects extends Service {
   }
 
   merger(id: string): Project['merger'] {
-    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as Project['merger']
-    return value && typeof value.nodeId === 'string' && typeof value.agentId === 'string' && typeof value.name === 'string' ? value : undefined
+    const value = this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'] as (Project['merger'] & { takeover?: RouterTakeover }) | undefined
+    if (!value || typeof value.nodeId !== 'string' || typeof value.agentId !== 'string' || typeof value.name !== 'string') return undefined
+    const { takeover: _takeover, ...merger } = value
+    return merger
+  }
+
+  /** The last time another computer took over merging, kept with the merger choice it made. */
+  mergerTakeover(id: string): RouterTakeover | undefined {
+    const value = field(this.ctx.oplog.get(projectScope(id), PROJECT, id)?.['merger'], 'takeover')
+    const takeoverId = field(value, 'id')
+    const formerNodeId = field(value, 'formerNodeId')
+    const formerName = field(value, 'formerName')
+    if (typeof takeoverId === 'string' && typeof formerNodeId === 'string' && typeof formerName === 'string') {
+      return { id: takeoverId, formerNodeId, formerName }
+    }
+    return undefined
+  }
+
+  /** Make `winner` the merging computer, only while `former` still holds the role. */
+  takeOverMerger(id: string, former: { nodeId: string; name: string }, winner: NonNullable<Project['merger']>): void {
+    const merger = this.merger(id)
+    if (merger?.nodeId !== former.nodeId || winner.nodeId === former.nodeId) return
+    if (this.isLocalOnly(id) && winner.nodeId !== this.ctx.nodes.self().id) return
+    const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'merger').get(id)
+    const takeoverId = createHash('sha256').update(JSON.stringify(['merger', former.nodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
+    // Keep the announcement attached to the same shared write as the merger choice.
+    const takeover: RouterTakeover = { id: takeoverId, formerNodeId: former.nodeId, formerName: former.name }
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: { nodeId: winner.nodeId, agentId: winner.agentId, name: winner.name, takeover } })
   }
 
   setMergeAfterApproval(id: string, on: boolean): Project {
