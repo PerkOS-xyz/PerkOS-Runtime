@@ -202,45 +202,59 @@ it('shows task work permission only for coordinators and saves both switch value
   }
 })
 
-it('shows linking and router permission only for coordinators and saves it for the selected device', async () => {
+it.each([
+  ['May link computers and choose the router', 'linkRouter', 'setLinkRouter'],
+  ['May update computers', 'updateComputers', 'setUpdateComputers'],
+])('shows %s only for coordinators and saves it for the selected device', async (label, permission, setter) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const devices = [
     { id: 'helper', name: 'Helper', scope: 'coordinate' },
-    { id: 'planner', name: 'Planner', scope: 'coordinate', linkRouter: true },
+    { id: 'planner', name: 'Planner', scope: 'coordinate', [permission]: true },
     { id: 'phone', name: 'Phone', scope: 'act' },
     { id: 'viewer', name: 'Viewer', scope: 'view' },
     { id: 'studio', name: 'Studio', computer: true },
+    { id: 'invited', name: 'Invited coordinator', scope: 'coordinate', invitedAgent: true },
+    { id: 'observer', name: 'Invited observer', scope: 'view', invitedAgent: true },
   ].map(device => ({ pairedAt: 1, online: false, ...device }))
   let status = { enabled: false, urls: [], devices }
-  const setLinkRouter = vi.fn(async (id, on) => {
-    status = { ...status, devices: status.devices.map(device => device.id === id ? { ...device, linkRouter: on } : device) }
+  const setPermission = vi.fn(async (id, on) => {
+    status = { ...status, devices: status.devices.map(device => device.id === id ? { ...device, [permission]: on } : device) }
     return status
   })
-  window.perkos = { remote: { status: async () => status, setLinkRouter }, onEvent: () => () => {} }
+  window.perkos = { remote: { status: async () => status, [setter]: setPermission }, onEvent: () => () => {} }
+  window.runtimeAgentConnection = { list: async () => [{ id: 'invited', name: 'Invited coordinator', permission: 'coordinate' }] }
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
   try {
     await act(async () => root.render(<DevicesSection />))
-    const switches = [...container.querySelectorAll('[role="switch"][aria-label="May link computers and choose the router"]')]
-    expect(switches.map(button => button.closest('li').querySelector('b').textContent)).toEqual(['Helper', 'Planner'])
+    const switches = [...container.querySelectorAll(`[role="switch"][aria-label="${label}"]`)]
+    const names = permission === 'updateComputers' ? ['Helper', 'Planner', 'Invited coordinator'] : ['Helper', 'Planner']
+    expect(switches.map(button => button.closest('li').querySelector('b').textContent)).toEqual(names)
     const agents = container.querySelector('[aria-label="May create and edit agents"]')
     expect(agents.closest('.devices-agents').contains(switches[0])).toBe(true)
     expect(agents.compareDocumentPosition(switches[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const [helper, planner] = switches
+    const [helper, planner, invited] = switches
     expect(helper.getAttribute('aria-checked')).toBe('false')
     expect(planner.getAttribute('aria-checked')).toBe('true')
     await act(async () => helper.click())
-    expect(setLinkRouter).toHaveBeenNthCalledWith(1, 'helper', true)
+    expect(setPermission).toHaveBeenNthCalledWith(1, 'helper', true)
     expect(helper.getAttribute('aria-checked')).toBe('true')
     expect(planner.getAttribute('aria-checked')).toBe('true')
     await act(async () => planner.click())
-    expect(setLinkRouter).toHaveBeenNthCalledWith(2, 'planner', false)
+    expect(setPermission).toHaveBeenNthCalledWith(2, 'planner', false)
     expect(helper.getAttribute('aria-checked')).toBe('true')
     expect(planner.getAttribute('aria-checked')).toBe('false')
+    if (invited) {
+      expect(invited.getAttribute('aria-checked')).toBe('false')
+      await act(async () => invited.click())
+      expect(setPermission).toHaveBeenNthCalledWith(3, 'invited', true)
+      expect(invited.getAttribute('aria-checked')).toBe('true')
+    }
   } finally {
     act(() => root.unmount())
     container.remove()
     delete window.perkos
+    delete window.runtimeAgentConnection
     vi.unstubAllGlobals()
   }
 })
