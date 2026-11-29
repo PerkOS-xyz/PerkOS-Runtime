@@ -1045,7 +1045,8 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
           sparky={sparky}
           summary={summary}
           {...(inProject ? { notificationsRef: setNotificationsHost } : {
-            notifications: <WindowNotifications projects={projects} mergeStalls={mergeStalls} onOpen={openProjectNotifications} />,
+            notifications: <WindowNotifications projects={projects} mergeStalls={mergeStalls}
+              onOpen={openProjectNotifications} onOpenComputers={() => navigateRail('nodes')} />,
           })}
           onBusiness={switchBusiness}
           onNewBusiness={() => navigate(() => setBusinessDialog({}))}
@@ -1327,19 +1328,30 @@ function InboxShell(shell: ComponentProps<typeof AppShell>) {
   return <AppShell {...shell} inboxCount={inbox.rows.length} />
 }
 
-function WindowNotifications({ projects, mergeStalls, onOpen }: {
+function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }: {
   projects: Project[]
   mergeStalls: Record<string, MergeStall>
   onOpen: (projectId: string) => void
+  onOpenComputers: () => void
 }) {
   const { rows } = useContext(InboxContext)!
-  // Every group has a board this window can open.
+  const firstProjectByText = new Map<string, string>()
+  const computerAlerts = new Set<string>()
+  for (const row of rows) {
+    if (row.kind !== 'question' || row.message.taskId !== undefined) continue
+    const { text } = row.message
+    const firstProject = firstProjectByText.get(text)
+    if (firstProject === undefined) firstProjectByText.set(text, row.project.id)
+    else if (firstProject !== row.project.id) computerAlerts.add(text)
+  }
+  // Each project group has a board this window can open.
   const alertsByProject = new Map(projects.map(project => [project.id, new Map<string, string>()]))
   for (const row of rows) {
     if (row.project === undefined) continue
     const alerts = alertsByProject.get(row.project.id)
     if (alerts === undefined) continue
     if (row.kind === 'task' || row.kind === 'question') {
+      if (row.kind === 'question' && row.message.taskId === undefined && computerAlerts.has(row.message.text)) continue
       const id = row.task === undefined ? row.id : 'task:' + row.task.id
       const reason = row.kind === 'task' ? row.reason : row.message.text
       if (!alerts.has(id)) alerts.set(id, row.task === undefined ? reason : `${row.task.code ?? row.task.name} · ${reason}`)
@@ -1353,7 +1365,7 @@ function WindowNotifications({ projects, mergeStalls, onOpen }: {
     if (stall !== undefined) alerts.set('merge-stall', stall.text)
     return alerts.size === 0 ? [] : [{ projectId: id, name, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
   })
-  return <AllProjectNotifications groups={groups} onOpen={onOpen} />
+  return <AllProjectNotifications groups={groups} computerAlerts={computerAlerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />
 }
 
 function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {

@@ -73,6 +73,7 @@ let team = []
 /** The projects on this computer, of every business. */
 let ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]
 let projectQuestions
+let projectTasks = []
 /** What Home's summary says, a moment after the app shows. */
 let homeSummary = { projects: [] }
 /** What this computer can think with. */
@@ -91,6 +92,7 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
   if (saved) localStorage.setItem('perkos.updateProject', JSON.stringify(saved))
   listeners = []
   const resolved = value => vi.fn(async () => value)
+  const tasksFor = id => projectTasks.filter(task => task.projectId === id)
   setActive = vi.fn(async id => {
     if (unknown) throw new Error('Unknown business')
     listeners.forEach(fn => fn({ type: 'orgs', orgs: [{ id: 'perkos', name: 'PerkOS' }], activeOrgId: id }))
@@ -101,7 +103,7 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved(ownProjects), overview: vi.fn(async () => [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', working: 3, waiting: 0, updatedAt: 1, threads: [] }]), chat: { history: resolved([]) } },
-    tasks: { work: resolved([]), snapshot: async projectId => ({ type: 'tasks', projectId, tasks: [] }) }, checks: { list: resolved([]) },
+    tasks: { work: resolved([]), snapshot: async projectId => ({ type: 'tasks', projectId, tasks: tasksFor(projectId) }) }, checks: { list: resolved([]) },
     chats: { live: vi.fn(() => liveOf()), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
@@ -113,7 +115,7 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
   }
   if (projectQuestions !== undefined) {
     window.perkos.projects.sparky = { history: resolved([]) }
-    window.perkos.tasks.list = resolved([])
+    window.perkos.tasks.list = async id => tasksFor(id)
     window.perkos.plans = { get: resolved(undefined) }
     window.perkos.inbox = { proposals: resolved([]) }
     window.perkos.coordination = { get: async id => ({ messages: projectQuestions.get(id) ?? [] }) }
@@ -477,6 +479,54 @@ it('keeps waiting alerts in the top-bar bell and opens the picked project’s no
     expect(openPanel().textContent).toContain(notice.text)
   } finally {
     projectQuestions = undefined
+  }
+})
+
+it('counts a computer alert once above project alerts and opens Nodes from it', async () => {
+  homeSummary = { projects: [], review: [] }
+  ownProjects = ['Runtime', 'Desk', 'Tools'].map((name, index) => ({
+    id: 'project-' + index, orgId: 'perkos', name, goal: '',
+  }))
+  const target = ownProjects[0]
+  const task = {
+    id: 'task-3', code: 'TASK-3', projectId: target.id, name: 'Plan the release', prompt: '',
+    status: 'Backlog', priority: 'Normal', createdAt: 1, updatedAt: 1,
+  }
+  const computerText = 'The last update on Omarchy - MacBook Pro failed at npm install.'
+  const projectText = 'Which release should go first?'
+  const question = (id, text) => ({ id, text, kind: 'question', to: 'person', from: 'here', fromName: 'Sparky', ts: 1 })
+  projectTasks = [task]
+  projectQuestions = new Map(ownProjects.map(({ id }) => [id, [question('computer-' + id, computerText)]]))
+  projectQuestions.get(target.id).push({ ...question('release', projectText), taskId: task.id })
+  try {
+    await start()
+    const bell = () => container.querySelector('.topbar .project-notifications-button')
+    const panel = () => container.querySelector('.topbar [role="dialog"]')
+    expect(bell().textContent).toBe('2')
+    expect(bell().getAttribute('aria-label')).toBe('2 items need you')
+    expect(container.querySelector('[aria-label="Inbox, 4 items"]')).not.toBeNull()
+
+    await act(async () => bell().click())
+    const groups = panel().querySelector('.project-notifications-list').children
+    expect([...groups].map(group => group.querySelector('strong').textContent)).toEqual(['Computers', target.name])
+    const computers = groups[0].querySelector('[aria-label="Computers"]')
+    const rows = computers.querySelectorAll('button')
+    expect([...rows].map(row => row.textContent)).toEqual([computerText])
+    expect([...groups[1].querySelectorAll('.project-notifications-row-alert')].map(row => row.textContent))
+      .toEqual([`TASK-3 · ${projectText}`])
+
+    await act(async () => rows[0].click())
+    expect(container.querySelector('.rail-tab[aria-current="page"]').textContent).toContain('Nodes')
+    expect(bell().getAttribute('aria-expanded')).toBe('false')
+    await act(async () => bell().click())
+    await act(async () => panel().querySelector('.project-notifications-list > li:last-child > button').click())
+    expect(panel().getAttribute('aria-label')).toBe('Project notifications')
+    expect(bell().textContent).toBe('2')
+    expect(panel().querySelector('.sparky-note-headline').textContent).toBe('The last update on Omarchy - MacBook Pro failed at npm install')
+    expect(panel().textContent).toContain(projectText)
+  } finally {
+    projectQuestions = undefined
+    projectTasks = []
   }
 })
 
