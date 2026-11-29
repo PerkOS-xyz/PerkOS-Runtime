@@ -55,14 +55,14 @@ import { isSharedScope, sharedOps } from './core/oplog-sync'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
-import { FOLDER_WAIT_SUFFIX, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
+import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
 import type { WorkOrders } from './core/work-orders'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
-import type { RouterStatus } from '../shared/routing'
+import { plainFolderReason, type RouterStatus } from '../shared/routing'
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -902,6 +902,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
       origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
     'projects.adopt': value => {
+      const plainFolderHost = field(value, 'plainFolderHost')
       const { folder: _folder, ...adopted } = ctx.projects.adopt({
         id: text(field(value, 'id'), 'project'),
         ...(field(value, 'localWorkflow') === true || field(value, 'boardColumnsEnabled') === true
@@ -911,6 +912,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
         ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
         repository: field(value, 'repository'),
+        ...(typeof plainFolderHost === 'string' && /^[^:\s]+$/.test(plainFolderHost) ? { plainFolderHost } : {}),
       })
       if (adopted.repository !== undefined && _folder === undefined) ctx.get('sparkyDesk')?.suggestProjectFolder(adopted.id)
       return adopted
@@ -1183,7 +1185,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         if (await ctx.projects.computerFolderReady(project.id, node.id)) return
         for (const task of tasks) {
           if (task.ownerNode !== node.id) continue
-          const notice = task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX) ? task.waitNotice : ctx.projects.folderWait(project.id, node.name)
+          const notice = plainFolderReason(project.plainFolderHost, node.id)
+            ?? (task.waitNotice !== undefined && isFolderWait(task.waitNotice) ? task.waitNotice : ctx.projects.folderWait(project.id, node.id))
           waits[task.id] = { ownerNode: node.id, notice }
         }
       }))
@@ -1258,7 +1261,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
     'tasks.sendBack': (id, note) => sendBack(id, note, by),
-    // Work in a worktree ships from the computer that has it; any other verdict lands wherever the person is.
+    // Folder work is approved on the computer that did it.
     'tasks.mergeDecision': (id, requestId, accept) => {
       // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.
       if (!host.local) throw new Error('Accept a merge in PerkOS Runtime on the computer itself, not from a browser or a phone.')
@@ -1282,9 +1285,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(WINDOW_DECIDES)
       return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true, by)
     },
-    'tasks.approve': id => (ctx.projects.task(text(id, 'task'))?.worktree === undefined
-      ? ctx.work.approve(text(id, 'task'), false, by)
-      : onOwner(id, 'tasks.approve', [], taskId => ctx.work.approve(taskId, false, by))),
+    'tasks.approve': id => {
+      const taskId = text(id, 'task')
+      const task = ctx.projects.task(taskId)
+      if (task !== undefined && (task.worktree !== undefined || ctx.projects.project(task.projectId)?.plainFolderHost !== undefined)) {
+        return onOwner(taskId, 'tasks.approve', [], taskId => ctx.work.approve(taskId, false, by))
+      }
+      return ctx.work.approve(taskId, false, by)
+    },
     'proof.image': async (id, value, project) => {
       const taskId = text(id, 'task')
       const hash = text(value, 'image').toLowerCase()
@@ -1743,7 +1751,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       }
       return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
-        .then(ready => ready ? router.handover(taskId, destination, reason) : refuse('no folder'))
+        .then(ready => ready ? router.handover(taskId, destination, reason)
+          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder'))
     },
     'nodes.link': (address, code, accountComputerId) => {
       linksHere()
@@ -1818,11 +1827,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         return (async () => {
           const repository = await ctx.projects.resolveRepository(id)
           if (ctx.projects.isLocalOnly(id)) throw new Error('Custom boards stay on this computer.')
+          const plainFolderHost = ctx.projects.project(id)?.plainFolderHost
           return ctx.nodes.call(computer, method, [{
             id, name,
             ...(goal === undefined ? {} : { goal }),
             ...(business === undefined ? {} : { business }),
             ...(repository === undefined ? {} : { repository }),
+            ...(plainFolderHost === undefined ? {} : { plainFolderHost }),
           }], initiator)
         })()
       }

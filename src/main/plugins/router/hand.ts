@@ -3,7 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Task } from '../../../shared/contract'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, pickBuilder, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingFor } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -100,6 +100,8 @@ export class RouterHand extends Service {
     if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
+    const folderRestriction = plainFolderReason(project?.plainFolderHost, to.ownerNode)
+    if (folderRestriction !== undefined) return refuse(folderRestriction)
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
     const agentExclusion = project && (buildAgentExclusion(project, self.id, task.agentId)

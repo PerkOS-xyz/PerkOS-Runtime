@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -2860,14 +2860,34 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('refuses to run in a non-repository project folder', async () => {
-    const ctx = await core()
+  it('edits and checks a plain project folder in place, then closes on approval', async () => {
+    const find = vi.fn(async () => undefined)
+    const open = vi.fn(async () => { throw new Error('A plain folder cannot open a pull request.') })
+    const view = vi.fn(async () => undefined)
+    const ctx = await core({ find, open, view })
     try {
       const item = setup(ctx, false).task('Ordinary folder')
-      ctx.projects.setFolder(item.projectId, dataDir)
-      expect(() => ctx.work.start(item.id)).toThrow('Choose it in the project’s Folders.')
-      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining('Choose it in the project’s Folders.') })
-      expect(ctx.work.states()).toEqual([])
+      const folder = mkdirSync(join(dataDir, 'ordinary'), { recursive: true })!
+      ctx.projects.setFolder(item.projectId, folder)
+      writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { test: 'test -f menu.txt' } }))
+      reply = async function* (request) {
+        expect(request.workspace?.folder).toBe(realpathSync(folder))
+        expect(request.messages.at(-1)?.content).toContain('Work directly in the project folder.')
+        writeFileSync(join(request.workspace!.folder, 'menu.txt'), 'Coffee and tea')
+        yield 'Added menu.txt.'
+      }
+
+      ctx.work.start(item.id)
+      await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+      expect(readFileSync(join(folder, 'menu.txt'), 'utf8')).toBe('Coffee and tea')
+      expect(ctx.projects.task(item.id)?.proof).toContainEqual(expect.objectContaining({ label: 'Tests', status: 'passed' }))
+      const done = await ctx.work.approve(item.id)
+      expect(done.status).toBe('Done')
+      expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
+      expect(existsSync(join(dataDir, 'worktrees'))).toBe(false)
+      expect(existsSync(join(folder, '.git'))).toBe(false)
+      expect(find).not.toHaveBeenCalled()
+      expect(open).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
   })
 

@@ -66,7 +66,7 @@ interface Promised {
 type AvailabilityInput = Pick<RouteInput, 'project' | 'settings' | 'statuses' | 'now' | 'board' | 'promised'>
 
 export interface RouteInput {
-  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined; excludedBuildNodes?: readonly string[]; excludedBuildAgents?: readonly string[] }
+  project: { id: string; access?: AccessMode; merger?: { nodeId: string } | undefined; excludedBuildNodes?: readonly string[]; excludedBuildAgents?: readonly string[]; plainFolderHost?: string }
   board: readonly Task[]
   statuses: Readonly<Record<string, RouterStatus | undefined>>
   agents: Readonly<Record<string, readonly { id: string; runtime?: string }[] | undefined>>
@@ -90,9 +90,16 @@ export function buildNodeExclusion(project: { excludedBuildNodes?: readonly stri
   return project.excludedBuildNodes?.includes(nodeId) ? BUILD_NODE_EXCLUDED : undefined
 }
 
+export const PLAIN_FOLDER_ELSEWHERE = 'This project’s folder lives only on the computer where it was set up.'
+
+export function plainFolderReason(host: string | undefined, nodeId: string): typeof PLAIN_FOLDER_ELSEWHERE | undefined {
+  if (host !== undefined && host !== nodeId) return PLAIN_FOLDER_ELSEWHERE
+}
+
 export type DestinationReason = 'not answering' | 'old status' | 'other version' | 'stopped' | 'updating'
   | 'takes none' | 'excluded' | 'merger never builds' | 'no folder' | 'held there' | 'no builder'
   | 'on trial' | 'no free slot' | 'no free builder' | typeof BUILD_NODE_EXCLUDED | typeof BUILD_AGENT_EXCLUDED
+  | typeof PLAIN_FOLDER_ELSEWHERE
 
 export interface RouterOverview {
   computer?: { id: string; name: string }
@@ -207,7 +214,7 @@ export function isMergingComputer(project: { merger?: { nodeId: string } }, node
 }
 
 function destinationBlock(nodeId: string, { statuses, now, settings, project, board }: AvailabilityInput): DestinationReason | undefined {
-  const exclusion = buildNodeExclusion(project, nodeId)
+  const exclusion = plainFolderReason(project.plainFolderHost, nodeId) ?? buildNodeExclusion(project, nodeId)
   if (exclusion !== undefined) return exclusion
   const status = Object.hasOwn(statuses, nodeId) ? statuses[nodeId] : undefined
   const blocked = statusBlock(status, now)
