@@ -16,6 +16,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import { isJournalEvent } from '../../shared/journal-events'
@@ -24,7 +25,7 @@ import type { CoordinationAction, HealthComputer, HealthCrash, HealthDay, Health
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
-import { computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
+import { AppMemoryWatch, computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
 import { sparkyChatId } from '../../shared/chats'
 import { electRouter, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -64,7 +65,7 @@ export interface HealthConfig {
 }
 
 const RECORD = 'health'
-const UPDATE_WARNINGS = new Set(['update-failed', 'low-disk'])
+const COMPUTER_WARNINGS = new Set(['update-failed', 'low-disk', 'app-memory'])
 const ROUTER_OFFLINE = 'router-offline'
 const ROUTER_TAKEOVER = 'router-takeover'
 export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
@@ -83,6 +84,35 @@ const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_g
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
+
+/** Read the active labels already exposed by the desktop's navigation and project tabs. */
+async function openDesktopView(): Promise<string | undefined> {
+  const { BrowserWindow } = await import('electron')
+  const windows = BrowserWindow.getAllWindows()
+  const window = BrowserWindow.getFocusedWindow() ?? windows.find(each => each.isVisible()) ?? windows[0]
+  if (window === undefined || window.isDestroyed()) return undefined
+  const contents = window.webContents
+  if (contents.isLoadingMainFrame() || contents.isCrashed()) return undefined
+  const view: unknown = await contents.executeJavaScriptInIsolatedWorld(1001, [{ code: `(() => {
+    if (!document.querySelector('.app')) return undefined
+    const selectors = [
+      'main.project-settings:not([hidden]) h1',
+      'main.board:not([inert]) .desk-chat-switch button[aria-pressed="true"]',
+      'main.board:not([inert]) .desk-center-tabs [aria-selected="true"]',
+      'main nav[aria-label="Activity sections"] [aria-current="page"]',
+      'main.settings h1',
+    ]
+    for (const selector of selectors) {
+      const label = document.querySelector(selector)?.textContent?.trim()
+      if (label) return label
+    }
+    if (document.querySelector('main.board:not([inert])')) return 'Board'
+    if (document.querySelector('main.remote-project-chat')) return 'Remote project chat'
+    if (document.querySelector('main.node-chat')) return 'Chat on a linked computer'
+    return document.querySelector('#app-sidebar .rail-tab[aria-current="page"] > span')?.textContent?.trim()
+  })()` }])
+  return typeof view === 'string' && view.length > 0 ? view.slice(0, 80) : undefined
+}
 
 interface CrashRecord { id: string; at: string; kind: HealthCrash['kind']; cause: string; text: string; version: string; commit: string }
 
@@ -211,6 +241,8 @@ export class Health extends Service {
   private behindSince?: number
   private readonly answering = new Map<string, number>()
   private readonly routerAnswers = new Map<string, { since: number; lastAnsweredAt?: number }>()
+  private readonly appMemory = new AppMemoryWatch()
+  private readingMemoryView = false
   private watching = false
   readonly ready: Promise<void>
 
@@ -239,6 +271,12 @@ export class Health extends Service {
       }
     })
     ctx.on('log/entry', entry => {
+      if (entry.event === 'node.load') {
+        // Memory streaks start afresh with this app process.
+        const load = entry.data as { main?: { rssMb?: number }; window?: { memoryMb?: number } | null } | null
+        this.appMemory.observe(Date.parse(entry.ts), { main: load?.main?.rssMb, window: load?.window?.memoryMb })
+        return
+      }
       if (replaying) pending.push(entry)
       else {
         try { this.note(entry) } catch { /* Watching must never interrupt work. */ }
@@ -257,7 +295,7 @@ export class Health extends Service {
     }
   }
 
-  /** Independent of the journal: a silent computer cannot write its own failure. */
+  /** A silent computer cannot write its own failure, so check links as well as local samples. */
   async watchComputers(now = Date.now()): Promise<void> {
     if (this.watching) return
     this.watching = true
@@ -279,16 +317,21 @@ export class Health extends Service {
         if (before?.['behindSince'] !== (this.behindSince ?? null)) this.ctx.oplog.write(scope, 'computer-watch', self.id, { behindSince: this.behindSince ?? null })
       }
       const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
-      await Promise.all([
+      const memory = this.appMemory.read(now)
+      const [, , view] = await Promise.all([
         this.watchRouters(projects, nodes, now),
         Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
           const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
           samples[node.id] = load.series
         })),
+        memory.warnings.length === 0 ? undefined : this.readMemoryView(),
       ])
       const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
-      for (const problem of computerProblems(watched, nodes, boards, samples, now)) {
+      for (const problem of computerProblems(watched, nodes, boards, samples, now, memory.warnings, view)) {
         this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, problem.text, problem.action, problem.nodeId)
+      }
+      for (const process of memory.recovered) {
+        this.over('app-memory', `${self.id}:${process}`, self.id, `The ${process} process's memory use came down.`)
       }
       for (const node of nodes) {
         if (node.state !== 'online') { this.answering.delete(node.id); continue }
@@ -307,6 +350,16 @@ export class Health extends Service {
         if (cpuWindow(series, now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
       }
     } finally { this.watching = false }
+  }
+
+  private async readMemoryView(): Promise<string | undefined> {
+    if (!process.versions.electron || this.readingMemoryView) return undefined
+    this.readingMemoryView = true
+    const request = openDesktopView().catch(() => undefined).finally(() => { this.readingMemoryView = false })
+    // A busy renderer can take a long time to answer. Keep one outstanding read at most.
+    const timer = new AbortController()
+    try { return await Promise.race([request, delay(1_000, undefined, { signal: timer.signal, ref: false })]) }
+    finally { timer.abort() }
   }
 
   private async watchRouters(projects: readonly Project[], nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
@@ -613,7 +666,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === ROUTER_OFFLINE || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED || UPDATE_WARNINGS.has(rule.id)
+        const computerNotice = rule.id === 'offline' || rule.id === ROUTER_OFFLINE || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED || COMPUTER_WARNINGS.has(rule.id)
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
@@ -861,8 +914,8 @@ export class Health extends Service {
     const flaky = rule.id === 'flaky-test'
     const originalEvidence = flaky ? this.checkEvidence(recent) : ''
     const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + originalEvidence
-    const updateWarning = UPDATE_WARNINGS.has(rule.id)
-    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? updateWarning || this.worksOn(project, self.id) : project.id === projectId)
+    const computerWarning = COMPUTER_WARNINGS.has(rule.id)
+    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? computerWarning || this.worksOn(project, self.id) : project.id === projectId)
     let reported: string | undefined
     for (const project of projects) {
       const scope = projectScope(project.id)
@@ -895,7 +948,7 @@ export class Health extends Service {
         const now = Date.now()
         const stillHappening = now - last >= STILL_MS
         const metadataChanged = newVersion || before['cause'] !== cause || before['node'] !== self.id
-        const textChanged = updateWarning && before['text'] !== text
+        const textChanged = computerWarning && before['text'] !== text
         if (metadataChanged || stillHappening || textChanged) {
           const messageId = textChanged ? this.ctx.get('coordinator')?.notify(project.id, text, action, signature) : undefined
           this.ctx.oplog.write(scope, RECORD, signature, {
@@ -972,7 +1025,7 @@ export class Health extends Service {
         this.noteFixWaiting(task, project)
       } else {
         const coordinator = this.ctx.get('coordinator')
-        const messageId = coordinator?.notify(project.id, text, action, updateWarning || rule.id === ROUTER_OFFLINE ? signature : undefined)
+        const messageId = coordinator?.notify(project.id, text, action, computerWarning || rule.id === ROUTER_OFFLINE ? signature : undefined)
         if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
       }
     }
