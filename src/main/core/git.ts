@@ -820,8 +820,17 @@ export async function gitBranch(folder: string, name: string): Promise<GitStatus
 
 /** A refused commit can report locations without retaining the matching text. */
 export class CommitSecretError extends Error {
-  constructor(readonly matches: readonly { path: string; lines: number[] }[], readonly complete: boolean) {
-    super(`These changes in ${matches[0]!.path} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+  readonly matches: readonly { path: string; displayPath: string; lines: number[] }[]
+  readonly locations: readonly string[]
+
+  constructor(matches: readonly { path: string; lines: number[] }[], readonly complete: boolean) {
+    const displayed = matches.map(match => ({
+      ...match,
+      displayPath: looksSecret(match.path) ? '[redacted path]' : JSON.stringify(match.path).slice(1, -1),
+    }))
+    super(`These changes in ${displayed[0]!.displayPath} look like they carry a key, a token or a password. Take it out (keys belong in Settings or an ignored .env file), then commit.`)
+    this.matches = displayed
+    this.locations = displayed.map(({ displayPath, lines }) => `${displayPath}:${lines.map(line => line || '?').join(',')}`)
   }
 }
 
@@ -873,7 +882,7 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
   const matches: Array<{ path: string; lines: number[] }> = []
   let complete = true
   for (const path of stagedPaths) {
-    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--cached', '--', literal(path)])
+    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--cached', '--', literal(path)])
     if (staged.code !== 0) {
       if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
       complete = false
@@ -887,10 +896,10 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
     for (const line of diffLines) {
       const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
       if (hunk !== null) lineNumber = Number(hunk[1])
-      else if (line.startsWith('+') && !line.startsWith('+++')) {
+      else if (lineNumber > 0 && line.startsWith('+')) {
         if (looksSecret(line.slice(1))) lines.push(lineNumber)
-        if (lineNumber > 0) lineNumber += 1
-      } else if (lineNumber > 0 && (line.startsWith(' ') || line.startsWith('+++'))) lineNumber += 1
+        lineNumber += 1
+      } else if (lineNumber > 0 && line.startsWith(' ')) lineNumber += 1
     }
     matches.push({ path, lines: lines.length > 0 ? lines : [0] })
   }

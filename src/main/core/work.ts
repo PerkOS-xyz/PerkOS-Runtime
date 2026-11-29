@@ -213,7 +213,7 @@ interface Run {
 type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
-type BuildFolder = { path: string; worktree?: string }
+type BuildFolder = { path: string; worktree?: string; commitSecretLocations?: string }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 
 class BuildDeadline {
@@ -303,7 +303,7 @@ function limitSummary(limits: ReturnType<typeof buildLimits>): string {
   return `This project merges a change by itself only up to ${number(limits.lines)} changed lines (lines added plus removed, tests included) and ${number(limits.characters)} characters of diff.${limits.reviewBudget === undefined ? '' : ` The largest reviewer reads ${number(limits.reviewBudget)} characters.`}`
 }
 
-export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; plainFolder?: boolean; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number; canSplit?: boolean }): ContextPart[] {
+export function workContext(input: { project: Project; business: string; task: Task; agent: Bot; rules?: string; knowledge?: string; folder?: string; plainFolder?: boolean; shots?: boolean; checkLabels?: readonly string[]; reviewBudget?: number; canSplit?: boolean; commitSecretLocations?: string }): ContextPart[] {
   const { project, business, task, checkLabels = [] } = input
   const hasTests = checkLabels.includes('Tests')
   const workInstructions = hasTests
@@ -375,7 +375,10 @@ export function workContext(input: { project: Project; business: string; task: T
     task.prompt === '' && task.splitFrom === undefined ? '' : `What to do: ${task.prompt}${task.splitFrom === undefined ? '' : `\n\nPart of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`}`,
     // The reviewer judges the work against this, so the builder reads it too.
     task.acceptance === undefined || task.acceptance.trim() === '' ? '' : `Done when: ${task.acceptance}`,
-    task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
+    [
+      task.feedback === undefined ? '' : `${SENT_BACK_BY[task.feedbackBy ?? 'person']} sent your last attempt back with this note: ${task.feedback}`,
+      input.commitSecretLocations === undefined ? '' : `The commit secret check found possible secrets at ${input.commitSecretLocations} in the current files. Remove the flagged values. If a test needs a made-up value, build it at run time.`,
+    ].filter(Boolean).join('\n\n'),
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.rules ?? '',
     input.knowledge ?? '',
@@ -2451,13 +2454,10 @@ export class Work extends Service {
       }
       const task = this.ctx.projects.task(taskId)
       if (task?.status !== 'Review' || !this.ctx.projects.owns(task)) throw error
-      const previouslyRefused = task.repair?.secretFiles ?? []
-      const matches = error.matches.map(match => ({ ...match, displayPath: JSON.stringify(match.path).slice(1, -1) }))
-      const locations = matches.map(({ displayPath, lines }) => `${displayPath}:${lines.map(line => line || '?').join(',')}`)
-      const repairable = error.complete && task.agentId !== undefined && matches.every(({ path, displayPath, lines }) =>
+      const repairable = error.complete && task.agentId !== undefined && !task.repair?.secretFiles?.length && error.matches.every(({ path, lines }) =>
         (/(?:^|\/)(?:tests?|__tests__)\//.test(path) || /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path))
-        && lines.every(line => line > 0) && !previouslyRefused.includes(displayPath))
-      return this.ctx.projects.record(taskId, { reviewNotice: commitSecretNotice(locations, repairable) })
+        && lines.every(line => line > 0) && !looksSecret(path))
+      return this.ctx.projects.record(taskId, { reviewNotice: commitSecretNotice(error.locations, repairable) })
     } finally {
       const remaining = (this.shipping.get(taskId) ?? 1) - 1
       if (remaining === 0) {
@@ -6009,6 +6009,7 @@ export class Work extends Service {
         const note = resolveConflictsNote(unmerged.stdout.split('\0').filter(Boolean), task.approvedHead !== undefined)
         if (!task.feedback?.includes(note)) this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
       }
+      let commitSecretLocations: string | undefined
       if (base !== undefined && !open) {
         const merged = await git(worktree, ['merge-base', '--is-ancestor', base.commit, 'HEAD'], undefined, signal)
         if (!current() || signal.aborted) return
@@ -6017,17 +6018,27 @@ export class Work extends Service {
         if (merged.code !== 0 || sentBack) {
           // Keep the send-back flow for a recorded checkout. Recovery never records loose edits.
           if (retained && latest.worktree !== undefined && latest.feedback !== undefined && latest.reviewNotice !== PERSON_STOPPED) {
-            await gitRecordTaskWork(worktree, branch)
+            try {
+              await gitRecordTaskWork(worktree, branch)
+            } catch (error) {
+              const sentBackFiles = current()?.repair?.secretFiles
+              if (!(error instanceof CommitSecretError) || !error.complete || !sentBack || (merged.code !== 0 && merged.code !== 1)
+                || !error.matches.every(({ displayPath, lines }) => sentBackFiles?.includes(displayPath) && lines.every(line => line > 0))) throw error
+              // The builder needs the unchanged worktree to fix the flagged lines before a commit or merge.
+              commitSecretLocations = error.locations.join(', ')
+            }
           }
           if (!current() || signal.aborted) return
-          const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
-          if (!current() || signal.aborted) return
-          if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
-          if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
-          this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
-          if (result.kind === 'conflicts') {
-            const note = resolveConflictsNote(result.files)
-            this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
+          if (commitSecretLocations === undefined) {
+            const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
+            if (!current() || signal.aborted) return
+            if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
+            if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
+            this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
+            if (result.kind === 'conflicts') {
+              const note = resolveConflictsNote(result.files)
+              this.ctx.projects.record(id, { feedback: [task.feedback, note].filter(Boolean).join('\n\n') })
+            }
           }
         }
       }
@@ -6037,7 +6048,8 @@ export class Work extends Service {
       const newWait = this.dependencyNotice(ready)
       if (newWait !== undefined) return wait(newWait)
       if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
-      return { path: folder, worktree }
+      if (commitSecretLocations !== undefined) this.say(ready, `Possible secret at ${commitSecretLocations}. The builder can fix the flagged lines in the task folder.`)
+      return { path: folder, worktree, commitSecretLocations }
     }
     // The destination gets its own tries. A second handoff could send it back to the first computer.
     const movedAfterGitFailure = run.moved && task.error !== undefined
@@ -6050,9 +6062,7 @@ export class Work extends Service {
         } catch (error) {
           if (!current() || signal.aborted) return
           if (error instanceof CommitSecretError) {
-            const file = error.matches[0]!.path
-            const location = file.length <= 40 ? ` in ${file}` : ' in the task folder'
-            return refuse(`Possible secret${location}. Move it to Settings or an ignored .env file.`)
+            return refuse(`Possible secret in ${error.locations.join(', ')}. Move it to Settings or an ignored .env file.`)
           }
           const raw = error instanceof Error ? error.message : String(error)
           const message = String(redact(raw
@@ -6170,7 +6180,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -6226,7 +6236,7 @@ export class Work extends Service {
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), folder })
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       const latestCheckout = this.ctx.projects.readyFolder(project.id)
       if (latestCheckout?.path !== checkout.path || latestCheckout.common !== checkout.common
         || (worktree !== undefined && folderRepository(worktree)?.common !== checkout.common)) {
