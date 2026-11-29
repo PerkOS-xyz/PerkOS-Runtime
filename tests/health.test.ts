@@ -102,6 +102,69 @@ it('watches a silent computer across versions and settles after five minutes ans
   expect(journal.mock.calls.filter(([, event]) => event === 'health.offline')).toHaveLength(2)
 })
 
+it('names the missing project router after five minutes and clears its notice on a fresh reply', async () => {
+  const { ctx } = await machine()
+  const start = Date.now()
+  vi.useFakeTimers({ toFake: ['Date'], now: start })
+  const made = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project', goal: '' })
+  const unrelated = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project', goal: '' })
+  const laptop = { id: 'laptop', name: 'Laptop', url: '', state: 'online' as 'online' | 'offline', linkedAt: start, queued: [] }
+  const mini = { ...laptop, id: 'mini', name: 'Mac mini' }
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([mini, laptop])
+  ctx.projects.setRouter(made.id, { nodeId: laptop.id, name: laptop.name, moves: true })
+  let replyFrom: string | undefined = laptop.id
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+    if (method === 'nodes.load') return { series: [], latest: null }
+    if (replyFrom !== undefined) return { nodeId: replyFrom, at: Date.now() }
+    throw new Error('Routing status unavailable')
+  })
+  const checkAt = async (elapsed: number) => {
+    vi.setSystemTime(start + elapsed)
+    await ctx.health.watchComputers()
+  }
+
+  await checkAt(0)
+  laptop.state = 'offline'
+  replyFrom = undefined
+  await checkAt(5 * 60_000 - 1)
+  expect(questions(ctx, made.id)).toEqual([])
+  await checkAt(5 * 60_000)
+  const [notice] = questions(ctx, made.id)
+  expect(questions(ctx, made.id)).toEqual([expect.objectContaining({
+    text: "Laptop, this project's routing computer, hasn't replied to status checks for 5 minutes.",
+  })])
+  expect(questions(ctx, unrelated.id)).toEqual([])
+  expect(ctx.projects.board(made.id)).toEqual([])
+
+  laptop.state = 'online'
+  replyFrom = mini.id
+  const asleep = 150 * 60_000
+  await checkAt(asleep)
+  expect(questions(ctx, made.id).map(message => message.id)).toEqual([notice!.id])
+  expect((await ctx.health.report()).problems).toMatchObject([{ nodeId: laptop.id, over: false }])
+  expect(call.mock.calls.filter(([, method]) => method === 'router.status').map(([id]) => id))
+    .toEqual([laptop.id, laptop.id])
+
+  replyFrom = laptop.id
+  await checkAt(asleep + 60_000)
+  expect(questions(ctx, made.id)).toEqual([])
+  expect(ctx.coordinator.messages(made.id)).toContainEqual(expect.objectContaining({
+    id: notice!.id, ok: true, answer: 'The routing computer answered again.',
+  }))
+  expect((await ctx.health.report()).problems).toMatchObject([{ nodeId: laptop.id, over: true }])
+
+  replyFrom = undefined
+  await checkAt(asleep + 6 * 60_000 - 1)
+  expect(questions(ctx, made.id)).toEqual([])
+  await checkAt(asleep + 6 * 60_000)
+  expect(questions(ctx, made.id)).toHaveLength(1)
+  expect(questions(ctx, made.id)[0]?.id).not.toBe(notice!.id)
+
+  ctx.projects.setRouter(made.id, { nodeId: mini.id, name: mini.name, moves: true })
+  await checkAt(asleep + 7 * 60_000)
+  expect(questions(ctx, made.id)).toEqual([])
+})
+
 it('journals behind and busy notices once and routes them to the computer owning the work', async () => {
   const { ctx } = await machine()
   const { project: local } = project(ctx)

@@ -25,6 +25,7 @@ import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
 import { computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
+import type { RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { NodeLoad, NodeLoadSample } from '../../shared/contract'
 import { type RepairStep, repairStepOf, selfRepairTotals } from '../../shared/self-repair'
@@ -59,6 +60,8 @@ export interface HealthConfig {
 
 const RECORD = 'health'
 const UPDATE_WARNINGS = new Set(['update-failed', 'low-disk'])
+const ROUTER_OFFLINE = 'router-offline'
+const ROUTER_OFFLINE_MS = 5 * 60_000
 const REVIEWER_PROPOSED = 'reviewer_proposed'
 const REVIEWER_CAUSE = 'no reviewer reachable'
 const REVIEWER_PROPOSAL_MS = 10 * 60_000
@@ -200,6 +203,7 @@ export class Health extends Service {
   private restored?: LogEntry
   private behindSince?: number
   private readonly answering = new Map<string, number>()
+  private readonly routerAnswers = new Map<string, { since: number; lastAnsweredAt?: number }>()
   private watching = false
   readonly ready: Promise<void>
 
@@ -257,10 +261,13 @@ export class Health extends Service {
         if (before?.['behindSince'] !== (this.behindSince ?? null)) this.ctx.oplog.write(scope, 'computer-watch', self.id, { behindSince: this.behindSince ?? null })
       }
       const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
-      await Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
-        const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
-        samples[node.id] = load.series
-      }))
+      await Promise.all([
+        this.watchRouters(projects, nodes, now),
+        Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
+          const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
+          samples[node.id] = load.series
+        })),
+      ])
       const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
       for (const problem of computerProblems(watched, nodes, boards, samples, now)) {
         this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, problem.text, problem.action, problem.nodeId)
@@ -282,6 +289,45 @@ export class Health extends Service {
         if (cpuWindow(series, now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
       }
     } finally { this.watching = false }
+  }
+
+  private async watchRouters(projects: readonly Project[], nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
+    const routerIds = new Set(projects.map(project => project.router?.nodeId))
+    const routers = nodes.filter(node => routerIds.has(node.id))
+    const watched = new Set(routers.map(node => node.id))
+    for (const id of this.routerAnswers.keys()) if (!watched.has(id)) this.routerAnswers.delete(id)
+
+    const answered = new Set<string>()
+    await Promise.all(routers.map(async router => {
+      const watch = this.routerAnswers.get(router.id) ?? { since: now }
+      this.routerAnswers.set(router.id, watch)
+      if (router.state !== 'online') return
+      // Silent: a failed probe leaves the last reply time intact for the five-minute notice.
+      const status = await this.ctx.nodes.call(router.id, 'router.status', [], BY_ITSELF).catch(() => undefined) as RouterStatus | undefined
+      if (status?.nodeId === router.id) {
+        watch.lastAnsweredAt = now
+        answered.add(router.id)
+      }
+    }))
+
+    // The routing choice can change while a status request is in flight.
+    const linked = new Map(this.ctx.nodes.list().map(node => [node.id, node]))
+    for (const project of this.ctx.projects.list()) {
+      const routerId = project.router?.nodeId
+      for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
+        if (record.fields['rule'] !== ROUTER_OFFLINE) continue
+        if (record.fields['node'] !== routerId) this.settleNotice(project.id, record, 'The project changed its routing computer.')
+        else if (routerId !== undefined && answered.has(routerId)) this.settleNotice(project.id, record, 'The routing computer answered again.')
+      }
+      if (routerId === undefined) continue
+      const router = linked.get(routerId)
+      const watch = this.routerAnswers.get(routerId)
+      if (router === undefined || watch === undefined) continue
+      const silentFor = now - (watch.lastAnsweredAt ?? watch.since)
+      if (silentFor >= ROUTER_OFFLINE_MS) {
+        this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for ${Math.floor(silentFor / 60_000)} minutes.`, undefined, routerId, project.id)
+      }
+    }
   }
 
   /** One proposal at a time on the owner computer, even when several projects are waiting. */
@@ -454,7 +500,7 @@ export class Health extends Service {
         const computer = found?.name ?? (typeof fields['computer'] === 'string' ? fields['computer'] : 'A computer')
         const at = Math.max(fields['at'], typeof fields['seenAt'] === 'number' ? fields['seenAt'] : 0)
         // Over once its notice settled, or when it was not seen again for two windows.
-        const computerNotice = rule.id === 'offline' || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED || UPDATE_WARNINGS.has(rule.id)
+        const computerNotice = rule.id === 'offline' || rule.id === ROUTER_OFFLINE || rule.id === 'behind' || rule.id === 'busy' || rule.id === 'pressure' || rule.id === REVIEWER_PROPOSED || UPDATE_WARNINGS.has(rule.id)
         const over = fields['quiet'] === true || (!computerNotice && now - at >= 2 * this.window(rule))
         const version = typeof fields['version'] === 'string' ? fields['version'] : 'unknown'
         // One line per cause on a computer, including records saved by older versions.
@@ -811,7 +857,7 @@ export class Health extends Service {
         this.noteFixWaiting(task, project)
       } else {
         const coordinator = this.ctx.get('coordinator')
-        const messageId = coordinator?.notify(project.id, text, action, updateWarning ? signature : undefined)
+        const messageId = coordinator?.notify(project.id, text, action, updateWarning || rule.id === ROUTER_OFFLINE ? signature : undefined)
         if (messageId !== undefined) this.ctx.oplog.write(scope, RECORD, signature, { messageId })
       }
     }
@@ -830,22 +876,25 @@ export class Health extends Service {
   }
 
   over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id, answer = 'It has not happened again.'): number {
-    const coordinator = this.ctx.get('coordinator')
     let settled = 0
     for (const project of this.ctx.projects.list()) {
       const scope = projectScope(project.id)
       for (const record of this.ctx.oplog.list(scope, RECORD)) {
         if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== nodeId) continue
-        if (record.fields['quiet'] === true) continue
-        const id = record.fields['messageId']
-        if (typeof id === 'string' && coordinator?.messages(project.id).some(message => message.id === id && message.ok !== true)) {
-          coordinator.close(project.id, id, answer)
-          settled += 1
-        }
-        this.ctx.oplog.write(scope, RECORD, record.id, { quiet: true })
+        if (this.settleNotice(project.id, record, answer)) settled += 1
       }
     }
     return settled
+  }
+
+  private settleNotice(projectId: string, record: ReturnType<Context['oplog']['list']>[number], answer: string): boolean {
+    if (record.fields['quiet'] === true) return false
+    const coordinator = this.ctx.get('coordinator')
+    const id = record.fields['messageId']
+    const open = coordinator !== undefined && typeof id === 'string' && coordinator.messages(projectId).some(message => message.id === id && message.ok !== true)
+    if (open) coordinator.close(projectId, id, answer)
+    this.ctx.oplog.write(projectScope(projectId), RECORD, record.id, { quiet: true })
+    return open
   }
 
   setWatchdog(enabled: boolean): void {
