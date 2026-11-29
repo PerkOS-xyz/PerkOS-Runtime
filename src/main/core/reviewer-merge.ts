@@ -1198,7 +1198,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       const latest = JSON.parse(await untilStopped(github(['api', prRoute]), activeSignal))
       if (latest.state !== 'open') return
       if (latest.head.sha && latest.base.sha === latest.head.sha) throw new EmptyMerge()
-      if (latest.base.sha && latest.base.sha !== base) throw new MergeBaseMoved()
+      // The pull request's base.sha is the base GitHub last computed for it and lags behind main after other merges:
+      // only main's own tip tells whether main moved since the checks.
+      if (await untilStopped(hostBase(), activeSignal) !== base) throw new MergeBaseMoved()
     }
     return precheck ? { finish, beforeTake } : await finish(options.mergeTurn)
   } catch (error) {
