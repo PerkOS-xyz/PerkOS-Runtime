@@ -108,10 +108,15 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
   }
 }
 
-/** Only a standalone scope stop can request another file for the same task. */
+/**
+ * Only a standalone scope stop can request another file for the same task. A builder often says what it
+ * looked at first, so the notice also counts when it stands alone on the answer's last line.
+ */
 export function missingAllowedFile(answer: string, folder: string, files: readonly string[]): string | undefined {
   let reply: unknown
-  try { reply = JSON.parse(answer) } catch { return }
+  try { reply = JSON.parse(answer) } catch {
+    try { reply = JSON.parse(answer.trim().split('\n').at(-1)!) } catch { return }
+  }
   if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
     || !('action' in reply) || reply.action !== 'missing_allowed_file' || !('file' in reply)
     || typeof reply.file !== 'string' || !safePath(reply.file) || files.includes(reply.file)) return
