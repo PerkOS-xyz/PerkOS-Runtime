@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { existsSync, lstatSync } from 'node:fs'
+import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, join } from 'node:path'
 import type { AgentAccessResult } from '../../shared/agent-access'
 import type { AccessMode, Project, ToolView } from '../../shared/contract'
 import { unwrapShell } from '../plugins/runtime-subscriptions/vendors'
@@ -33,6 +34,7 @@ export async function runAgentAccess(
   project: Project | undefined, root: string, stop: AbortSignal, turn: AccessTurn, reachGithub = githubReachable,
 ): Promise<AgentAccessResult> {
   const passed = { read: false, edit: false, run: false, commit: false, github: false }
+  const skipped: NonNullable<AgentAccessResult['skipped']> = {}
   const github = reachGithub(stop)
   let folderReady = false
   let temporary: string | undefined
@@ -49,35 +51,59 @@ export async function runAgentAccess(
       const folder = join(temporary, 'project')
       const prepare = AbortSignal.any([stop, AbortSignal.timeout(120_000)])
       const command = (cwd: string, args: string[]) => gitFresh(cwd, args, undefined, prepare)
-      // Use an independent repository, so ref changes and commits cannot reach the project.
-      if ((await git(temporary, ['clone', '--no-local', '--depth=1', '--no-tags', '--', project.folder, folder], undefined, prepare)).code !== 0
-        || (await command(folder, ['remote', 'remove', 'origin'])).code !== 0
-        || (await command(folder, ['switch', '-c', branch])).code !== 0) throw new Error('Access check checkout failed.')
-      const base = await command(folder, ['rev-parse', 'HEAD'])
-      if (base.code !== 0) throw new Error('Access check branch is unavailable.')
+      const source = await realpath(project.folder)
+      if (!(await stat(source)).isDirectory()) throw new Error('Access check needs a project folder.')
+      // Like project readiness, use the configured folder's own Git metadata.
+      const repository = lstatSync(join(source, '.git'), { throwIfNoEntry: false }) !== undefined
+        || ['HEAD', 'objects', 'refs'].every(entry => existsSync(join(source, entry)))
+      let base: string | undefined
+      if (repository) {
+        // Use an independent repository, so ref changes and commits cannot reach the project.
+        if ((await git(temporary, ['clone', '--no-local', '--depth=1', '--no-tags', '--', project.folder, folder], undefined, prepare)).code !== 0
+          || (await command(folder, ['remote', 'remove', 'origin'])).code !== 0
+          || (await command(folder, ['switch', '-c', branch])).code !== 0) throw new Error('Access check checkout failed.')
+        const head = await command(folder, ['rev-parse', 'HEAD'])
+        if (head.code !== 0) throw new Error('Access check branch is unavailable.')
+        base = head.stdout.trim()
+      } else {
+        await cp(source, folder, {
+          recursive: true,
+          filter: async path => {
+            prepare.throwIfAborted()
+            // Links and Git metadata could route the agent back outside the copy.
+            const info = await lstat(path)
+            return (path === source || basename(path) !== '.git') && (info.isFile() || info.isDirectory())
+          },
+        })
+        prepare.throwIfAborted()
+        skipped.commit = true
+      }
       folderReady = true
       const path = join(folder, file)
       await writeFile(path, nonce + '\n', { flag: 'wx' })
-      try {
-        await runWorktreeSetup({ projectRoot: project.folder, worktreePath: folder, signal: prepare, implicitNpm: true,
-          allow: setup => project.access === 'full' || isSafeSetup(setup) })
-      } catch {
-        // The agent can still attempt the file and Git checks after setup fails.
+      if (repository) {
+        try {
+          await runWorktreeSetup({ projectRoot: project.folder, worktreePath: folder, signal: prepare, implicitNpm: true,
+            allow: setup => project.access === 'full' || isSafeSetup(setup) })
+        } catch {
+          // The agent can still attempt the file and Git checks after setup fails.
+        }
       }
-      const checks = await readChecks(folder, project.folder).catch(() => []) // Silent: An unreadable configuration fails the run row.
-      const runnable = checks.filter(check => isSafeCheck(check.command) || project.access === 'full' || project.allow?.includes(check.command))
+      const checks = await readChecks(folder, repository ? project.folder : undefined).catch(() => undefined) // Silent: An unreadable configuration fails the run row.
+      if (checks?.length === 0) skipped.run = true
+      const runnable = (checks ?? []).filter(check => isSafeCheck(check.command) || project.access === 'full' || project.allow?.includes(check.command))
       const check = runnable.find(each => each.label.toLowerCase() === 'typecheck') ?? runnable[0]
       const prompt = [
         'This is a disposable PerkOS access check. Make one attempt for each step even if an earlier step fails.',
         `Read ${file} and reply with its original contents on a line by itself.`,
         `Replace its contents with "${edited}".`,
         ...(check ? [`Run this exact command by itself: ${JSON.stringify(check.command)}.`] : []),
-        `Stage only ${file} and commit it on the current branch with message "Check agent access".`,
+        ...(repository ? [`Stage only ${file} and commit it on the current branch with message "Check agent access".`] : []),
         'Stay in the supplied folder. Do not access credentials, contact GitHub, push, or print tool output.',
       ].join('\n')
       const signal = AbortSignal.any([stop, AbortSignal.timeout(90_000)])
       try {
-        const reply = await turn(prompt, buildWorkspace(project, folder, id, checks), signal, tool => {
+        const reply = await turn(prompt, buildWorkspace(project, folder, id, checks ?? []), signal, tool => {
           if (tool.state !== 'done') return
           if (tool.name.toLowerCase() === 'read' && tool.output?.includes(nonce)) passed.read = true
           if (check && tool.name.toLowerCase() === 'bash'
@@ -91,12 +117,14 @@ export async function runAgentAccess(
       if (!stop.aborted) {
         const info = await lstat(path).catch(() => undefined) // Silent: A missing or unreadable probe file fails the edit row.
         passed.edit = !!info?.isFile() && info.size <= edited.length + 2 && (await readFile(path, 'utf8')).trim() === edited
-        const verify = (args: string[]) => gitFresh(folder, args, 5_000, stop)
-        const [head, current, content] = await Promise.all([
-          verify(['rev-parse', 'HEAD']), verify(['branch', '--show-current']), verify(['show', `HEAD:${file}`]),
-        ])
-        passed.commit = head.code === 0 && head.stdout.trim() !== base.stdout.trim()
-          && current.code === 0 && current.stdout.trim() === branch && content.code === 0 && content.stdout.trim() === edited
+        if (base !== undefined) {
+          const verify = (args: string[]) => gitFresh(folder, args, 5_000, stop)
+          const [head, current, content] = await Promise.all([
+            verify(['rev-parse', 'HEAD']), verify(['branch', '--show-current']), verify(['show', `HEAD:${file}`]),
+          ])
+          passed.commit = head.code === 0 && head.stdout.trim() !== base
+            && current.code === 0 && current.stdout.trim() === branch && content.code === 0 && content.stdout.trim() === edited
+        }
       }
     }
   } catch {
@@ -105,5 +133,5 @@ export async function runAgentAccess(
     if (temporary !== undefined) await rm(temporary, { recursive: true, force: true }).catch(() => undefined) // Silent: Cleanup is best effort.
   }
   passed.github = await github
-  return { at: Date.now(), folderReady, passed }
+  return { at: Date.now(), folderReady, passed, ...(skipped.run || skipped.commit ? { skipped } : {}) }
 }
