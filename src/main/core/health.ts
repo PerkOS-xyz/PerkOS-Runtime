@@ -302,6 +302,7 @@ export class Health extends Service {
       const watch = this.routerAnswers.get(router.id) ?? { since: now }
       this.routerAnswers.set(router.id, watch)
       if (router.state !== 'online') return
+      // Silent: a failed probe leaves the last reply time intact for the five-minute notice.
       const status = await this.ctx.nodes.call(router.id, 'router.status', [], BY_ITSELF).catch(() => undefined) as RouterStatus | undefined
       if (status?.nodeId === router.id) {
         watch.lastAnsweredAt = now
