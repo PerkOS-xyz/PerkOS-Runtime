@@ -582,7 +582,10 @@ export function checkActions(
                 }
               }
             }
-            const draft = { ...patch, name: action.name, projectId: project.id }
+            // The agent Sparky suggests is not the person's own choice: leave it free for the routing computer and
+            // the scheduler to move to a free builder. The person can still fix it to an agent from the card.
+            const suggested = patch.agentId !== undefined || patch.ownerNode !== undefined
+            const draft = { ...patch, ...(suggested && patch.pin === undefined ? { pin: false } : {}), name: action.name, projectId: project.id }
             if (creates !== undefined) {
               board.push({ ...draft, id: creates, status: 'Backlog' })
             }
