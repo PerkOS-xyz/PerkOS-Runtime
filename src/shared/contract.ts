@@ -231,6 +231,10 @@ export interface Project {
     moves?: boolean
     settings?: RouterSettings
   }
+  /** Computer IDs in routing and merging takeover order, as saved or defaulted by the project. */
+  routingOrder?: string[]
+  mergingOrder?: string[]
+  takeoverComputerNames?: Record<string, string>
   review?: 'person' | 'reviewer'
   /** False when the person turned off Sparky moving stuck work on its own. */
   selfRepair?: boolean
@@ -2037,7 +2041,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */

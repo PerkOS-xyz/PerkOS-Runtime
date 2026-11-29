@@ -4,8 +4,10 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
+import { buildApi } from '../src/shared/client'
+import { createApi } from '../src/main/api'
 import { reviewSource } from '../src/main/core/work'
-import type { Task, TaskPlanning } from '../src/shared/contract'
+import type { BuilderLimit, Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
 import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
@@ -33,6 +35,116 @@ async function core(folder = dataDir): Promise<Context> {
   await ctx.plugin(Projects, { dataDir: folder })
   return ctx
 }
+
+const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+
+it('defaults both takeover orders from the project roles and shared builder slots', async () => {
+  const computer = (name: string) => core(mkdirSync(join(dataDir, name), { recursive: true })!)
+  const [host, merger, small, large] = await Promise.all([computer('host'), computer('merger'), computer('small'), computer('large')])
+  const computers = [host, merger, small, large] as const
+  try {
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const scope = `project:${project.id}`
+    const routerId = host.nodes.self().id
+    const mergerId = merger.nodes.self().id
+    const smallId = small.nodes.self().id
+    const largeId = large.nodes.self().id
+    for (const [ctx, limit] of [[host, 1], [merger, 2], [small, 3], [large, 7]] as const) {
+      let setting: BuilderLimit = limit
+      ctx.provide('work', {
+        getBuilderLimit: () => setting,
+        setBuilderLimit: (next: BuilderLimit) => {
+          setting = next
+          return next
+        },
+      } as Context['work'])
+      if (ctx !== host) ctx.projects.adopt(project)
+      await vi.waitFor(() => expect(ctx.oplog.get(scope, 'takeover-computer', ctx.nodes.self().id)?.slots).toBe(limit))
+      if (ctx !== host) host.oplog.apply(scope, ctx.oplog.since(scope, host.oplog.vector(scope)))
+    }
+    host.projects.setRouter(project.id, { nodeId: routerId, name: 'Router' })
+    host.projects.setMerger(project.id, { nodeId: mergerId, name: 'Merger', agentId: 'merger' })
+    expect(host.oplog.get(scope, 'project', project.id)).not.toHaveProperty('routingOrder')
+    expect(host.oplog.get(scope, 'project', project.id)).not.toHaveProperty('mergingOrder')
+    const expected = { routingOrder: [routerId, mergerId, largeId, smallId], mergingOrder: [mergerId, routerId, largeId, smallId] }
+    expect(host.projects.project(project.id)).toMatchObject(expected)
+    large.oplog.apply(scope, host.oplog.since(scope, large.oplog.vector(scope)))
+    expect(large.projects.project(project.id)).toMatchObject(expected)
+
+    host.projects.setMerger(project.id, undefined)
+    const withoutMerger = [routerId, largeId, smallId, mergerId]
+    expect(host.projects.project(project.id)).toMatchObject({ routingOrder: withoutMerger, mergingOrder: withoutMerger })
+
+    const { handlers } = createApi(small, desktop)
+    expect(await handlers['nodes.setBuilderLimit']!(7)).toBe(7)
+    host.oplog.apply(scope, small.oplog.since(scope, host.oplog.vector(scope)))
+    const tied = [routerId, ...[smallId, largeId].sort(), mergerId]
+    expect(host.projects.project(project.id)).toMatchObject({ routingOrder: tied, mergingOrder: tied })
+  } finally {
+    await Promise.all(computers.map(ctx => ctx.fiber.dispose()))
+  }
+})
+
+it('saves both takeover orders through the project API and retains them after sync', async () => {
+  const host = await core()
+  const peer = await core(mkdirSync(join(dataDir, 'peer'), { recursive: true })!)
+  try {
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const scope = `project:${project.id}`
+    peer.projects.adopt(project)
+    peer.oplog.apply(scope, host.oplog.since(scope, {}))
+    const { handlers } = createApi(host, desktop)
+    const client = buildApi(async <T>(method: string, ...args: unknown[]) => await handlers[method]!(...args) as T, () => () => {})
+    const hostId = host.nodes.self().id
+    const peerId = peer.nodes.self().id
+    const orders = { routingOrder: [peerId, hostId], mergingOrder: [hostId, peerId] }
+    expect(await client.projects.update(project.id, orders)).toMatchObject(orders)
+    expect(await client.projects.list()).toEqual([expect.objectContaining(orders)])
+
+    const changed = vi.fn()
+    peer.on('projects/changed', changed)
+    peer.oplog.apply(scope, host.oplog.since(scope, peer.oplog.vector(scope)))
+    expect(peer.projects.project(project.id)).toMatchObject(orders)
+    expect(changed).toHaveBeenCalledWith([expect.objectContaining(orders)])
+
+    const routingOrder = [hostId, peerId]
+    expect(await client.projects.update(project.id, { routingOrder })).toMatchObject({ ...orders, routingOrder })
+    await expect(client.projects.update(project.id, { mergingOrder: [hostId, hostId] })).rejects.toThrow('once')
+    expect(host.projects.project(project.id)).toMatchObject({ ...orders, routingOrder })
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
+
+it('uses the shared first-cycle date when capacity is published before board sync', async () => {
+  const host = await core()
+  const peerData = mkdirSync(join(dataDir, 'peer'), { recursive: true })!
+  let peer = await core(peerData)
+  try {
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const scope = `project:${project.id}`
+    const first = `${project.id}:cycle:1`
+    peer.provide('work', { getBuilderLimit: () => 3 } as Context['work'])
+    peer.projects.adopt({ id: project.id, name: project.name })
+    await vi.waitFor(() => expect(peer.oplog.get(scope, 'takeover-computer', peer.nodes.self().id)?.slots).toBe(3))
+    expect(peer.projects.cycles(project.id)).toEqual([])
+
+    await peer.fiber.dispose()
+    peer = await core(peerData)
+    expect(peer.projects.createTask({ projectId: project.id, name: 'Work before sync' }).cycleId).toBe(first)
+    expect(peer.projects.cycles(project.id)).toEqual([])
+
+    peer.oplog.apply(scope, host.oplog.since(scope, peer.oplog.vector(scope)))
+    host.oplog.apply(scope, peer.oplog.since(scope, host.oplog.vector(scope)))
+    expect(peer.projects.cycles(project.id)).toEqual([{ id: first, number: 1, startedAt: project.createdAt }])
+    expect(host.oplog.conflicts(scope)).toEqual([])
+    expect(peer.oplog.conflicts(scope)).toEqual([])
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
 
 it('keeps an existing plain project folder ready only on its host', async () => {
   const host = await core()

@@ -26,9 +26,10 @@ import { readRuntimeIdentity } from '../../shared/model'
 import { buildAccessNotice } from '../../shared/command-status'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
+import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -49,6 +50,7 @@ import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
 import { ProjectFolderJobs } from './project-folder-jobs'
 import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from './runtime'
+import { builderCapacity } from './capacity'
 import { previewNewProjectFolder } from './project-folder-preview'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
@@ -84,6 +86,14 @@ export interface ProjectsConfig {
 const text = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined)
 
 type ProjectWithFolderHost = Project & { plainFolderHost?: string }
+const TAKEOVER_COMPUTER = 'takeover-computer'
+const takeoverOrders = ['routingOrder', 'mergingOrder'] as const
+
+function readTakeoverOrder(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && new Set(value).size === value.length
+    && Array.from(value).every(id => typeof id === 'string' && /^[^:\s]+$/.test(id))) return value
+  return undefined
+}
 
 function plainFolderPath(folder: string): string | undefined {
   try {
@@ -156,7 +166,7 @@ function reviewSource(task: Task): string {
 }
 
 // Persist the sharing restriction before any project or board change is published.
-type SavedProject = Project & { localWorkflow?: true }
+type SavedProject = Project & { localWorkflow?: true; adopted?: true }
 
 function readProject(value: unknown): SavedProject | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
@@ -171,6 +181,7 @@ function readProject(value: unknown): SavedProject | undefined {
     goal: goal ?? '',
     ...(folder === undefined || folder === '' ? {} : { folder }),
     ...(field(value, 'localWorkflow') === true ? { localWorkflow: true as const } : {}),
+    ...(field(value, 'adopted') === true ? { adopted: true as const } : {}),
     ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
@@ -401,7 +412,7 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId), project?.plainFolderHost])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId), project?.plainFolderHost, project?.routingOrder, project?.mergingOrder, project?.takeoverComputerNames])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -417,6 +428,7 @@ export class Projects extends Service {
       this.ensureCodes(project.id)
       this.published.set(project.id, { ...this.publishedBoard(project.id), tasks: this.board(project.id) })
     }
+    ctx.inject(['work'], () => this.publishTakeoverCapacity())
     ctx.effect(() => () => {
       this.folderJobs.stop()
       this.journalPending.clear()
@@ -493,7 +505,7 @@ export class Projects extends Service {
   }
 
   /** A project with its board's shared settings. */
-  private withBoard({ localWorkflow: _localWorkflow, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
+  private withBoard({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): ProjectWithFolderHost & { boardColumns?: BoardColumn[] } {
     const plainFolderHost = this.plainFolderHost(saved.id)
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
@@ -502,13 +514,54 @@ export class Projects extends Service {
     const repository = this.sharedRepository(project.id)
     project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }), ...(repository === undefined ? {} : { repository }) }
     const router = this.router(project.id)
+    const merger = this.merger(project.id)
+    const desk = this.desk(project.id)
+    const takeover = this.takeoverSettings(project.id, router?.nodeId, merger?.nodeId, desk.team)
     const theme = this.projectTheme(project.id)
     const excluded = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildNodes']
     const excludedBuildNodes = Array.isArray(excluded) ? excluded.filter((id): id is string => typeof id === 'string') : []
     const excludedAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildAgents']
     const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
     const excludedReviewAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedReviewAgents']
-    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger: this.merger(project.id), review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...this.desk(project.id) }
+    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
+  }
+
+  private takeoverSettings(id: string, routerId?: string, mergerId?: string, team?: Project['team']): Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'> {
+    const scope = projectScope(id)
+    const saved = this.ctx.oplog.get(scope, PROJECT, id)
+    const reports = this.ctx.oplog.list(scope, TAKEOVER_COMPUTER)
+    const self = this.ctx.nodes.self()
+    const routingOrder = readTakeoverOrder(saved?.routingOrder)
+    const mergingOrder = readTakeoverOrder(saved?.mergingOrder)
+    const takeoverComputerNames = Object.fromEntries(reports.flatMap(({ id, fields }) =>
+      typeof fields.name === 'string' ? [[id, fields.name]] : []))
+    if (routingOrder !== undefined && mergingOrder !== undefined) return { routingOrder, mergingOrder, takeoverComputerNames }
+
+    const computers = new Set([self.id])
+    if (!this.isLocalOnly(id)) {
+      for (const report of reports) computers.add(report.id)
+      // Computers on older versions may have contributed to the board without reporting their slots.
+      for (const nodeId of Object.keys(this.ctx.oplog.vector(scope))) computers.add(nodeId)
+      for (const seat of team ?? []) computers.add(seat.nodeId)
+    }
+    const slots = new Map(reports.map(({ id, fields }) => [id,
+      typeof fields.slots === 'number' && Number.isSafeInteger(fields.slots) && fields.slots > 0 ? fields.slots : 0]))
+    const ranked = [...computers].sort().sort((a, b) => (slots.get(b) ?? 0) - (slots.get(a) ?? 0))
+    const order = (first?: string, second?: string) => [...new Set([first, second, ...ranked].filter((id): id is string => id !== undefined))]
+    return { routingOrder: routingOrder ?? order(routerId, mergerId), mergingOrder: mergingOrder ?? order(mergerId, routerId), takeoverComputerNames }
+  }
+
+  /** Share the configured slot count so defaults can use it even when this computer is offline. */
+  publishTakeoverCapacity({ projectId, limit }: { projectId?: string; limit?: BuilderLimit } = {}): void {
+    const setting = limit ?? this.ctx.get('work')?.getBuilderLimit?.()
+    if (setting === undefined) return
+    const { id, name } = this.ctx.nodes.self()
+    const slots = builderCapacity(setting, cpus().length, 0).limit
+    for (const project of this.items) {
+      if ((projectId === undefined || project.id === projectId) && !this.isLocalOnly(project.id)) {
+        this.ctx.oplog.write(projectScope(project.id), TAKEOVER_COMPUTER, id, { name, slots })
+      }
+    }
   }
 
   private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>): void {
@@ -979,6 +1032,7 @@ export class Projects extends Service {
     this.saveProjects()
     this.seedMergePolicy(project.id)
     this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name })
+    this.publishTakeoverCapacity({ projectId: project.id })
     return this.setReview(project.id, 'reviewer')
   }
 
@@ -1120,11 +1174,12 @@ export class Projects extends Service {
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
-    const project: Project = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
+    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true }
     this.items.push(project)
     this.saveProjects()
     // Shared cycle dates arrive with the board instead of using this computer's adoption time.
     if (this.ctx.oplog.list(projectScope(project.id), TASK).length > 0) this.ensureCodes(project.id)
+    this.publishTakeoverCapacity({ projectId: project.id })
     return this.withBoard(project)
   }
 
@@ -1133,13 +1188,19 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown }): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
     const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
     const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
+    for (const field of takeoverOrders) {
+      if (patch[field] === undefined) continue
+      const order = readTakeoverOrder(patch[field])
+      if (order === undefined) throw new Error('Choose each computer in the takeover order by its ID, once.')
+      shared[field] = order
+    }
     if (patch.excludedBuildNodes !== undefined) {
       const ids = patch.excludedBuildNodes
       if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[^:\s]+$/.test(id))) {
@@ -1161,7 +1222,7 @@ export class Projects extends Service {
       if (key === 'PR') throw new Error('PR looks like a pull request. Pick another key.')
       Object.assign(shared, { key, taskCodePrefixMigrated: true })
     }
-    const next: Project = {
+    const next: SavedProject = {
       ...current,
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'project') }),
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
@@ -1280,7 +1341,7 @@ export class Projects extends Service {
     })
   }
 
-  private change(id: string, edit: (current: Project) => Project): Project {
+  private change(id: string, edit: (current: SavedProject) => SavedProject): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
@@ -1291,7 +1352,8 @@ export class Projects extends Service {
       this.items[index] = current
       throw error
     }
-    return { ...next }
+    const { adopted: _adopted, ...project } = next
+    return project
   }
 
   /**
@@ -1381,10 +1443,12 @@ export class Projects extends Service {
     return this.cycles(projectId).findLast(cycle => cycle.closedAt === undefined)?.id ?? cycleId(projectId, 1)
   }
 
-  private ensureCycles(projectId: string): void {
+  private ensureCycles({ id: projectId, createdAt, adopted }: SavedProject): void {
     const scope = projectScope(projectId)
-    if (!this.ctx.oplog.get(scope, 'cycle', cycleId(projectId, 1))) {
-      this.ctx.oplog.write(scope, 'cycle', cycleId(projectId, 1), { number: 1, startedAt: this.items.find(p => p.id === projectId)!.createdAt })
+    // Capacity reports can arrive before board sync. Only the creator has the original start date.
+    const first = cycleId(projectId, 1)
+    if (!adopted && !this.ctx.oplog.get(scope, 'cycle', first)) {
+      this.ctx.oplog.write(scope, 'cycle', first, { number: 1, startedAt: createdAt })
     }
     // A close marker also repairs a partially received close on another computer.
     for (const cycle of this.cycles(projectId)) {
@@ -1396,7 +1460,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.get(scope, PROJECT, projectId)?.currentCycleId !== current) this.ctx.oplog.write(scope, PROJECT, projectId, { currentCycleId: current })
     const closed = new Set(this.cycles(projectId).filter(c => c.closedAt !== undefined).map(c => c.id))
     for (const row of this.ctx.oplog.list(scope, TASK)) {
-      const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : cycleId(projectId, 1)
+      const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : first
       const target = closed.has(assigned) && row.fields.status !== 'Done' ? current : assigned
       if (row.fields.cycleId !== target) this.ctx.oplog.write(scope, TASK, row.id, { cycleId: target })
     }
@@ -1466,7 +1530,9 @@ export class Projects extends Service {
   private coding = false
 
   private ensureCodes(projectId: string): void {
-    if (this.coding || this.project(projectId) === undefined) return
+    if (this.coding) return
+    const project = this.items.find(item => item.id === projectId)
+    if (project === undefined) return
     this.coding = true
     try {
       const scope = projectScope(projectId)
@@ -1476,7 +1542,7 @@ export class Projects extends Service {
         if (saved?.['key'] === undefined || key === legacyProjectKey(this.project(projectId)!.name)) key = 'TASK'
         this.ctx.oplog.write(scope, PROJECT, projectId, { key, taskCodePrefixMigrated: true })
       }
-      this.ensureCycles(projectId)
+      this.ensureCycles(project)
       const rows = this.ctx.oplog.list(scope, TASK)
       this.ctx.db.transaction(() => {
         for (const change of codeAssignments(rows, key)) {
