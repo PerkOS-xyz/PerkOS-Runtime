@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
-import { WorkNotice } from '../src/renderer/src/work/WorkNotice'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
@@ -761,21 +760,21 @@ it('shows an uncounted bell at zero and opens a standalone coordinator question'
   expect(host.querySelector('dialog[aria-label="Coordinator question"]').textContent).toContain('Which release should go first?')
 })
 
-it('moves notices into the header and restores focus on Escape, outside click and task open', async () => {
+it('restores focus to the top-bar bell on Escape, outside click and task open', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const message = { id: 'q', taskId: task.id, from: 'local', fromName: 'Sparky', to: 'person', kind: 'question', text: 'Ready for approval', ts: Date.now() }
   window.perkos = { coordination: { get: async () => ({ messages: [message] }) }, onEvent: () => () => {} }
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   const props = { project, tasks: [task], crews, agents: [], work: [], onEdit: () => {}, desk: { sparky: null } }
-  function BoardWithNotice() {
-    const [open, setOpen] = useState()
+  function BoardWithTopBar() {
+    const [notificationsHost, setNotificationsHost] = useState(null)
     return <>
-      <WorkNotice text="1 task waits for you in Board" onOpen={() => setOpen({ taskIds: [], notifications: true, version: 1 })} />
-      <ProjectBoard {...props} open={open} onOpened={() => setOpen(undefined)} />
+      <header className="topbar"><div ref={setNotificationsHost} /></header>
+      <ProjectBoard {...props} notificationsHost={notificationsHost} />
     </>
   }
-  await act(async () => root.render(<BoardWithNotice />))
-  const bell = host.querySelector('.project-head .project-notifications-button')
+  await act(async () => root.render(<BoardWithTopBar />))
+  const bell = host.querySelector('.topbar .project-notifications-button')
   const panel = host.querySelector('.project-notifications-panel')
   const tabs = host.querySelector('.desk-center-tabs')
   expect(tabs.nextElementSibling).toBe(host.querySelector('.board-builder-idle'))
@@ -784,7 +783,7 @@ it('moves notices into the header and restores focus on Escape, outside click an
   expect(bell.getAttribute('aria-label')).toBe('1 item needs you')
   expect(panel.hidden).toBe(true)
 
-  await act(async () => host.querySelector('.work-notice button').click())
+  await act(async () => bell.click())
   expect(panel.hidden).toBe(false)
   expect(document.activeElement).toBe(panel)
   expect(panel.querySelector('.sparky-note-headline').textContent).toBe(message.text)

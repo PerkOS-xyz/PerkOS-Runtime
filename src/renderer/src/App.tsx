@@ -12,14 +12,14 @@ import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore } from './work/activity-store'
-import { WorkNotice } from './work/WorkNotice'
+import { AllProjectNotifications } from './work/ProjectNotifications'
 import { Toasts } from './Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
 import { type ComponentProps, type ReactNode, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { FolderOpen, ShieldAlert, ShieldCheck, SquareTerminal, X } from 'lucide-react'
 import type { AccessMode, Bot, ChatMessage, ConnectionView, CoreEvent, GraphNode, HomeSummary, MergeStall, NodeView, Org, Profile, Project, RuntimeStatus, StartupCheck, Task, WorkState } from '../../shared/contract'
-import { projectChatId, sparkyChatId } from '../../shared/chats'
+import { isTaskStopProposal, projectChatId, sparkyChatId } from '../../shared/chats'
 import { sparkyAvailability, type SparkyProblem } from '../../shared/sparky-recovery'
 import { hasModel, sparkyOf } from '../../shared/setup'
 import { SPARKY_AVATAR } from '../../shared/avatars'
@@ -106,7 +106,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   const [historyOf, setHistoryOf] = useState<string | undefined>()
   const [answeringByChat, setAnsweringByChat] = useState(() => new Map<string, string>())
   const [mergeStalls, setMergeStalls] = useState<Record<string, MergeStall>>({})
-  const [workNotices, setWorkNotices] = useState<Record<string, { text: string; reason?: string | undefined; version: number }>>({})
+  const [notificationsHost, setNotificationsHost] = useState<HTMLDivElement | null>(null)
   const [linkRequests, setLinkRequests] = useState(0)
   const [joinedNotice, setJoinedNotice] = useState<string>()
   const openRequestVersion = useRef(0)
@@ -364,15 +364,6 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
             return next
           })
           return
-        case 'work/notice':
-          setWorkNotices(previous => {
-            if (previous[event.projectId]?.text === event.text && previous[event.projectId]?.reason === event.reason && !event.announce) return previous
-            const next = { ...previous }
-            if (event.text === undefined) delete next[event.projectId]
-            else next[event.projectId] = { text: event.text, reason: event.reason, version: (previous[event.projectId]?.version ?? 0) + 1 }
-            return next
-          })
-          break
         case 'bots':
           setBots(event.bots)
           return
@@ -644,6 +635,12 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   }
   const openProject = (id: string, orgId: string, knowledge = false): void =>
     navigate(() => showProject(id, orgId, knowledge))
+  const openProjectNotifications = (id: string): void => navigate(() => {
+    const target = projectsRef.current.find(item => item.id === id)
+    if (target === undefined) return
+    setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
+    showProject(id, target.orgId)
+  })
   const openCrossProjectTask: ComponentProps<typeof MyTasksView>['onNavigate'] = target => navigate(() => {
     const local = projectsRef.current.find(item => item.id === target.projectId)
     if (local === undefined) return
@@ -1029,10 +1026,6 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
       </>}
     >
         <EmergencyStopBanner state={brakes} />
-        {Object.entries(workNotices).map(([id, notice]) => <WorkNotice key={`${id}:${notice.version}`} text={notice.text} reason={notice.reason}
-          {...(view === 'project' && project?.id === id ? { onOpen: () => navigate(() => {
-            setOpenRequest({ projectId: id, taskIds: [], notifications: true, version: ++openRequestVersion.current })
-          }) } : {})} />)}
         <TopBar
           place={view === 'remote-project-chat' ? 'projects' : view === 'themes' ? 'settings'
             : view === 'my-tasks' || view === 'my-agents-work' ? 'home' : view}
@@ -1045,6 +1038,9 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
           agent={view === 'chat' ? bot : undefined}
           sparky={sparky}
           summary={summary}
+          {...(inProject ? { notificationsRef: setNotificationsHost } : {
+            notifications: <WindowNotifications projects={projects} mergeStalls={mergeStalls} onOpen={openProjectNotifications} />,
+          })}
           onBusiness={switchBusiness}
           onNewBusiness={() => navigate(() => setBusinessDialog({}))}
           onRenameBusiness={org => navigate(() => setBusinessDialog({ org }))}
@@ -1177,6 +1173,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
             leaveSettings={leaveProjectSettings}
             tasks={tasks}
             mergeStall={mergeStalls[project.id]}
+            notificationsHost={notificationsHost}
             agents={agents}
             crews={crews}
             localId={localId}
@@ -1322,6 +1319,35 @@ function InboxShell(shell: ComponentProps<typeof AppShell>) {
   // Subscribe here so Inbox refreshes don't rerender the active board.
   const inbox = useContext(InboxContext)!
   return <AppShell {...shell} inboxCount={inbox.rows.length} />
+}
+
+function WindowNotifications({ projects, mergeStalls, onOpen }: {
+  projects: Project[]
+  mergeStalls: Record<string, MergeStall>
+  onOpen: (projectId: string) => void
+}) {
+  const { rows } = useContext(InboxContext)!
+  // Every group has a board this window can open.
+  const alertsByProject = new Map(projects.map(project => [project.id, new Map<string, string>()]))
+  for (const row of rows) {
+    if (row.project === undefined) continue
+    const alerts = alertsByProject.get(row.project.id)
+    if (alerts === undefined) continue
+    if (row.kind === 'task' || row.kind === 'question') {
+      const id = row.task === undefined ? row.id : 'task:' + row.task.id
+      const reason = row.kind === 'task' ? row.reason : row.message.text
+      if (!alerts.has(id)) alerts.set(id, row.task === undefined ? reason : `${row.task.code ?? row.task.name} · ${reason}`)
+    } else if (row.kind === 'proposal' && row.proposal !== undefined && isTaskStopProposal(row.proposalId)) {
+      alerts.set(row.id, row.proposal.intro)
+    }
+  }
+  const groups = projects.flatMap(({ id, name }) => {
+    const alerts = alertsByProject.get(id)!
+    const stall = mergeStalls[id]
+    if (stall !== undefined) alerts.set('merge-stall', stall.text)
+    return alerts.size === 0 ? [] : [{ projectId: id, name, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
+  })
+  return <AllProjectNotifications groups={groups} onOpen={onOpen} />
 }
 
 function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {

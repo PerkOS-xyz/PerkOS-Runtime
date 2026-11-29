@@ -134,7 +134,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     if (notifications) {
       const tabs = host.querySelector('.desk-center-tabs')
-      const button = host.querySelector('.project-notifications-button')
+      const button = host.querySelector('.topbar .project-notifications-button')
       expect(tabs.nextElementSibling).toBe(host.querySelector('.board-builder-idle'))
       expect(button.getAttribute('aria-label')).toBe('37 items need you')
       expect(host.querySelector('.project-notifications-panel').hidden).toBe(true)
