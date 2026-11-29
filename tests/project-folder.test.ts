@@ -271,6 +271,13 @@ describe('Claude Code and Codex as coding agents', () => {
 
     expect(unwrapShell(`/bin/zsh -lc 'printf hi > hello.txt && npm test'`)).toBe('printf hi > hello.txt && npm test')
     expect(unwrapShell('npm test')).toBe('npm test')
+    // The shell is the person's own: Linux keeps bash in /usr/bin, and Homebrew adds its own folder.
+    expect(unwrapShell(`/usr/bin/bash -lc 'npm run typecheck'`)).toBe('npm run typecheck')
+    expect(unwrapShell(`/opt/homebrew/bin/zsh -lc "npm run typecheck"`)).toBe('npm run typecheck')
+    expect(unwrapShell(`/usr/local/bin/bash -c 'npm run typecheck'`)).toBe('npm run typecheck')
+    expect(unwrapShell(`/tmp/tools/bash -lc 'npm run typecheck'`)).toBe(`/tmp/tools/bash -lc 'npm run typecheck'`)
+    expect(unwrapShell(`/usr/bin/fish -c 'npm run typecheck'`)).toBe(`/usr/bin/fish -c 'npm run typecheck'`)
+    expect(unwrapShell(`/usr/bin/env npm run typecheck`)).toBe('/usr/bin/env npm run typecheck')
     const codex: ReadState = { streamed: false, folder: '/work/cafe-site' }
     expect(CODEX.read({ type: 'item.started', item: { id: 'i1', type: 'command_execution', command: 'npm run build' } }, codex)).toEqual([{ type: 'tool', tool: { id: 'i1', name: 'bash', title: '$ npm run build', state: 'running' } }])
     expect(CODEX.read({ type: 'item.completed', item: { id: 'i1', type: 'command_execution', command: 'npm run build', exit_code: 0, aggregated_output: 'built in 2s' } }, codex))
