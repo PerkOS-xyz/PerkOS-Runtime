@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
-import { createApi } from '../src/main/api'
+import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
@@ -239,6 +239,53 @@ it('requires agent-management permission and starts a review pass after creating
   expect(ctx.bots.list()).toContainEqual(expect.objectContaining(agent))
   expect(review).toHaveBeenCalled()
   expect(ctx.coordinator.messages(project.id).find(message => message.id === id)?.ok).toBe(true)
+})
+
+it('keeps linking and router permission off until this computer’s window saves it for that device', async () => {
+  const { ctx, remote, port } = await machine(true)
+  const pair = async (name: string): Promise<void> => {
+    const code = remote!.pair().pairing?.code
+    const response = await fetch(`http://127.0.0.1:${port}/pair`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code, name, scope: 'coordinate' }),
+    })
+    expect(response.status).toBe(200)
+  }
+  await pair('Helper')
+  await pair('Planner')
+  const window = createApi(ctx, { ...apiHost, local: true, remote }).handlers
+  const listed = (): Array<{ id: string; name: string; linkRouter?: boolean }> =>
+    (window['remote.status']!() as { devices: Array<{ id: string; name: string; linkRouter?: boolean }> }).devices
+  const device = (name: string) => listed().find(each => each.name === name)
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  expect(device('Planner')?.linkRouter).toBeUndefined()
+
+  const helper = device('Helper')!
+  const paired = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', deviceId: helper.id }).handlers
+  expect(() => paired['remote.setLinkRouter']!(helper.id, true)).toThrow(NOT_FROM_A_DEVICE)
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  expect(device('Planner')?.linkRouter).toBeUndefined()
+
+  expect(window['remote.setLinkRouter']!(helper.id, true)).toMatchObject({
+    devices: expect.arrayContaining([
+      expect.objectContaining({ id: helper.id, name: 'Helper', linkRouter: true }),
+      expect.objectContaining({ name: 'Planner' }),
+    ]),
+  })
+  expect(device('Helper')?.linkRouter).toBe(true)
+  expect(device('Planner')?.linkRouter).toBeUndefined()
+
+  window['remote.setLinkRouter']!(helper.id, false)
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  window['remote.setLinkRouter']!(helper.id, true)
+  window['remote.setScope']!(helper.id, 'act')
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  window['remote.setScope']!(helper.id, 'coordinate')
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  window['remote.setScope']!(helper.id, 'view')
+  expect(() => window['remote.setLinkRouter']!(helper.id, true)).toThrow('Only a device that coordinates')
+  expect(device('Helper')?.linkRouter).toBeUndefined()
+  expect(device('Planner')?.linkRouter).toBeUndefined()
 })
 
 it('changes the proposed reviewer’s model and runtime in place', async () => {

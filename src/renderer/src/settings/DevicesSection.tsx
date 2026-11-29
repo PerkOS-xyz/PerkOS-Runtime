@@ -148,6 +148,11 @@ export function DevicesSection() {
                     <SettingSwitch label="May create and edit agents" checked={device.manageAgents === true}
                       onChange={on => run(() => window.perkos.remote.setManageAgents(device.id, on))} />
                   </div>
+                  <div title="It can link and unlink computers and choose which computer routes a project’s tasks.">
+                    <span>May link computers and choose the router</span>
+                    <SettingSwitch label="May link computers and choose the router" checked={device.linkRouter === true}
+                      onChange={on => run(() => window.perkos.remote.setLinkRouter(device.id, on))} />
+                  </div>
                   <div title="This device can delete a whole project, including its tasks and chat. A deleted project cannot be brought back.">
                     <span>May delete projects</span>
                     <SettingSwitch label="May delete projects" checked={device.removeProjects === true}

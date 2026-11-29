@@ -278,6 +278,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),
       setRemoveProjects: (deviceId, on) => call('remote.setRemoveProjects', deviceId, on),
       setBuildTasks: (deviceId, on) => call('remote.setBuildTasks', deviceId, on),
+      setLinkRouter: (deviceId, on) => call('remote.setLinkRouter', deviceId, on),
       setLinkPermission: (deviceId, permission) => call('remote.setLinkPermission', deviceId, permission),
       endLinkPermission: deviceId => call('remote.endLinkPermission', deviceId),
       me: () => call('remote.me'),
