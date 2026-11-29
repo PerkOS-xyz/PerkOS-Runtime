@@ -3080,6 +3080,76 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('moves a task after branch setup fails and starts it with the linked builder', async () => {
+    const ctx = await core(true)
+    const remoteDir = join(dataDir, 'destination')
+    const remote = await core(true, remoteDir)
+    const prepare = vi.spyOn(git, 'worktreeAdd').mockRejectedValueOnce(new Error('Cannot create task folder'))
+    try {
+      const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const origin = project.folder!
+      remote.projects.adopt(project)
+      remote.projects.setFolder(project.id, testCheckout(remoteDir, join(remoteDir, 'checkout'), origin))
+      const original = ctx.bots.create({ name: 'Original builder', role: 'builder', runtime: 'echo', model: 'm', instructions: '' })
+      const builder = remote.bots.create({ name: 'Destination builder', role: 'builder', runtime: 'echo', model: 'm', instructions: '' }, { unscoped: true })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: original.id })
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      await api['tasks.start']!(task.id)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({
+        status: 'Backlog', dispatchState: 'failed', firstStartedAt: expect.any(Number), startedBy: expect.any(String),
+        error: 'Could not prepare the task branch. Check Git in the task folder. Then press Start.',
+      }), { timeout: 5_000 })
+      expect(ctx.projects.task(task.id)?.worktree).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.attempt).toBeUndefined()
+
+      const computer = { ...peer, ...remote.nodes.self() }
+      const scope = 'project:' + project.id
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([computer])
+      vi.spyOn(ctx.nodes, 'knownBots').mockReturnValue(remote.bots.list())
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method, args, asking) => {
+        if (method === 'tasks.start') remote.oplog.apply(scope, ctx.oplog.since(scope, {}))
+        return createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args)
+      })
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'update', task: task.code, computer: computer.id, agent: builder.id },
+        { kind: 'start', task: task.code },
+      ])
+      expect(ctx.projects.task(task.id)?.ownerNode).toBe(ctx.nodes.self().id)
+      answer = 'Worked on the menu.'
+      await proposal.decide(true)
+      expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: computer.id, agentId: builder.id })
+      expect(ctx.projects.task(task.id)?.error).toBeUndefined()
+      expect(call).toHaveBeenCalledWith(computer.id, 'tasks.start', [task.id], AT_THE_WINDOW)
+      await vi.waitFor(() => expect(requests).toContainEqual(expect.objectContaining({
+        bot: expect.objectContaining({ id: builder.id }),
+      })), { timeout: 5_000 })
+    } finally {
+      prepare.mockRestore()
+      await ctx.fiber.dispose()
+      await remote.fiber.dispose()
+    }
+  })
+
+  it('refuses to move a failed task in Backlog after its builder made changes', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      linkPeer(ctx)
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', ownerNode: ctx.nodes.self().id })
+      const failed = ctx.projects.record(task.id, {
+        status: 'Backlog', dispatchState: 'failed', changeSize: { files: 1, lines: 2, chars: 40 },
+      })
+      answer = 'I suggest moving Menu.\nPROPOSE: ' + JSON.stringify([{ kind: 'update', task: task.code, computer: peer.id, agent: 'codex' }])
+      const api = createApi(ctx, { ...host, local: true }).handlers
+      const { turnId } = api['projects.sparky.send']!(project.id, 'Move Menu to Omarchy.') as { turnId: string }
+      const reply = () => ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      expect(reply()?.content).toContain('has already started and cannot be moved to another computer.')
+      expect(reply()?.card).toBeUndefined()
+      expect(ctx.projects.task(task.id)).toEqual(failed)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('shows local and linked agents, their runtimes and current work, and each computer’s memory state', async () => {
     const ctx = await core(true)
     try {
