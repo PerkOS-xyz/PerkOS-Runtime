@@ -71,6 +71,8 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** A project was added, edited or deleted. */
     'projects/changed'(projects: Project[]): void
+    /** A new project's settings are ready. */
+    'projects/initialized'(projectId: string): void
     /** A project's board changed, here or on a linked computer. */
     'tasks/changed'(projectId: string, tasks: Task[]): void
     'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
@@ -93,6 +95,11 @@ function readTakeoverOrder(value: unknown): string[] | undefined {
   if (Array.isArray(value) && new Set(value).size === value.length
     && Array.from(value).every(id => typeof id === 'string' && /^[^:\s]+$/.test(id))) return value
   return undefined
+}
+
+function takeoverJoins(reports: ReturnType<Context['oplog']['list']>): Array<{ id: string; joinedAt: number }> {
+  return reports.flatMap(({ id, fields }) => typeof fields.joinedAt === 'number' && Number.isSafeInteger(fields.joinedAt)
+    ? [{ id, joinedAt: fields.joinedAt }] : [])
 }
 
 function plainFolderPath(folder: string): string | undefined {
@@ -535,7 +542,12 @@ export class Projects extends Service {
     const mergingOrder = readTakeoverOrder(saved?.mergingOrder)
     const takeoverComputerNames = Object.fromEntries(reports.flatMap(({ id, fields }) =>
       typeof fields.name === 'string' ? [[id, fields.name]] : []))
-    if (routingOrder !== undefined && mergingOrder !== undefined) return { routingOrder, mergingOrder, takeoverComputerNames }
+    const joined = takeoverJoins(reports).sort((a, b) => a.joinedAt - b.joinedAt || (a.id < b.id ? -1 : 1)).map(each => each.id)
+    // Joins can sync before the saved orders. Keeping them separate also lets a join sync alongside a manual reorder.
+    const append = (order: string[]) => [...new Set([...order, ...joined])]
+    if (routingOrder !== undefined && mergingOrder !== undefined) {
+      return { routingOrder: append(routingOrder), mergingOrder: append(mergingOrder), takeoverComputerNames }
+    }
 
     const computers = new Set([self.id])
     if (!this.isLocalOnly(id)) {
@@ -544,11 +556,12 @@ export class Projects extends Service {
       for (const nodeId of Object.keys(this.ctx.oplog.vector(scope))) computers.add(nodeId)
       for (const seat of team ?? []) computers.add(seat.nodeId)
     }
+    for (const nodeId of joined) computers.delete(nodeId)
     const slots = new Map(reports.map(({ id, fields }) => [id,
       typeof fields.slots === 'number' && Number.isSafeInteger(fields.slots) && fields.slots > 0 ? fields.slots : 0]))
     const ranked = [...computers].sort().sort((a, b) => (slots.get(b) ?? 0) - (slots.get(a) ?? 0))
     const order = (first?: string, second?: string) => [...new Set([first, second, ...ranked].filter((id): id is string => id !== undefined))]
-    return { routingOrder: routingOrder ?? order(routerId, mergerId), mergingOrder: mergingOrder ?? order(mergerId, routerId), takeoverComputerNames }
+    return { routingOrder: append(routingOrder ?? order(routerId, mergerId)), mergingOrder: append(mergingOrder ?? order(mergerId, routerId)), takeoverComputerNames }
   }
 
   /** Share the configured slot count so defaults can use it even when this computer is offline. */
@@ -1011,13 +1024,17 @@ export class Projects extends Service {
     const moves = !this.isLocalOnly(id) && this.ctx.get('router') !== undefined
       && projectBuilders(this.ctx, project).candidates.length > 0
     const starts = autoRun ?? moves
-    if (!moves && !starts) return project
-    const { id: nodeId, name } = this.ctx.nodes.self()
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, {
-      ...(moves ? { router: { nodeId, name, moves } } : {}),
-      ...(starts ? { autoRun: true } : {}),
-    })
-    return this.project(id)!
+    let ready = project
+    if (moves || starts) {
+      const { id: nodeId, name } = this.ctx.nodes.self()
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, {
+        ...(moves ? { router: { nodeId, name, moves } } : {}),
+        ...(starts ? { autoRun: true } : {}),
+      })
+      ready = this.project(id)!
+    }
+    this.ctx.emit('projects/initialized', id)
+    return ready
   }
 
   /**
@@ -1031,7 +1048,11 @@ export class Projects extends Service {
     this.items.push(project)
     this.saveProjects()
     this.seedMergePolicy(project.id)
-    this.ctx.oplog.write(projectScope(project.id), PROJECT, project.id, { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name })
+    const { id: nodeId, name } = this.ctx.nodes.self()
+    this.ctx.oplog.writeBatch(projectScope(project.id), [
+      { entity: PROJECT, id: project.id, fields: { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name, routingOrder: [nodeId], mergingOrder: [nodeId] } },
+      { entity: TAKEOVER_COMPUTER, id: nodeId, fields: { name } },
+    ])
     this.publishTakeoverCapacity({ projectId: project.id })
     return this.setReview(project.id, 'reviewer')
   }
@@ -1177,8 +1198,12 @@ export class Projects extends Service {
     const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true }
     this.items.push(project)
     this.saveProjects()
+    const scope = projectScope(project.id)
+    const { id: nodeId, name } = this.ctx.nodes.self()
+    const joinedAt = Math.max(now, ...takeoverJoins(this.ctx.oplog.list(scope, TAKEOVER_COMPUTER)).map(each => each.joinedAt + 1))
+    this.ctx.oplog.write(scope, TAKEOVER_COMPUTER, nodeId, { name, joinedAt })
     // Shared cycle dates arrive with the board instead of using this computer's adoption time.
-    if (this.ctx.oplog.list(projectScope(project.id), TASK).length > 0) this.ensureCodes(project.id)
+    if (this.ctx.oplog.list(scope, TASK).length > 0) this.ensureCodes(project.id)
     this.publishTakeoverCapacity({ projectId: project.id })
     return this.withBoard(project)
   }

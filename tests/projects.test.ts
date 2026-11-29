@@ -38,12 +38,59 @@ async function core(folder = dataDir): Promise<Context> {
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
 
-it('defaults both takeover orders from the project roles and shared builder slots', async () => {
+it('saves both default takeover orders when creating a project', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const first = [ctx.nodes.self().id]
+    const expected = { routingOrder: first, mergingOrder: first }
+    expect(project).toMatchObject(expected)
+    expect(ctx.oplog.get(`project:${project.id}`, 'project', project.id)).toMatchObject(expected)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('appends a joining computer to both orders without disturbing a concurrent reorder', async () => {
   const computer = (name: string) => core(mkdirSync(join(dataDir, name), { recursive: true })!)
+  const [host, first, joining] = await Promise.all([computer('host'), computer('first'), computer('joining')])
+  try {
+    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const scope = `project:${project.id}`
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    const hostId = host.nodes.self().id
+    const firstId = first.nodes.self().id
+    const joiningId = joining.nodes.self().id
+    first.projects.adopt(project)
+    sync(first, host)
+    expect(host.projects.project(project.id)).toMatchObject({ routingOrder: [hostId, firstId], mergingOrder: [hostId, firstId] })
+    sync(host, first)
+
+    joining.projects.adopt({ id: project.id, name: project.name })
+    host.projects.update(project.id, { routingOrder: [firstId, hostId], mergingOrder: [hostId, firstId] })
+    sync(joining, host)
+    sync(host, joining)
+    sync(host, first)
+    const expected = { routingOrder: [firstId, hostId, joiningId], mergingOrder: [hostId, firstId, joiningId] }
+    for (const ctx of [host, first, joining]) {
+      expect(ctx.projects.project(project.id)).toMatchObject(expected)
+      expect(ctx.oplog.conflicts(scope)).toEqual([])
+    }
+    expect(joining.projects.adopt(project)).toMatchObject(expected)
+  } finally {
+    await Promise.all([host, first, joining].map(ctx => ctx.fiber.dispose()))
+  }
+})
+
+it('defaults takeover orders for older projects from their roles and shared builder slots', async () => {
+  const id = 'legacy-takeover'
+  const computer = (name: string) => {
+    const folder = mkdirSync(join(dataDir, name), { recursive: true })!
+    writeFileSync(join(folder, 'projects.json'), JSON.stringify([{ id, orgId: 'old', name: 'Runtime', createdAt: 1 }]))
+    return core(folder)
+  }
   const [host, merger, small, large] = await Promise.all([computer('host'), computer('merger'), computer('small'), computer('large')])
   const computers = [host, merger, small, large] as const
   try {
-    const project = host.projects.create({ orgId: host.orgs.active(), name: 'Runtime' })
+    const project = host.projects.project(id)!
     const scope = `project:${project.id}`
     const routerId = host.nodes.self().id
     const mergerId = merger.nodes.self().id
@@ -58,7 +105,6 @@ it('defaults both takeover orders from the project roles and shared builder slot
           return next
         },
       } as Context['work'])
-      if (ctx !== host) ctx.projects.adopt(project)
       await vi.waitFor(() => expect(ctx.oplog.get(scope, 'takeover-computer', ctx.nodes.self().id)?.slots).toBe(limit))
       if (ctx !== host) host.oplog.apply(scope, ctx.oplog.since(scope, host.oplog.vector(scope)))
     }
