@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, scopeWithAdditions } from '../src/main/core/task-scope'
+import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions } from '../src/main/core/task-scope'
 
 let folder: string
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'perkos-scope-')) })
@@ -35,6 +35,30 @@ it('reads several missing files asked for at once', () => {
   // Files the task already allows are left out; repeats count once.
   const repeated = JSON.stringify({ action: 'missing_allowed_file', files: ['shared.ts', 'src/work.ts', 'src/work.ts'] })
   expect(missingAllowedFiles(repeated, folder, ['shared.ts'])).toEqual(['src/work.ts'])
+})
+
+it.each([
+  JSON.stringify({ action: 'missing_allowed_file', file: '.perkos/proof/shots.json' }),
+  JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots/01-TASK-1.json', '.perkos/proof/shots/inherited/group.json'] }),
+  'I need to add `.perkos/proof/shots/01-TASK-1.json` to the allowed files.',
+])('ignores scope requests that only name proof captures (%s)', answer => {
+  expect(readMissingFileRequest(answer, folder, [])).toBeUndefined()
+})
+
+it('counts only non-proof paths in a mixed request', () => {
+  const files = Array.from({ length: MOST_SCOPE_FILES }, (_, index) => `src/file-${index}.ts`)
+  const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', ...files, '.perkos/proof/shots/01-TASK-1.json'] })
+  expect(readMissingFileRequest(answer, folder, [])).toEqual({ added: files })
+})
+
+it.each([
+  '.perkos/proof/shots',
+  '.perkos/proof/shots-other/01-TASK-1.json',
+  '.perkos/proof/shots/../../config.json',
+  '.perkos/proof/shots/group\\..\\file.json',
+])('still rejects a scope request for protected path %s', file => {
+  const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', file] })
+  expect(readMissingFileRequest(answer, folder, [])).toEqual({ error: expect.stringContaining(`protected path (${JSON.stringify(file)})`) })
 })
 
 it('sends a long or unsafe list to the person', () => {

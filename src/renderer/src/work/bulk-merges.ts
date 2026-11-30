@@ -2,6 +2,7 @@ import type { PerkosApi, Project, Task } from '../../../shared/contract'
 import { cycleTasks } from '../../../shared/cycles'
 import { mergeCardState } from '../../../shared/merges'
 import { manualMergeLine } from '../../../shared/review'
+import type { BoardStore } from './activity-store'
 
 export interface ReadyMerge {
   taskId: string
@@ -46,53 +47,54 @@ function observedOutcome(target: ReadyMerge, task: Task | undefined): MergeOutco
   return undefined
 }
 
-/** The merge RPC can outlive its transport timeout: acknowledge recorded state, not the end of its tests. */
-async function sendAndObserve(api: MergeApi, projectId: string, target: ReadyMerge, active: () => boolean): Promise<MergeOutcome | undefined> {
-  let settled = false
-  let failure: unknown
-  // Consume late transport failures too: an observed acceptance must not turn into a false failure later.
-  const completion = (async () => api.tasks.mergeDecision(target.taskId, target.requestId, true))()
-    .then(() => { settled = true }, error => { settled = true; failure = error })
-  for (let poll = 0; poll < 20; poll++) {
-    if (!active()) return undefined
-    let task: Task | undefined
-    try { task = (await api.tasks.list(projectId)).find(task => task.id === target.taskId) }
-    catch {
-      return { target, state: 'unconfirmed', message: 'Decision sent, but its state could not be read. Check the merger before retrying; remaining decisions were not sent.' }
+/** The board can acknowledge acceptance while the merge RPC is still running. */
+function sendAndObserve(api: MergeApi, boards: BoardStore, projectId: string, target: ReadyMerge, signal: AbortSignal): Promise<MergeOutcome | undefined> {
+  return new Promise(resolve => {
+    let settled = false
+    const task = () => boards.get(projectId)?.tasks.find(task => task.id === target.taskId)
+    function finish(outcome?: MergeOutcome) {
+      clearTimeout(timer)
+      off()
+      signal.removeEventListener('abort', cancel)
+      resolve(outcome)
     }
-    const observed = observedOutcome(target, task)
-    if (observed) return observed
-    if (settled) {
-      const message = failure instanceof Error ? failure.message : failure === undefined ? undefined : String(failure)
-      if (message && /timeout|timed? out|did not answer|connection|disconnect/i.test(message)) {
-        return { target, state: 'unconfirmed', message: 'No confirmation received. The decision may still be applied on the merger. Check the task before retrying; remaining decisions were not sent.' }
-      }
-      return { target, state: 'failed', message: message || task?.reviewNotice || 'The merge was not accepted. Refresh the task.' }
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try { await Promise.race([completion, new Promise<void>(resolve => { timer = setTimeout(resolve, 500) })]) }
-    finally { if (timer !== undefined) clearTimeout(timer) }
-  }
-  return { target, state: 'unconfirmed', message: 'Still waiting for acknowledgment. The decision may be running on the merger. Check the task before retrying; remaining decisions were not sent.' }
+    function cancel() { finish() }
+    const off = boards.subscribe(projectId, () => {
+      const observed = observedOutcome(target, task())
+      if (observed) finish(observed)
+    })
+    const timer = setTimeout(() => finish(settled
+      ? { target, state: 'failed', message: task()?.reviewNotice || 'The merge was not accepted. Refresh the task.' }
+      : { target, state: 'unconfirmed', message: 'Still waiting for acknowledgment. The decision may be running on the merger. Check the task before retrying; remaining decisions were not sent.' }), 10_000)
+    signal.addEventListener('abort', cancel, { once: true })
+    void (async () => api.tasks.mergeDecision(target.taskId, target.requestId, true))().then(() => {
+      settled = true
+    }, error => {
+      const message = error instanceof Error ? error.message : String(error)
+      finish(observedOutcome(target, task()) ?? (/timeout|timed? out|did not answer|connection|disconnect/i.test(message)
+        ? { target, state: 'unconfirmed', message: 'No confirmation received. The decision may still be applied on the merger. Check the task before retrying; remaining decisions were not sent.' }
+        : { target, state: 'failed', message }))
+    })
+  })
 }
 
 /** Each explicit selection uses the desktop's existing person-only merge handler. No new approval route. */
-export async function acceptSelectedMerges(api: MergeApi, projectId: string, targets: readonly ReadyMerge[],
-  active: () => boolean, report: (outcome: MergeOutcome) => void,
+export async function acceptSelectedMerges(api: MergeApi, boards: BoardStore, projectId: string, targets: readonly ReadyMerge[],
+  signal: AbortSignal, report: (outcome: MergeOutcome) => void,
   progress?: (target: ReadyMerge, position: number, total: number) => void): Promise<void> {
   const seen = new Set<string>()
   for (const [index, target] of targets.entries()) {
-    if (!active()) break
+    if (signal.aborted) break
     if (seen.has(target.taskId)) continue
     seen.add(target.taskId)
     progress?.(target, index + 1, targets.length)
     try {
       const project = (await api.projects.list()).find(project => project.id === projectId)
-      const tasks = await api.tasks.list(projectId)
-      const current = project && readyMerges(project, tasks).find(merge => merge.taskId === target.taskId)
+      const board = await boards.ensure(projectId)
+      if (signal.aborted) break
+      const current = project && board && readyMerges(project, board.tasks).find(merge => merge.taskId === target.taskId)
       if (!current || current.identity !== target.identity) throw new Error('This merge changed. Refresh and review it again.')
-      if (!active()) break
-      const outcome = await sendAndObserve(api, projectId, target, active)
+      const outcome = await sendAndObserve(api, boards, projectId, target, signal)
       if (!outcome) break
       report(outcome)
       if (outcome.state === 'unconfirmed') break

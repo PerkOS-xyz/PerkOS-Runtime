@@ -1,16 +1,18 @@
 import { useCallback, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { applyBoardEvent, type BoardSnapshot } from '../../../shared/board-events'
-import type { Bot, NodeView, Org, ProjectDecisions, Task, WorkState } from '../../../shared/contract'
+import type { BoardSnapshot } from '../../../shared/board-events'
+import type { Bot, NodeView, Org, ProjectDecisions, WorkState } from '../../../shared/contract'
 import type { JoinedProject, NodeChip } from '../../../shared/projects-across-nodes'
 import type { NodeTeam } from '../nodes/useNodes'
 import type { CrossProjectSnapshot } from './crossProjectViews'
+import type { BoardStore } from './activity-store'
 
 const WORK_MS = 5_000
-const BOARD_MS = 30_000
+const DECISIONS_MS = 30_000
 const MAX_READS = 4
 
 interface Inputs {
   enabled: boolean
+  boards: BoardStore
   projects: readonly JoinedProject[]
   nodes: readonly NodeView[]
   teams: Readonly<Record<string, NodeTeam>>
@@ -36,7 +38,6 @@ interface ProjectRead {
   decisions?: { source: Source; items: ProjectDecisions['items'] }
   decisionSource?: Source
   decisionGeneration?: object
-  event: number
   boardError?: SourceError
   decisionError?: SourceError
 }
@@ -51,8 +52,6 @@ interface PeerRead {
 const sourceKey = (source?: Source) => JSON.stringify(source && [source.nodeId, source.orgId])
 const peerKey = (node: NodeView) => JSON.stringify([node.linkedAt, node.state, node.lastSeenAt, node.permissionEnded])
 const reachable = (node: NodeView) => node.state === 'online' && node.permissionEnded === undefined
-const olderBoard = (previous: BoardSnapshot | undefined, next: Pick<BoardSnapshot, 'epoch' | 'revision'>) =>
-  previous?.epoch === next.epoch && previous?.revision !== undefined && (next.revision ?? -1) <= previous.revision
 
 /** Bound the whole queue and keep one running and one pending refresh per resource. */
 function createQueue() {
@@ -91,7 +90,7 @@ function emptyReads() {
 }
 
 export function useCrossProjectViews(input: Inputs) {
-  const { enabled, projects, nodes, teams, localId, localName, bots, work, orgs } = input
+  const { enabled, boards, projects, nodes, teams, localId, localName, bots, work, orgs } = input
   const queue = useMemo(createQueue, [])
   const [reads, setReads] = useState(emptyReads)
   const actions = useRef<{ sync: () => void; refresh: () => void } | undefined>(undefined)
@@ -146,8 +145,7 @@ export function useCrossProjectViews(input: Inputs) {
       const first = read.sources[0]
       if (!first) return
       queue.add(JSON.stringify(['board', id]), visit, async () => {
-        const event = read.event
-        const valid = () => active && projects.get(id) === read && read.event === event
+        const valid = () => active && projects.get(id) === read
         if (!valid()) return
         if (read.sources.length === 1) {
           if (read.board?.stale) {
@@ -160,24 +158,16 @@ export function useCrossProjectViews(input: Inputs) {
         for (const source of read.sources) {
           const nodeId = source.nodeId
           try {
-            let snapshot: BoardSnapshot
-            try {
-              snapshot = nodeId === undefined
-                ? await window.perkos.tasks.snapshot(id)
-                : await window.perkos.nodes.call<BoardSnapshot>(nodeId, 'tasks.snapshot', [id])
-            } catch {
-              if (!valid()) return
-              const tasks = nodeId === undefined
-                ? await window.perkos.tasks.list(id)
-                : await window.perkos.nodes.call<Task[]>(nodeId, 'tasks.list', [id])
-              snapshot = { type: 'tasks', projectId: id, tasks }
-            }
+            const previous = read.board
+            const loaded = await boards.ensure(id, nodeId)
             if (!valid()) return
-            const previous = sourceKey(read.board?.source) === sourceKey(source) ? read.board?.snapshot : undefined
+            const snapshot = loaded && boards.get(id, nodeId)
+            if (snapshot === undefined) throw new Error('Board unavailable')
             const wasStale = read.board?.stale
-            read.board = { source, snapshot: previous && olderBoard(previous, snapshot) ? previous : snapshot, stale: false }
+            const publishedDuringLoad = read.board !== previous && read.board?.snapshot === snapshot
+            read.board = { source, snapshot, stale: false }
             read.boardError = undefined
-            if (read.sources.length > 1) {
+            if (read.sources.length > 1 && !publishedDuringLoad) {
               if (wasStale) {
                 read.decisions = undefined
                 read.decisionGeneration = {}
@@ -260,7 +250,7 @@ export function useCrossProjectViews(input: Inputs) {
           ))
           && !(sharingChanged && chip.nodeId === resetId))
         const read: ProjectRead = {
-          signature, sources, event: 0,
+          signature, sources,
           board: keepBoard ? { ...board, stale: true } : undefined,
           boardError: sources.length === 0
             ? { resource: 'board', projectId: id, computerId: board?.source.nodeId, error: 'No reachable board source' }
@@ -289,26 +279,34 @@ export function useCrossProjectViews(input: Inputs) {
       if (event.type === 'node/reset') {
         if (event.sharingChanged) blockedTeams.set(event.nodeId, latest().teams[event.nodeId])
         sync(event.nodeId, event.sharingChanged)
-      } else if (event.type === 'tasks' || event.type === 'tasks/delta') {
-        const read = projects.get(event.projectId)
-        const source = read?.sources[0]
-        if (!read || !source || source.nodeId !== undefined) return
-        const previous = sourceKey(read.board?.source) === sourceKey(source) ? read.board?.snapshot : undefined
-        if (olderBoard(previous, event)) return
-        read.event++
+      }
+    })
+    const offBoards = boards.subscribeBoards((id, nodeId) => {
+      const read = projects.get(id)
+      if (!read) return
+      if (read.board?.source.nodeId === nodeId && !boards.get(id, nodeId)) {
+        read.board = undefined
+        read.decisions = undefined
         read.decisionGeneration = {}
-        const snapshot = applyBoardEvent(previous, event)
-        if (snapshot === undefined) {
-          loadBoard(event.projectId, read)
-          return
-        }
+        publish()
+      }
+      const source = read.sources.find(source => boards.get(id, source.nodeId) !== undefined)
+      const snapshot = source && boards.get(id, source.nodeId)
+      if (source && snapshot && read.board?.snapshot !== snapshot) {
+        const refreshDecisions = read.board !== undefined || sourceKey(read.decisionSource) !== sourceKey(source)
         read.board = { source, snapshot, stale: false }
         read.boardError = undefined
-        loadDecisions(event.projectId, read, source)
+        if (refreshDecisions) loadDecisions(id, read, source)
         publish()
       }
     })
-    const boardTimer = setInterval(refreshProjects, BOARD_MS)
+    const decisionTimer = setInterval(() => {
+      for (const [id, read] of projects) {
+        const source = read.board?.stale ? undefined : read.board?.source
+        if (source) loadDecisions(id, read, source)
+        else loadBoard(id, read)
+      }
+    }, DECISIONS_MS)
     const workTimer = setInterval(refreshPeers, WORK_MS)
     const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
     return () => {
@@ -316,12 +314,13 @@ export function useCrossProjectViews(input: Inputs) {
       actions.current = undefined
       queue.cancel(visit)
       off()
-      clearInterval(boardTimer)
+      offBoards()
+      clearInterval(decisionTimer)
       clearInterval(workTimer)
       clearInterval(clock)
       setReads(emptyReads())
     }
-  }, [enabled, localId, queue])
+  }, [enabled, boards, localId, queue])
 
   // Display-only changes to the overviews and nodes do not trigger reads.
   const topology = JSON.stringify([

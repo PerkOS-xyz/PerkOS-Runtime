@@ -52,6 +52,7 @@ export const RECONNECT_LINE = /^(?:Error:\s*)?Reconnecting(?:\.{3}|…)\s+[1-5]\
 
 const CONNECTION_DROPS = [
   ['server-error', /^(?:Error:\s*)?(?:500|502|503|504|529)(?:$|\s*[:(])|\b(?:unexpected status(?: code)?|HTTP(?:\/\d(?:\.\d)?| error| status(?: code)?)?|server error|status(?: code)?)[: \t]+(?:500|502|503|504|529)\b|\b(?:500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|529 Overloaded)\b/i],
+  ['rate-limited', /^(?:Error:\s*)?429(?:$|\s*[:(])|\b(?:unexpected status(?: code)?|HTTP(?:\/\d(?:\.\d)?| error| status(?: code)?)?|status(?: code)?|API error)[: \t]+429\b|\b429 Too Many Requests\b/i],
   ['stream-disconnected', /\bstream disconnected\b/i],
   ['connection-reset', /\bconnection reset\b|\bECONNRESET\b/i],
   ['connect-timeout', /\b(?:connect(?:ion|ing)? (?:attempt )?(?:has )?(?:timed out|timeout)|timed out (?:while connecting|(?:trying )?to connect)|timeout (?:while connecting|connecting|(?:trying )?to connect)|trying to connect: .*timed out|ETIMEDOUT)\b/i],
@@ -66,9 +67,8 @@ export function connectionDrop(output: string): ConnectionDrop | undefined {
   return CONNECTION_DROPS.find(([, match]) => match.test(last))?.[0]
 }
 
-export const CONNECTION_TRIES = 5
-export const CONNECTION_RETRY_MS = [1, 2, 5, 10].map(minutes => minutes * 60_000)
-export const CONNECTION_REST_MS = LIMIT_REST_MS
+export const CONNECTION_RETRY_MS = [2, 5, 15].map(minutes => minutes * 60_000)
+export const CONNECTION_TRIES = CONNECTION_RETRY_MS.length
 
 export function connectionRetryNotice(at: number, tryNumber: number): string {
   const time = new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
