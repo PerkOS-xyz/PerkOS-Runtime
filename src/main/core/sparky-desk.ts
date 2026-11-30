@@ -1661,6 +1661,7 @@ export class SparkyDesk extends Service {
       const local = this.ctx.nodes.self().id
       const overview = router === undefined ? undefined : router.nodeId === local ? this.ctx.get('router')?.overview()
         : asking === null || !available.some(({ node }) => node.id === router.nodeId && node.state === 'online') ? undefined
+        // Silent: Sparky can still report builder availability when the routing computer does not reply.
         : await this.ctx.nodes.call(router.nodeId, 'router.overview', [], asking).catch(() => undefined) as RouterOverview | undefined
       const current = overview?.lastLook !== undefined && now - overview.lastLook.at <= ROUTER_STATUS_MAX_AGE_MS
       const routing = current ? overview.projects.find(each => each.id === project.id) : undefined
