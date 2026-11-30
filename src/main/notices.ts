@@ -16,6 +16,7 @@ import { journalSummary } from './core/log'
 import type {} from './core/nodes'
 import type {} from './core/profile'
 import type {} from './core/projects'
+import { listenBoard } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { taskStop } from './core/task-stop'
 
@@ -109,15 +110,12 @@ export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
   }
   seed()
   ctx.effect(() => {
-    const offTasks = ctx.on('tasks/changed', (id, tasks) => {
+    const offBoard = listenBoard(ctx, 'notices', { tasks: true, reviews: true, messages: true, 'merge-requests': true }, 10_000, batch => {
       if (url === null) return
-      const project = ctx.projects.project(id)
-      if (project !== undefined) look(project, tasks)
-    })
-    const offQuestions = ctx.on('coordination/changed', id => {
-      if (url === null) return
-      const project = ctx.projects.project(id)
-      if (project !== undefined) look(project, ctx.projects.board(id))
+      for (const { projectId } of batch) {
+        const project = ctx.projects.project(projectId)
+        if (project !== undefined) look(project, ctx.projects.board(projectId))
+      }
     })
     const offProjects = ctx.on('projects/changed', projects => {
       for (const id of stopped.keys()) if (!projects.some(project => project.id === id)) stopped.delete(id)
@@ -128,7 +126,7 @@ export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
       if (url === null) stopped.clear()
       else if (previous === null) seed()
     })
-    return () => { offTasks(); offQuestions(); offProjects(); offPrefs(); lifetime.abort() }
+    return () => { offBoard(); offProjects(); offPrefs(); lifetime.abort() }
   })
 }
 

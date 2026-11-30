@@ -7,6 +7,7 @@ import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
+import { listenBoard } from '../../core/board-queue'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
@@ -64,10 +65,14 @@ export class RouterHand extends Service {
       this.updateReviewHold(project, ctx.projects.board(project.id))
       this.folders.set(project.id, { ready: ctx.projects.readyFolder(project.id) !== undefined })
     }
-    ctx.on('tasks/changed', (id, tasks) => {
-      const project = this.projectSettings.get(id)
-      if (project && this.reviewHolds.get(id)?.tasks !== tasks) this.updateReviewHold(project, tasks)
-    }, { prepend: true })
+    listenBoard(ctx, 'router-hand', { tasks: ['status', 'dispatchState', 'reviewNotice'] }, 3_000, batch => {
+      for (const { projectId } of batch) {
+        const project = this.projectSettings.get(projectId)
+        if (project === undefined) continue
+        const tasks = ctx.projects.board(projectId)
+        if (this.reviewHolds.get(projectId)?.tasks !== tasks) this.updateReviewHold(project, tasks)
+      }
+    })
     ctx.on('projects/changed', projects => {
       const ids = new Set(projects.map(project => project.id))
       for (const id of this.projectSettings.keys()) if (!ids.has(id)) {

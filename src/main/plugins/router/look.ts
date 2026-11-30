@@ -7,6 +7,7 @@ import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
 import { buildNodeExclusion, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
+import { listenBoard } from '../../core/board-queue'
 import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
@@ -72,6 +73,7 @@ export class RouterLook {
   private timer: NodeJS.Timeout | undefined
   private running = false
   private pending = false
+  private boardLookDone?: () => void
   private disposed = false
   private lastStart = -Infinity
   private runs = ''
@@ -89,7 +91,13 @@ export class RouterLook {
   private readonly placed = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly localStatus: () => RouterStatus) {
-    ctx.on('tasks/changed', () => this.soon())
+    listenBoard(ctx, 'router-look', { tasks: true, 'merge-requests': true, computers: true }, BETWEEN_MS, () => {
+      if (this.disposed) return
+      return new Promise<void>(resolve => {
+        this.boardLookDone = resolve
+        this.soon()
+      })
+    })
     ctx.on('projects/changed', () => this.soon())
     ctx.on('nodes/changed', () => this.soon())
     ctx.on('work/changed', work => {
@@ -107,6 +115,8 @@ export class RouterLook {
         this.disposed = true
         clearInterval(timer)
         clearTimeout(this.timer)
+        this.boardLookDone?.()
+        this.boardLookDone = undefined
       }
     })
   }
@@ -187,10 +197,13 @@ export class RouterLook {
       this.timer = undefined
       this.pending = false
       this.running = true
+      const boardLookDone = this.boardLookDone
+      this.boardLookDone = undefined
       void this.look().catch((error: unknown) => {
         if (!this.disposed && !this.ctx.brakes.stopped) this.ctx.get('log')?.error('router.look', 'look.ts look', error)
       }).finally(() => {
         this.running = false
+        boardLookDone?.()
         if (this.pending) this.soon()
       })
     }, Math.max(delay, this.lastStart + BETWEEN_MS - Date.now()))

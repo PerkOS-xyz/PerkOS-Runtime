@@ -101,7 +101,7 @@ export class BoardHub {
   }
 
   /** Compare with the store, retaining unchanged task objects and previously published snapshots. */
-  check(): number {
+  check(onDrift?: (id: string, topic: 'tasks' | 'merge-requests') => void): number {
     const now = performance.now()
     if (now - this.checkedAt < BOARD_CHECK_MS) return 0
     const initial = this.checkedAt === -Infinity
@@ -109,20 +109,24 @@ export class BoardHub {
     const { entries, merges } = this.read()
     const absent = new Set(this.entries.keys())
     const drift = new Set<string>()
+    const changed = (id: string, topic: 'tasks' | 'merge-requests'): void => {
+      drift.add(id)
+      if (!initial) onDrift?.(id, topic)
+    }
     for (const entry of entries) {
       const before = this.entries.get(entry.id)
-      if (this.patch(entry.id, entry) || !isDeepStrictEqual(before?.fields, entry.fields)) drift.add(entry.id)
+      if (this.patch(entry.id, entry) || !isDeepStrictEqual(before?.fields, entry.fields)) changed(entry.id, 'tasks')
       absent.delete(entry.id)
     }
     for (const id of absent) {
       this.patch(id)
-      drift.add(id)
+      changed(id, 'tasks')
     }
     for (const [id, fields] of merges) {
-      if (!isDeepStrictEqual(fields, this.merges.get(id))) drift.add(id)
+      if (!isDeepStrictEqual(fields, this.merges.get(id))) changed(id, 'merge-requests')
     }
     for (const id of this.merges.keys()) {
-      if (!merges.has(id)) drift.add(id)
+      if (!merges.has(id)) changed(id, 'merge-requests')
     }
     this.merges = merges
     if (initial || drift.size === 0) return 0

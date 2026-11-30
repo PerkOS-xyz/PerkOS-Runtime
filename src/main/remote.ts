@@ -34,6 +34,7 @@ import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
+import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
@@ -364,7 +365,9 @@ export class RemoteAccess {
     this.stopAgentProjects = ctx.on('projects/changed', () => this.scopeAgentBuilders())
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
-      ctx.on('tasks/changed', (projectId, tasks) => this.countDone(projectId, tasks)),
+      listenBoard(ctx, 'remote', { tasks: ['status'] }, 1_000, batch => {
+        for (const { projectId, changes } of batch) this.countDone(projectId, changes)
+      }),
       ctx.on('account/list-wanted', want => { if (this.invitations.hasAccountRequests() || this.devices().some(device => device.account !== undefined)) want() }),
       // The computers that linked themselves to this one, for whoever must not take one of their names.
       ctx.on('nodes/names-wanted', add => { for (const device of this.devices()) if (device.nodeId !== undefined) add(device.name) }),
@@ -669,16 +672,30 @@ export class RemoteAccess {
     } else this.doneByProject.clear()
   }
 
-  private countDone(projectId: string, tasks: Task[]): void {
+  private countDone(projectId: string, changes: readonly BoardChange[]): void {
     if (!this.permissionsReady) return
     const devices = this.devices()
     const now = Date.now()
     const limited = devices.filter(({ permission }) => permission?.taskLimit !== undefined && permissionEnd(permission, now) === undefined)
     if (limited.length === 0) return
-    const previous = this.doneByProject.get(projectId)
-    const done = tasks.filter(task => task.status === 'Done')
-    this.doneByProject.set(projectId, new Set(done.map(task => task.id)))
-    const completed = done.filter(task => !previous?.has(task.id))
+    const previous = this.doneByProject.get(projectId) ?? new Set<string>()
+    const completed: Task[] = []
+    if (changes.some(({ id }) => id === undefined)) {
+      const done = this.ctx.projects.tasks(projectId, { status: 'Done' })
+      this.doneByProject.set(projectId, new Set(done.map(task => task.id)))
+      completed.push(...done.filter(task => !previous.has(task.id)))
+    } else {
+      for (const { id } of changes) {
+        if (id === undefined) continue
+        const task = this.ctx.projects.task(id, projectId)
+        if (task?.status !== 'Done') previous.delete(id)
+        else if (!previous.has(id)) {
+          previous.add(id)
+          completed.push(task)
+        }
+      }
+      this.doneByProject.set(projectId, previous)
+    }
     let changed = false
     for (const device of limited) {
       const permission = device.permission!

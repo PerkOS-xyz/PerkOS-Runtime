@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { planFileOverlaps } from '../src/shared/plans'
 import type { RosterNode } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
@@ -270,10 +270,14 @@ describe('a project\'s shared plan', () => {
       { key: 'c', name: 'Write the menu copy', agent: 'Claude' },
     ] })
     const events: Array<string | undefined> = []
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     ctx.on('plans/changed', (projectId, plan) => {
       if (projectId === project.id) events.push(plan?.state)
     })
-    const plan = await ctx.plans.draft(project.id, { brief })
+    const plan = await ctx.plans.draft(project.id, { brief }).finally(async () => {
+      try { await vi.advanceTimersByTimeAsync(0) }
+      finally { vi.useRealTimers() }
+    })
     expect(plan).toMatchObject({ state: 'plan_proposed', byName: ctx.nodes.self().name })
     expect(plan.notes).toEqual([expect.stringContaining('open a PR.')])
     expect(plan.tasks[0]?.prompt).toBe('Add the table picker.')
@@ -285,7 +289,7 @@ describe('a project\'s shared plan', () => {
     expect(prompts.at(-1)).toContain('repository-relative files')
     expect(prompts.at(-1)).toContain('\"files\":[\"path of each file the task changes\"]')
     expect(ctx.plans.get(project.id)?.id).toBe(plan.id)
-    expect(events).toContain('plan_proposed')
+    expect(events).toEqual(['plan_proposed'])
     // Sparky saw both computers, their load, and only the agents of the project's business, without the coordinators.
     expect(prompts.at(-1)).toContain('Kitchen Mac (offline, 2 tasks running)')
     expect(prompts.at(-1)).toContain('- Codex: backend developer')

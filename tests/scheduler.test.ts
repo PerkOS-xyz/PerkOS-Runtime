@@ -15,6 +15,7 @@ import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { listenBoard } from '../src/main/core/board-queue'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, waitingFor } from '../src/main/core/scheduler'
@@ -91,6 +92,36 @@ async function core(): Promise<Context> {
 }
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
+
+it('gathers 500 task writes in two seconds into at most three scheduler wakes', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Busy board' })
+    const scope = 'project:' + project.id
+    const taskIds = Array.from({ length: 500 }, (_, index) => 'task-' + index)
+    ctx.oplog.writeBatch(scope, taskIds.map((id, index) => ({
+      entity: 'task', id, fields: { name: id, status: 'Backlog', createdAt: index + 1 },
+    })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const look = vi.spyOn(ctx.scheduler, 'look')
+    const ids: string[] = []
+    listenBoard(ctx, 'scheduler-test', { tasks: true }, 1_000, batch => {
+      for (const { changes } of batch) for (const { id } of changes) ids.push(id!)
+    })
+    for (const id of taskIds) {
+      ctx.oplog.write(scope, 'task', id, { waitNotice: 'Waiting for a computer' })
+      await vi.advanceTimersByTimeAsync(4)
+    }
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(look.mock.calls.length).toBeGreaterThan(0)
+    expect(look.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(ids).toEqual(taskIds)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
 
 it('reads each board once during a pass with no pin returns', async () => {
   const ctx = await core()

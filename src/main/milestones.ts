@@ -1,5 +1,6 @@
 /** Plain card transitions, emitted once by the task's owner computer. */
 import type { Context } from '@deepseek-ai/cordis'
+import { listenBoard } from './core/board-queue'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { CoreEvent, Project, Task, CoordinationMessage } from '../shared/contract'
@@ -132,15 +133,20 @@ export function watchMilestones(ctx: Context, dataDir: string): void {
     detector.board(project, tasks, seed)
     detector.questions(project.id, ctx.coordinator.messages(project.id), tasks, seed)
   }
-  ctx.on('tasks/changed', (id, tasks) => {
-    const project = ctx.projects.list().find(p => p.id === id)
-    if (project !== undefined) detector.board(project, tasks)
+  listenBoard(ctx, 'milestones', { tasks: true, reviews: true, messages: true, 'merge-requests': true }, 30_000, batch => {
+    const projects = ctx.projects.list()
+    for (const { projectId, changes } of batch) {
+      const project = projects.find(p => p.id === projectId)
+      if (project === undefined) continue
+      const tasks = ctx.projects.board(projectId)
+      if (changes.some(change => change.topic !== 'messages')) detector.board(project, tasks)
+      if (changes.some(change => change.topic === 'messages')) detector.questions(projectId, ctx.coordinator.messages(projectId), tasks)
+    }
   })
-  ctx.on('coordination/changed', (id, _lead, messages) => detector.questions(id, messages, ctx.projects.board(id)))
   ctx.on('log/entry', entry => {
     const milestone = entry.event === 'task.approved' ? 'approved' : entry.event === 'task.pr_merged' ? 'merged' : undefined
-    if (milestone === undefined || entry.projectId == null) return
-    const task = ctx.projects.board(entry.projectId).find(t => t.id === entry.taskId)
+    if (milestone === undefined || entry.projectId == null || entry.taskId == null) return
+    const task = ctx.projects.task(entry.taskId, entry.projectId)
     if (task !== undefined) detector.decision(task, milestone, Date.parse(entry.ts), entry.by ?? undefined)
   })
 }

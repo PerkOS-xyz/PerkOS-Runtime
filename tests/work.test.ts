@@ -273,6 +273,7 @@ it.each([true, false])('holds system sleep during a build only when keep-awake i
 
 it.each(['router', 'merger'] as const)('holds system sleep only while the local %s has open tasks', async role => {
   const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   const blocker = { start: vi.fn(() => 1), stop: vi.fn() }
   const setting = ctx.work.keepComputerAwake(blocker)
   try {
@@ -292,9 +293,11 @@ it.each(['router', 'merger'] as const)('holds system sleep only while the local 
 
     assign(self)
     ctx.projects.record(item.id, { status: 'Done' })
+    await vi.advanceTimersByTimeAsync(0)
     expect(blocker.stop.mock.calls).toEqual([[1], [1]])
 
     task('More work')
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(blocker.start).toHaveBeenCalledTimes(3)
     expect(setting.setEnabled(false)).toBe(false)
     expect(blocker.stop).toHaveBeenCalledTimes(3)
@@ -302,7 +305,10 @@ it.each(['router', 'merger'] as const)('holds system sleep only while the local 
     expect(blocker.start).toHaveBeenCalledTimes(3)
     expect(setting.setEnabled(true)).toBe(true)
     expect(blocker.start).toHaveBeenCalledTimes(4)
-  } finally { await ctx.fiber.dispose() }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
   expect(blocker.stop).toHaveBeenCalledTimes(4)
 })
 
@@ -686,8 +692,9 @@ it('continues the same build after two drops without sending it to Backlog', asy
     ctx.projects.setFolder(draft.projectId, testCheckout(dataDir, folder))
     ctx.projects.setAccess(draft.projectId, 'full')
     const states: Task[] = []
-    ctx.on('tasks/changed', (_projectId, tasks) => {
-      const current = tasks.find(task => task.id === draft.id)
+    ctx.on('board/changed', ({ projectId, changes }) => {
+      if (!changes.some(change => change.topic === 'tasks' && change.id === draft.id)) return
+      const current = ctx.projects.task(draft.id, projectId)
       if (current !== undefined) states.push(current)
     })
     const folders: string[] = []
@@ -2679,7 +2686,7 @@ describe('agents working their tasks', () => {
   })
 
   it('reconciles on startup and unblocks a dependent task', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
     const view = vi.fn(async () => pr)
     const ctx = await core({ view } as unknown as PullRequests)
@@ -2698,9 +2705,10 @@ describe('agents working their tasks', () => {
       await vi.advanceTimersByTimeAsync(1)
       expect(view).toHaveBeenCalledTimes(1)
       await vi.advanceTimersByTimeAsync(300)
-      vi.useRealTimers()
-      await expect.poll(() => ctx.projects.task(parent.id)?.status).toBe('Done')
-      expect(start).toHaveBeenCalledWith(child.id, { kind: 'sparky' })
+      await vi.waitFor(() => {
+        expect(ctx.projects.task(parent.id)?.status).toBe('Done')
+        expect(start).toHaveBeenCalledWith(child.id, { kind: 'sparky' })
+      })
     } finally {
       await ctx.fiber.dispose()
       vi.useRealTimers()

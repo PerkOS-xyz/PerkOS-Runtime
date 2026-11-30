@@ -28,6 +28,7 @@ let verdict = 'Add the missing test.\nVERDICT: send back'
 afterEach(async () => {
   for (const { ctx, dir } of machines.splice(0)) { await ctx.fiber.dispose(); rmSync(dir, { recursive: true, force: true }) }
   vi.restoreAllMocks()
+  vi.useRealTimers()
   verdict = 'Add the missing test.\nVERDICT: send back'
 })
 
@@ -211,10 +212,12 @@ it('asks Sparky for parts that change code, never for a part that only verifies 
 })
 
 it('finishes a task split the older way once its parts are done, so what waited for it starts', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   const ctx = await machine(); const { project, task } = board(ctx)
   const later = ctx.projects.createTask({ projectId: project.id, name: 'Later', prompt: 'x', parents: [task.id], ownerNode: ctx.nodes.self().id })
   // Before a split kept the work, the original was held and its parts were all new tasks.
   const one = ctx.projects.createTask({ projectId: project.id, name: 'Part one', prompt: 'First half', ownerNode: ctx.nodes.self().id })
+  vi.setSystemTime(Date.now() + 1)
   const two = ctx.projects.createTask({ projectId: project.id, name: 'Part two', prompt: 'Second half', parents: [one.id], ownerNode: ctx.nodes.self().id })
   const parts = [one, two]
   ctx.projects.record(task.id, { status: 'Backlog', dispatchState: 'held', splitInto: parts.map(each => each.id), error: `Split by Sparky into ${one.code}, ${two.code}.` })
@@ -227,6 +230,7 @@ it('finishes a task split the older way once its parts are done, so what waited 
   expect(waits()).toEqual([task.name])
 
   ctx.projects.record(parts[1]!.id, { status: 'Done' })
+  await vi.advanceTimersByTimeAsync(2_000)
   const done = ctx.projects.task(task.id)!
   expect(done).toMatchObject({ status: 'Done', result: `Done through its parts: ${parts[0]!.code}, ${parts[1]!.code}.` })
   expect(done.dispatchState).toBeUndefined()
@@ -235,8 +239,12 @@ it('finishes a task split the older way once its parts are done, so what waited 
 })
 
 it('finishes a split made before parts were recorded, and one split inside another', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   const ctx = await machine(); const { project, task: whole } = board(ctx)
-  const make = (name: string, parents?: string[]) => ctx.projects.createTask({ projectId: project.id, name, prompt: 'x', ownerNode: ctx.nodes.self().id, ...(parents === undefined ? {} : { parents }) })
+  const make = (name: string, parents?: string[]) => {
+    vi.setSystemTime(Date.now() + 1)
+    return ctx.projects.createTask({ projectId: project.id, name, prompt: 'x', ownerNode: ctx.nodes.self().id, ...(parents === undefined ? {} : { parents }) })
+  }
   const first = make('First half'); const second = make('Second half', [first.id])
   const small = make('Small one'); const other = make('Other one', [small.id])
   // The whole was split in two, and its first half was split again; older splits only name their parts.
@@ -244,9 +252,11 @@ it('finishes a split made before parts were recorded, and one split inside anoth
   ctx.projects.record(first.id, { status: 'Backlog', dispatchState: 'held', error: `Split by Sparky into ${small.code}, ${other.code}.` })
   ctx.projects.record(small.id, { status: 'Done' })
   ctx.projects.record(other.id, { status: 'Done' })
+  await vi.advanceTimersByTimeAsync(2_000)
   expect(ctx.projects.task(first.id)?.status).toBe('Done')
   expect(ctx.projects.task(whole.id)?.status).toBe('Backlog')
   ctx.projects.record(second.id, { status: 'Done' })
+  await vi.advanceTimersByTimeAsync(2_000)
   expect(ctx.projects.task(whole.id)).toMatchObject({ status: 'Done', result: `Done through its parts: ${first.code}, ${second.code}.` })
 })
 

@@ -547,6 +547,7 @@ it('starts a new wait clock after a parent resumes work', async () => {
 })
 
 it('settles its own questions once the wait or the review they were about is over', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const ctx = await machine(); const { project, task: parent } = board(ctx)
   const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', prompt: 'x', parents: [parent.id], ownerNode: ctx.nodes.self().id })
   ctx.projects.record(parent.id, { status: 'Review', result: 'Result', reviewNotice: 'Person decided.' })
@@ -562,6 +563,7 @@ it('settles its own questions once the wait or the review they were about is ove
   const open = questions(ctx, project.id).length
   const close = vi.spyOn(ctx.coordinator, 'close')
   ctx.projects.record(parent.id, { status: 'Backlog', reviewNotice: null })
+  await vi.advanceTimersByTimeAsync(0)
   expect(questions(ctx, project.id)).toHaveLength(0)
   // Each one once, although settling a question changes the project again.
   expect(open).toBe(2)

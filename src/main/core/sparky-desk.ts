@@ -42,6 +42,7 @@ import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
+import { listenBoard } from './board-queue'
 import { computerName } from './computer'
 import { contextBriefs, type ContextPart } from './context-budget'
 import { untilStopped } from './merge-check-computer'
@@ -534,7 +535,6 @@ export class SparkyDesk extends Service {
   private readonly last = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly seen = new Set<string>()
-  private readonly openTasks = new Map<string, Set<string>>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
@@ -621,18 +621,18 @@ export class SparkyDesk extends Service {
     })
     for (const project of ctx.projects.list()) {
       const tasks = ctx.projects.board(project.id)
-      const open = new Set(tasks.filter(task => task.status !== 'Done').map(task => task.id))
-      this.openTasks.set(project.id, open)
-      if (open.size === 0 && tasks.length > 0) this.completedBoards.set(project.id, new Set(tasks.map(task => task.id)))
+      if (tasks.length > 0 && tasks.every(task => task.status === 'Done')) {
+        this.completedBoards.set(project.id, new Set(tasks.map(task => task.id)))
+      }
     }
-    ctx.on('tasks/changed', (projectId, tasks) => {
-      this.checkBoardCompletion(projectId, tasks)
+    const reportBoard = (projectId: string): void => {
+      this.checkBoardCompletion(projectId, ctx.projects.board(projectId))
       for (const [key, pending] of this.linkedStops) {
         if (pending.projectId !== projectId || this.stoppedTask(projectId, pending.stop) === undefined) continue
         this.linkedStops.delete(key)
         this.reportTaskStop(projectId, pending.stop)
       }
-    })
+    }
     // What Sparky says about the work in the team's chat (a repair, a merge to do by hand) is said here too. Its
     // report of a finished task is not: that it merged or was approved is already said here, by the task's own
     // milestone or by the person's button.
@@ -659,7 +659,15 @@ export class SparkyDesk extends Service {
         this.queue(projectId, { what: 'sparky', ...(task === undefined ? { name: 'Sparky' } : { taskId: task.id, ...(task.code === undefined ? {} : { code: task.code }), name: task.name }), line: `${task === undefined ? '' : `${taskLabel(task)}: `}${message.answer}`.slice(0, 600), key: `decided:${message.id}` })
       }
     }
-    ctx.on('coordination/changed', (projectId, _lead, messages) => reportCoordination(projectId, messages))
+    listenBoard(ctx, 'sparky-desk', { tasks: true, 'merge-requests': true, messages: true }, 5_000, batch => {
+      for (const { projectId, changes } of batch) {
+        if (changes.some(change => change.topic !== 'messages')) reportBoard(projectId)
+        if (changes.some(change => change.topic === 'messages')) {
+          const coordinator = ctx.get('coordinator')
+          if (coordinator !== undefined) reportCoordination(projectId, coordinator.messages(projectId))
+        }
+      }
+    })
     const coordinator = ctx.get('coordinator')
     if (coordinator !== undefined) {
       for (const project of ctx.projects.list()) reportCoordination(project.id, coordinator.messages(project.id))
@@ -2730,10 +2738,7 @@ export class SparkyDesk extends Service {
   }
 
   private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
-    const previous = this.openTasks.get(projectId)
-    const open = new Set(tasks.filter(task => task.status !== 'Done').map(task => task.id))
-    this.openTasks.set(projectId, open)
-    if (open.size > 0 || !tasks.some(task => previous?.has(task.id))) return
+    if (tasks.length === 0 || tasks.some(task => task.status !== 'Done')) return
 
     const completed = this.completedBoards.get(projectId)
     if (completed !== undefined && !tasks.some(task => !completed.has(task.id))) return
