@@ -11,7 +11,7 @@ import { Coordinator } from '../src/main/core/coordinator'
 import { Log, type LogEntry } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, Repair, repairSignature, STUCK_MS } from '../src/main/core/repair'
+import { NO_REVIEWER_MS, PARENT_STUCK_MS, PER_DAY, REPAIR_OWNER_AWAY_MS, Repair, repairSignature, STUCK_MS } from '../src/main/core/repair'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
@@ -23,7 +23,7 @@ import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { manualMergeLine, reviewCardLine } from '../src/shared/review'
 import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
-import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
+import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, NETWORK_RETRY_LIMIT, NETWORK_RETRY_MS, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -84,6 +84,94 @@ function stuck(ctx: Context, taskId: string, notice: string, after: number) {
 function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
+
+it.each([
+  ['Review was interrupted.', 'reviews it again'],
+  ['Reviewer did not confirm reading the whole diff.', 'asks another reviewer'],
+])('lets a linked backup repair %s after ten minutes of silence', async (notice, action) => {
+  const owner = await machine()
+  const backup = await machine()
+  const { project, task, reviewer: formerReviewer } = board(owner)
+  const { reviewer } = board(backup)
+  const scope = projectScope(project.id)
+  const ownerId = owner.nodes.self().id
+  const backupId = backup.nodes.self().id
+  vi.spyOn(owner.work, 'reviewTasks').mockResolvedValue(undefined)
+  const reachable = new Set([ownerId])
+  vi.spyOn(backup.nodes, 'reachable').mockReturnValue(reachable)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  backup.projects.adopt(project)
+  owner.oplog.apply(scope, backup.oplog.since(scope, owner.oplog.vector(scope)))
+  owner.projects.record(task.id, { status: 'Review', result: 'Shared result', reviewNotice: notice })
+  const oldReview = { id: 'old-review', taskId: task.id, projectId: project.id, nodeId: ownerId, nodeName: 'Owner',
+    agentId: formerReviewer.id, agentName: formerReviewer.name, round: 1,
+    source: reviewSource(owner.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+  owner.projects.createReview(oldReview)
+  owner.projects.recordReview(oldReview, { state: 'failed', note: notice, finishedAt: Date.now() })
+  backup.oplog.apply(scope, owner.oplog.since(scope, backup.oplog.vector(scope)))
+  const initial = backup.projects.task(task.id)!
+
+  await backup.repair.pass()
+  vi.setSystemTime(Date.now() + STUCK_MS)
+  await backup.repair.pass()
+  expect(backup.projects.task(task.id)?.ownerNode).toBe(ownerId)
+  expect(owner.projects.task(task.id)?.repair).toBeUndefined()
+  reachable.delete(ownerId)
+  backup.emit('nodes/event', ownerId, { type: 'activity/link', online: false })
+  vi.setSystemTime(Date.now() + REPAIR_OWNER_AWAY_MS - 1)
+  await backup.repair.pass()
+  expect(backup.projects.task(task.id)?.repair).toBeUndefined()
+  vi.setSystemTime(Date.now() + 1)
+  await backup.repair.pass()
+
+  await expect.poll(() => backup.projects.task(task.id)?.reviewedBy).toBe(reviewer.name)
+  const repaired = backup.projects.task(task.id)
+  expect(repaired).toMatchObject({ ownerNode: backupId, ownerCounter: initial.ownerCounter! + 1,
+    repair: { count: 1, note: expect.stringContaining(action) } })
+  expect(repaired?.reviews).toEqual([
+    expect.objectContaining({ id: oldReview.id, state: 'failed' }),
+    expect.objectContaining({ nodeId: backupId, agentId: reviewer.id, state: 'approved' }),
+  ])
+  if (action === 'asks another reviewer') expect(repaired?.repair?.avoid).toBe(`${ownerId}:${formerReviewer.id}`)
+  owner.oplog.apply(scope, backup.oplog.since(scope, owner.oplog.vector(scope)))
+  expect(owner.projects.task(task.id)?.reviews).toEqual(repaired?.reviews)
+  await owner.repair.pass()
+  expect(owner.projects.task(task.id)?.repair?.count).toBe(1)
+})
+
+it('holds the person question while the approved network retry is pending', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const notice = 'Waiting for you: fetch: Network retries exhausted: Could not resolve host'
+  vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer',
+    reviewedBy: 'Reviewer', reviewNotice: notice })
+  vi.setSystemTime(Date.now() + NETWORK_RETRY_MS)
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toHaveLength(0)
+  ctx.projects.record(task.id, { mergeAgain: { tries: NETWORK_RETRY_LIMIT, at: Date.now() } })
+  await ctx.repair.pass()
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toMatchObject([{ taskId: task.id, text: 'GitHub or git still cannot connect' }])
+})
+
+it('keeps the repair on the reachable owner even when the notice is old enough for takeover', async () => {
+  const owner = await machine()
+  const backup = await machine()
+  const { project, task, reviewer } = board(owner)
+  const scope = projectScope(project.id)
+  vi.spyOn(backup.nodes, 'reachable').mockReturnValue(new Set([owner.nodes.self().id]))
+  backup.projects.adopt(project)
+  owner.oplog.apply(scope, backup.oplog.since(scope, owner.oplog.vector(scope)))
+  stuck(owner, task.id, 'Review was interrupted.', STUCK_MS + 1_000)
+  backup.oplog.apply(scope, owner.oplog.since(scope, backup.oplog.vector(scope)))
+  await backup.repair.pass()
+  expect(backup.projects.task(task.id)?.repair).toBeUndefined()
+  await owner.repair.pass()
+  await expect.poll(() => owner.projects.task(task.id)?.reviewedBy).toBe(reviewer.name)
+  expect(owner.projects.task(task.id)).toMatchObject({ ownerNode: owner.nodes.self().id, repair: { count: 1 } })
+})
 
 it.each(['empty', 'changed', 'dirty', 'unapproved'] as const)('rechecks a reviewer shipping notice on the next repair pass: %s', async scenario => {
   const ctx = await machine()
