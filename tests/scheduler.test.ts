@@ -577,7 +577,6 @@ describe('a board that runs on its own', () => {
       ctx.projects.setAccess(project.id, 'full')
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder', agentId: bot.id })
       ctx.projects.setAccess(project.id, 'ask')
-      ctx.bots.create({ ...agent, name: 'Compatible builder' })
       ctx.projects.setAutoRun(project.id, true)
       expect(await ctx.scheduler.look()).toEqual([])
       const waiting = ctx.projects.task(task.id)!
@@ -586,9 +585,9 @@ describe('a board that runs on its own', () => {
       expect(await ctx.scheduler.look()).toEqual([])
       expect(ctx.projects.task(task.id)?.waitNotice).toBe(waiting.waitNotice)
 
-      ctx.projects.setAccess(project.id, 'full')
+      const replacement = ctx.bots.create({ ...agent, name: 'Compatible builder' })
       expect(await ctx.scheduler.look()).toEqual([task.id])
-      expect(ctx.projects.task(task.id)?.agentId).toBe(bot.id)
+      expect(ctx.projects.task(task.id)?.agentId).toBe(replacement.id)
       expect(ctx.projects.task(task.id)?.waitNotice).toBeUndefined()
     } finally {
       await ctx.fiber.dispose()
