@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { waitingNotice } from '../src/main/notices'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
@@ -65,7 +66,7 @@ it('offers bulk merge review in the actual Review column without approving on op
   const ready = { ...task, status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr, approvedHead: 'abc',
     mergeRequest: { id: 'request', head: 'abc', pr, state: 'ready', summary: 'Reviewed change', reason: '' } }
   const settings = { ...project, review: 'person', merger: { nodeId: 'local', agentId: 'a', name: 'Studio' } }
-  await act(async () => root.render(<ProjectBoard project={settings} tasks={[ready]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  await act(async () => root.render(<ProjectBoard boards={new BoardStore(async id => ({ type: 'tasks', projectId: id, tasks: [ready] }))} project={settings} tasks={[ready]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
   const entry = [...host.querySelectorAll('.board-col[data-status="Review"] button')].find(button => button.textContent === 'Review ready merges (1)')
   expect(entry).toBeTruthy()
   await act(async () => entry.click())

@@ -7,6 +7,7 @@ import { manualMergeLine } from '../../../shared/review'
 import { personApprovalLine } from '../../../shared/review-exits'
 import { sparkyOf } from '../../../shared/setup'
 import { isSparkyAnswer } from '../../../shared/sparky-status'
+import type { BoardStore } from '../work/activity-store'
 
 type Reminder = Pick<CoordinationMessage, 'id' | 'ts'>
 type TaskTarget = { projectId: string; taskId: string; revision: string }
@@ -56,14 +57,16 @@ const openMessage = (message: CoordinationMessage): boolean => message.to === 'p
 type ActionApi = Pick<PerkosApi, 'nodes' | 'tasks' | 'projects' | 'plans' | 'coordination' | 'chats' | 'home' | 'bots'>
 
 export function createInboxActionHandler({
-  api, refresh, atWindow,
+  api, boards, refresh, atWindow,
 }: {
   api: ActionApi
+  boards: BoardStore
   refresh: () => void | Promise<void>
   atWindow: () => boolean
 }) {
   async function refreshAfterFailure(error: unknown): Promise<never> {
     try { await refresh() }
+    // Silent: keep the saved decision's follow-up error and its retry action.
     catch (refreshError) {
       if (!(error instanceof InboxFollowUpError)) {
         throw new Error(reason(error) + ' Could not refresh Inbox. ' + reason(refreshError))
@@ -88,6 +91,11 @@ export function createInboxActionHandler({
       // Peer calls use the existing link scopes. Window-only actions enter through a local handler.
       const atSource = <T>(method: string, args: unknown[], local: () => Promise<T>): Promise<T> =>
         remote ? api.nodes.call<T>(nodeId, method, args) : local()
+      const readTasks = async (projectId: string, source?: string) => {
+        const board = await boards.ensure(projectId, source)
+        requireCurrent(board)
+        return board.tasks
+      }
 
       if (decision.kind === 'task' || decision.kind === 'merge') {
         const { projectId, taskId } = decision
@@ -98,12 +106,12 @@ export function createInboxActionHandler({
         const project = localProject ?? (await atSource<Project[]>('projects.list', [], () => Promise.resolve([])))
           .find(each => each.id === projectId)
         requireCurrent(project)
-        const tasks = await atSource('tasks.list', [projectId], () => api.tasks.list(projectId))
+        const tasks = await readTasks(projectId, remote ? nodeId : undefined)
         const task = tasks.find(each => each.id === taskId && each.projectId === projectId)
         requireCurrent(task && taskDecisionRevision(task) === decision.revision && !task.conflicts?.length)
 
         if (localProject && remote) {
-          const localTask = (await api.tasks.list(projectId)).find(each => each.id === taskId && each.projectId === projectId)
+          const localTask = (await readTasks(projectId)).find(each => each.id === taskId && each.projectId === projectId)
           requireCurrent(localTask && localTask.ownerNode === task.ownerNode
             && taskDecisionRevision(localTask) === decision.revision && !localTask.conflicts?.length)
         }
@@ -171,7 +179,7 @@ export function createInboxActionHandler({
         requireCurrent(message && openMessage(message) && messageDecisionRevision(message) === decision.revision
           && (choice === 'done' || message.action !== undefined))
         if (message.taskId !== undefined && message.action?.kind !== 'accept-rule') {
-          const tasks = await atSource('tasks.list', [projectId], () => api.tasks.list(projectId))
+          const tasks = await readTasks(projectId, remote ? nodeId : undefined)
           const task = tasks.find(each => each.id === message.taskId && each.projectId === projectId)
           requireCurrent(task?.status !== 'Done' && !(task && personApprovalLine(task) !== undefined))
         }

@@ -139,7 +139,7 @@ export class RouterLook {
     return {
       computer: { id, name },
       projects: projects.map(project => {
-        const input = { project, board: this.ctx.projects.board(project.id), statuses, agents: {}, now,
+        const input = { project, board: this.ctx.projects.publishedBoard(project.id).tasks, statuses, agents: {}, now,
           settings: project.router?.settings, promised: project.router?.moves === true ? promised : {}, refused: new Set<string>() }
         const lastWaiting = snapshot !== undefined && now - snapshot.at <= ROUTER_STATUS_MAX_AGE_MS
           ? snapshot.waiting.get(project.id) : undefined
