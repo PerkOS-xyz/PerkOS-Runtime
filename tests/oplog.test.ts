@@ -1,10 +1,13 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { generateKeyPairSync } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
-import { OpLog } from '../src/main/core/oplog'
+import { OpLog, Oplog } from '../src/main/core/oplog'
+import { NodeKey } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
 const folders: string[] = []
@@ -14,10 +17,12 @@ const tempDir = (): string => {
   return dir
 }
 
-function log(node: string): OpLog {
+function log(node: string, identity?: ConstructorParameters<typeof OpLog>[3]): OpLog {
   const database = openDatabase(':memory:')
-  return new OpLog(database, node, transactor(database))
+  return new OpLog(database, node, transactor(database), identity)
 }
+
+const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
 
 /** Each side takes what the other has, as a sync does. */
 function swap(a: OpLog, b: OpLog, scope = 'global'): void {
@@ -30,6 +35,21 @@ afterEach(() => {
 })
 
 describe('the database', () => {
+  it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {
+    const file = join(tempDir(), 'perkos.db')
+    const writable = openDatabase(file)
+    if (hasSignatures) new OpLog(writable, 'node-a', transactor(writable))
+    writable.close()
+
+    using database = new DatabaseSync(file, { readOnly: true })
+    const ctx = new Context()
+    ctx.provide('db', { database, transaction: () => { throw new Error('The statistics database is read-only.') } })
+    ctx.provide('nodes', { self: () => ({ id: 'node-a' }) })
+    const oplog = new Oplog(ctx)
+    expect(oplog.unsignedComputers()).toEqual([])
+    expect(oplog.since('global', {})).toEqual([])
+  })
+
   it('keeps its data across opens, is readable only by its owner, and refuses a newer schema', () => {
     const file = join(tempDir(), 'perkos.db')
     const first = openDatabase(file)
@@ -92,6 +112,48 @@ describe('the database', () => {
 })
 
 describe('the log of one node', () => {
+  it('applies a change signed by its named computer and preserves the proof across opens', () => {
+    const author = key()
+    const writer = log('node-a', { localKey: () => author, links: () => new Map() })
+    const identity = { localKey: () => undefined, links: () => new Map([['node-a', { key: author.jwk }]]) }
+    const file = join(tempDir(), 'perkos.db')
+    const database = openDatabase(file)
+    const receiver = new OpLog(database, 'node-b', transactor(database), identity)
+    const value = 'x'.repeat(100_000)
+    const [op] = writer.write('global', 'review', 'r1', { diff: value })
+    expect(op?.signature).toEqual(expect.any(String))
+    expect(receiver.apply('global', [op])).toMatchObject({ applied: 1, refused: 0 })
+    expect(receiver.get('global', 'review', 'r1')).toEqual({ diff: value })
+    database.close()
+    using reopened = openDatabase(file)
+    expect(new OpLog(reopened, 'node-b', transactor(reopened), identity).since('global', {})).toEqual([op])
+  })
+
+  it('refuses another key and edits to a signed change before they take its sequence number', () => {
+    const author = key()
+    const attacker = key()
+    const writer = log('node-a', { localKey: () => author, links: () => new Map() })
+    const impostor = log('node-a', { localKey: () => attacker, links: () => new Map() })
+    const receiver = log('node-b', { localKey: () => undefined, links: () => new Map([['node-a', { key: author.jwk }]]) })
+    const [op] = writer.write('global', 'setting', 'theme', { value: 'dark' })
+    const [wrongKey] = impostor.write('global', 'setting', 'theme', { value: 'light' })
+    expect(receiver.apply('global', [wrongKey, { ...op, value: 'light' }, { ...op, seq: 2 }]))
+      .toMatchObject({ applied: 0, refused: 3 })
+    expect(receiver.vector('global')).toEqual({})
+    expect(receiver.apply('global', [op])).toMatchObject({ applied: 1, refused: 0 })
+  })
+
+  it('accepts and marks an unsigned change from the computer on the legacy link', () => {
+    const old = log('node-a')
+    const receiver = log('node-b', { localKey: () => undefined, links: () => new Map() })
+    const ops = old.write('global', 'setting', 'theme', { value: 'dark' })
+    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ applied: 0, refused: 1 })
+    expect(receiver.apply('global', ops, undefined, undefined, 'node-a')).toMatchObject({ applied: 1, refused: 0 })
+    expect(receiver.lastChangeUnsigned('node-a')).toBe(true)
+    expect(receiver.since('global', {})[0]?.signature).toBeUndefined()
+    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ known: 0, refused: 1 })
+  })
+
   it('writes each field as a change on the one before it, and skips values already there', () => {
     const a = log('node-a')
     const [name, status] = a.write('global', 'task', 't1', { name: 'Draft the menu', status: 'Backlog', skipped: undefined })
