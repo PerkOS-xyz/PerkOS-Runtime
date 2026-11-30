@@ -1571,6 +1571,7 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
   const files = Array.from({ length: count }, (_, index) => 'listener-' + index + '.ts')
   for (const file of files) writeFileSync(join(repo, file), "bus.on('tasks/changed', refresh)\n")
+  for (let index = 0; index < 30; index++) writeFileSync(join(repo, 'view-' + index + '.ts'), 'clear()\n')
   git('add', '.')
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Listeners')
   const ctx = await core()
@@ -1578,15 +1579,17 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
     const { task } = setup(ctx, false)
-    const item = task('Replace the event', 'Replace the tasks/changed event.')
+    const item = task('Replace the event', 'Replace the tasks/changed event and update `clear`.')
     ctx.projects.setFolder(item.projectId, repo)
     ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
     const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":true,"reason":"The event is used in each file."}')
     const prompts: string[] = []
+    const builderFiles = [files[1]!, files[0]!]
+    const allFiles = [...builderFiles, ...files.slice(2)]
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
       yield prompts.length === 1
-        ? JSON.stringify({ action: 'missing_allowed_file', files: files.slice(0, 2) })
+        ? JSON.stringify({ action: 'missing_allowed_file', files: builderFiles })
         : 'Finished.'
     }
 
@@ -1602,16 +1605,30 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
       expect(prompts).toHaveLength(1)
       expect(current.files).toEqual(['shared.ts'])
       expect(current.scopeRetried).toBeUndefined()
-      const paths = files.map(path => JSON.stringify(path)).join(', ')
-      expect(current.error).toContain(paths)
+      const detail = [
+        'Adding more than 6 files needs your decision.',
+        'Builder’s files', ...builderFiles.map(path => `- "${path}" (matched tasks/changed)`),
+        'Files found by search', ...files.slice(2).map(path => `- "${path}" (matched tasks/changed)`),
+        '', 'Dropped common names clear.',
+      ].join('\n')
+      expect(current.error).toContain(detail)
       expect(questions).toEqual([expect.objectContaining({
-        taskId: item.id, to: 'person', detail: expect.stringContaining(paths),
+        taskId: item.id, to: 'person', detail,
+        action: expect.objectContaining({ kind: 'add-builder-files', label: "Add only the builder's files", files: builderFiles }),
       })])
+      const question = questions[0]!
+      expect(() => ctx.coordinator.act(item.projectId, question.id, { kind: 'sparky' })).toThrow('Only the person')
+      await ctx.coordinator.act(item.projectId, question.id, { kind: 'person' })
+      await until(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review')
+      expect(ctx.projects.task(item.id)?.files).toEqual(['shared.ts', ...builderFiles])
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...builderFiles]))
+      expect(ctx.coordinator.messages(item.projectId).find(message => message.id === question.id)?.ok).toBe(true)
     } else {
       expect(judge).toHaveBeenCalledOnce()
       expect(prompts).toHaveLength(2)
-      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...files]))
-      expect(current.files).toEqual(['shared.ts', ...files])
+      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...allFiles]))
+      expect(current.files).toEqual(['shared.ts', ...allFiles])
       expect(current.scopeRetried).toBe(true)
       expect(questions).toEqual([])
     }
