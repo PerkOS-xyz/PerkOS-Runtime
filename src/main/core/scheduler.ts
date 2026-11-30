@@ -27,6 +27,7 @@ export { waitingFor }
 import type {} from './nodes'
 import { isFolderWait } from './projects'
 import type {} from './work'
+import { listenBoard } from './board-queue'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -54,7 +55,7 @@ export class Scheduler extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'scheduler')
-    ctx.on('tasks/changed', () => this.soon())
+    listenBoard(ctx, 'scheduler', { tasks: true, 'merge-requests': true }, 1_000, async () => { await this.look() })
     ctx.on('projects/changed', () => this.soon())
     ctx.on('bots/changed', () => this.soon())
     ctx.on('runtimes/changed', () => this.soon())

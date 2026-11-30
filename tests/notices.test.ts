@@ -200,6 +200,7 @@ describe('test notice API', () => {
     }
     try {
       const first = await start()
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
       try {
         expect(await first.api.notices.prefs()).toMatchObject({ webhookUrl: null, stopped: true })
         const project = first.ctx.projects.create({ orgId: first.ctx.orgs.active(), name: 'Webhook' })
@@ -223,10 +224,14 @@ describe('test notice API', () => {
           } finally { restricted.dispose() }
         }
         const held = stop('Newly held')
+        await vi.advanceTimersByTimeAsync(10_000)
         expect(post).toHaveBeenCalledExactlyOnceWith(address, expect.objectContaining({
           body: JSON.stringify({ taskCode: held.code, cause: 'The assigned agent is unavailable.', action: 'Open the task in PerkOS to resolve the stop.' }),
         }))
-      } finally { await first.close() }
+      } finally {
+        await first.close()
+        vi.useRealTimers()
+      }
 
       const resumed = await start()
       try {

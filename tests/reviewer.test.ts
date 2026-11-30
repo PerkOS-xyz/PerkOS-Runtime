@@ -216,13 +216,13 @@ it('coalesces board events during the two-second review pass cooldown', async ()
   vi.useFakeTimers()
   try {
     const ctx = await machine(false, true)
-    const { project } = task(ctx)
+    const { project, task: t } = task(ctx)
     await vi.advanceTimersByTimeAsync(6_000)
     const pass = vi.spyOn(ctx.work as unknown as { reviewPass(): Promise<void> }, 'reviewPass')
     await ctx.work.reviewTasks()
     expect(pass).toHaveBeenCalledTimes(1)
     for (let index = 0; index < 4; index++) {
-      ctx.emit('tasks/changed', project.id, [])
+      ctx.emit('board/changed', { projectId: project.id, revision: index, changes: [{ topic: 'tasks', id: t.id, fields: ['status'] }] })
       await vi.advanceTimersByTimeAsync(400)
     }
     await vi.advanceTimersByTimeAsync(399)
@@ -455,8 +455,9 @@ it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line scr
   buildReports = [refusal]
   buildResult = refused
   const cards: unknown[] = []
-  ctx.on('tasks/changed', (_projectId, tasks) => {
-    const card = tasks.find(task => task.id === t.id)
+  ctx.on('board/changed', ({ projectId, changes }) => {
+    if (!changes.some(change => change.topic === 'tasks' && change.id === t.id)) return
+    const card = ctx.projects.task(t.id, projectId)
     if (card) cards.push([card.result, card.error, card.reviewNotice, card.blockedProof])
     if (kind !== 'retry limit' && card?.attempt?.runNumber === 2) {
       buildReports = []
@@ -2845,7 +2846,8 @@ it('keeps a running review on priority edits and replaces it once after text edi
   await expect.poll(() => asked.length).toBe(1)
   const initial = ctx.projects.task(t.id)!
   const notices: string[] = []
-  ctx.on('tasks/changed', () => {
+  ctx.on('board/changed', ({ changes }) => {
+    if (!changes.some(change => change.topic === 'tasks' && change.id === t.id)) return
     const notice = ctx.projects.task(t.id)?.reviewNotice
     if (notice !== undefined) notices.push(notice)
   })

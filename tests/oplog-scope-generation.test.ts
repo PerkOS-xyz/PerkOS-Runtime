@@ -61,13 +61,17 @@ describe('scope generations and board review caches', () => {
       }
       const rebuilt = vi.spyOn(ctx.oplog, 'creators')
       const changed = vi.fn()
-      ctx.on('tasks/changed', changed)
+      ctx.on('board/changed', changed)
       expect(ctx.oplog.apply(scope, remote.since(scope, {})).applied).toBe(300)
       const board = ctx.projects.board(project.id)
       expect(board).toHaveLength(850)
       expect(board.at(-1)).toMatchObject({ id: 'remote-99', code: 'TASK-850', cycleId })
       expect(rebuilt).not.toHaveBeenCalled()
-      expect(changed).toHaveBeenCalledExactlyOnceWith(project.id, board)
+      const changes = Array.from({ length: 100 }, (_, index) => ({
+        topic: 'tasks', id: 'remote-' + index, fields: expect.arrayContaining(['name', 'status', 'createdAt', 'code', 'cycleId']),
+      }))
+      expect(changed).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, revision: expect.any(Number), changes: expect.arrayContaining(changes) })
+      expect(changed.mock.calls[0]?.[0].changes).toHaveLength(100)
     } finally { await ctx.fiber.dispose() }
   })
 

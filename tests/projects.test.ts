@@ -615,10 +615,8 @@ describe('businesses, projects and boards', () => {
     const barista = ctx.bots.create({ ...agent, name: 'Barista' })
     const launch = ctx.projects.create({ orgId: home, name: 'Launch day', goal: 'Open the doors on Friday.' })
 
-    const boards: Array<[string, Task[]]> = []
-    ctx.on('tasks/changed', (projectId, tasks) => {
-      boards.push([projectId, tasks])
-    })
+    const changed = vi.fn()
+    ctx.on('board/changed', changed)
     const menu = ctx.projects.createTask({ projectId: launch.id, name: 'Write the menu', agentId: scout.id, priority: 'High' })
     expect(menu).toMatchObject({ status: 'Backlog', priority: 'High', agentId: scout.id })
     expect(ctx.projects.createTask({ projectId: launch.id, name: 'Plan the week', agentId: sparky?.id }).agentId).toBe(sparky?.id)
@@ -627,7 +625,8 @@ describe('businesses, projects and boards', () => {
     const moved = ctx.projects.updateTask(menu.id, { status: 'In progress', agentId: '' })
     expect(moved.status).toBe('In progress')
     expect(moved.agentId).toBeUndefined()
-    expect(boards.at(-1)?.[0]).toBe(launch.id)
+    expect(changed).toHaveBeenLastCalledWith({ projectId: launch.id, revision: expect.any(Number),
+      changes: [{ topic: 'tasks', id: menu.id, fields: expect.arrayContaining(['status', 'agentId']) }] })
     expect(ctx.projects.board(launch.id).map(task => task.name)).toEqual(['Write the menu', 'Plan the week'])
 
     const other = ctx.projects.create({ orgId: cafe.id, name: 'Menu board' })

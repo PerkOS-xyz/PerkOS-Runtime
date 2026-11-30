@@ -42,6 +42,7 @@ import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_
 import { BY_ITSELF, type Asking, type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
 import { BOARD_CHECK_MS, BoardHub, type BoardFields, type BoardRow, type TaskFilter } from './board-hub'
+import type { BoardChange, BoardTopic } from './board-queue'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -78,8 +79,6 @@ declare module '@deepseek-ai/cordis' {
     'projects/changed'(projects: BoardProject[]): void
     /** A new project's settings are ready. */
     'projects/initialized'(projectId: string): void
-    /** A project's board changed, here or on a linked computer. */
-    'tasks/changed'(projectId: string, tasks: Task[]): void
     'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
   }
 }
@@ -96,6 +95,25 @@ type ProjectWithFolderHost = Project & { plainFolderHost?: string }
 type TakeoverSettings = Required<Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'>>
 type BoardProject = ProjectWithFolderHost & TakeoverSettings
 const TAKEOVER_COMPUTER = 'takeover-computer'
+const BOARD_TOPICS = new Map<string, BoardTopic>([
+  [TASK, 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
+  ['coordination', 'messages'], ['lead', 'messages'], ['plan', 'plans'], [TAKEOVER_COMPUTER, 'computers'],
+])
+
+function boardChanges(touched: readonly ChangedField[] | undefined): BoardChange[] {
+  if (touched === undefined) return [...new Set(BOARD_TOPICS.values())].map(topic => ({ topic }))
+  const groups = new Map<BoardTopic, Map<string, Set<string>>>()
+  for (const { entity, entityId, field } of touched) {
+    const topic = entity === PROJECT && field === 'planId' ? 'plans' : BOARD_TOPICS.get(entity)
+    if (topic === undefined) continue
+    let entries = groups.get(topic)
+    if (entries === undefined) groups.set(topic, entries = new Map())
+    const fields = entries.get(entityId)
+    if (fields === undefined) entries.set(entityId, new Set([field]))
+    else fields.add(field)
+  }
+  return Array.from(groups, ([topic, entries]) => Array.from(entries, ([id, fields]) => ({ topic, id, fields: [...fields] }))).flat()
+}
 const takeoverOrders = ['routingOrder', 'mergingOrder'] as const
 
 function readTakeoverOrder(value: unknown): string[] | undefined {
@@ -411,7 +429,7 @@ export class Projects extends Service {
       else if (touched.some(({ entity }) => entity === TASK || entity === 'review' || entity === 'merge-request')
         || this.items.some(item => item.id === projectId)) this.hub(projectId).advance()
     }, { prepend: true })
-    // Internal consumers see transitions immediately. Clients receive the settled board once per interval.
+    // Publish changed fields after the board and its local repairs are ready.
     ctx.on('oplog/changed', (scope, incoming) => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
@@ -456,7 +474,8 @@ export class Projects extends Service {
       for (const field of touched ?? []) {
         if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
       }
-      ctx.emit('tasks/changed', projectId, this.board(projectId))
+      const changes = boardChanges(touched)
+      if (changes.length > 0) this.announceBoard(projectId, changes)
       const project = this.project(projectId)
       const previous = this.settings.get(projectId)
       if (!project) this.settings.delete(projectId)
@@ -1601,13 +1620,20 @@ export class Projects extends Service {
 
   private checkBoards(): void {
     for (const [projectId, hub] of this.boards) {
-      const count = hub.check()
+      const changes: BoardChange[] = []
+      const count = hub.check((id, topic) => changes.push({ id, topic }))
       if (count === 0) continue
       this.ctx.get('log')?.write('warn', 'board.hub.drift', { projectId, data: { count } })
       this.scheduleBoard(projectId)
-      this.ctx.emit('tasks/changed', projectId, hub.tasks())
+      this.announceBoard(projectId, changes)
     }
   }
+
+  private announceBoard(projectId: string, changes: readonly BoardChange[]): void {
+    this.ctx.emit('board/changed', { projectId, revision: this.boardRevision(projectId), changes })
+  }
+
+  boardRevision(projectId: string): number { return this.boards.get(projectId)?.revision ?? 0 }
 
   private patchBoard(projectId: string, scope: string, hub: BoardHub, touched: readonly ChangedField[], refresh: Set<string>): void {
     const tasks = new Set<string>()

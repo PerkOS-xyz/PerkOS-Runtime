@@ -46,6 +46,7 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+  vi.useRealTimers()
 })
 
 /** How each fake agent answers: by the agent's name, from the prompt. */
@@ -777,6 +778,7 @@ describe('the lead of a project', () => {
   }
 
   it.each(['missing', 'expired', 'offline'])('lets a project peer decide when the lead is %s', async lead => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     if (lead !== 'missing') {
       builder.oplog.write(scope, 'lead', project.id, { holder: 'away', until: Date.now() + (lead === 'expired' ? -1 : 60_000) })
@@ -788,6 +790,7 @@ describe('the lead of a project', () => {
     const origin = vi.spyOn(builder.work, 'consult')
     const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
     builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(builder.coordinator.messages(project.id)).toEqual([expect.objectContaining({ kind: 'escalation', to: 'lead', taskId: task.id })])
     expect(builder.coordinator.messages(project.id)[0]?.leadDeadline).toBeNull()
 
@@ -803,6 +806,7 @@ describe('the lead of a project', () => {
   })
 
   it('hands an open escalation to the person if the lead disconnects and the backup cannot answer', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     const builderNode = builder.nodes.self().id
     const backupNode = backup.nodes.self().id
@@ -812,6 +816,7 @@ describe('the lead of a project', () => {
     builder.oplog.write(scope, 'lead', project.id, { holder: 'lead', until: Date.now() + 60 * 60_000 })
     const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builderNode })
     builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    await vi.advanceTimersByTimeAsync(2_000)
     sync(builder, backup)
     await backup.coordinator.decide()
     const escalation = backup.coordinator.messages(project.id)[0]!
@@ -826,6 +831,7 @@ describe('the lead of a project', () => {
   })
 
   it('wakes at ten minutes, shows the stop, and hands off despite a late lead reply', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     await backup.plugin(SparkyDesk, { dataDir: folders.at(-1)! })
     let reply!: (answer: string) => void
@@ -833,23 +839,24 @@ describe('the lead of a project', () => {
     const lead = vi.spyOn(builder.work, 'consult').mockReturnValue(waiting)
     const consult = vi.spyOn(backup.work, 'consult').mockResolvedValue('{"action":"ask","question":"Which runner should we use?"}')
     const stopCards = () => backup.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     try {
       builder.coordinator.take(project.id)
       const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
       builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
       addSettledMessages(builder, scope)
+      await vi.advanceTimersByTimeAsync(2_000)
       sync(builder, backup)
       const escalation = backup.coordinator.messages(project.id).at(-1)!
       expect(escalation.leadDeadline).toBe(escalation.ts + 10 * 60_000)
 
-      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      await vi.advanceTimersByTimeAsync(escalation.leadDeadline! - Date.now() - 1)
       expect(lead).toHaveBeenCalledOnce()
       expect(consult).not.toHaveBeenCalled()
       expect(stopCards()).toHaveLength(0)
 
       await vi.advanceTimersByTimeAsync(1)
       await backup.coordinator.decide()
+      await vi.advanceTimersByTimeAsync(5_000)
       expect(consult).toHaveBeenCalledOnce()
       expect(stopCards()).toEqual([expect.objectContaining({ content: expect.stringContaining('The runner stopped.') })])
       expect(backup.oplog.get(scope, 'coordination', escalation.id)).toMatchObject({ ok: true, answer: 'Sparky asked you about it.' })
@@ -870,6 +877,7 @@ describe('the lead of a project', () => {
   })
 
   it('keeps an old open question available to the settling loop beyond the newest 50 messages', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Long history' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Finish setup' })
@@ -882,6 +890,7 @@ describe('the lead of a project', () => {
     expect(messages.some(message => message.id === 'settled-0')).toBe(false)
 
     ctx.projects.record(task.id, { status: 'Done' })
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(ctx.oplog.get(scope, 'coordination', question)).toMatchObject({ ok: true, answer: expect.stringContaining('is done') })
     expect(ctx.coordinator.messages(project.id)).toHaveLength(50)
   })

@@ -9,6 +9,7 @@ import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF
 import type { UpdateRelaunch } from './auto-update'
 import { connectionDrop, connectionRetryNotice, CONNECTION_REST_MS, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
 import { isFolderWait, type WorkRecord } from './projects'
+import { listenBoard } from './board-queue'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
 import { journalIdentity, RunJournal } from './run-journal'
@@ -605,8 +606,9 @@ export class Work extends Service {
       for (const check of this.freshChecks.values()) check.abort()
       this.baseCheckStop.abort()
     })
-    // Silent: reviewTasks journals reconciliation errors as scheduler.failed.
-    ctx.on('tasks/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
+    // Silent: reviewTasks already journals reconciliation failures.
+    listenBoard(ctx, 'work-review', { tasks: true, reviews: true, 'merge-requests': true }, REVIEW_SPACING_MS,
+      () => this.reviewTasks().catch(() => undefined), () => this.reviewReadyAt)
     // Silent: reviewTasks journals reconciliation errors as scheduler.failed.
     const retryReviews = (): void => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) }
     // When who can review really changed, the tasks waiting for a reviewer look again now. These events also fire
@@ -1211,7 +1213,9 @@ export class Work extends Service {
     }
     const stop = [
       this.ctx.on('work/finished', refresh),
-      this.ctx.on('tasks/changed', projectId => { if (projects.includes(projectId)) refresh() }),
+      listenBoard(this.ctx, 'work-keep-awake', { tasks: ['status', 'proof', 'reviewNotice'], 'merge-requests': true }, 2_000, batch => {
+        if (batch.some(({ projectId }) => projects.includes(projectId))) refresh()
+      }),
       this.ctx.on('projects/changed', list => { projects = assigned(list); refresh() }),
     ]
     this.refreshKeepAwake = refresh
@@ -4380,6 +4384,7 @@ export class Work extends Service {
   private reviewQueued: Promise<void> | undefined
   private cancelReviewWait: (() => void) | undefined
   private reviewCooldown: Promise<void> | undefined
+  private reviewReadyAt = -Infinity
 
   /**
    * Reconcile shared records and queue local reviewer work. Requests share a
@@ -4410,11 +4415,13 @@ export class Work extends Service {
   }
 
   private startReviewCooldown(): void {
+    this.reviewReadyAt = Date.now() + this.reviewSpacingMs
     this.reviewCooldown = new Promise<void>(resolve => {
       this.cancelReviewWait = () => {
         clearTimeout(timer)
         this.cancelReviewWait = undefined
         this.reviewCooldown = undefined
+        this.reviewReadyAt = -Infinity
         resolve()
       }
       const timer = setTimeout(this.cancelReviewWait, this.reviewSpacingMs)
@@ -5360,7 +5367,7 @@ export class Work extends Service {
       const failure = error instanceof Error ? error.message : String(error)
       const notice = (waitingForReviewer(failure) ? blockedProofNotice(fresh?.blockedProof) : undefined) ?? failure
       if (fresh?.reviewNotice !== notice) this.ctx.get('log')?.write('info', 'review.not_started', { ...taskJournal(task), msg: notice, data: { reason: notice, durationMs: Math.round(performance.now() - started) } })
-      // An unchanged waiting reason must not trigger another tasks/changed retry.
+      // An unchanged waiting reason does not need another review pass.
       if (fresh !== undefined && fresh.reviewNotice !== notice && (reviewSource(fresh) === source || (attempt !== undefined && fresh.reviewAttempt === attempt))) this.ctx.projects.record(task.id, { reviewAttempt: null, reviewNotice: notice })
     }
   }

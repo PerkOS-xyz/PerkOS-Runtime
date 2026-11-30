@@ -483,9 +483,11 @@ it('coalesces ten board changes in one second', async () => {
     task()
     await advance(100)
   }
-  expect(call).not.toHaveBeenCalled()
-  await advance(4_000)
   expect(call).toHaveBeenCalledTimes(1)
+  await advance(1_999)
+  expect(call).toHaveBeenCalledTimes(1)
+  await advance(1_001)
+  expect(call).toHaveBeenCalledTimes(2)
 })
 
 it('journals how long a remote task waited after its last parent finished', async () => {

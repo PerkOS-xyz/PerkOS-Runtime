@@ -34,7 +34,8 @@ import { canOfferDropWait, stoppedTaskWaiters } from '../../shared/needs-you'
 import { initiatorText, type Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
-import { PROJECT, TASK, projectScope, scopeProject } from './board'
+import { PROJECT, TASK, projectScope } from './board'
+import { listenBoard } from './board-queue'
 import { field } from './json'
 import { describeComputers, type TeamComputer } from './plan'
 import type {} from './nodes'
@@ -277,36 +278,32 @@ export class Coordinator extends Service {
   constructor(ctx: Context) {
     super(ctx, 'coordinator')
     const refreshEscalations = (): void => {
-      for (const projectId of this.escalationWakes.keys()) this.publish(projectId)
+      for (const projectId of this.escalationWakes.keys()) this.refreshCoordination(projectId)
     }
-    ctx.on('oplog/changed', (scope, touched) => {
-      if (scope === 'global' && (touched === undefined || touched.some(field => field.entity === 'node' && field.field === 'reachable'))) refreshEscalations()
-      const projectId = scopeProject(scope)
-      if (projectId === undefined || (touched && !this.escalationWakes.has(projectId)
-        && !touched.some(field => field.entity === MESSAGE || field.entity === LEAD))
-        || this.ctx.projects.project(projectId) === undefined) return
-      this.publish(projectId)
-    })
     ctx.on('nodes/changed', refreshEscalations)
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') refreshEscalations() })
     ctx.on('brakes/changed', () => { if (this.escalationWakes.size > 0) this.requestDecision() })
+    listenBoard(ctx, 'coordinator', { tasks: true, reviews: true, 'merge-requests': true, messages: true, computers: ['reachable'] }, 2_000, batch => {
+      for (const { projectId, changes } of batch) {
+        if (projectId === '') { refreshEscalations(); continue }
+        if (ctx.projects.project(projectId) === undefined) continue
+        if (changes.some(change => change.topic === 'messages')) this.publish(projectId)
+        if (!changes.some(change => change.topic === 'tasks' || change.topic === 'reviews' || change.topic === 'merge-requests')) continue
+        const tasks = ctx.projects.board(projectId)
+        this.escalate(projectId, tasks)
+        this.finishSplits(projectId, tasks)
+        this.settle(projectId)
+      }
+    })
     ctx.effect(() => {
       for (const project of ctx.projects.list()) {
-        const messages = this.messages(project.id)
-        if (messages.some(openEscalation)) this.publish(project.id, messages)
+        if (this.messages(project.id).some(openEscalation)) this.refreshCoordination(project.id)
       }
       return () => {
         this.disposed = true
         for (const timer of this.escalationWakes.values()) clearTimeout(timer)
         this.escalationWakes.clear()
       }
-    })
-    ctx.on('tasks/changed', (projectId, tasks) => {
-      const scope = projectScope(projectId)
-      const generation = ctx.oplog.scopeGeneration(scope)
-      this.escalate(projectId, tasks)
-      this.finishSplits(projectId, ctx.oplog.scopeGeneration(scope) === generation ? tasks : undefined)
-      this.settle(projectId)
     })
     ctx.on('runtimes/changed', statuses => {
       const sparky = sparkyOf(ctx.bots.list())
@@ -316,11 +313,18 @@ export class Coordinator extends Service {
     })
   }
 
-  private publish(projectId: string, messages = this.messages(projectId)): void {
+  private refreshCoordination(projectId: string): void {
+    this.ctx.emit('board/changed', {
+      projectId, revision: this.ctx.projects.boardRevision(projectId), changes: [{ topic: 'messages' }],
+    })
+  }
+
+  private publish(projectId: string): void {
+    const messages = this.messages(projectId)
     clearTimeout(this.escalationWakes.get(projectId))
     if (messages.some(openEscalation)) {
       const deadline = messages.reduce((next, message) => Math.min(next, message.leadDeadline ?? Infinity), Infinity)
-      const timer = Number.isFinite(deadline) ? setTimeout(() => this.publish(projectId), Math.max(0, deadline - Date.now())) : undefined
+      const timer = Number.isFinite(deadline) ? setTimeout(() => this.refreshCoordination(projectId), Math.max(0, deadline - Date.now())) : undefined
       timer?.unref()
       this.escalationWakes.set(projectId, timer)
       this.requestDecision()

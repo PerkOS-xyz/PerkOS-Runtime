@@ -564,6 +564,7 @@ describe("a project's own chat with Sparky", () => {
       })
       finishReview(ctx, retrying, { state: 'failed', note: 'The reviewer could not read the diff from its computer.' })
       await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(1)
       expect(cards(ctx.sparkyDesk.history(project.id), 'proposal')).toHaveLength(2)
       const stopReports = () => ctx.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
       const reports = stopReports()
@@ -1176,7 +1177,7 @@ describe("a project's own chat with Sparky", () => {
       expect(completions()).toEqual([])
 
       ctx.projects.record(menu.id, { status: 'Done' })
-      await vi.advanceTimersByTimeAsync(10)
+      await vi.advanceTimersByTimeAsync(5_010)
       const first = 'Everything in Coffee shop is done: 3 tasks, 1 merged today.'
       expect(completions()).toEqual([first])
 
@@ -1191,10 +1192,10 @@ describe("a project's own chat with Sparky", () => {
       expect(completions()).toEqual([first])
 
       const labels = ctx.projects.createTask({ projectId: project.id, name: 'Labels' })
-      await vi.advanceTimersByTimeAsync(10)
+      await vi.advanceTimersByTimeAsync(5_000)
       expect(completions()).toEqual([first])
       ctx.projects.record(labels.id, { status: 'Done', reviewNotice: 'Merged by PerkOS Runtime.' })
-      await vi.advanceTimersByTimeAsync(250)
+      await vi.advanceTimersByTimeAsync(5_250)
       expect(completions()).toEqual([first, 'Everything in Coffee shop is done: 4 tasks, 2 merged today.'])
     } finally {
       await ctx.fiber.dispose()
@@ -1364,24 +1365,28 @@ describe("a project's own chat with Sparky", () => {
 
   it("says what Sparky decided on its own, and never the person's own Review again a second time", async () => {
     const ctx = await core(true)
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { project, task } = stuck(ctx)
     // The person presses Review again on Sparky's question: their own line says it, so it is not news.
     const question = ctx.coordinator.ask(task, 'Review it again?', { kind: 'review-again', label: 'Review again' })
     ctx.coordinator.act(project.id, question, { kind: 'person' })
     expect(ctx.coordinator.messages(project.id).find(message => message.id === question)).toMatchObject({ ok: true, answer: 'Sparky is reviewing Checkout page again.' })
-    await wait(60)
+    await vi.advanceTimersByTimeAsync(60)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toEqual([])
     expect(ctx.sparkyDesk.unread()).toEqual({})
 
     // A split and another agent are Sparky's own; asking the person comes as their question instead.
     const split = `Sparky split Checkout page: it goes on as "Cart" with the work already done, and the rest moved to TASK-2. Smaller is easier to review.`
     const base = { from: 'node', fromName: 'Studio', to: 'person' as const, taskId: task.id, ok: true, ts: Date.now() }
-    ctx.emit('coordination/changed', project.id, undefined, [
-      { ...base, id: 'split', kind: 'question', text: split, answer: split },
-      { ...base, id: 'gave', kind: 'escalation', to: 'lead', text: 'Checkout page stopped after failing: no reason given', answer: 'Sparky gave Checkout page to Builder on Studio.' },
-      { ...base, id: 'asked', kind: 'escalation', to: 'lead', text: 'Checkout page stopped after failing: no reason given', answer: 'Sparky asked you about it.' },
-    ])
-    await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
+    try {
+      ctx.oplog.writeBatch('project:' + project.id, [
+        { ...base, ts: base.ts + 1, id: 'split', kind: 'question', text: split, answer: split },
+        { ...base, id: 'gave', kind: 'escalation', to: 'lead', text: 'Checkout page stopped after failing: no reason given', answer: 'Sparky gave Checkout page to Builder on Studio.' },
+        { ...base, id: 'asked', kind: 'escalation', to: 'lead', text: 'Checkout page stopped after failing: no reason given', answer: 'Sparky asked you about it.' },
+      ].map(({ id, ...fields }) => ({ entity: 'coordination', id, fields })))
+      await vi.advanceTimersByTimeAsync(5_300)
+    } finally { vi.useRealTimers() }
+    expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toHaveLength(1)
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
     expect(news.card.items.map(item => item.line)).toEqual([`${task.code} Checkout page: ${split}`, `${task.code} Checkout page: Sparky gave Checkout page to Builder on Studio.`])

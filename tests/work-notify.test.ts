@@ -19,6 +19,7 @@ import { activeMergeStalls } from '../src/main/merge-stall'
 import { saveNoticeWebhookUrl, watchNoticeWebhook } from '../src/main/notices'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
+import type { BoardNotice } from '../src/main/core/board-queue'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
 
@@ -56,11 +57,12 @@ it('posts once per stop from the owner even when a desktop window is focused', a
   const stop = notifyWork(owner, window as unknown as BrowserWindow)
   const change = (task: Task): void => {
     tasks = [task]
-    for (const ctx of [viewer, owner]) ctx.emit('tasks/changed', project.id, tasks)
+    for (const ctx of [viewer, owner]) ctx.emit('board/changed', { projectId: project.id, revision: 1, changes: [{ topic: 'tasks', id: task.id }] })
+    vi.advanceTimersByTime(10_000)
   }
   const question = (next: CoordinationMessageView[]): void => {
     messages = next
-    for (const ctx of [viewer, owner]) ctx.emit('coordination/changed', project.id, undefined, messages)
+    for (const ctx of [viewer, owner]) ctx.emit('board/changed', { projectId: project.id, revision: 1, changes: [{ topic: 'messages' }] })
   }
   try {
     change({ ...base, status: 'Review', result: 'Ready for the reviewer agent.' })
@@ -146,13 +148,13 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   vi.spyOn(console, 'info').mockImplementation(() => {})
   let tasks: Task[] = ['a', 'b', 'c'].map(id => ({ id, projectId: 'p', name: id, prompt: '', status: 'Review', priority: 'Medium', result: 'Done', createdAt: 0, updatedAt: 0 }))
   const project = { id: 'p', name: 'Runtime changes', autoRun: true, reviewLimit: 4 }
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [project], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   let focused = true
   const send = vi.fn()
@@ -168,18 +170,18 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   callbacks.get('projects/changed')!()
   vi.advanceTimersByTime(500)
   expect(show).toHaveBeenCalledTimes(2)
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   expect(show).toHaveBeenCalledTimes(2)
   tasks = tasks.map((task, index) => index === 0 ? { ...task, status: 'Done' } : task)
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   vi.advanceTimersByTime(30 * 60_000)
   expect(show).toHaveBeenCalledTimes(3)
   expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('2 tasks have alerts') }))
   tasks = tasks.map(task => ({ ...task, status: 'Done' }))
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: undefined }))
   vi.advanceTimersByTime(60 * 60_000)
   expect(show).toHaveBeenCalledTimes(3)
@@ -195,17 +197,17 @@ it('tells a stopped task once when the lead asks the person about it and the esc
   const base: Task = { id: 't1', projectId: 'p', code: 'TASK-1', name: 't1', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
   let tasks: Task[] = [base]
   let messages: Array<Record<string, unknown>> = []
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => messages },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
-  const change = (): void => { callbacks.get('tasks/changed')!(); vi.advanceTimersByTime(500) }
+  const change = (): void => { callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] }); vi.advanceTimersByTime(10_000) }
   expect(show).toHaveBeenCalledTimes(0)
   // The task stops while the lead is still deciding it: nothing for the person yet.
   tasks = [{ ...base, dispatchState: 'failed', error: 'no model' }]
@@ -229,24 +231,24 @@ it('announces a blocked builder once and names it even in a grouped notice', () 
   const log = vi.spyOn(console, 'info').mockImplementation(() => {})
   const base: Task = { id: 't1', projectId: 'p', name: 'Build', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
   let tasks = [base, { ...base, id: 'review', status: 'Review' as const }]
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   try {
     const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandBlockId: 'run', commandAttempt: { id: 'run', denied: true, ran: false } }
     tasks = [blocked, tasks[1]!]
-    callbacks.get('tasks/changed')!()
-    vi.advanceTimersByTime(500)
+    callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+    vi.advanceTimersByTime(10_000)
     expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks have alerts in Runtime changes', body: 'Scout cannot run commands.' })
     tasks = [blocked]
-    callbacks.get('tasks/changed')!()
+    callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
     vi.advanceTimersByTime(60 * 60_000)
     expect(show).toHaveBeenCalledTimes(2)
   } finally { stop() }
@@ -295,13 +297,13 @@ function watchMerges(initial: Task[]) {
   vi.useFakeTimers()
   vi.setSystemTime(start)
   let tasks = initial
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'viewer' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const events: Array<Extract<CoreEvent, { type: 'merge/stall' }>> = []
   const send = (_channel: string, event: CoreEvent) => { if (event.type === 'merge/stall') events.push(event) }
@@ -315,8 +317,8 @@ function watchMerges(initial: Task[]) {
     },
     change(next: Task[]) {
       tasks = next
-      callbacks.get('tasks/changed')!()
-      vi.advanceTimersByTime(500)
+      callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+      vi.advanceTimersByTime(10_000)
     },
   }
 }

@@ -23,6 +23,7 @@ import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
 import { timed } from './perf'
+import type { BoardChange } from './board-queue'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -868,6 +869,18 @@ export class Oplog extends Service {
     if (touched === undefined) this.changedTimes.delete(scope)
     else this.refreshChangedTimes(scope, touched)
     this.ctx.emit('oplog/changed', scope, touched)
+    if (scope === 'global') {
+      const computers = new Map<string, Set<string>>()
+      for (const { entity, entityId, field } of touched ?? []) {
+        if (entity !== 'node') continue
+        const fields = computers.get(entityId)
+        if (fields === undefined) computers.set(entityId, new Set([field]))
+        else fields.add(field)
+      }
+      const changes: BoardChange[] = touched === undefined ? [{ topic: 'computers' }]
+        : Array.from(computers, ([id, fields]) => ({ topic: 'computers', id, fields: [...fields] }))
+      if (changes.length > 0) this.ctx.emit('board/changed', { projectId: '', revision: this.scopeGeneration(scope), changes })
+    }
   }
 
   private refreshChangedTimes(scope: string, touched: readonly ChangedField[]): void {
