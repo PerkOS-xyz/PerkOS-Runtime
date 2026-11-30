@@ -2013,6 +2013,9 @@ export type InboxProposal = {
   card?: Extract<import('./sparky-status').SparkyCard, { kind: 'proposal' }>
 }
 
+/** The destination is available when this client can configure outgoing notices. */
+export type NoticeSettings = NoticePrefs & { webhookUrl?: string | null }
+
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   inbox: {
@@ -2022,7 +2025,7 @@ export interface PerkosApi {
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   windows: { open(projectId: string): Promise<void> }
-  notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
+  notices: { test(): Promise<void>; prefs(): Promise<NoticeSettings>; setPrefs(patch: Partial<NoticeSettings>): Promise<NoticeSettings> }
   bots: {
     list(): Promise<Bot[]>
     checkAccess(id: string, projectId?: string): Promise<void>

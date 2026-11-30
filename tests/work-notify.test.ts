@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import type { Context } from '@deepseek-ai/cordis'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
+import type { CoordinationMessageView } from '../src/main/core/coordinator'
 import type { CoreEvent, Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
@@ -12,10 +16,92 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
 } }))
 import { notifyLinkRequests, notifyWork, showNotice } from '../src/main/notify'
 import { activeMergeStalls } from '../src/main/merge-stall'
+import { saveNoticeWebhookUrl, watchNoticeWebhook } from '../src/main/notices'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('posts once per stop from the owner even when a desktop window is focused', async () => {
+  vi.useFakeTimers()
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-work-notify-'))
+  const address = 'https://notify.example.com/perkos'
+  saveNoticeWebhookUrl(dataDir, address)
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+  fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  const log = vi.fn()
+  const project = { id: 'p', name: 'Runtime', review: 'reviewer' }
+  const base: Task = { id: 't', code: 'TASK-42', projectId: 'p', ownerNode: 'owner', name: 'Check work', prompt: 'Private prompt',
+    status: 'In progress', priority: 'Medium', createdAt: 1, updatedAt: 1 }
+  let tasks: Task[] = [base]
+  let messages: CoordinationMessageView[] = []
+  const start = (id: string) => {
+    const ctx = new Context()
+    ctx.provide('nodes')
+    ctx.provide('projects')
+    ctx.provide('coordinator')
+    ctx.provide('profile')
+    ctx.provide('log')
+    ctx.set('nodes', { self: () => ({ id }), list: () => [{ id: id === 'owner' ? 'viewer' : 'owner' }] })
+    ctx.set('projects', { list: () => [project], project: () => project, board: () => tasks })
+    ctx.set('coordinator', { messages: () => messages })
+    ctx.set('profile', { noticePrefs: () => DEFAULT_NOTICE_PREFS })
+    ctx.set('log', { error: log })
+    watchNoticeWebhook(ctx, dataDir)
+    return ctx
+  }
+  const owner = start('owner')
+  const viewer = start('viewer')
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(owner, window as unknown as BrowserWindow)
+  const change = (task: Task): void => {
+    tasks = [task]
+    for (const ctx of [viewer, owner]) ctx.emit('tasks/changed', project.id, tasks)
+  }
+  const question = (next: CoordinationMessageView[]): void => {
+    messages = next
+    for (const ctx of [viewer, owner]) ctx.emit('coordination/changed', project.id, undefined, messages)
+  }
+  try {
+    change({ ...base, status: 'Review', result: 'Ready for the reviewer agent.' })
+    change({ ...base, status: 'Review', reviewNotice: 'No reachable reviewer' })
+    expect(fetch).not.toHaveBeenCalled()
+    const review: Task = { ...base, status: 'Review', reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }
+    change(review)
+    const check = (index: number, cause: string, action: string) => expect(fetch).toHaveBeenNthCalledWith(index, address, {
+      method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' }, signal: expect.any(AbortSignal),
+      body: JSON.stringify({ taskCode: 'TASK-42', cause, action }),
+    })
+    check(1, 'Stopped after 3 reviewer rounds', 'Review the task in PerkOS.')
+    question([{ id: 'question', from: 'viewer', fromName: 'Viewer', to: 'person', taskId: base.id, kind: 'question', text: 'What next?', ts: 2 }])
+    change({ ...review, reviewNotice: 'Sparky asked you about it.', updatedAt: 3 })
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(log).toHaveBeenCalledExactlyOnceWith('app.notify', 'notice webhook', expect.objectContaining({ message: 'The notice webhook returned HTTP 503.' }), expect.objectContaining({ taskId: base.id }))
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(show).not.toHaveBeenCalled()
+
+    question([])
+    change(base)
+    const failed: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'The model is unavailable.', commandBlockId: 'first' }
+    change(failed)
+    check(2, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change({ ...failed, error: 'The model is still unavailable.', updatedAt: 4 })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    change({ ...failed, commandBlockId: 'second' })
+    check(3, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change(base)
+    change({ ...failed, commandBlockId: 'second' })
+    check(4, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change({ ...failed, commandBlockId: 'second', ownerNode: 'viewer' })
+    change({ ...failed, code: 'TASK-43', id: 'other-task', ownerNode: 'elsewhere' })
+    expect(fetch).toHaveBeenCalledTimes(4)
+  } finally {
+    stop()
+    await owner.fiber.dispose()
+    await viewer.fiber.dispose()
+    rmSync(dataDir, { force: true, recursive: true })
+  }
+})
 
 it('opens Devices when a system notice for a new link request is clicked', () => {
   vi.spyOn(console, 'info').mockImplementation(() => {})
@@ -167,7 +253,6 @@ it('announces a blocked builder once and names it even in a grouped notice', () 
 })
 
 it('shows a local daily summary while the window is focused', async () => {
-  const { Context } = await import('@deepseek-ai/cordis')
   const ctx = new Context()
   ctx.provide('projects')
   ctx.provide('profile')

@@ -23,6 +23,7 @@ import { readRoutine } from '../shared/routines'
  * can do (a folder picker, opening a browser) comes from the host.
  */
 import { dailyHour, projectDigests, setDailyHour } from './digest'
+import { noticeWebhookUrl, parseNoticeWebhookUrl, saveNoticeWebhookUrl } from './notices'
 import { DIGEST_DAY_MS } from '../shared/reports'
 import { projectAudit } from './core/project-audit'
 import { statSync } from 'node:fs'
@@ -485,6 +486,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return warning === undefined ? task : { ...task, warning: warning.instead }
   }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
+  const canSetNoticeWebhook = host.local || (paired && !coordinate && !viewOnly)
+  const webhookPrefs = (): { webhookUrl?: string | null } => canSetNoticeWebhook ? { webhookUrl: noticeWebhookUrl(ctx.db.dataDir) } : {}
   // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
   const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
@@ -843,8 +846,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'reports.dailyHour': () => dailyHour(ctx.db.dataDir),
     'reports.setDailyHour': hour => setDailyHour(ctx.db.dataDir, hour),
-    'notices.prefs': () => ctx.profile.noticePrefs(),
-    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
+    'notices.prefs': () => ({ ...ctx.profile.noticePrefs(), ...webhookPrefs() }),
+    'notices.setPrefs': patch => {
+      const address = field(patch, 'webhookUrl')
+      if (address !== undefined) {
+        if (!canSetNoticeWebhook) throw new Error(NOT_FROM_A_DEVICE)
+        saveNoticeWebhookUrl(ctx.db.dataDir, parseNoticeWebhookUrl(address))
+      }
+      const prefs = Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))
+      return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
+    },
     'bots.list': () => ctx.bots.list(),
     'bots.checkAccess': (id, projectId) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
