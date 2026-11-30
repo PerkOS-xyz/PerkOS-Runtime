@@ -8,10 +8,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task } from '../../shared/contract'
 import { leftover, wasMerged } from '../../shared/leftover'
 import { proofImagesOf } from '../../shared/proof'
-import { housekeepingBranches, housekeepingPrune, housekeepingRepository, removePublishedWorktree } from './git'
+import { gitPullRequestAt, housekeepingBranches, housekeepingPrune, housekeepingRepository, removePublishedWorktree } from './git'
 import type { Log } from './log'
 import { removeRunTemp } from './run-temp'
-import { githubPullRequests } from './ship'
 import { readJson, writeJson } from './store'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -179,7 +178,7 @@ export class Housekeeping {
             if (!eligible()) continue
             // GitHub may have squash-merged a task whose checkout is not an ancestor of main.
             // Silent: If the lookup fails, cleanup still requires Git to verify the checkout is merged into main.
-            const pr = task?.pr && wasMerged(task) ? await githubPullRequests.view(repo, task.pr).catch(() => undefined) : undefined
+            const pr = task?.pr && wasMerged(task) ? await gitPullRequestAt(repo, task.pr).catch(() => undefined) : undefined
             const removed = await removePublishedWorktree({
               repoPath: repo, worktreePath: path, mainOnly: true, dryRun, current: eligible,
               mergedHead: pr?.state === 'MERGED' ? pr.headRefOid : undefined,
