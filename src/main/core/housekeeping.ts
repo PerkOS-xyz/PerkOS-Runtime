@@ -97,7 +97,7 @@ export class Housekeeping {
     if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun)
     if (!dryRun && this.options.tidy && current()) result.tasks = await this.options.tidy(now)
-    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now })
+    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
     const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',
       dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day` : `Housekeeping removed ${total} leftovers`, { ...result })

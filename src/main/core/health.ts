@@ -37,6 +37,7 @@ import type {} from '../plugins/node-load/sampler'
 import type { IncomingComputer } from '../remote'
 import { readRouterStatus } from '../plugins/router/look'
 import { updateOutputTail } from './auto-update'
+import { readHousekeepingReport } from './housekeeping-report'
 import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
 import { mainThreadWarnings } from './main-thread'
@@ -787,6 +788,7 @@ export class Health extends Service {
         told.add(`${key}\0${version}`)
       }
     }
+    const housekeeping = readHousekeepingReport(this.config.dataDir)
     // What still happens first, then the latest: the view shows what needs the person at the top.
     return {
       computers,
@@ -796,6 +798,7 @@ export class Health extends Service {
       errors: await this.errors(now),
       mainThreadWarnings: await mainThreadWarnings(this.ctx.get('log'), now),
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
+      ...(housekeeping === undefined ? {} : { housekeeping }),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
   }

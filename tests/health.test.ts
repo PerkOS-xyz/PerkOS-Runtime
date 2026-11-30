@@ -1391,3 +1391,10 @@ it('does not combine different tasks to reach the looping limit', async () => {
   ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: tasks[1]!.id, msg: 'diff too large for b' })
   expect(questions(ctx, made.id)).toHaveLength(0)
 })
+
+it('shows the last housekeeping report with its mode and counts', async () => {
+  const { ctx, dir } = await machine()
+  expect((await ctx.health.report()).housekeeping).toBeUndefined()
+  writeFileSync(join(dir, 'housekeeping.json'), JSON.stringify({ firstAt: 5, lastAt: 5, last: { at: 5, dryRun: true, tasks: 3, worktrees: 2, branches: 4, tempFolders: 7, proofImages: 1 } }))
+  expect((await ctx.health.report()).housekeeping).toEqual({ at: 5, dryRun: true, tasks: 3, worktrees: 2, branches: 4, tempFolders: 7, proofImages: 1 })
+})
