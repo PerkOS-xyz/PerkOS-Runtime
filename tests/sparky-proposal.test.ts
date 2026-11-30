@@ -15,6 +15,16 @@ describe('Home delegate proposals', () => {
     expect(homeProposalBrief).toContain('"needs":["@admin"]')
   })
 
+  it('keeps only a stated result dependency when checking Home block order against a request', () => {
+    const need = 'The catalogue needs the published desks from the console.'
+    const json = JSON.stringify([
+      { ...admin, needs: ['@api'] },
+      { ...api, needs: ['@admin'], waitReasons: { '@admin': need } },
+    ])
+    expect(parseHomeProposal(json, `Block 1. Publish desks. Block 2. Serve desks. ${need}`)
+      .map(entry => entry.delegate?.needs)).toEqual([[], ['@admin']])
+  })
+
   it.each([
     [[{ ...admin, mode: 'other' }], 'The delegate mode must be "existing" or omitted.'],
     [[{ ...admin, mode: 'existing', needs: ['@api'] }, api], 'Existing-task delegates cannot have prerequisites.'],

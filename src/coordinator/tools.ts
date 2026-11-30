@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { PERSON_APPROVED, PERSON_STOPPED, personApprovalLine } from '../shared/review-exits'
-import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion, KnowledgeNote, KnowledgeNoteView, RoutineDraft } from '../shared/contract'
+import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVersion, KnowledgeNote, KnowledgeNoteView, QueuedLinkedCall, RoutineDraft } from '../shared/contract'
 import { learningEffect } from '../shared/learning-effect'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
@@ -59,7 +59,7 @@ export const tools = [
   tool('task_update', 'Update task fields. Project identifies its board.' + outsideWaitsDescription + taskFilesDescription, { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
-  tool('task_send_back', 'Return work with a note for the agent.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
+  tool('task_send_back', 'Return work with a note for the agent. A linked computer may queue the change. Pass its returned request_id to retry the same change safely.', { project: string, task: string, note: string, request_id: string }, ['project', 'task', 'note']),
   tool('task_result', 'Read the agent result, the reviewer notes and the changes of a task.', { project: string, task: string }, ['project', 'task']),
   tool('task_captures', 'List the proof captures shown on the task card, newest attempt first. Use the task ID or code.', { project: string, task: string }, ['project', 'task']),
   tool('task_capture', 'Read a proof capture as a PNG image. Use the image ID from task_captures.', { project: string, task: string, image: string }, ['project', 'task', 'image']),
@@ -340,7 +340,10 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   const method = { task_note: 'tasks.note', task_start: 'tasks.start', task_stop: 'tasks.stop', task_send_back: 'tasks.sendBack' }[name]
   if (!method) throw new Error('Choose a coordinator tool from tools/list.')
   try {
-    await client.call(method, ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id])
+    const args = ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id]
+    if (name === 'task_send_back' && input.request_id !== undefined) args.push(input.request_id)
+    const answer = await client.call<QueuedLinkedCall | undefined>(method, args)
+    if (answer?.status === 'queued') return { status: answer.status, request_id: answer.id, message: answer.message }
   } catch (error) {
     if (task.ownerNode && error instanceof Error && error.message === 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.') {
       const self = await client.call<{ id: string }>('nodes.self').catch(() => undefined)

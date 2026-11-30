@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Task } from '../src/shared/contract'
 import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
 import { fit, readTask } from '../src/main/core/board'
@@ -235,16 +235,18 @@ describe('the board in the shared change log', () => {
     const ctx = await core()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
     const scope = `project:${project.id}`
-    const boards: Array<Task[]> = []
-    ctx.on('tasks/changed', (projectId, tasks) => {
-      if (projectId === project.id) boards.push(tasks)
+    const changed = vi.fn()
+    ctx.on('board/changed', notice => {
+      if (notice.projectId === project.id) changed(notice)
     })
 
     // A task the kitchen computer's agent does arrives from there.
     const kitchen = otherComputer()
     kitchen.write(scope, 'task', 't9', { name: 'Price the menu', status: 'Backlog', priority: 'Medium', agentId: 'chef', agentName: 'Chef', ownerNode: 'node-z', ownerName: 'Kitchen Mac', createdAt: 5 })
     ctx.oplog.apply(scope, kitchen.since(scope, {}))
-    expect(boards.at(-1)?.map(task => task.name)).toEqual(['Price the menu'])
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, revision: expect.any(Number),
+      changes: [{ topic: 'tasks', id: 't9', fields: expect.arrayContaining(['name', 'status']) }] })
+    expect(ctx.projects.board(project.id).map(task => task.name)).toEqual(['Price the menu'])
     const task = ctx.projects.task('t9') as Task
     expect(ctx.projects.owns(task)).toBe(false)
     expect(() => ctx.projects.record('t9', { result: 'Prices' })).toThrow('Kitchen Mac does this task, so only it records the work.')

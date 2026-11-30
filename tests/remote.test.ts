@@ -2,6 +2,7 @@ import { legacyComputer } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -16,7 +17,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
-import { OplogSync } from '../src/main/core/oplog-sync'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_WINDOW, type Asking } from '../src/shared/initiator'
 import { fileBox } from '../src/main/core/file-box'
@@ -207,39 +207,96 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
   })
 
-  it('confirms shared allowed-command changes on both push and pull', async () => {
-    const { call, confirm, decisions, project } = await reachFixture()
+  it('confirms linked calls that push allowed commands through the shared log', async () => {
+    const { peer, call, confirm, decisions, project } = await reachFixture()
     const scope = `project:${project.id}`
     const op = { scope, node: 'studio', entity: 'project', entityId: project.id, field: 'allow', lamport: 100, at: new Date().toISOString() }
-    const push = { ...op, id: 'allow-test', seq: 1, base: null, value: ['npm test'] }
+    const other = { ...op, id: 'other-author', node: 'laptop', seq: 1, base: null, value: ['npm run lint'] }
+    const name = { ...op, id: 'project-key', field: 'key', seq: 1, base: null, value: 'CAFE' }
+    expect(await call('oplog.apply', [scope, [other, name]])).toMatchObject({ result: { report: { applied: 1, refusedBy: { unsigned: 1 } } } })
+    expect(confirm).not.toHaveBeenCalled()
+
+    const push = { ...op, id: 'allow-test', seq: 2, base: null, value: ['npm test'] }
     const pushed = call('oplog.apply', [scope, [push]])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
-    expect(ctx.oplog.vector(scope)['studio']).toBeUndefined()
+    expect(ctx.oplog.vector(scope)['studio']).toBe(1)
     decisions[0]!(true)
     expect(await pushed).toMatchObject({ result: { report: { applied: 1 } } })
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
 
-    const pull = { ...op, id: 'allow-lint', seq: 2, lamport: 101, base: push.id, value: ['npm run lint'] }
-    const nodes = ctx.nodes
-    const list = vi.spyOn(nodes, 'list').mockReturnValue([{ id: 'studio', name: 'Studio', state: 'offline' }] as ReturnType<Nodes['list']>)
-    const peerCall = vi.spyOn(nodes, 'call').mockImplementation(async (_node, method) => {
-      if (method === 'projects.list') return [project]
-      if (method === 'oplog.since') return [pull]
-      return { studio: 2 }
+    expect(await call('oplog.apply', [scope, [push]])).toMatchObject({ result: { report: { known: 1 } } })
+    remote.setLinkReach(peer.deviceId, true)
+    const next = { ...op, id: 'allow-lint', seq: 3, lamport: 101, base: push.id, value: ['npm run lint'] }
+    expect(await call('oplog.apply', [scope, [next]])).toMatchObject({ result: { report: { applied: 1 } } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('delivers a reply before an earlier large event finishes on the same link', async () => {
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, { headers: { [LINK_EVENT_CHUNKS]: '1' } })
+    let greeted!: () => void
+    let delivered!: () => void
+    const hello = new Promise<void>(resolve => { greeted = resolve })
+    const done = new Promise<void>(resolve => { delivered = resolve })
+    const seen: string[] = []
+    const chunks: string[] = []
+    socket.on('message', raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.hello) greeted()
+      if (frame.id === 77) seen.push(frame.error ?? 'reply')
+      if (frame.eventChunk === undefined) return
+      chunks.push(frame.eventChunk)
+      if (chunks.length === 1) {
+        seen.push('first chunk')
+        socket.send(JSON.stringify({ id: 77, method: 'bots.list', args: [] }))
+      }
+      if (frame.lastChunk) {
+        seen.push('last chunk')
+        delivered()
+      }
     })
     try {
-      await ctx.plugin(OplogSync)
-      const pulled = ctx.oplogSync.sync('studio', [scope])
-      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
-      expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
-      expect(ctx.oplog.vector(scope)['studio']).toBe(1)
-      decisions[1]!(true)
-      await expect(pulled).resolves.toMatchObject([{ pulled: { applied: 1 } }])
-      expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint'])
+      await hello
+      const event = { type: 'task/milestone', projectId: 'p', taskId: 't', milestone: 'finished', at: 1,
+        summary: 'a🏗'.repeat(LINK_EVENT_CHARS * 24) } as const
+      ctx.emit('task/milestone', event)
+      await done
+      expect(seen).toEqual(['first chunk', 'reply', 'last chunk'])
+      expect(JSON.parse(chunks.join(''))).toMatchObject({ event })
+      expect(chunks.every(chunk => chunk.length <= LINK_EVENT_CHARS)).toBe(true)
+    } finally { socket.close() }
+  })
+
+  it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    let socket: WebSocket | undefined
+    try {
+      await remote.enable()
+      const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+      const client = socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, { autoPong: false })
+      await new Promise<void>(resolve => client.once('open', resolve))
+      const ping = new Promise<Buffer>(resolve => client.once('ping', resolve))
+      await vi.advanceTimersByTimeAsync(10_000)
+      const payload = await ping
+      await vi.advanceTimersByTimeAsync(15_100)
+      expect(client.readyState).toBe(WebSocket.OPEN)
+      const reply = new Promise<unknown>(resolve => client.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number }
+        if (message.id === 71) resolve(message)
+      }))
+      client.pong(payload)
+      client.send(JSON.stringify({ id: 71, method: 'bots.list', args: [] }))
+      expect(await reply).toMatchObject({ id: 71, result: expect.any(Array) })
+      const closed = new Promise<number>(resolve => client.once('close', resolve))
+      await vi.advanceTimersByTimeAsync(35_000)
+      expect(await closed).toBe(1006)
     } finally {
-      peerCall.mockRestore()
-      list.mockRestore()
+      socket?.terminate()
+      await remote.stop()
+      vi.useRealTimers()
     }
   })
 
@@ -922,7 +979,7 @@ describe('remote access', () => {
     for (const { socket } of [modern, legacy, back]) socket.close()
   })
 
-  it('delivers a renderable linked board update to a versioned device and the local window', async () => {
+  it('delivers a renderable linked board update to a versioned device and only the change to the local window', async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked project' })
@@ -957,7 +1014,8 @@ describe('remote access', () => {
       ctx.emit('nodes/event', nodeId, delta, updated)
       await vi.waitFor(() => expect(device).toHaveLength(2))
       expect.soft(device[1]).toEqual(envelope(updated))
-      expect.soft(window).toEqual([envelope(initial), envelope(updated)])
+      // The window never gets another computer's whole board again on a change: it reads none from this envelope.
+      expect.soft(window).toEqual([envelope(initial), { type: 'node/event', nodeId, event: delta }])
     } finally {
       stop()
       socket.close()

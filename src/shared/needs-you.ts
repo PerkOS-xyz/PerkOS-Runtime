@@ -3,6 +3,7 @@ import { canRepairTask, isMergeBaseMoved, MERGE_TURN_STOP, isWorkRetryNotice, pe
 import { ownerMergeLine } from './merges'
 import { manualMergeLine, waitingForReviewer } from './review'
 import { splitParts, waitingFor } from './tasks'
+import { fileWaits } from './file-waits'
 
 export interface NeedsYouItem {
   mergeStall?: true
@@ -25,6 +26,8 @@ interface NeedsYouOptions {
   activeIds?: ReadonlySet<string>
   /** Include holds in alerts, since a hold can clear without a person's decision. */
   includeHeld?: boolean
+  /** Include a stop holding several tasks even while it may still clear on its own. */
+  includeLargeBlockers?: boolean
   /** Use fixed reasons for reports that must omit free-form text. */
   publicReasons?: boolean
   /** A surface with fixed reasons can still offer the pull request action. */
@@ -41,6 +44,37 @@ export function isStoppedTask(task: Partial<Pick<Task, 'status' | 'dispatchState
 
 export function waitingTasksLine(count: number): string {
   return count === 1 ? '1 task waits behind it' : `${count} tasks wait behind it`
+}
+
+export const MANY_WAITING_TASKS = 4
+
+/** Unfinished descendants of each stopped task, with a shared descendant counted once. */
+export function stoppedTaskWaiters(tasks: readonly Task[]): Map<string, Set<string>> {
+  const dependents = new Map<string, string[]>()
+  for (const task of tasks) {
+    if (task.status === 'Done') continue
+    for (const id of task.parents ?? []) {
+      const children = dependents.get(id) ?? []
+      children.push(task.id)
+      dependents.set(id, children)
+    }
+  }
+  const stopped = new Map<string, Set<string>>()
+  for (const task of tasks) {
+    if (!isStoppedTask(task) || (task.dispatchState === 'held' && splitParts(task, tasks).length > 0)) continue
+    const seen = new Set([task.id])
+    for (const id of seen) {
+      for (const child of dependents.get(id) ?? []) seen.add(child)
+    }
+    seen.delete(task.id)
+    stopped.set(task.id, seen)
+  }
+  return stopped
+}
+
+export function canOfferDropWait(task: Task, parent: Task, blockerId: string, waiters: ReadonlySet<string> | undefined): boolean {
+  return task.status === 'Backlog' && task.parents?.includes(parent.id) === true && waiters?.has(task.id) === true
+    && (parent.id === blockerId || waiters.has(parent.id)) && fileWaits(task.files ?? [], [parent]).length === 0
 }
 
 function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, board: readonly Task[], waiting: boolean, { publicReasons, includeHeld }: NeedsYouOptions, today: number): string | undefined {
@@ -82,15 +116,7 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   const today = options.repairsToday ?? repairsToday(tasks, Date.now())
   const byId = new Map(tasks.map(task => [task.id, task]))
   const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
-  const dependents = new Map<string, string[]>()
-  for (const task of tasks) {
-    if (task.status === 'Done') continue
-    for (const id of task.parents ?? []) {
-      const children = dependents.get(id) ?? []
-      children.push(task.id)
-      dependents.set(id, children)
-    }
-  }
+  const stopped = stoppedTaskWaiters(tasks)
   const questions = new Map<string, CoordinationMessage>()
   const items: NeedsYouItem[] = []
   for (const message of messages) {
@@ -106,7 +132,10 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
   }
   for (const task of tasks) {
     const question = questions.get(task.id)
-    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true, options, today)
+    const waitingTasks = stopped.get(task.id)?.size ?? 0
+    const largeBlocker = (options.includeHeld || options.includeLargeBlockers) && waitingTasks >= MANY_WAITING_TASKS
+    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true,
+      largeBlocker ? { ...options, includeHeld: true } : options, today) ?? (largeBlocker ? 'Task stopped' : undefined)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue
@@ -116,7 +145,6 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
     const since = Math.max(task.statusAt ?? -Infinity, latestReview?.finishedAt ?? -Infinity, question?.ts ?? -Infinity)
     const pr = task.pr ?? task.mergeRequest?.pr
     const manual = Boolean(pr) && boardReason !== undefined && manualMergeLine(task, project.selfRepair !== false, today) !== undefined
-    const waitingTasks = isStoppedTask(task) ? countWaiting(task.id, dependents) : 0
     const suffix = waitingTasks > 0 ? ` · ${waitingTasksLine(waitingTasks)}` : ''
     items.push({
       taskId: task.id, name: task.name, projectId: project.id,
@@ -131,12 +159,4 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
     })
   }
   return items.sort((a, b) => (b.waitingTasks ?? 0) - (a.waitingTasks ?? 0) || a.since - b.since)
-}
-
-function countWaiting(taskId: string, dependents: ReadonlyMap<string, readonly string[]>): number {
-  const seen = new Set([taskId])
-  for (const id of seen) {
-    for (const child of dependents.get(id) ?? []) seen.add(child)
-  }
-  return seen.size - 1
 }

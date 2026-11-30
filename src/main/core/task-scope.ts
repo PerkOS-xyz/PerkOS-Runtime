@@ -1,23 +1,26 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
+import type { Project } from '../../shared/contract'
+import { sensitiveMergePath } from './merge-sensitive'
+import { isShotManifestPath } from './proof-manifest'
 import { protectedPath } from './task-files'
 
-const source = /\.[cm]?[jt]sx?$/i
+export const scopeSource = /\.[cm]?[jt]sx?$/i
 const test = /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|\.(?:test|spec)\.[^.]+$/i
 const ignored = new Set(['.agents', '.aws', '.codex', 'node_modules', 'vendor', 'dist', 'out', 'coverage'])
 
 function safePath(path: string): boolean {
   return path.length <= 300 && path.trim() === path && !/[:\\\x00-\x1f\x7f]/.test(path)
-    && !path.split('/').some(part => !part || part === '.' || part === '..' || ignored.has(part)) && !protectedPath(path)
+    && !path.split('/').some(part => !part || part === '.' || part === '..' || ignored.has(part.toLowerCase())) && !protectedPath(path)
 }
 
 function stem(path: string): string {
-  return basename(path).replace(source, '').replace(/\.(?:test|spec)$/, '')
+  return basename(path).replace(scopeSource, '').replace(/\.(?:test|spec)$/, '')
 }
 
-/** Build a file-scope expander for one draft or split. Model paths seed the scan. */
-export function taskScope(folder: string | undefined): (files: string[]) => string[] {
+/** Build a file-scope expander with a shared scan for callers and related tests. */
+export function taskScope(folder: string | undefined, { testsOnly = false } = {}): (files: string[]) => string[] {
   const imports = new Map<string, Set<string>>()
   const exports = new Map<string, Set<string>>()
   const tests = new Set<string>()
@@ -30,6 +33,7 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
     })
     function walk(directory: string, inherited: ReturnType<typeof resolver>): void {
       let entries
+      // Silent: an unreadable directory contributes no import or test paths.
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       const config = entries.find(entry => entry.isFile() && entry.name === 'tsconfig.json')
       const parsedConfig = config && ts.getParsedCommandLineOfConfigFile(join(directory, config.name), {}, {
@@ -44,9 +48,10 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
           if (!entry.name.startsWith('.')) walk(full, { options, cache })
           continue
         }
-        if (!entry.isFile() || !source.test(path)) continue
+        if (!entry.isFile() || !scopeSource.test(path)) continue
         if (test.test(path)) tests.add(path)
         let code: string
+        // Silent: an unreadable source file contributes no import links.
         try { code = readFileSync(full, 'utf8') } catch { continue }
         const parsed = ts.createSourceFile(full, code, ts.ScriptTarget.Latest, true)
         function add(specifier: ts.Node | undefined, graph: Map<string, Set<string>>): void {
@@ -76,19 +81,21 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
   }
 
   return files => {
-    if (!folder || !files.some(path => safePath(path) && source.test(path))) return files
+    if (!folder || !files.some(path => safePath(path) && scopeSource.test(path))) return files
     if (!indexed) {
       index(resolve(folder))
       indexed = true
     }
     const scope = new Set(files)
-    const modules = new Set(files)
-    for (const path of modules) {
-      for (const barrel of exports.get(path) ?? []) {
-        modules.add(barrel)
-        scope.add(barrel)
+    if (!testsOnly) {
+      const modules = new Set(files)
+      for (const path of modules) {
+        for (const barrel of exports.get(path) ?? []) {
+          modules.add(barrel)
+          scope.add(barrel)
+        }
+        for (const importer of imports.get(path) ?? []) scope.add(importer)
       }
-      for (const importer of imports.get(path) ?? []) scope.add(importer)
     }
     const names = new Set([...scope].map(stem))
     const tested = new Set(scope)
@@ -113,47 +120,126 @@ export const MOST_SCOPE_FILES = 6
 
 function readScopeStop(answer: string): unknown {
   try { return JSON.parse(answer) } catch {
-    // A builder often says what it looked at first: the notice also counts when it stands alone on the last line.
-    try { return JSON.parse(answer.trim().split('\n').at(-1)!) } catch { return undefined }
+    // Silent: a builder may put the notice after a short explanation on the last line.
+    const last = answer.trim().split('\n').at(-1)?.trim()
+    if (!last?.startsWith('{')) return
+    // Silent: an invalid last line may still be a prose scope request.
+    try { return JSON.parse(last) } catch { return undefined }
   }
 }
 
-/** A path inside the folder that is a file, or a new file in a folder that exists, never through a link. */
-function scopePath(folder: string, path: unknown): string | undefined {
+/** An existing or new file path inside the folder, with no symbolic links. */
+export function scopePath(folder: string, path: unknown): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
-  const root = resolve(folder)
-  let current = resolve(root, path)
-  let leaf = true
-  let existing = false
-  while (current !== root) {
+  let current = resolve(folder)
+  const parts = path.split('/')
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part)
     try {
-      const stat = lstatSync(current)
-      if (stat.isSymbolicLink() || (leaf ? !stat.isFile() : !stat.isDirectory())) return
-      existing = true
-    } catch (error) {
-      if (existing || (error as NodeJS.ErrnoException).code !== 'ENOENT') return
-    }
-    current = dirname(current)
-    leaf = false
+      const stat = lstatSync(current, { throwIfNoEntry: false })
+      if (stat === undefined) return path
+      if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) return
+    // Silent: an inaccessible path cannot be added automatically.
+    } catch { return undefined }
   }
   return path
 }
 
-/**
- * Only a standalone scope stop can request more files for the same task: `{"action":"missing_allowed_file","file":…}`
- * or `{"action":"missing_allowed_file","files":[…]}` with up to MOST_SCOPE_FILES paths.
- * @returns the paths to add, or undefined when the answer is not a valid scope stop.
- */
-export function missingAllowedFiles(answer: string, folder: string, files: readonly string[]): string[] | undefined {
+export function scopePathList(paths: readonly unknown[]): string {
+  return paths.map(path => typeof path === 'string' ? JSON.stringify(path) : '(invalid path)').join(', ')
+}
+
+/** A scope addition is all-or-nothing. Both review and build use the same path rules. */
+export function scopeExpansion(
+  asked: readonly unknown[], folder: string, files: readonly string[], project?: Project,
+): { added: string[] } | { error: string } {
+  if (asked.length > MOST_SCOPE_FILES) {
+    return { error: `Adding more than ${MOST_SCOPE_FILES} files needs your decision. Requested paths are ${scopePathList(asked)}.` }
+  }
+  const checked = validateScopePaths(asked, folder, project)
+  return 'error' in checked ? checked : { added: checked.paths.filter(path => !files.includes(path)) }
+}
+
+export function validateScopePaths(asked: readonly unknown[], folder: string, project?: Project): { paths: string[] } | { error: string } {
+  const invalid = asked.filter(path => scopePath(folder, path) === undefined
+    || (project !== undefined && typeof path === 'string' && sensitiveMergePath(project, path)))
+  if (invalid.length > 0) {
+    return { error: `The request includes an invalid file path or a protected path (${scopePathList(invalid)}). Requested paths are ${scopePathList(asked)}.` }
+  }
+  return { paths: [...new Set(asked as string[])] }
+}
+
+function prosePaths(text: string): string[] {
+  const pathLike = /[/\\]|\.[\p{L}\p{N}_-]+(?:$|:)|^(?:README|LICENSE|Makefile|Dockerfile|Gemfile|Rakefile|Procfile)$/iu
+  const tokens = /`([^`\r\n]+)`|"([^"\r\n]+)"|“([^”\r\n]+)”|(?<!\w)'([^'\r\n]+)'|[^\s`"“”'()\[\]{},;!?<>*]+/g
+  return Array.from(text.matchAll(tokens), ([token, code, double, curly, single]) => code ?? double ?? curly ?? single ?? token.replace(/\.$/, ''))
+    .filter(path => pathLike.test(path))
+}
+
+/** Keep safe suggested files available when an unscoped task gets a file-scope retry. */
+export function suggestedScopeFiles(prompt: string, folder: string, project?: Project): string[] {
+  const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
+  return line === undefined ? [] : prosePaths(line).filter(path =>
+    scopePath(folder, path) !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
+}
+
+function proseScopePaths(answer: string): string[] | undefined {
+  const needsFiles = /\b(?:needs?|requires?)\b(?!\s+(?:to (?:run|rerun|execute|verify|know|decide)|running|rerunning|executing|verifying)\b)/i
+  const neededFiles = /\b(?:(?:required|missing|additional) (?:allowed )?(?:files|paths)|(?:files|paths|are|is) (?:still )?(?:needed|required|missing))\b/i
+  const outsideScope = /\boutside (?:the |my )?(?:allowed|named|listed|permitted|file scope|scope)\b/i
+  const needsEdits = /\b(?:without (?:editing|changing|updating|modifying|touching)|(?:must|would have to) (?:also )?(?:edit|change|update|modify|touch))\b/i
+  const noNeed = /\b(?:no (?:need|(?:changes|edits|files) (?:(?:are|were) )?needed)|(?:not|don't|doesn't|didn't) (?:need|require|needed|required)|(?:needed|required) no (?:changes|edits|files))\b/i
+
+  const paths: string[] = []
+  let inList = false
+  for (const line of answer.split(/\r?\n/)) {
+    if (line.trim() === '') continue
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+/.exec(line)
+    const text = line.slice(item?.[0].length ?? 0).trim()
+    if (inList && (item || /^(?:`[^`]+`|"[^"]+"|“[^”]+”|'[^']+'|\S+)$/.test(text))) {
+      const listed = prosePaths(text)
+      if (listed.length) {
+        paths.push(...listed)
+        continue
+      }
+    }
+    inList = false
+    for (const clause of text.split(/[.!?;](?=\s|$)|\s+but\s+|\s+and\s+(?=(?:I )?(?:need|must)\b)/i)) {
+      if (noNeed.test(clause) || !(needsFiles.test(clause) || neededFiles.test(clause) || needsEdits.test(clause) || outsideScope.test(clause))) continue
+      paths.push(...prosePaths(clause))
+      inList = true
+    }
+  }
+  return paths.length ? paths : undefined
+}
+
+/** Read a structured scope stop or an explicit request for files in the builder's answer. */
+export function readMissingFilePaths(answer: string): unknown[] | undefined {
   const reply = readScopeStop(answer)
-  if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
-    || !('action' in reply) || reply.action !== 'missing_allowed_file') return
-  const asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
-  if (!Array.isArray(asked) || asked.length === 0 || asked.length > MOST_SCOPE_FILES) return
-  const paths = asked.map(path => scopePath(folder, path))
-  if (paths.some(path => path === undefined)) return
-  const added = [...new Set(paths as string[])].filter(path => !files.includes(path))
-  return added.length === 0 ? undefined : added
+  let asked: unknown
+  if (reply === undefined) {
+    asked = proseScopePaths(answer)
+  } else {
+    if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
+      || !('action' in reply) || reply.action !== 'missing_allowed_file') return
+    asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
+  }
+  if (!Array.isArray(asked)) return
+  const paths = asked.filter(path => !isShotManifestPath(path))
+  return paths.length > 0 ? paths : undefined
+}
+
+export function readMissingFileRequest(answer: string, folder: string, files: readonly string[], project?: Project): ReturnType<typeof scopeExpansion> | undefined {
+  const asked = readMissingFilePaths(answer)
+  if (asked === undefined) return
+  const request = scopeExpansion(asked, folder, files, project)
+  return 'error' in request || request.added.length > 0 ? request : undefined
+}
+
+/** The validated paths to add, if any. */
+export function missingAllowedFiles(answer: string, folder: string, files: readonly string[]): string[] | undefined {
+  const request = readMissingFileRequest(answer, folder, files)
+  return request && 'added' in request ? request.added : undefined
 }
 
 /** One missing file, for callers that ask for a single path. */

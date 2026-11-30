@@ -33,6 +33,11 @@ import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 export const MAX_BUILDER_LIMIT = 25
+export const DEFAULT_CLEANUP_GRACE_HOURS = 24
+
+export function isCleanupGraceHours(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
@@ -224,6 +229,10 @@ export interface Project {
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
   checkMinutes?: number
+  /** Reclaim finished task folders on the computers that built them. On by default. */
+  cleanupFinishedTasks?: boolean
+  /** Hours to keep a merged task's checkout and local branch after it reaches Done. */
+  cleanupGraceHours?: number
   merger?: { nodeId: string; agentId: string; name: string }
   router?: {
     nodeId: string
@@ -259,7 +268,7 @@ export interface Project {
 export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims' | 'alternate'>
 
 /** The decisions a reviewer may hand to the person. */
-export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+export type ReviewDecision = 'money' | 'security' | 'direction' | 'data' | 'scope'
 
 export interface TaskAttempt {
   attemptId: string
@@ -306,6 +315,11 @@ export interface ReviewRecord {
   look?: string
   /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
   decision?: ReviewDecision
+  /** The owner's file scope and the additional paths this review was asked to consider. */
+  scopeBasis?: string
+  scopeFiles?: string[]
+  /** The reviewer's explanation of why all the additional paths are needed. */
+  scopeReason?: string
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
@@ -680,6 +694,8 @@ export interface Task {
   /** The computer whose agent does the task, and its name as last known. */
   ownerNode?: string
   ownerName?: string
+  /** Increases when the task gets a new owner. */
+  ownerCounter?: number
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
   placement?: { at: number }
@@ -866,6 +882,12 @@ export interface KnowledgeNoteView {
   updatedAt: number
   /** Where it came from: `person`, `task:<id>`, `agent:<id>`… */
   source?: string
+  /** Local review of a synced note. Older sync records may lack the computer's identity. */
+  review?: {
+    computer?: { id: string; name?: string }
+    /** The version the person must review before accepting it. */
+    pendingRevision?: string
+  }
   excerpt: string
   links?: { scopeId: string; id: string }[]
   backlinks?: { scopeId: string; id: string }[]
@@ -914,6 +936,7 @@ export interface GitStatus {
 
 /** A pull request on GitHub. */
 export interface GitPullRequest {
+  baseRefName?: string
   headRefOid?: string
   mergedAt?: string | null
   mergedBy?: string | null
@@ -970,6 +993,7 @@ export interface PlanTask {
   files?: string[]
   /** Plan tasks this one starts after. */
   deps: string[]
+  waitReasons?: Record<string, string>
   /** The computer that does it, and its agent; with no agent, Sparky there picks one. */
   ownerNode?: string
   ownerName?: string
@@ -1040,7 +1064,7 @@ export interface TaskRepair {
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
   | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
-  | { kind: 'drop-wait'; label: string; parentId: string }
+  | { kind: 'drop-wait'; label: string; parentId: string; blockerId?: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
 
@@ -1102,6 +1126,7 @@ export interface PlannedTask {
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & {
+  waitNote?: string
   pin?: boolean
   outsideWaits?: { projectId: string; task: string }[]
 }
@@ -1680,6 +1705,13 @@ export interface ComputerVersion {
   updateError?: string
 }
 
+export interface QueuedLinkedCall {
+  status: 'queued'
+  id: string
+  computer: string
+  message: string
+}
+
 export interface NodeView extends ComputerVersion {
   encrypted?: boolean
   id: string
@@ -1698,6 +1730,8 @@ export interface NodeView extends ComputerVersion {
   builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
+  /** Send-backs waiting for this computer, or refused by it. */
+  taskChanges?: Array<{ taskId: string; error?: string }>
 }
 
 /** Whether other devices can reach this computer, and how. */
@@ -1987,6 +2021,9 @@ export type InboxProposal = {
   card?: Extract<import('./sparky-status').SparkyCard, { kind: 'proposal' }>
 }
 
+/** The destination is available when this client can configure outgoing notices. */
+export type NoticeSettings = NoticePrefs & { webhookUrl?: string | null }
+
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
   inbox: {
@@ -1996,7 +2033,7 @@ export interface PerkosApi {
   /** System notice diagnostics on this computer. */
   reports: { digest(projectId?: string, sinceMs?: number): Promise<Digest[]>; dailyHour(): Promise<number | null>; setDailyHour(hour: number | null): Promise<number | null> }
   windows: { open(projectId: string): Promise<void> }
-  notices: { test(): Promise<void>; prefs(): Promise<NoticePrefs>; setPrefs(patch: Partial<NoticePrefs>): Promise<NoticePrefs> }
+  notices: { test(): Promise<void>; prefs(): Promise<NoticeSettings>; setPrefs(patch: Partial<NoticeSettings>): Promise<NoticeSettings> }
   bots: {
     list(): Promise<Bot[]>
     checkAccess(id: string, projectId?: string): Promise<void>
@@ -2049,7 +2086,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */
@@ -2217,7 +2254,7 @@ export interface PerkosApi {
     runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
-    sendBack(id: string, note: string): Promise<void>
+    sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
@@ -2366,7 +2403,7 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string): Promise<void>
+    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */
@@ -2392,6 +2429,8 @@ export interface PerkosApi {
     /** The scope's overview: its `_index.md` text. */
     overview(scopeId: string): Promise<string>
     write(scopeId: string, draft: KnowledgeDraft): Promise<KnowledgeNoteView>
+    /** Accept the version of a synced note shown in this computer's window. */
+    accept(scopeId: string, noteId: string, revision: string): Promise<KnowledgeNote>
     /** The whole scope as one Markdown document, to give to an agent anywhere. */
     export(scopeId: string): Promise<string>
     /** Move a note to the folder's trash. */

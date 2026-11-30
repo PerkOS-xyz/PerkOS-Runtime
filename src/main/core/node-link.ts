@@ -13,7 +13,7 @@ import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
-import { linkedTimeout } from '../../shared/linked-timeout'
+import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -22,6 +22,7 @@ import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
+const WATCH_MS = 5_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 const POSITION_SAVE_MS = 5_000
@@ -72,7 +73,9 @@ export interface LinkOptions {
 interface Message {
   seq?: number
   event?: CoreEvent
-  peerLink?: { version?: string; at?: number }
+  peerLink?: { version?: string; at?: number; queuedCalls?: boolean }
+  eventChunk?: string
+  lastChunk?: boolean
   permissionEnded?: number | null
   linkEnded?: unknown
   hello?: { seq: number; boot?: string }
@@ -83,6 +86,9 @@ interface Message {
   result?: unknown
   error?: string
 }
+
+/** Failed to deliver a call or receive its reply. A remote refusal is a plain Error. */
+export class LinkUnavailable extends Error {}
 
 export class NodeLink {
   private socket: WebSocket | undefined
@@ -99,6 +105,11 @@ export class NodeLink {
   private stopped = false
   private round = 0
   private closeLink?: (reason: LinkEnd) => void
+  private callQueueSupported?: boolean
+
+  get supportsQueuedCalls(): boolean | undefined {
+    return this.open ? this.callQueueSupported : undefined
+  }
 
   /**
    * @param url - the other computer's address, such as http://100.64.0.2:3170.
@@ -141,9 +152,14 @@ export class NodeLink {
   /** Connect, and stay connected until `stop`. */
   start(): void {
     this.stopped = false
+    let checkedAt = performance.now()
     this.watchdog = setInterval(() => {
-      if (this.open && Date.now() - this.heard > (this.options.silenceMs ?? SILENCE_MS)) this.closeLink?.('silence')
-    }, 5_000)
+      const now = performance.now()
+      if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
+        this.closeLink?.('silence')
+      }
+      checkedAt = now
+    }, WATCH_MS)
     this.watchdog.unref()
     this.connect()
   }
@@ -178,23 +194,27 @@ export class NodeLink {
    * oversight, only passed as undefined on purpose, for a message that waited since before computers said who asks.
    * @returns what it returned; rejects with its error, or when the link is down.
    */
-  async call<T>(method: string, args: unknown[], asking: Asking | undefined): Promise<T> {
-    return timed('NodeLink.call', async () => this.callSocket<T>(method, args, asking))
+  async call<T>(method: string, args: unknown[], asking: Asking | undefined, requestId?: string): Promise<T> {
+    return timed('NodeLink.call', async () => this.callSocket<T>(method, args, asking, requestId))
   }
 
-  private async callSocket<T>(method: string, args: unknown[], asking: Asking | undefined): Promise<T> {
+  private async callSocket<T>(method: string, args: unknown[], asking: Asking | undefined, requestId: string | undefined): Promise<T> {
     const socket = this.socket
-    if (socket === undefined || socket.readyState !== WebSocket.OPEN) throw new Error('Not connected.')
+    if (socket === undefined || socket.readyState !== WebSocket.OPEN) throw new LinkUnavailable('Not connected.')
     return new Promise<T>((resolve, reject) => {
       const id = this.nextId++
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(Object.assign(new Error(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
-      }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
+        reject(Object.assign(new LinkUnavailable(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
+      }, CALL_MS + LINK_LAG_ALLOWANCE_MS + (method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS : 0))
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
       try {
-        socket.send(JSON.stringify({ id, method, args, ...(asking === undefined ? {} : { as: asking }) }))
+        socket.send(JSON.stringify({ id, method, args, as: asking, requestId }), error => {
+          if (!error || !this.pending.delete(id)) return
+          clearTimeout(timer)
+          reject(new LinkUnavailable(error.message))
+        })
       } catch (error) {
         clearTimeout(timer)
         this.pending.delete(id)
@@ -361,13 +381,15 @@ export class NodeLink {
   private dial(target: string, byToken: boolean, key?: PublicJwk, agent?: PinnedLinkAgent, learnedPort?: number): void {
     const startedAt = Date.now()
     const started = performance.now()
-    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
+    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000,
+      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1' }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
     const connected = (handshake?: LinkHandshake): void => {
       if (reported) return
       reported = true
+      this.callQueueSupported ??= false
       clearTimeout(handshakeTimer)
       this.on.connected?.(handshake)
     }
@@ -381,6 +403,7 @@ export class NodeLink {
       if (this.socket === socket) {
         this.socket = undefined
         this.closeLink = undefined
+        this.callQueueSupported = undefined
       }
       if (opened) {
         connected()
@@ -400,25 +423,41 @@ export class NodeLink {
       if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
       opened = true
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
-      this.heard = Date.now()
+      this.heard = performance.now()
       this.attempt = 0
       this.on.state(true, agent !== undefined)
     })
+    let chunks: string[] = []
+    let chunkChars = 0
     socket.on('message', raw => {
       if (this.socket !== socket) return
-      this.heard = Date.now()
-      this.receive(String(raw), data => {
+      this.heard = performance.now()
+      const handshake = (data: Message): void => {
         if (reported) return
         const peer = data.peerLink
         if (peer != null && typeof peer === 'object') {
+          this.callQueueSupported = peer.queuedCalls === true
           const at = Date.now()
           socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.() } }))
           connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
         } else if (data.hello !== undefined || data.reset === true) connected()
+      }
+      this.receive(String(raw), handshake, (part, last) => {
+        chunkChars += part.length
+        if (part.length === 0 || part.length > LINK_EVENT_CHARS || chunkChars > 100 * 1024 * 1024) {
+          this.closeLink?.('socket-error')
+          return
+        }
+        chunks.push(part)
+        if (!last) return
+        const event = chunks.join('')
+        chunks = []
+        chunkChars = 0
+        this.receive(event, handshake)
       })
     })
     socket.on('ping', () => {
-      this.heard = Date.now()
+      if (this.socket === socket) this.heard = performance.now()
     })
     socket.on('unexpected-response', (request, response) => {
       request.destroy()
@@ -445,7 +484,7 @@ export class NodeLink {
     })
   }
 
-  private receive(raw: string, handshake: (data: Message) => void): void {
+  private receive(raw: string, handshake: (data: Message) => void, chunk?: (part: string, last: boolean) => void): void {
     let data: Message
     try {
       data = JSON.parse(raw) as Message
@@ -453,6 +492,10 @@ export class NodeLink {
       return
     }
     if (typeof data !== 'object' || data === null) return
+    if (typeof data.eventChunk === 'string') {
+      chunk?.(data.eventChunk, data.lastChunk === true)
+      return
+    }
     if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
@@ -526,7 +569,7 @@ export class NodeLink {
   private failPending(reason: string): void {
     for (const waiting of this.pending.values()) {
       clearTimeout(waiting.timer)
-      waiting.reject(new Error(reason))
+      waiting.reject(new LinkUnavailable(reason))
     }
     this.pending.clear()
   }

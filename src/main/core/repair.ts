@@ -28,12 +28,13 @@ import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, wai
 import { sparkyOf } from '../../shared/setup'
 import { wasMerged } from '../../shared/leftover'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
-import { isStoppedTask } from '../../shared/needs-you'
+import { canOfferDropWait, isStoppedTask, MANY_WAITING_TASKS, stoppedTaskWaiters, waitingTasksLine } from '../../shared/needs-you'
 import { splitParts } from '../../shared/tasks'
 import type { Initiator } from '../../shared/initiator'
 import { git, type TaskPushRepair } from './git'
 import { projectScope, TASK } from './board'
 import { outsideWaitTarget } from './outside-waits'
+import type { BoardPass, PassWrite } from './projects'
 import type {} from './bots'
 import type {} from './chats'
 import type {} from './coordinator'
@@ -130,7 +131,7 @@ export class Repair extends Service {
 
   /** Look at every project once; a look asked for during one shares it. */
   pass(): Promise<void> {
-    this.looking ??= Promise.resolve().then(() => this.look()).finally(() => { this.looking = undefined })
+    this.looking ??= Promise.resolve().then(() => this.ctx.projects.batchBoardChanges(() => this.look())).finally(() => { this.looking = undefined })
     return this.looking
   }
 
@@ -152,20 +153,21 @@ export class Repair extends Service {
   private async look(): Promise<void> {
     if (this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
-    const projects = this.ctx.projects.list()
-    for (const project of projects) {
+    const boards = this.ctx.projects.boardSnapshot()
+    const writes: PassWrite[] = []
+    for (const entry of boards.values()) {
+      const { project, tasks: board, byId } = entry
       // Split tasks whose parts are done, and questions whose cause ended, for the ones no board change announces.
-      this.ctx.get('coordinator')?.finishSplits(project.id)
-      this.ctx.get('coordinator')?.settle(project.id)
-      this.carryRequests(project, self)
-      await this.ctx.work.recheckBase(project.id)
-      const board = this.ctx.projects.board(project.id)
+      this.ctx.get('coordinator')?.finishSplits(project.id, board)
+      this.ctx.get('coordinator')?.settle(project.id, entry)
+      this.carryRequests(project, self, byId, writes)
+      await this.ctx.work.recheckBase(project.id, entry)
       const now = Date.now()
       const budget = { today: repairsToday(board, now) }
       const noticeAt = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
       for (const task of board) {
         if (task.ownerNode !== self) continue
-        if (task.status === 'Review') {
+        if (task.status === 'Review' && this.ctx.projects.currentBoardTask(project.id, task.id) === task) {
           if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.mergeRequest?.reason === MERGE_CARD_CONFLICT) {
             if (project.selfRepair !== false) await this.repairMergeCard(project, task, now)
           } else {
@@ -176,12 +178,13 @@ export class Repair extends Service {
                 this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: error })
               }
             }
-            await this.stuckReview(project, task, noticeAt, budget, now)
+            await this.stuckReview(project, task, noticeAt, budget, now, board)
           }
         }
       }
     }
-    this.askAboutWaits(projects, self, Date.now())
+    this.askAboutWaits(boards, self, Date.now())
+    this.ctx.projects.writePass(writes)
   }
 
   private async repairMergeCard(project: Project, task: Task, now: number): Promise<void> {
@@ -244,7 +247,7 @@ export class Repair extends Service {
     }
   }
 
-  private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number): Promise<void> {
+  private async stuckReview(project: Project, task: Task, noticeAt: Map<string, string>, budget: { today: number }, now: number, board: readonly Task[]): Promise<void> {
     if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'person' && task.reviewNotice === 'Person decided.') return
     const notice = task.reviewNotice
     if (notice === undefined || isWorkRetryNotice(notice) || task.reviewAttempt !== undefined || task.reviews?.some(review => review.state === 'queued' || review.state === 'reviewing')) return
@@ -301,7 +304,7 @@ export class Repair extends Service {
       const why = !canRepairTask(true, repair) ? `Sparky already moved it ${repair.count} times` : `Sparky made ${REPAIR_PER_DAY} repairs in this project today`
       return this.askPerson(task, repair, signature, `Still stuck: ${exit.reason}`, { kind: 'review-again', label: 'Review it again' }, `${why}, so it is yours now.\n\n${notice}`, stood)
     }
-    if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now, since)) budget.today += 1
+    if (this.act(project, task, exit as ReviewExit & { kind: RepairKind }, repair, signature, now, since, board)) budget.today += 1
   }
 
   private retryAfterLimitRaise(task: Task): void {
@@ -329,7 +332,7 @@ export class Repair extends Service {
   }
 
   /** @returns whether Sparky did something. */
-  private act(project: Project, task: Task, exit: ReviewExit & { kind: RepairKind }, repair: TaskRepair, signature: string, now: number, since: number): boolean {
+  private act(project: Project, task: Task, exit: ReviewExit & { kind: RepairKind }, repair: TaskRepair, signature: string, now: number, since: number, board: readonly Task[]): boolean {
     const started = performance.now()
     const duration = () => Math.round(performance.now() - started)
     const note = `${CARD[exit.kind]}: ${exit.reason}.`
@@ -357,7 +360,7 @@ export class Repair extends Service {
       }
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
-      const mainChanges = exit.reason === 'checks failed' ? this.mergesSinceReview(task) : ''
+      const mainChanges = exit.reason === 'checks failed' ? this.mergesSinceReview(task, board) : ''
       const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''))
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${mainChanges}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
@@ -371,10 +374,10 @@ export class Repair extends Service {
     return true
   }
 
-  private mergesSinceReview(task: Task): string {
+  private mergesSinceReview(task: Task, board: readonly Task[]): string {
     const reviewedAt = task.reviewedAt
     if (reviewedAt === undefined) return ''
-    const merged = this.ctx.projects.board(task.projectId)
+    const merged = board
       .filter(other => other.id !== task.id && other.status === 'Done' && wasMerged(other))
       .map(other => ({ task: other, doneAt: other.statusAt ?? other.mergeRequest?.mergedAt ?? other.updatedAt }))
       .filter(other => other.doneAt > reviewedAt)
@@ -426,24 +429,34 @@ export class Repair extends Service {
   }
 
   /** After repairs finish, ask once from the computer that owns the waiting task. */
-  private askAboutWaits(projects: readonly Project[], self: string, now: number): void {
+  private askAboutWaits(boards: BoardPass, self: string, now: number): void {
     const coordinator = this.ctx.get('coordinator')
     if (coordinator === undefined) return
-    const projectIds = new Set(projects.map(project => project.id))
     const times = new Map<string, Map<string, number>>()
+    const sinceStopped = (task: Task): number | undefined => {
+      let inProject = times.get(task.projectId)
+      if (inProject === undefined) {
+        inProject = this.stopTimes(task.projectId)
+        times.set(task.projectId, inProject)
+      }
+      return inProject.get(task.id)
+    }
     const version = this.version()
-    for (const project of projects) {
-      const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+    for (const { project, tasks, byId: board } of boards.values()) {
+      const waiters = stoppedTaskWaiters(tasks)
+      const large = [...waiters].filter(([, children]) => children.size >= MANY_WAITING_TASKS)
+        .sort(([, a], [, b]) => b.size - a.size)
       const open = new Map(coordinator.messages(project.id).filter(message => message.from === self && message.ok !== true
         && message.kind === 'question' && message.to === 'person' && message.taskId !== undefined
         && (message.action?.kind === 'drop-wait' || (message.action === undefined && message.text.startsWith(WAIT_QUESTION))))
         .map(message => [message.taskId, message]))
       for (const task of board.values()) {
-        if (task.ownerNode !== self) continue
+        const waitingHere = task.ownerNode === self
+        if (!waitingHere && (task.ownerNode ?? task.createdOn) !== self) continue
         const question = open.get(task.id)
         const canAsk = project.selfRepair !== false && task.status === 'Backlog'
           && (Boolean(task.parents?.length) || Boolean(task.outsideWaits?.length))
-        if (!canAsk && question === undefined) continue
+        if ((!canAsk && question === undefined) || this.ctx.projects.currentBoardTask(project.id, task.id) !== task) continue
         const targets: { parent: Task; name: string }[] = []
         if (task.status === 'Backlog' && (project.selfRepair !== false || question !== undefined)) {
           for (const id of task.parents ?? []) {
@@ -451,32 +464,50 @@ export class Repair extends Service {
             if (parent !== undefined) targets.push({ parent, name: label(parent) })
           }
           for (const wait of task.outsideWaits ?? []) {
-            const parent = outsideWaitTarget(this.ctx, projectIds, wait)
+            const parent = outsideWaitTarget(boards, wait)
             if (parent !== undefined && parent !== 'unknown') targets.push({ parent, name: wait.label })
           }
         }
         const stopped = targets.filter(({ parent }) => isStoppedTask(parent)
-          && (parent.dispatchState !== 'held' || splitParts(parent, this.ctx.projects.board(parent.projectId)).length === 0))
+          && (parent.dispatchState !== 'held' || splitParts(parent, boards.get(parent.projectId)?.tasks ?? []).length === 0))
+        const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+        const offer = canAsk ? large.flatMap(([blockerId, children]) => {
+          const blocker = board.get(blockerId)!
+          return targets.flatMap(({ parent }) => {
+            if (parent.projectId !== project.id || !canOfferDropWait(task, parent, blockerId, children)) return []
+            const since = sinceStopped(blocker) ?? blocker.statusAt ?? blocker.updatedAt
+            const signature = repairSignature(task.id, 'drop-blocked-wait', parent.id, blockerId, String(since))
+            return repair.done.includes(signature) ? [] : [{ blocker, parent, count: children.size, signature, since }]
+          })
+        })[0] : undefined
         if (question !== undefined) {
           const action = question.action
-          if (stopped.some(({ parent, name }) => action?.kind === 'drop-wait' ? parent.id === action.parentId : question.text === waitQuestion(name))) continue
-          coordinator.close(project.id, question.id, 'The task no longer waits on that stop.')
+          if (action?.kind === 'drop-wait' && action.blockerId !== undefined) {
+            const parent = board.get(action.parentId)
+            if (parent !== undefined && canOfferDropWait(task, parent, action.blockerId, waiters.get(action.blockerId))) continue
+          } else if (offer === undefined && stopped.some(({ parent, name }) =>
+            action?.kind === 'drop-wait' ? parent.id === action.parentId : question.text === waitQuestion(name))) continue
+          coordinator.close(project.id, question.id, offer === undefined ? 'The task no longer waits on that stop.' : 'Sparky updated the offer.')
         }
-        if (!canAsk || stopped.length === 0) continue
-        const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+        if (offer !== undefined) {
+          const { blocker, parent, count, signature, since } = offer
+          const title = blocker.code ?? blocker.name
+          this.askPerson(task, repair, signature, `${title} is stopped and ${waitingTasksLine(count)}. Drop the wait for ${parent.code ?? parent.name}?`,
+            { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id, blockerId: blocker.id },
+            'The two tasks list no shared files. Keep the wait if this task needs the other task’s result.',
+            { reason: 'waits behind a task holding several others', since })
+          continue
+        }
+        if (!waitingHere || !canAsk || stopped.length === 0) continue
         for (const { parent, name } of stopped) {
-          let inProject = times.get(parent.projectId)
-          if (inProject === undefined) {
-            inProject = this.stopTimes(parent.projectId)
-            times.set(parent.projectId, inProject)
-          }
-          const since = inProject.get(parent.id)
+          const since = sinceStopped(parent)
           if (since === undefined || now - since < PARENT_STUCK_MS) continue
           const signature = repairSignature(task.id, 'drop-wait', parent.id, String(since))
           if (repair.done.includes(signature) || repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id))
             || (task.repair !== undefined && repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id, task.repair.version)))) continue
           // The existing button removes same-project waits on tasks in Review.
           const canDrop = parent.projectId === project.id && parent.status === 'Review'
+            && (waiters.get(parent.id)?.size ?? 0) < MANY_WAITING_TASKS
           const reason = parent.dispatchState === 'failed' || parent.dispatchState === 'held' ? parent.error : parent.reviewNotice
           this.askPerson(task, repair, signature,
             canDrop ? `Waits for ${name}, stuck in Review for ${hours(now - since)}` : waitQuestion(name),
@@ -513,7 +544,7 @@ export class Repair extends Service {
   }
 
   /** Reviews the person asked for on a computer that does not own the task. */
-  private carryRequests(project: Project, self: string): void {
+  private carryRequests(project: Project, self: string, tasks: ReadonlyMap<string, Task>, writes: PassWrite[]): void {
     const scope = projectScope(project.id)
     for (const message of this.ctx.oplog.list(scope, MESSAGE)) {
       const fields = message.fields
@@ -521,14 +552,14 @@ export class Repair extends Service {
       const action = fields['action'] as { kind?: string; nodeId?: string } | undefined
       if (action?.kind === 'keep-latest' && action.nodeId === self) {
         this.ctx.nodes.keepLatest(true)
-        this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
+        writes.push({ scope, entity: MESSAGE, id: message.id, fields: { carried: true } })
         continue
       }
       if (typeof fields['taskId'] !== 'string') continue
       if (project.selfRepair === false) continue
-      const task = this.ctx.projects.task(fields['taskId'])
+      const task = tasks.get(fields['taskId'])
       if (task === undefined || task.ownerNode !== self) continue
-      this.ctx.oplog.write(scope, MESSAGE, message.id, { carried: true })
+      writes.push({ scope, entity: MESSAGE, id: message.id, fields: { carried: true } })
       this.reviewAgain(task)
     }
   }

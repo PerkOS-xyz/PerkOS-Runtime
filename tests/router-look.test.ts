@@ -20,7 +20,7 @@ import * as router from '../src/main/plugins/router'
 import type { NodeView, Project } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import type { LogEntry } from '../src/shared/logs'
-import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { EXPIRED_TASK_LEASE_RULE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { projectWithCheckout, sharedData } from './shared-data'
 
 const remote = 'linked'
@@ -129,6 +129,47 @@ it('keeps a task local when the destination cannot confirm its advertised folder
   expect(call).toHaveBeenCalledWith(remote, 'projects.folderReady', [projectId, ctx.projects.folderOrigin(projectId)], BY_ITSELF)
   expect(ctx.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, placement: waiting.placement })
   expect(lines('router.placed')).toEqual([])
+})
+
+it.each(['answers later', 'is stopped'])('retries a start after a busy folder check unless the task %s', async outcome => {
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  const call = vi.spyOn(ctx.nodes, 'call')
+  let answers = false
+  call.mockImplementation(async (_id, method) => method === 'projects.folderReady' && !answers
+    ? new Promise(() => {})
+    : true)
+  try {
+    const waiting = task(remote)
+    const started = expect(api.handlers['tasks.start']!(waiting.id)).rejects.toThrow(
+      /^Linked is busy and hasn’t confirmed its project folder yet\. The start will retry automatically\.$/)
+    await advance(19_999)
+    expect(call.mock.calls.filter(([, method]) => method === 'projects.folderReady')).toHaveLength(2)
+    expect(call.mock.calls.some(([, method]) => method === 'tasks.start')).toBe(false)
+    await advance(1)
+    await started
+    await expect(api.handlers['tasks.buildWaits']!(projectId)).resolves.toMatchObject({
+      [waiting.id]: { ownerNode: remote, notice: expect.stringContaining('will retry automatically') },
+    })
+    if (outcome === 'is stopped') await api.handlers['tasks.stop']!(waiting.id)
+    answers = true
+    await advance(5_000)
+    expect(call.mock.calls.filter(([, method]) => method === 'tasks.start')).toHaveLength(outcome === 'is stopped' ? 0 : 1)
+  } finally {
+    api.dispose()
+  }
+})
+
+it('shows the Folders notice as soon as the remote computer rules out its checkout', async () => {
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(false)
+  try {
+    const waiting = task(remote)
+    await expect(api.handlers['tasks.start']!(waiting.id)).rejects.toThrow(/has no checked folder.*Choose it in the project’s Folders/)
+    await advance(25_000)
+    expect(call.mock.calls).toEqual([[remote, 'projects.folderReady', [projectId, ctx.projects.folderOrigin(projectId)], BY_ITSELF]])
+  } finally {
+    api.dispose()
+  }
 })
 
 it.each([false, true])('skips an excluded remote computer (has parent: %s)', async hasParent => {
@@ -391,17 +432,31 @@ it('journals a move once and leaves the board and shared log unchanged over ten 
   expect(write).not.toHaveBeenCalled()
 })
 
-it('drops four-second answers, reports the second miss once, and resets on recovery', async () => {
+it('accepts status that arrives after a short main-thread pause', async () => {
+  chooseRouter()
+  fullOwner()
+  task()
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => {
+    await new Promise(resolve => setTimeout(resolve, 5_100))
+    return status()
+  })
+  await advance(5_400)
+  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 5_100, unanswered: [] })
+  expect(lines('router.would_move')).toHaveLength(1)
+  expect(lines('router.unreachable')).toHaveLength(0)
+})
+
+it('drops answers beyond the lag allowance, reports the second miss once, and resets on recovery', async () => {
   chooseRouter()
   fullOwner()
   task()
   const late = async () => {
-    await new Promise(resolve => setTimeout(resolve, 4_000))
+    await new Promise(resolve => setTimeout(resolve, 10_000))
     return status()
   }
   const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(late)
-  await advance(3_300)
-  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 3_000, unanswered: [remote] })
+  await advance(9_300)
+  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 9_000, unanswered: [remote] })
   expect(ctx.router.overview().statuses[remote]).toBeUndefined()
   expect(ctx.router.overview().projects[0]?.whyNot[remote]).toBe('not answering')
   expect(lines('router.unreachable')).toHaveLength(0)
@@ -469,9 +524,11 @@ it('coalesces ten board changes in one second', async () => {
     task()
     await advance(100)
   }
-  expect(call).not.toHaveBeenCalled()
-  await advance(4_000)
   expect(call).toHaveBeenCalledTimes(1)
+  await advance(1_999)
+  expect(call).toHaveBeenCalledTimes(1)
+  await advance(1_001)
+  expect(call).toHaveBeenCalledTimes(2)
 })
 
 it('journals how long a remote task waited after its last parent finished', async () => {
@@ -497,7 +554,7 @@ it('journals a kept task only after two minutes and once per reason', async () =
   expect(lines('router.kept')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner can start it' } }])
 })
 
-it('asks the full owner to hand over a task and lets the destination scheduler start it', async () => {
+it.each(['full computer', 'busy agent'] as const)('hands over a ready task from a %s and starts it at the destination', async blocker => {
   const owner = await computer(join(dataDir, 'owner'))
   try {
     await owner.plugin(Roster)
@@ -526,9 +583,16 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     sync(ctx, owner)
     vi.spyOn(owner.nodes, 'call').mockImplementation(async (_id, method, args) =>
       createApi(ctx, { local: false, peer: other.id, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => {} }).handlers[method]!(...args))
-    const waiting = owner.projects.createTask({ projectId, name: 'Waiting task', ownerNode: other.id })
-    const capacity = { cores: 1, limit: 1, running: 1, queued: 0 }
+    const suggested = owner.bots.create({ name: 'Suggested builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const assignment = { projectId, ownerNode: other.id, agentId: suggested.id }
+    const parent = owner.projects.createTask({ projectId, name: 'Parent task', ownerNode: other.id, pin: true })
+    const waiting = owner.projects.createTask({ ...assignment, name: 'Waiting task', parents: [parent.id], pin: false })
+    const pinned = owner.projects.createTask({ ...assignment, name: 'Fixed task', pin: true })
+    const started = owner.projects.createTask({ ...assignment, name: 'Previously started task', pin: false })
+    owner.oplog.write(scope, TASK, started.id, { firstStartedAt: Date.now() })
+    const capacity = { cores: 2, limit: blocker === 'full computer' ? 1 : 2, running: 1, queued: 0 }
     vi.spyOn(owner.work, 'builderStatus').mockReturnValue(capacity)
+    vi.spyOn(owner.work, 'busy').mockImplementation(id => id === suggested.id)
     sync(owner, ctx)
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...ctx.nodes.list()[0]!, id: other.id, name: other.name }])
     const local = ctx.router.status.bind(ctx.router)
@@ -543,17 +607,24 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
       return api.handlers[method]!(...args)
     })
     await advance(300)
+    expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
+    owner.projects.record(parent.id, { status: 'Done' })
+    sync(owner, ctx)
+    await advance(3_000)
+    const explanation = blocker === 'full computer' ? 'no free slot' : suggested.name
     expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([
       [other.id, 'router.handover', [waiting.id, expect.objectContaining({ ownerNode: self.id, agentId: builder.id }),
-        expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining('no free slot') })], BY_ITSELF],
+        expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining(explanation) })], BY_ITSELF],
     ])
     expect(owner.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, status: 'Backlog' })
+    expect(owner.projects.task(pinned.id)?.ownerNode).toBe(other.id)
+    expect(owner.projects.task(started.id)?.ownerNode).toBe(other.id)
     expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(other.id)
     expect(ctx.work.states()).toEqual([])
     expect(lines('router.would_move')).toEqual([])
     expect(lines('router.moved')).toMatchObject([{ taskId: waiting.id, data: {
       from: other.id, to: { nodeId: self.id, agentId: builder.id }, rule: 'only candidate',
-      text: expect.stringContaining('no free slot'), candidates: [{ nodeId: self.id }],
+      text: expect.stringContaining(explanation), candidates: [{ nodeId: self.id }],
     } }])
     expect(ctx.oplog.list(scope, 'chat-note')).toMatchObject([{ fields: { text:
       expect.stringContaining(`${waiting.code} moved from ${other.name} to ${builder.name} on ${self.name}:`),
@@ -622,14 +693,16 @@ it('journals a refusal once and leaves the task alone for five minutes', async (
   await advance(300)
   expect(handover).toHaveBeenCalledOnce()
   expect(lines('router.move_refused')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner refused' } }])
+  expect(ctx.router.overview().projects[0]?.waiting).toEqual([{ taskId: waiting.id, reason: 'Move to Linked failed: owner refused' }])
   await advance(299_999)
   expect(handover).toHaveBeenCalledOnce()
+  expect(ctx.router.overview().projects[0]?.waiting).toEqual([{ taskId: waiting.id, reason: 'Move to Linked failed: owner refused' }])
   await advance(15_001)
   expect(handover).toHaveBeenCalledTimes(2)
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(waiting.ownerNode)
 })
 
-it('times out a silent remote owner after three seconds', async () => {
+it('times out a silent remote owner after the lag allowance', async () => {
   chooseRouter(true)
   const waiting = task(remote)
   const local = ctx.router.status.bind(ctx.router)
@@ -641,7 +714,7 @@ it('times out a silent remote owner after three seconds', async () => {
     if (method === 'router.status') return { ...status(), working: 1 }
     return new Promise(() => {})
   })
-  await advance(3_299)
+  await advance(9_299)
   expect(lines('router.move_refused')).toEqual([])
   await advance(1)
   expect(lines('router.move_refused')).toMatchObject([{
@@ -745,6 +818,49 @@ it('restarts the silence clock on a reply and explains when there is no eligible
   expect(reclaim).not.toHaveBeenCalled()
 })
 
+it.each([false, true])('rechecks started leases after folder confirmation (renewal during confirmation %s)', async renewDuringConfirmation => {
+  chooseRouter(true)
+  fullOwner()
+  const owner = 'offline'
+  const stale = task(owner)
+  const renewed = task(owner)
+  const scope = projectScope(projectId)
+  const now = Date.now()
+  const old = now - TASK_LEASE_TAKEOVER_MS - 1
+  const renew = (item: typeof stale) => ctx.oplog.write(scope, TASK, item.id, {
+    [TASK_LEASE]: taskLease(owner, item.ownerCounter!, Date.now()),
+  })
+  ctx.oplog.write('global', 'node', remote, {
+    name: 'Linked', agents: [{ id: 'free', name: 'Free', runtime: 'fake', role: 'developer' }],
+  })
+  for (const item of [stale, renewed]) {
+    ctx.oplog.write(scope, TASK, item.id, {
+      status: 'In progress', dispatchState: 'working', firstStartedAt: old,
+      [TASK_LEASE]: taskLease(owner, item.ownerCounter!, old),
+    })
+  }
+  renew(renewed)
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  if (renewDuringConfirmation) {
+    vi.mocked(ctx.projects.computerFolderReady).mockImplementationOnce(async () => {
+      renew(stale)
+      return true
+    })
+  }
+  await advance(300)
+  if (renewDuringConfirmation) {
+    expect(ctx.projects.task(stale.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
+    expect(lines('router.moved')).toEqual([])
+  } else {
+    expect(ctx.projects.task(stale.id)).toMatchObject({
+      ownerNode: remote, ownerCounter: stale.ownerCounter! + 1, status: 'Backlog',
+    })
+    expect(lines('router.moved')).toMatchObject([{ taskId: stale.id, data: { rule: EXPIRED_TASK_LEASE_RULE } }])
+  }
+  expect(ctx.projects.task(renewed.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
+  expect(call.mock.calls.every(([id, method]) => id === remote && method === 'router.status')).toBe(true)
+})
+
 it('assigns an ownerless ready task once while another owner is briefly silent', async () => {
   const self = ctx.nodes.self()
   const eligible = ctx.bots.create({ name: 'Eligible builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
@@ -806,11 +922,11 @@ it('drops decisions from a slow look', async () => {
   task()
   const local = ctx.router.status.bind(ctx.router)
   vi.spyOn(ctx.router, 'status').mockImplementation(() => {
-    vi.setSystemTime(Date.now() + 5_001)
+    vi.setSystemTime(Date.now() + 11_001)
     return local()
   })
   vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
   await advance(300)
-  expect(entries).toMatchObject([{ event: 'router.slow', data: { durationMs: 5_001 } }])
+  expect(entries).toMatchObject([{ event: 'router.slow', data: { durationMs: 11_001 } }])
   expect(ctx.router.overview().lastLook).toBeUndefined()
 })

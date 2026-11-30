@@ -43,6 +43,38 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('scope generations and board review caches', () => {
+  it('patches an 850-task board when applying 300 changes with missing task codes and cycles', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Synced board' })
+      const scope = 'project:' + project.id
+      const cycleId = ctx.projects.currentCycleId(project.id)
+      ctx.oplog.writeBatch(scope, Array.from({ length: 750 }, (_, index) => ({
+        entity: 'task', id: 'local-' + index, fields: {
+          name: 'Local task', status: 'Backlog', createdAt: index,
+          code: 'TASK-' + (index + 1), allocation: 'TASK-' + (index + 1), cycleId,
+        },
+      })))
+      const remote = otherComputer()
+      for (let index = 0; index < 100; index++) {
+        remote.write(scope, 'task', 'remote-' + index, { name: 'Remote task', status: 'Backlog', createdAt: 750 + index })
+      }
+      const rebuilt = vi.spyOn(ctx.oplog, 'creators')
+      const changed = vi.fn()
+      ctx.on('board/changed', changed)
+      expect(ctx.oplog.apply(scope, remote.since(scope, {})).applied).toBe(300)
+      const board = ctx.projects.board(project.id)
+      expect(board).toHaveLength(850)
+      expect(board.at(-1)).toMatchObject({ id: 'remote-99', code: 'TASK-850', cycleId })
+      expect(rebuilt).not.toHaveBeenCalled()
+      const changes = Array.from({ length: 100 }, (_, index) => ({
+        topic: 'tasks', id: 'remote-' + index, fields: expect.arrayContaining(['name', 'status', 'createdAt', 'code', 'cycleId']),
+      }))
+      expect(changed).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, revision: expect.any(Number), changes: expect.arrayContaining(changes) })
+      expect(changed.mock.calls[0]?.[0].changes).toHaveLength(100)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('refreshes only changed reviews and keeps evidence out of board and task reads', async () => {
     const ctx = await core()
     try {

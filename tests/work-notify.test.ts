@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import type { Context } from '@deepseek-ai/cordis'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
+import type { CoordinationMessageView } from '../src/main/core/coordinator'
 import type { CoreEvent, Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
@@ -12,10 +16,94 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
 } }))
 import { notifyLinkRequests, notifyWork, showNotice } from '../src/main/notify'
 import { activeMergeStalls } from '../src/main/merge-stall'
+import { saveNoticeWebhookUrl, watchNoticeWebhook } from '../src/main/notices'
 import { MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
+import type { BoardNotice } from '../src/main/core/board-queue'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear(); onNotice.mockClear() })
+
+it('posts once per stop from the owner even when a desktop window is focused', async () => {
+  vi.useFakeTimers()
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-work-notify-'))
+  const address = 'https://notify.example.com/perkos'
+  saveNoticeWebhookUrl(dataDir, address)
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+  fetch.mockResolvedValueOnce(new Response(null, { status: 503 }))
+  const log = vi.fn()
+  const project = { id: 'p', name: 'Runtime', review: 'reviewer' }
+  const base: Task = { id: 't', code: 'TASK-42', projectId: 'p', ownerNode: 'owner', name: 'Check work', prompt: 'Private prompt',
+    status: 'In progress', priority: 'Medium', createdAt: 1, updatedAt: 1 }
+  let tasks: Task[] = [base]
+  let messages: CoordinationMessageView[] = []
+  const start = (id: string) => {
+    const ctx = new Context()
+    ctx.provide('nodes')
+    ctx.provide('projects')
+    ctx.provide('coordinator')
+    ctx.provide('profile')
+    ctx.provide('log')
+    ctx.set('nodes', { self: () => ({ id }), list: () => [{ id: id === 'owner' ? 'viewer' : 'owner' }] })
+    ctx.set('projects', { list: () => [project], project: () => project, board: () => tasks })
+    ctx.set('coordinator', { messages: () => messages })
+    ctx.set('profile', { noticePrefs: () => DEFAULT_NOTICE_PREFS })
+    ctx.set('log', { error: log })
+    watchNoticeWebhook(ctx, dataDir)
+    return ctx
+  }
+  const owner = start('owner')
+  const viewer = start('viewer')
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
+  const stop = notifyWork(owner, window as unknown as BrowserWindow)
+  const change = (task: Task): void => {
+    tasks = [task]
+    for (const ctx of [viewer, owner]) ctx.emit('board/changed', { projectId: project.id, revision: 1, changes: [{ topic: 'tasks', id: task.id }] })
+    vi.advanceTimersByTime(10_000)
+  }
+  const question = (next: CoordinationMessageView[]): void => {
+    messages = next
+    for (const ctx of [viewer, owner]) ctx.emit('board/changed', { projectId: project.id, revision: 1, changes: [{ topic: 'messages' }] })
+  }
+  try {
+    change({ ...base, status: 'Review', result: 'Ready for the reviewer agent.' })
+    change({ ...base, status: 'Review', reviewNotice: 'No reachable reviewer' })
+    expect(fetch).not.toHaveBeenCalled()
+    const review: Task = { ...base, status: 'Review', reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' }
+    change(review)
+    const check = (index: number, cause: string, action: string) => expect(fetch).toHaveBeenNthCalledWith(index, address, {
+      method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' }, signal: expect.any(AbortSignal),
+      body: JSON.stringify({ taskCode: 'TASK-42', cause, action }),
+    })
+    check(1, 'Stopped after 3 reviewer rounds', 'Review the task in PerkOS.')
+    question([{ id: 'question', from: 'viewer', fromName: 'Viewer', to: 'person', taskId: base.id, kind: 'question', text: 'What next?', ts: 2 }])
+    change({ ...review, reviewNotice: 'Sparky asked you about it.', updatedAt: 3 })
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    expect(log).toHaveBeenCalledExactlyOnceWith('app.notify', 'notice webhook', expect.objectContaining({ message: 'The notice webhook returned HTTP 503.' }), expect.objectContaining({ taskId: base.id }))
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(show).not.toHaveBeenCalled()
+
+    question([])
+    change(base)
+    const failed: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'The model is unavailable.', commandBlockId: 'first' }
+    change(failed)
+    check(2, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change({ ...failed, error: 'The model is still unavailable.', updatedAt: 4 })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    change({ ...failed, commandBlockId: 'second' })
+    check(3, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change(base)
+    change({ ...failed, commandBlockId: 'second' })
+    check(4, 'The model is unavailable.', 'Open the task in PerkOS to resolve the stop.')
+    change({ ...failed, commandBlockId: 'second', ownerNode: 'viewer' })
+    change({ ...failed, code: 'TASK-43', id: 'other-task', ownerNode: 'elsewhere' })
+    expect(fetch).toHaveBeenCalledTimes(4)
+  } finally {
+    stop()
+    await owner.fiber.dispose()
+    await viewer.fiber.dispose()
+    rmSync(dataDir, { force: true, recursive: true })
+  }
+})
 
 it('opens Devices when a system notice for a new link request is clicked', () => {
   vi.spyOn(console, 'info').mockImplementation(() => {})
@@ -60,13 +148,13 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   vi.spyOn(console, 'info').mockImplementation(() => {})
   let tasks: Task[] = ['a', 'b', 'c'].map(id => ({ id, projectId: 'p', name: id, prompt: '', status: 'Review', priority: 'Medium', result: 'Done', createdAt: 0, updatedAt: 0 }))
   const project = { id: 'p', name: 'Runtime changes', autoRun: true, reviewLimit: 4 }
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [project], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   let focused = true
   const send = vi.fn()
@@ -82,18 +170,18 @@ it('delivers startup, focused reminders, one hold transition, settlement, and di
   callbacks.get('projects/changed')!()
   vi.advanceTimersByTime(500)
   expect(show).toHaveBeenCalledTimes(2)
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   expect(show).toHaveBeenCalledTimes(2)
   tasks = tasks.map((task, index) => index === 0 ? { ...task, status: 'Done' } : task)
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   vi.advanceTimersByTime(30 * 60_000)
   expect(show).toHaveBeenCalledTimes(3)
   expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: expect.stringContaining('2 tasks have alerts') }))
   tasks = tasks.map(task => ({ ...task, status: 'Done' }))
-  callbacks.get('tasks/changed')!()
-  vi.advanceTimersByTime(500)
+  callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(10_000)
   expect(send).toHaveBeenLastCalledWith('perkos:event', expect.objectContaining({ text: undefined }))
   vi.advanceTimersByTime(60 * 60_000)
   expect(show).toHaveBeenCalledTimes(3)
@@ -109,17 +197,17 @@ it('tells a stopped task once when the lead asks the person about it and the esc
   const base: Task = { id: 't1', projectId: 'p', code: 'TASK-1', name: 't1', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
   let tasks: Task[] = [base]
   let messages: Array<Record<string, unknown>> = []
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => messages },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
-  const change = (): void => { callbacks.get('tasks/changed')!(); vi.advanceTimersByTime(500) }
+  const change = (): void => { callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] }); vi.advanceTimersByTime(10_000) }
   expect(show).toHaveBeenCalledTimes(0)
   // The task stops while the lead is still deciding it: nothing for the person yet.
   tasks = [{ ...base, dispatchState: 'failed', error: 'no model' }]
@@ -143,31 +231,30 @@ it('announces a blocked builder once and names it even in a grouped notice', () 
   const log = vi.spyOn(console, 'info').mockImplementation(() => {})
   const base: Task = { id: 't1', projectId: 'p', name: 'Build', prompt: '', status: 'In progress', priority: 'Medium', createdAt: 0, updatedAt: 0 }
   let tasks = [base, { ...base, id: 'review', status: 'Review' as const }]
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const window = { isDestroyed: () => false, isFocused: () => false, webContents: { send: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   try {
     const blocked: Task = { ...base, status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.', commandBlockId: 'run', commandAttempt: { id: 'run', denied: true, ran: false } }
     tasks = [blocked, tasks[1]!]
-    callbacks.get('tasks/changed')!()
-    vi.advanceTimersByTime(500)
+    callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+    vi.advanceTimersByTime(10_000)
     expect(log).toHaveBeenLastCalledWith('[notice] Shown', { title: '2 tasks have alerts in Runtime changes', body: 'Scout cannot run commands.' })
     tasks = [blocked]
-    callbacks.get('tasks/changed')!()
+    callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
     vi.advanceTimersByTime(60 * 60_000)
     expect(show).toHaveBeenCalledTimes(2)
   } finally { stop() }
 })
 
 it('shows a local daily summary while the window is focused', async () => {
-  const { Context } = await import('@deepseek-ai/cordis')
   const ctx = new Context()
   ctx.provide('projects')
   ctx.provide('profile')
@@ -210,13 +297,13 @@ function watchMerges(initial: Task[]) {
   vi.useFakeTimers()
   vi.setSystemTime(start)
   let tasks = initial
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Runtime changes' }], board: () => tasks },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'viewer' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const events: Array<Extract<CoreEvent, { type: 'merge/stall' }>> = []
   const send = (_channel: string, event: CoreEvent) => { if (event.type === 'merge/stall') events.push(event) }
@@ -230,8 +317,8 @@ function watchMerges(initial: Task[]) {
     },
     change(next: Task[]) {
       tasks = next
-      callbacks.get('tasks/changed')!()
-      vi.advanceTimersByTime(500)
+      callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+      vi.advanceTimersByTime(10_000)
     },
   }
 }

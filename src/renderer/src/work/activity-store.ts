@@ -1,5 +1,220 @@
 import { incomingActivity, isBuilderWait, type Activity } from '../../../shared/activity'
-import type { CoreEvent } from '../../../shared/contract'
+import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../../shared/board-events'
+import type { CoreEvent, Task } from '../../../shared/contract'
+import { KeyedStore, sameSnapshot } from '../snapshots'
+
+type BoardEvent = BoardSnapshot | BoardDelta
+type BoardEntry = { pending: BoardEvent[]; loading?: Promise<void> }
+type BoardSource = { online: boolean; listed: Set<string>; boards: Map<string, BoardEntry> }
+type ProjectSource = { online: boolean; projects: string[] }
+
+const boardKey = (projectId: string, nodeId?: string): string => JSON.stringify([nodeId, projectId])
+const boardSource = (online: boolean): BoardSource => ({ online, listed: new Set(), boards: new Map() })
+
+function retainTasks(previous: Task[], next: Task[]): Task[] {
+  const byId = new Map(previous.map(task => [task.id, task]))
+  return next.map(task => {
+    const before = byId.get(task.id)
+    return before !== undefined && sameSnapshot(before, task) ? before : task
+  })
+}
+
+function advanceBoard(board: BoardSnapshot, event: BoardEvent): BoardSnapshot | undefined {
+  if (event.revision === undefined) {
+    // Older hosts publish unversioned full boards.
+    return event.type === 'tasks' && board.revision === undefined
+      ? { ...event, tasks: retainTasks(board.tasks, event.tasks) } : board
+  }
+  if (board.epoch !== event.epoch) return undefined
+  if (board.revision !== undefined && event.revision <= board.revision) return board
+  if (event.type === 'tasks/delta') return applyBoardEvent(board, event)
+  if (board.revision === undefined) return undefined
+
+  // Scoped links and paired devices can send full frames. Diff their authorized view against
+  // the cached revision so even these frames enter the store as a board change.
+  const delta: BoardDelta = {
+    type: 'tasks/delta', version: BOARD_VERSION, projectId: event.projectId, epoch: event.epoch,
+    baseRevision: board.revision, revision: event.revision, added: [], removed: [], changed: [],
+  }
+  const previous = new Map(board.tasks.map(task => [task.id, task]))
+  for (const task of event.tasks) {
+    const before = previous.get(task.id)
+    if (before === undefined) delta.added.push(task)
+    else if (!sameSnapshot(before, task)) {
+      const unset = (Object.keys(before) as Array<keyof Task>).filter(key => !Object.hasOwn(task, key))
+      delta.changed.push({ id: task.id, fields: task, unset })
+    }
+    previous.delete(task.id)
+  }
+  delta.removed = [...previous.keys()]
+  return applyBoardEvent(board, delta)
+}
+
+/** One store per window. Revisions are independent for each computer's copy of a project. */
+export class BoardStore {
+  private readonly snapshots = new KeyedStore<BoardSnapshot>()
+  private readonly sources = new Map<string | undefined, BoardSource>()
+  private readonly listeners = new Set<(projectId: string, nodeId?: string) => void>()
+
+  constructor(private readonly readSnapshot: (projectId: string, nodeId?: string) => Promise<BoardSnapshot>) {}
+
+  get(projectId: string, nodeId?: string): BoardSnapshot | undefined {
+    return this.snapshots.get(boardKey(projectId, nodeId))
+  }
+
+  subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
+    return this.snapshots.subscribe(boardKey(projectId, nodeId), listener)
+  }
+
+  subscribeBoards(listener: (projectId: string, nodeId?: string) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  /** The caller discovers the project through a permission-filtered list. */
+  async ensure(projectId: string, nodeId?: string): Promise<BoardSnapshot | undefined> {
+    const source = this.sources.get(nodeId) ?? boardSource(true)
+    this.sources.set(nodeId, source)
+    if (!source.online) return undefined
+    const entry = source.boards.get(projectId) ?? { pending: [] }
+    source.boards.set(projectId, entry)
+    const cached = this.get(projectId, nodeId)
+    if (cached !== undefined && entry.pending.length === 0 && entry.loading === undefined) return cached
+    await this.load(source, entry, projectId, nodeId)
+    if (this.sources.get(nodeId) === source && source.boards.get(projectId) === entry && entry.pending.length === 0) {
+      return this.get(projectId, nodeId)
+    }
+  }
+
+  setLocalProjects(projects: string[]): void {
+    this.setProjects({ projects, online: true })
+  }
+
+  setLinkedProjects(linked: ReadonlyMap<string, ProjectSource>): void {
+    for (const nodeId of this.sources.keys()) {
+      if (nodeId !== undefined && !linked.has(nodeId)) this.forgetNode(nodeId)
+    }
+    for (const [nodeId, projects] of linked) this.setProjects(projects, nodeId)
+  }
+
+  handle(event: CoreEvent): void {
+    if (event.type === 'node/reset') {
+      if (event.sharingChanged) this.forgetNode(event.nodeId)
+      else {
+        // A reset can skip changes while the stream reconnects.
+        const source = this.sources.get(event.nodeId)
+        if (source?.online) for (const [id, entry] of source.boards) void this.load(source, entry, id, event.nodeId)
+      }
+    }
+    const nodeId = event.type === 'node/event' ? event.nodeId : undefined
+    const update = event.type === 'node/event' ? event.event : event
+    if (update.type !== 'tasks' && update.type !== 'tasks/delta') return
+    const source = this.sources.get(nodeId)
+    const entry = source?.boards.get(update.projectId)
+    if (source === undefined || entry === undefined) return
+    const board = this.get(update.projectId, nodeId)
+    if (!entry.loading && entry.pending.length === 0 && board !== undefined) {
+      const next = advanceBoard(board, update)
+      if (next !== undefined) {
+        this.publish(next, nodeId)
+        return
+      }
+    }
+    entry.pending.push(update)
+    if (source.online) void this.load(source, entry, update.projectId, nodeId)
+  }
+
+  private setProjects({ projects, online }: ProjectSource, nodeId?: string): void {
+    const source = this.sources.get(nodeId) ?? boardSource(false)
+    this.sources.set(nodeId, source)
+    const reconnected = online && !source.online
+    source.online = online
+    const visible = new Set(projects)
+    // A project discovered on demand can arrive before the overview includes it.
+    for (const id of source.listed) {
+      if (visible.has(id)) continue
+      source.boards.delete(id)
+      this.remove(id, nodeId)
+    }
+    source.listed = visible
+    for (const id of visible) {
+      let entry = source.boards.get(id)
+      if (entry === undefined) {
+        entry = { pending: [] }
+        source.boards.set(id, entry)
+        if (online) void this.load(source, entry, id, nodeId)
+      } else if (reconnected && (this.get(id, nodeId) === undefined || entry.pending.length > 0)) {
+        void this.load(source, entry, id, nodeId)
+      }
+    }
+  }
+
+  private forgetNode(nodeId: string): void {
+    const source = this.sources.get(nodeId)
+    if (source === undefined) return
+    this.sources.delete(nodeId)
+    for (const id of source.boards.keys()) this.remove(id, nodeId)
+  }
+
+  private remove(projectId: string, nodeId?: string): void {
+    if (this.get(projectId, nodeId) === undefined) return
+    this.snapshots.set(boardKey(projectId, nodeId), undefined)
+    for (const listener of this.listeners) listener(projectId, nodeId)
+  }
+
+  private load(source: BoardSource, entry: BoardEntry, projectId: string, nodeId?: string): Promise<void> {
+    return entry.loading ??= this.read(source, entry, projectId, nodeId)
+  }
+
+  private async read(source: BoardSource, entry: BoardEntry, projectId: string, nodeId?: string): Promise<void> {
+    const through = entry.pending.at(-1)
+    const current = () => this.sources.get(nodeId) === source && source.boards.get(projectId) === entry
+    try {
+      // Silent: a change or reconnection can retry an unavailable host while the last board stays visible.
+      const snapshot = await this.readSnapshot(projectId, nodeId).catch(() => undefined)
+      if (!current() || snapshot?.projectId !== projectId) return
+      const before = this.get(projectId, nodeId)
+      let board = before?.epoch === snapshot.epoch && before?.revision !== undefined
+        && (snapshot.revision ?? -1) <= before.revision ? before : snapshot
+      if (board !== before && before !== undefined) board = { ...board, tasks: retainTasks(before.tasks, board.tasks) }
+
+      // A reply can arrive after more changes or span a restart. Replay only from its epoch onwards.
+      const matching = entry.pending.findIndex(event => event.epoch === board.epoch)
+      if (matching > 0) entry.pending = entry.pending.slice(matching)
+      else if (matching < 0 && before !== undefined && before.epoch !== board.epoch) {
+        entry.pending = entry.pending.filter(event => event.epoch !== before.epoch)
+      }
+      let applied = 0
+      for (const event of entry.pending) {
+        const next = advanceBoard(board, event)
+        if (next === undefined) break
+        board = next
+        applied++
+      }
+      entry.pending = entry.pending.slice(applied)
+      this.publish(board, nodeId)
+    } finally {
+      entry.loading = undefined
+      const newest = entry.pending.at(-1)
+      // An additional gap observed during the call may be newer than the reply.
+      if (current() && source.online && newest !== undefined && newest !== through) {
+        void this.load(source, entry, projectId, nodeId)
+      }
+    }
+  }
+
+  private publish(board: BoardSnapshot, nodeId?: string): void {
+    const key = boardKey(board.projectId, nodeId)
+    const before = this.snapshots.get(key)
+    if (before === board) return
+    const tasks = before?.tasks
+    if (tasks?.length === board.tasks.length && tasks.every((task, index) => task === board.tasks[index])) {
+      board = { ...board, tasks }
+    }
+    this.snapshots.set(key, board)
+    if (tasks !== board.tasks) for (const listener of this.listeners) listener(board.projectId, nodeId)
+  }
+}
 
 /** Small external store: only subscribers to the changed task are notified. */
 export class ActivityStore {

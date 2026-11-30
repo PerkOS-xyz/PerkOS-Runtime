@@ -1,8 +1,18 @@
-// @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
+// @vitest-environment node
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
+import { openDatabase, transactor } from '../src/main/core/db'
+import { NodeKey } from '../src/main/core/node-key'
+import { OpLog } from '../src/main/core/oplog'
+import { forwardEvents } from '../src/main/events'
+import { sharedData } from './shared-data'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { BotDialog } from '../src/renderer/src/BotDialog'
@@ -10,6 +20,13 @@ import { OnDevice } from '../src/renderer/src/remote/device'
 
 const agentOrb = vi.hoisted(() => vi.fn(() => null))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: agentOrb, avatarImage: () => undefined }))
+
+// Use Node transforms for the main-process API and install a DOM before React loads.
+const browser = await vi.hoisted(async () => {
+  const { builtinEnvironments } = await import('vitest/runtime')
+  return builtinEnvironments.jsdom.setup(globalThis, {})
+})
+afterAll(() => browser.teardown(globalThis))
 
 const nodes = [
   { id: 'studio', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', state: 'online', url: 'http://studio:3170', queued: [] },
@@ -24,6 +41,8 @@ const teams = {
 let root, container, call
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  // In Node mode, native localStorage can shadow jsdom's storage.
+  vi.stubGlobal('localStorage', globalThis.jsdom.window.localStorage)
   // These tests cover the list; the map has its own file.
   localStorage.setItem('perkos.nodes.mode', 'list')
   container = document.body.appendChild(document.createElement('div'))
@@ -43,9 +62,80 @@ beforeEach(() => {
     onEvent: () => () => {},
   }
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
+afterEach(() => {
+  if (root) act(() => root.unmount())
+  container?.remove()
+  root = undefined
+  container = undefined
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  delete window.perkos
+})
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+
+it.each([false, true])('lets the person choose whether unlinking removes synced notes (%s)', async removeNotes => {
+  const unlink = vi.fn().mockResolvedValue(undefined)
+  window.perkos.nodes.unlink = unlink
+  await render()
+  const open = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
+  const dialog = () => container.querySelector('[role="alertdialog"]')
+  await open()
+  expect(dialog().textContent).toContain('Unlink Studio Mac?')
+  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent === label).click())
+  await choose('Cancel')
+  expect(dialog()).toBeNull()
+  expect(unlink).not.toHaveBeenCalled()
+  await open()
+  await choose(removeNotes ? 'Unlink and remove notes' : 'Unlink and keep notes')
+  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio', removeNotes)
+  expect(dialog()).toBeNull()
+})
+
+it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const ctx = new Context()
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-nodes-view-'))
+  const windowApi = createApi(ctx, { local: true })
+  const [studio, laptop] = nodes
+  const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const peerApi = createApi(ctx, { local: false, peer: laptop.id })
+  const studioApi = createApi(ctx, { local: false, peer: studio.id })
+  const database = openDatabase(':memory:')
+  const transaction = transactor(database)
+  try {
+    await sharedData(ctx, dataDir)
+    writeFileSync(join(dataDir, 'nodes.json'), JSON.stringify([studio, { ...laptop, key: key.jwk }]))
+    window.perkos.nodes.self.mockImplementation(async () => windowApi.handlers['nodes.self']())
+    window.perkos.onEvent = listen => forwardEvents(ctx, listen)
+    await render()
+    const report = () => container.querySelector('[aria-label="Unsigned changes"]')
+    expect(report()).toBeNull()
+
+    const legacy = new OpLog(database, laptop.id, transaction)
+    const ops = legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
+    await act(async () => { peerApi.handlers['oplog.apply']('global', ops) })
+    expect(report().textContent).toContain('Computers whose last change was unsigned')
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Laptop'])
+
+    const studioLog = new OpLog(database, studio.id, transaction)
+    const studioOps = studioLog.write('global', 'note', 'studio', { text: 'Unsigned' })
+    await act(async () => { studioApi.handlers['oplog.apply']('global', studioOps) })
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Studio Mac', 'Laptop'])
+
+    const upgraded = new OpLog(database, laptop.id, transaction, { localKey: () => key, links: () => new Map() })
+    const signed = upgraded.write('global', 'note', 'legacy', { text: 'Signed' })
+    await act(async () => { peerApi.handlers['oplog.apply']('global', signed) })
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Studio Mac'])
+  } finally {
+    database.close()
+    studioApi.dispose()
+    peerApi.dispose()
+    windowApi.dispose()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
 
 it.each(['list', 'map'])('shows missing pairs in %s mode and clears them when every pair is linked', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)

@@ -1,3 +1,4 @@
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
 import {
@@ -33,14 +34,21 @@ function setup(atWindow = true) {
     home: { decideProposal: vi.fn() },
     bots: { list: vi.fn(async () => [{ id: 'admin', name: 'Sparky' }]) },
   }
+  const initial = new Map<string | undefined, Task[]>()
+  const boards = new BoardStore(async (id, nodeId) => ({ type: 'tasks', projectId: id, tasks: initial.get(nodeId) ?? [task] }))
+  const setTasks = (tasks: Task[], nodeId?: string) => {
+    initial.set(nodeId, tasks)
+    const event = { type: 'tasks' as const, projectId: 'p', tasks }
+    boards.handle(nodeId === undefined ? event : { type: 'node/event', nodeId, event })
+  }
   const refresh = vi.fn()
-  const handle = createInboxActionHandler({ api: api as unknown as Parameters<typeof createInboxActionHandler>[0]['api'], refresh, atWindow: () => atWindow })
+  const handle = createInboxActionHandler({ boards, api: api as unknown as Parameters<typeof createInboxActionHandler>[0]['api'], refresh, atWindow: () => atWindow })
   const submit = (decision: InboxDecision, input: { feedback?: string; autoRun?: boolean } = {}) => handle(
     { id: 'row', title: 'Decision', since: 1, computer: 'Computer' },
     { id: 'action', label: 'Decide', decision },
     input,
   )
-  return { api, refresh, submit }
+  return { api, refresh, submit, setTasks }
 }
 
 const taskAction = (current = task, nodeId = 'local'): Extract<InboxDecision, { kind: 'task' }> => ({
@@ -56,7 +64,7 @@ const proposal: InboxDecision = { kind: 'proposal', nodeId: 'local', chatId: 'ad
 
 describe('Inbox decisions', () => {
   it('dispatches approve, send back with trimmed feedback, and mark done', async () => {
-    const { api, refresh, submit } = setup()
+    const { api, refresh, submit, setTasks } = setup()
     await submit(taskAction())
     expect(api.tasks.approve).toHaveBeenCalledWith('t')
     const back = { ...taskAction(), choice: 'send-back' } as const
@@ -65,24 +73,24 @@ describe('Inbox decisions', () => {
     await submit(back, { feedback: '  Fix the layout.  ' })
     expect(api.tasks.sendBack).toHaveBeenCalledWith('t', 'Fix the layout.')
     const merged = { ...task, reviewNotice: 'Merged by Sparky' }
-    api.tasks.list.mockResolvedValue([merged])
+    setTasks([merged])
     await submit({ ...taskAction(merged), choice: 'done' })
     expect(api.tasks.update).toHaveBeenCalledWith('t', { status: 'Done' })
     expect(refresh).toHaveBeenCalledTimes(3)
   })
 
   it('uses the owner-aware handler for shared tasks and scoped peer calls for remote-only tasks', async () => {
-    const { api, submit } = setup()
+    const { api, submit, setTasks } = setup()
     const owned = { ...task, ownerNode: 'peer', worktree: '/worktree' }
-    api.tasks.list.mockResolvedValue([owned])
-    api.nodes.call.mockResolvedValue([owned])
+    setTasks([owned])
+    setTasks([owned], 'peer')
     await submit(taskAction(owned, 'peer'))
     expect(api.tasks.approve).toHaveBeenCalledExactlyOnceWith('t')
-    expect(api.nodes.call).toHaveBeenCalledExactlyOnceWith('peer', 'tasks.list', ['p'])
+    expect(api.nodes.call).not.toHaveBeenCalled()
+    expect(api.tasks.list).not.toHaveBeenCalled()
     api.projects.list.mockResolvedValue([])
     api.nodes.call.mockImplementation(async (_node, method) => {
       if (method === 'projects.list') return [{ id: 'p' }]
-      if (method === 'tasks.list') return [owned]
     })
     await submit({ ...taskAction(owned, 'peer'), choice: 'send-back' }, { feedback: 'Revise' })
     expect(api.nodes.call).toHaveBeenLastCalledWith('peer', 'tasks.sendBack', ['t', 'Revise'])
@@ -99,19 +107,19 @@ describe('Inbox decisions', () => {
   })
 
   it('validates the merger and request and enters through the desktop merge handler', async () => {
-    const { api, submit } = setup()
+    const { api, submit, setTasks } = setup()
     const merging = { ...task, dispatchState: 'awaiting_merge', mergeRequest: {
       id: 'merge', state: 'ready', head: 'abc', pr: 'https://github.com/a/b/pull/1', reason: '',
     } } as Task
-    api.tasks.list.mockResolvedValue([merging])
-    api.nodes.call.mockResolvedValue([merging])
+    setTasks([merging])
+    setTasks([merging], 'peer')
     const target: InboxDecision = { ...taskAction(merging, 'peer'), kind: 'merge', requestId: 'merge', accept: true }
     await submit(target)
     await submit({ ...target, accept: false })
     await expect(submit({ ...target, requestId: 'old' })).rejects.toThrow('decision changed')
     await expect(submit({ ...target, nodeId: 'local' })).rejects.toThrow('decision changed')
     expect(api.tasks.mergeDecision.mock.calls).toEqual([['t', 'merge', true], ['t', 'merge', false]])
-    expect(api.nodes.call.mock.calls.every(([, method]) => method === 'tasks.list')).toBe(true)
+    expect(api.nodes.call).not.toHaveBeenCalled()
     const browser = setup(false)
     await expect(browser.submit(target)).rejects.toThrow('PerkOS Runtime')
     expect(browser.api.tasks.mergeDecision).not.toHaveBeenCalled()
@@ -193,9 +201,9 @@ describe('Inbox decisions', () => {
   })
 
   it('refreshes after a lost task response and rejects retrying the old review', async () => {
-    const { api, refresh, submit } = setup()
+    const { api, refresh, submit, setTasks } = setup()
     api.tasks.approve.mockImplementationOnce(async () => {
-      api.tasks.list.mockResolvedValue([{ ...task, status: 'Done' }])
+      setTasks([{ ...task, status: 'Done' }])
       throw new Error('Connection closed')
     })
     await expect(submit(taskAction())).rejects.toThrow('Connection closed')

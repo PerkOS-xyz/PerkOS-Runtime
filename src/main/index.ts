@@ -9,7 +9,7 @@ import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, powerMonitor, safeStorage, screen, shell } from 'electron'
+import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, powerMonitor, powerSaveBlocker, safeStorage, screen, shell } from 'electron'
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
@@ -125,6 +125,7 @@ async function main(): Promise<void> {
   }
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
+  const keepAwake = ctx.work.keepComputerAwake(powerSaveBlocker)
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize
@@ -169,12 +170,19 @@ async function main(): Promise<void> {
   const appUrl = new URL(process.env['ELECTRON_RENDERER_URL'] ?? pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href).href
   const projectUrls = new WeakMap<BrowserWindow, string>()
   const pageForWindow = (owner: BrowserWindow): string | undefined => owner === window ? appUrl.split('#')[0] : projectUrls.get(owner)
-  const fromAppWindow = (event: Electron.IpcMainEvent): boolean => {
+  const fromAppWindow = (event: Pick<Electron.IpcMainEvent, 'sender' | 'senderFrame'>): boolean => {
     const owner = windows.of(event.sender)
     const frame = event.senderFrame
     if (owner === undefined || frame == null || frame !== owner.webContents.mainFrame) return false
     return frame.url.split('#')[0] === pageForWindow(owner)
   }
+  ipcMain.handle('perkos:power.keepAwake', (event, enabled?: unknown) => {
+    if (!fromAppWindow(event)) throw new Error('Change this setting in the desktop app.')
+    if (enabled === undefined) return keepAwake.enabled
+    if (typeof enabled !== 'boolean') throw new Error('Choose On or Off.')
+    return keepAwake.setEnabled(enabled)
+  })
+  ctx.effect(() => () => ipcMain.removeHandler('perkos:power.keepAwake'))
   // The native dialog can open and close while the renderer is stalled.
   const showHangNotice = (owner: BrowserWindow) => (options: Electron.MessageBoxOptions) => dialog.showMessageBox(owner, options)
   guardWindow(crashes, window, { showHangNotice: showHangNotice(window), recoveryUrl: appUrl })

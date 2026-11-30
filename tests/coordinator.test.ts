@@ -46,6 +46,7 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+  vi.useRealTimers()
 })
 
 /** How each fake agent answers: by the agent's name, from the prompt. */
@@ -79,6 +80,86 @@ it('carries a window request to the named computer', async () => {
 })
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('queues a send-back for an away owner, reuses its request ID and reports a real refusal', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  await studio.ctx.plugin(Log, { dataDir: folders.at(-1)! })
+  studio.ctx.nodes.rename('Mac Studio')
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Queued changes' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const { handlers, dispose } = createApi(laptop.ctx, { ...apiHost, local: false, scope: 'coordinate', device: 'Helper' })
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const input = { project: project.id, task: task.code, note: 'Fix the labels.' }
+  const send = (request_id?: string, note = input.note) => callTool(client, 'task_send_back', {
+    ...input, note, ...(request_id === undefined ? {} : { request_id }),
+  })
+  try {
+    await studio.remote!.stop()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline'))
+    const queued = await send() as { request_id: string }
+    expect(queued).toEqual({ status: 'queued', request_id: expect.any(String), message: 'Queued for Mac Studio, will be applied when it answers.' })
+    await expect(send()).resolves.toEqual(queued)
+    await expect(send(queued.request_id)).resolves.toEqual(queued)
+    await expect(send(queued.request_id, 'Different input.')).rejects.toThrow('This request ID already belongs to another send-back.')
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id }])
+    expect(start).not.toHaveBeenCalled()
+
+    await studio.remote!.start()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+    await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual([input.note])
+    expect((await studio.ctx.log.query({ eventPrefix: 'task.sent_back', taskId: task.id })).entries).toEqual([
+      expect.objectContaining({ ts: expect.any(String), data: { note: input.note, requestId: queued.request_id } }),
+    ])
+
+    vi.spyOn(studio.ctx.work, 'finishTaskEditing').mockRejectedValueOnce(new Error('Finish editing first.'))
+    await expect(send(undefined, 'A different change.')).rejects.toThrow('Finish editing first.')
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id, error: 'Finish editing first.' }])
+    expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual([input.note])
+    await studio.remote!.stop()
+    await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
+  } finally { dispose() }
+}, 15_000)
+
+it('reports a busy send-back as queued and survives a disconnect before its reply', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Busy owner' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  let edited!: () => void
+  const editing = new Promise<void>(resolve => { edited = resolve })
+  const finish = vi.spyOn(studio.ctx.work, 'finishTaskEditing').mockReturnValueOnce(editing)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  try {
+    const submit = api.handlers['tasks.sendBack']!(task.id, 'Fix the labels.')
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledWith(task.id))
+    expect(await submit).toMatchObject({ status: 'queued', id: expect.any(String) })
+    await studio.remote!.stop()
+    edited()
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual(['Fix the labels.']))
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toHaveLength(1)
+
+    await studio.remote!.start()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(finish).toHaveBeenCalledTimes(1)
+  } finally {
+    edited()
+    api.dispose()
+  }
+}, 15_000)
 
 it('lists update switches, targets, wait reasons and failure output through a restricted link', async () => {
   const laptop = await machine()
@@ -697,6 +778,7 @@ describe('the lead of a project', () => {
   }
 
   it.each(['missing', 'expired', 'offline'])('lets a project peer decide when the lead is %s', async lead => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     if (lead !== 'missing') {
       builder.oplog.write(scope, 'lead', project.id, { holder: 'away', until: Date.now() + (lead === 'expired' ? -1 : 60_000) })
@@ -708,6 +790,7 @@ describe('the lead of a project', () => {
     const origin = vi.spyOn(builder.work, 'consult')
     const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
     builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(builder.coordinator.messages(project.id)).toEqual([expect.objectContaining({ kind: 'escalation', to: 'lead', taskId: task.id })])
     expect(builder.coordinator.messages(project.id)[0]?.leadDeadline).toBeNull()
 
@@ -723,6 +806,7 @@ describe('the lead of a project', () => {
   })
 
   it('hands an open escalation to the person if the lead disconnects and the backup cannot answer', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     const builderNode = builder.nodes.self().id
     const backupNode = backup.nodes.self().id
@@ -732,6 +816,7 @@ describe('the lead of a project', () => {
     builder.oplog.write(scope, 'lead', project.id, { holder: 'lead', until: Date.now() + 60 * 60_000 })
     const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builderNode })
     builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    await vi.advanceTimersByTimeAsync(2_000)
     sync(builder, backup)
     await backup.coordinator.decide()
     const escalation = backup.coordinator.messages(project.id)[0]!
@@ -746,6 +831,7 @@ describe('the lead of a project', () => {
   })
 
   it('wakes at ten minutes, shows the stop, and hands off despite a late lead reply', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { builder, backup, project, scope, sync } = await escalationPair()
     await backup.plugin(SparkyDesk, { dataDir: folders.at(-1)! })
     let reply!: (answer: string) => void
@@ -753,23 +839,24 @@ describe('the lead of a project', () => {
     const lead = vi.spyOn(builder.work, 'consult').mockReturnValue(waiting)
     const consult = vi.spyOn(backup.work, 'consult').mockResolvedValue('{"action":"ask","question":"Which runner should we use?"}')
     const stopCards = () => backup.sparkyDesk.history(project.id).filter(message => message.id?.startsWith('task-stop-'))
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     try {
       builder.coordinator.take(project.id)
       const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode: builder.nodes.self().id })
       builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
       addSettledMessages(builder, scope)
+      await vi.advanceTimersByTimeAsync(2_000)
       sync(builder, backup)
       const escalation = backup.coordinator.messages(project.id).at(-1)!
       expect(escalation.leadDeadline).toBe(escalation.ts + 10 * 60_000)
 
-      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1)
+      await vi.advanceTimersByTimeAsync(escalation.leadDeadline! - Date.now() - 1)
       expect(lead).toHaveBeenCalledOnce()
       expect(consult).not.toHaveBeenCalled()
       expect(stopCards()).toHaveLength(0)
 
       await vi.advanceTimersByTimeAsync(1)
       await backup.coordinator.decide()
+      await vi.advanceTimersByTimeAsync(5_000)
       expect(consult).toHaveBeenCalledOnce()
       expect(stopCards()).toEqual([expect.objectContaining({ content: expect.stringContaining('The runner stopped.') })])
       expect(backup.oplog.get(scope, 'coordination', escalation.id)).toMatchObject({ ok: true, answer: 'Sparky asked you about it.' })
@@ -790,6 +877,7 @@ describe('the lead of a project', () => {
   })
 
   it('keeps an old open question available to the settling loop beyond the newest 50 messages', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Long history' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Finish setup' })
@@ -802,6 +890,7 @@ describe('the lead of a project', () => {
     expect(messages.some(message => message.id === 'settled-0')).toBe(false)
 
     ctx.projects.record(task.id, { status: 'Done' })
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(ctx.oplog.get(scope, 'coordination', question)).toMatchObject({ ok: true, answer: expect.stringContaining('is done') })
     expect(ctx.coordinator.messages(project.id)).toHaveLength(50)
   })

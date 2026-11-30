@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { gitDefaultComparisonBase, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { gitDefaultComparisonBase, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { fileBox } from '../src/main/core/file-box'
 
 let seed: string
 let dir: string
@@ -36,7 +37,7 @@ afterAll(() => {
 })
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-wt-'))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-wt-')))
   origin = join(dir, 'origin.git')
   repo = join(dir, 'site')
   data = join(dir, 'data')
@@ -51,15 +52,24 @@ afterEach(() => {
 
 describe('worktrees', () => {
   const taskOptions = () => ({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })
+  const legacy = () => join(data, 'worktrees', 'p', 'a')
+  const current = () => join(dir, 'data-worktrees', 'p', 'a')
+  const moveToLegacy = (path: string): string => {
+    const target = legacy()
+    mkdirSync(dirname(target), { recursive: true })
+    sh(repo, 'worktree', 'move', path, target)
+    return target
+  }
 
-  it.each(['clean', 'dirty'])('reuses a %s retained checkout with its original base after main moves', async state => {
+  it.each(['clean', 'dirty', 'legacy'])('reuses a %s retained checkout with its original base after main moves', async state => {
     const options = taskOptions()
     const first = await worktreeAdd(options)
-    const { worktreePath, startCommit } = first
+    const { startCommit } = first
+    const worktreePath = state === 'legacy' ? moveToLegacy(first.worktreePath) : first.worktreePath
     const index = sh(worktreePath, 'rev-parse', '--git-path', 'index')
     const tracked = join(worktreePath, 'a.md')
     const loose = join(worktreePath, 'loose.bin')
-    if (state === 'dirty') {
+    if (state !== 'clean') {
       writeFileSync(tracked, 'staged\n')
       sh(worktreePath, 'add', 'a.md')
       writeFileSync(tracked, 'unstaged\n')
@@ -69,20 +79,20 @@ describe('worktrees', () => {
     const trackedBefore = readFileSync(tracked)
     commit(repo, 'later.md')
     sh(repo, 'push', '-q', 'origin', 'trunk')
-    const again = await worktreeAdd({ ...options, startAt: { ref: 'origin/trunk', commit: sh(repo, 'rev-parse', 'HEAD') } })
-    expect(again).toEqual({ ...first, retained: true })
+    const again = await worktreeAdd({ ...options, savedPath: state === 'legacy' ? worktreePath : undefined, startAt: { ref: 'origin/trunk', commit: sh(repo, 'rev-parse', 'HEAD') } })
+    expect(again).toEqual({ ...first, worktreePath, retained: true })
     expect(sh(worktreePath, 'rev-parse', 'HEAD')).toBe(startCommit)
     expect(readFileSync(index)).toEqual(indexBefore)
     expect(readFileSync(tracked)).toEqual(trackedBefore)
-    if (state === 'dirty') expect(readFileSync(loose)).toEqual(Buffer.from([0, 255, 13, 10]))
+    if (state !== 'clean') expect(readFileSync(loose)).toEqual(Buffer.from([0, 255, 13, 10]))
   })
 
   it.each(['saved path', 'symlink', 'repository', 'branch', 'saved start', 'missing start', 'unrelated start'] as const)(
     'refuses a checkout with the wrong %s without replacing it', async mismatch => {
       const options = taskOptions()
-      const candidate = join(data, 'worktrees', 'p', 'a')
+      const candidate = current()
       if (mismatch === 'repository' || mismatch === 'symlink') {
-        mkdirSync(join(data, 'worktrees', 'p'), { recursive: true })
+        mkdirSync(dirname(candidate), { recursive: true })
         const foreign = join(dir, 'foreign')
         sh(dir, 'init', '-q', '-b', 'main', foreign)
         commit(foreign, 'untouched')
@@ -134,7 +144,7 @@ describe('worktrees', () => {
     const result = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p1', taskId: 'task 1/../x', shortId: 'ab12' })
     expect(result.baseRef).toBe('origin/trunk')
     expect(result.branch).toBe('perkos/task-1-x-ab12')
-    expect(result.worktreePath).toBe(join(data, 'worktrees', 'p1', 'task-1-x'))
+    expect(result.worktreePath).toBe(join(dir, 'data-worktrees', 'p1', 'task-1-x'))
     expect(existsSync(join(result.worktreePath, 'newer.md'))).toBe(true)
     expect(sh(result.worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe(result.branch)
   })
@@ -183,14 +193,16 @@ describe('worktrees', () => {
     expect(sh(repo, 'config', '--get', `branch.${result.branch}.perkos-base`)).toBe('HEAD')
   })
 
-  it('recreates the worktree on the task\'s existing branch when its folder is gone', async () => {
-    const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })
-    writeFileSync(join(first.worktreePath, 'work.md'), 'w')
-    sh(first.worktreePath, 'add', '-A')
-    sh(first.worktreePath, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'work')
+  it.each(['current', 'legacy'])('recreates a missing %s worktree on the task’s existing branch outside the data folder', async location => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const saved = location === 'legacy' ? moveToLegacy(first.worktreePath) : first.worktreePath
+    writeFileSync(join(saved, 'work.md'), 'w')
+    sh(saved, 'add', '-A')
+    sh(saved, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'work')
     // The folder is deleted behind git's back, so git still lists it.
-    rmSync(first.worktreePath, { recursive: true, force: true })
-    const again = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work', branch: first.branch })
+    rmSync(saved, { recursive: true, force: true })
+    const again = await worktreeAdd({ ...options, branch: first.branch, savedPath: saved, savedStart: first.startCommit })
     expect(again.branch).toBe(first.branch)
     expect(again.worktreePath).toBe(first.worktreePath)
     expect(again.baseRef).toBe('origin/trunk')
@@ -200,11 +212,32 @@ describe('worktrees', () => {
   })
 
   it('leaves no branch behind when the worktree cannot be created', async () => {
-    const taken = join(data, 'worktrees', 'p', 'a')
+    const taken = current()
     mkdirSync(taken, { recursive: true })
     writeFileSync(join(taken, 'in-the-way.txt'), 'x')
     await expect(worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })).rejects.toThrow()
     expect(sh(repo, 'branch', '--list', 'perkos/*')).toBe('')
+  })
+
+  it('refuses a new worktree root redirected into the data folder', async () => {
+    mkdirSync(data)
+    symlinkSync(data, join(dir, 'data-worktrees'), 'junction')
+    await expect(worktreeAdd(taskOptions())).rejects.toThrow('redirected')
+    expect(existsSync(join(data, 'p'))).toBe(false)
+    expect(sh(repo, 'branch', '--list', 'perkos/*')).toBe('')
+  })
+
+  it('keeps the headless secrets key outside both task worktree roots', async () => {
+    const sealed = await fileBox(data).encrypt('test credential')
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const old = moveToLegacy(first.worktreePath)
+    const fresh = await worktreeAdd({ ...options, taskId: 'b', shortId: '2' })
+    const key = realpathSync(join(data, '.secret-key'))
+    for (const path of [old, fresh.worktreePath]) {
+      expect(relative(dirname(dirname(path)), key)).toMatch(/^\.\.[/\\]/)
+    }
+    expect(await fileBox(data).decrypt(sealed)).toBe('test credential')
   })
 
   it('preserves a missing checkout’s staged work when only its Git index remains', async () => {
@@ -234,5 +267,20 @@ describe('worktrees', () => {
     const second = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'b', shortId: '2' })
     await worktreeRemove({ repoPath: repo, worktreePath: second.worktreePath, branch: second.branch, deleteBranch: true })
     expect(sh(repo, 'branch', '--list', second.branch)).toBe('')
+  })
+
+  it('keeps a merged task branch when its tip moves during cleanup', async () => {
+    const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1' })
+    await expect(worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath, beforeRemove: async () => false })).resolves.toBe(false)
+    expect(existsSync(first.worktreePath)).toBe(true)
+    await worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath })
+    commit(repo, 'local.md')
+    const local = sh(repo, 'rev-parse', 'HEAD')
+    let checks = 0
+    await expect(removeMergedTaskBranch(repo, first.branch, first.startCommit, () => {
+      if (++checks === 2) sh(repo, 'update-ref', `refs/heads/${first.branch}`, local)
+      return true
+    })).rejects.toThrow()
+    expect(sh(repo, 'rev-parse', first.branch)).toBe(local)
   })
 })

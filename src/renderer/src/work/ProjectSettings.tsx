@@ -4,6 +4,7 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
+import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
 import { buildersFor } from '../../../shared/setup'
 import type { Crew } from './crews'
@@ -33,6 +34,7 @@ const labels = {
   automatic: 'After you approve', selfRepair: 'Stuck work', learnAlone: 'Automatic rule acceptance', fixStoppedTasks: 'Sparky may fix stopped tasks on its own', paths: 'Sensitive paths',
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
+  cleanupFinishedTasks: 'Clean up finished tasks', cleanupGraceHours: 'Merged task grace period (hours)',
   theme: 'Project theme', limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
 } as const
 
@@ -73,6 +75,8 @@ function readSettings(project: Project, localId: string, crews: readonly Crew[])
     diff: String(project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
     checkMinutes: String(project.checkMinutes ?? DEFAULT_CHECK_MINUTES),
     rebalance: project.rebalanceWaiting !== false,
+    cleanupFinishedTasks: project.cleanupFinishedTasks !== false,
+    cleanupGraceHours: String(project.cleanupGraceHours ?? DEFAULT_CLEANUP_GRACE_HOURS),
     limit: String(project.reviewLimit ?? REVIEW_LIMIT),
     rounds: String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP),
     key: project.key ?? '',
@@ -114,6 +118,7 @@ const sections = ['Appearance', 'Workspace', 'Review and merge', 'Routing', 'Boa
 type Section = typeof sections[number]
 const sectionForField: Record<Field, Section> = {
   theme: 'Appearance', folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
+  cleanupFinishedTasks: 'Workspace', cleanupGraceHours: 'Workspace',
   review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
   selfRepair: 'Review and merge', learnAlone: 'Review and merge', fixStoppedTasks: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
@@ -270,6 +275,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     if (changed('folder') && values.folder !== null && !/^(?:[\\/]|[A-Za-z]:[\\/]|~(?:[\\/]|$))/.test(values.folder.trim())) {
       problems.folder = "Type the folder's full path."
     }
+    const cleanupHours = Number(values.cleanupGraceHours)
+    if (changed('cleanupGraceHours') && (values.cleanupGraceHours === '' || !isCleanupGraceHours(cleanupHours))) {
+      problems.cleanupGraceHours = 'Enter a whole number of hours, 0 or more.'
+    }
     if (changed('merger') && values.merger && !merger) problems.merger = 'Choose an available merging agent.'
     if (changed('excluded') && values.excluded.some(id => !/^[^:\s]+$/.test(id))) problems.excluded = 'Choose computers by their IDs.'
     if (changed('builders') && values.builders?.some(id => !/^[^:\s]+:[^:\s]+$/.test(id))) problems.builders = 'Choose builders by their computer and agent IDs.'
@@ -291,6 +300,11 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     })
     queue(['access'], () => api.setAccess(id, values.access))
     queue(['allow'], () => api.setAllowed(id, allow))
+    queue(['cleanupFinishedTasks', 'cleanupGraceHours'], () => api.update(id, {
+      ...(changed('cleanupFinishedTasks') ? { cleanupFinishedTasks: values.cleanupFinishedTasks } : {}),
+      ...(changed('cleanupGraceHours') ? { cleanupGraceHours: cleanupHours } : {}),
+    }))
+    if (changed('cleanupGraceHours')) applied.cleanupGraceHours = String(cleanupHours)
     queue(['review'], () => api.setReview(id, values.review))
     queue(['merger'], () => api.setMerger(id, merger))
     queue(['excludedBuildNodes'], () => api.update(id, { excludedBuildNodes: values.excludedBuildNodes }))
@@ -468,6 +482,14 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <AllowedCommands allow={values.allow} adding={command} setAdding={value => { setCommand(value); clearFeedback('allow') }}
           onChange={allow => edit('allow', allow)} readOnly={onDevice} disabled={disabled} />
       }</Setting>}
+      <Setting {...feedback('cleanupFinishedTasks')} hint="Each computer can remove clean task folders after work is saved in main or on the remote.">{id =>
+        <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.cleanupFinishedTasks ? 'on' : 'off'}
+          onChange={event => edit('cleanupFinishedTasks', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
+      }</Setting>
+      <Setting {...feedback('cleanupGraceHours')} hint="How long to keep a merged task’s folder and branch after it reaches Done. Closed and deleted tasks get seven days.">{id =>
+        <input id={id} aria-describedby={id + '-hint'} type="number" min={0} step={1} disabled={disabled || readOnly || !values.cleanupFinishedTasks}
+          value={values.cleanupGraceHours} onChange={event => edit('cleanupGraceHours', event.target.value)} />
+      }</Setting>
       {workspace}
     </section>
     <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>

@@ -18,7 +18,7 @@ import { field } from './json'
  * - the decision (approve, send back, move it) is the person's, from any computer.
  */
 import type { ConflictView } from './oplog'
-import { MAX_VALUE } from './oplog'
+import { MAX_VALUE, readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
 
@@ -247,6 +247,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     const value = text(fields[key])
     if (value !== undefined) optional[key] = value
   }
+  const ownership = readTaskOwnership(fields[TASK_OWNERSHIP])
+  if (ownership) optional.ownerCounter = ownership.counter
   const placement = fields['placement'] as Task['placement'] | null
   if (placement && Number.isFinite(placement.at)) optional.placement = { at: placement.at }
   const route = fields['route'] as Task['route'] | null

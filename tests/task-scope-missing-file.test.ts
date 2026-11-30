@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles } from '../src/main/core/task-scope'
+import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest } from '../src/main/core/task-scope'
 
 let folder: string
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'perkos-scope-')) })
@@ -37,10 +37,68 @@ it('reads several missing files asked for at once', () => {
   expect(missingAllowedFiles(repeated, folder, ['shared.ts'])).toEqual(['src/work.ts'])
 })
 
+it.each([
+  JSON.stringify({ action: 'missing_allowed_file', file: '.perkos/proof/shots.json' }),
+  JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots/01-TASK-1.json', '.perkos/proof/shots/inherited/group.json'] }),
+  'I need to add `.perkos/proof/shots/01-TASK-1.json` to the allowed files.',
+])('ignores scope requests that only name proof captures (%s)', answer => {
+  expect(readMissingFileRequest(answer, folder, [])).toBeUndefined()
+})
+
+it('counts only non-proof paths in a mixed request', () => {
+  const files = Array.from({ length: MOST_SCOPE_FILES }, (_, index) => `src/file-${index}.ts`)
+  const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', ...files, '.perkos/proof/shots/01-TASK-1.json'] })
+  expect(readMissingFileRequest(answer, folder, [])).toEqual({ added: files })
+})
+
+it.each([
+  '.perkos/proof/shots',
+  '.perkos/proof/shots-other/01-TASK-1.json',
+  '.perkos/proof/shots/../../config.json',
+  '.perkos/proof/shots/group\\..\\file.json',
+])('still rejects a scope request for protected path %s', file => {
+  const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', file] })
+  expect(readMissingFileRequest(answer, folder, [])).toEqual({ error: expect.stringContaining(`protected path (${JSON.stringify(file)})`) })
+})
+
 it('sends a long or unsafe list to the person', () => {
   const long = JSON.stringify({ action: 'missing_allowed_file', files: Array.from({ length: MOST_SCOPE_FILES + 1 }, (_, index) => `src/file-${index}.ts`) })
   expect(missingAllowedFiles(long, folder, [])).toBeUndefined()
   expect(missingAllowedFiles(JSON.stringify({ action: 'missing_allowed_file', files: ['src/ok.ts', '../outside.ts'] }), folder, [])).toBeUndefined()
   expect(missingAllowedFiles(JSON.stringify({ action: 'missing_allowed_file', files: [] }), folder, [])).toBeUndefined()
   expect(missingAllowedFile(JSON.stringify({ action: 'missing_allowed_file', files: ['a.ts', 'b.ts'] }), folder, [])).toBeUndefined()
+})
+
+it('reads needed paths in prose and leaves out incidental references', () => {
+  const answer = 'I inspected src/existing.ts but would need to edit `src/work.ts`, "src/path with spaces.ts", and tests/caller.test.ts. No changes made.'
+  expect(missingAllowedFiles(answer, folder, ['src/work.ts'])).toEqual(['src/path with spaces.ts', 'tests/caller.test.ts'])
+  expect(missingAllowedFiles('Completing the change requires adding src/main/api.ts to the allowed files.', folder, [])).toEqual(['src/main/api.ts'])
+})
+
+it('reads a list after a request for more files', () => {
+  const answer = 'I stopped before editing. I need the following files in scope:\n\n1. src/work.ts\n2. `src/projects.ts`\n3. tests/caller.test.ts'
+  expect(missingAllowedFiles(answer, folder, [])).toEqual(['src/work.ts', 'src/projects.ts', 'tests/caller.test.ts'])
+  expect(missingAllowedFiles('These files are outside the scope:\nsrc/work.ts\n“src/path with spaces.ts”', folder, [])).toEqual(['src/work.ts', 'src/path with spaces.ts'])
+  expect(missingAllowedFiles('Files I need:\n"src/path with spaces.ts"', folder, [])).toEqual(['src/path with spaces.ts'])
+  expect(missingAllowedFiles('Missing allowed files: src/work.ts and src/projects.ts.', folder, [])).toEqual(['src/work.ts', 'src/projects.ts'])
+})
+
+it.each([
+  'No changes were needed in src/work.ts. All required checks passed (tests/caller.test.ts).',
+  'I did not need to edit src/work.ts.',
+  'I inspected src/work.ts and ran tests/caller.test.ts.',
+  'I still need to run tests/caller.test.ts to verify the result.',
+])('leaves ordinary file references alone in %s', answer => {
+  expect(missingAllowedFiles(answer, folder, [])).toBeUndefined()
+})
+
+it.each(['../outside.ts', '“../outside.ts”', '/tmp/outside.ts', 'C:\\temp\\outside.ts', '.git/config', '.env.local', 'linked/sub.ts'])('rejects the whole prose request containing %s', path => {
+  symlinkSync(tmpdir(), join(folder, 'linked'), 'dir')
+  expect(missingAllowedFiles(`I need src/work.ts and ${path}.`, folder, [])).toBeUndefined()
+})
+
+it('counts all requested files before adding any from prose', () => {
+  const paths = Array.from({ length: MOST_SCOPE_FILES + 1 }, (_, index) => `src/file-${index}.ts`)
+  expect(missingAllowedFiles(`I need to edit ${paths.slice(1).join(', ')}.`, folder, [])).toHaveLength(MOST_SCOPE_FILES)
+  expect(missingAllowedFiles(`I need to edit these files:\n- ${paths.join('\n- ')}`, folder, [])).toBeUndefined()
 })
