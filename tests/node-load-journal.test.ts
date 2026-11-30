@@ -44,12 +44,11 @@ it('journals one load sample each minute and attaches indexed database counts on
     ctx.set('work', { builderSlots: () => 2, getBuilderLimit: () => 'auto', load: () => ({ agents: 2, reviews: 1, checks: 0, merges: 0, queued: 1 }) })
     ctx.provide('projects')
     ctx.set('projects', {
-      list: () => [{ id: 'project' }],
-      board: () => [
+      boardSnapshot: () => new Map([['project', { project: { id: 'project' }, tasks: [
         { id: 'held', ownerNode: 'self', status: 'Backlog', dispatchState: 'held' },
         { id: 'merge', ownerNode: 'self', status: 'Review', dispatchState: 'awaiting_merge' },
         { id: 'remote-merge', ownerNode: 'remote', status: 'Review', dispatchState: 'awaiting_merge' },
-      ],
+      ] }]]),
       reviewSummaries: () => [{ nodeId: 'self', state: 'queued' }, { nodeId: 'remote', state: 'queued' }],
     })
     await ctx.plugin(Db, { dataDir: '.', file: ':memory:' })

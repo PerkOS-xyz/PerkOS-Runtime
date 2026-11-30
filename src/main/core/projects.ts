@@ -26,6 +26,7 @@ import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared
 import { readRuntimeIdentity } from '../../shared/model'
 import { buildAccessNotice } from '../../shared/command-status'
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
@@ -41,7 +42,7 @@ import { coverage, validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { BY_ITSELF, type Asking, type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
-import { BOARD_CHECK_MS, BoardHub, type BoardFields, type BoardRow, type TaskFilter } from './board-hub'
+import { BOARD_CHECK_MS, BoardHub, type BoardFields, type BoardRow, type BoardView, type TaskFilter } from './board-hub'
 import type { BoardChange, BoardTopic } from './board-queue'
 import type {} from './db'
 import { field } from './json'
@@ -94,6 +95,17 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 type ProjectWithFolderHost = Project & { plainFolderHost?: string }
 type TakeoverSettings = Required<Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'>>
 type BoardProject = ProjectWithFolderHost & TakeoverSettings
+export type ProjectBoard = BoardView & { project: BoardProject; revision: number }
+export type BoardPass = ReadonlyMap<string, ProjectBoard>
+export type PassWrite = { scope: string; entity: string; id: string; fields: BoardFields; current?: () => boolean }
+
+/** Capture views from a board provider, including standalone callers that provide boards directly. */
+export function readBoardPass(projects: Pick<Projects, 'list' | 'board'> & Partial<Pick<Projects, 'boardSnapshot'>>): BoardPass {
+  return projects.boardSnapshot?.() ?? new Map(projects.list().map(project => {
+    const tasks = projects.board(project.id)
+    return [project.id, { project, revision: 0, tasks, byId: new Map(tasks.map(task => [task.id, task])) }]
+  }))
+}
 const TAKEOVER_COMPUTER = 'takeover-computer'
 const BOARD_TOPICS = new Map<string, BoardTopic>([
   [TASK, 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
@@ -374,6 +386,11 @@ export class Projects extends Service {
   private readonly published = new Map<string, BoardSnapshot>()
   private readonly boards = new Map<string, BoardHub>()
   private readonly boardRepairs = new Map<string, ChangedField[]>()
+  private readonly passChanges = new AsyncLocalStorage<{
+    boards: Map<string, BoardChange[]>
+    journal: Map<string, Set<string>>
+    finished: boolean
+  }>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -452,25 +469,8 @@ export class Projects extends Service {
         if (repaired.length > 0) touched = [...incoming, ...repaired]
       }
       this.scheduleBoard(projectId)
-      if (!this.journalPending.has(projectId)) {
-        this.journalPending.set(projectId, new Set())
-        queueMicrotask(() => {
-          const changed = this.journalPending.get(projectId)
-          if (!changed) return
-          this.journalPending.delete(projectId)
-          if (this.ctx.get('log')) {
-            const tasks = this.board(projectId)
-            this.recordPersonWait(projectId, undefined, tasks)
-            for (const id of changed) {
-              const task = this.boards.get(projectId)?.row(id)?.task
-              if (task?.status === 'Done') this.taskJournal.done(task)
-            }
-          }
-        })
-      }
-      for (const field of touched ?? []) {
-        if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
-      }
+      this.scheduleJournal(projectId, (touched ?? []).flatMap(field =>
+        field.entity === TASK && field.field === 'status' ? [field.entityId] : []))
       const changes = boardChanges(touched)
       if (changes.length > 0) this.announceBoard(projectId, changes)
       const project = this.project(projectId)
@@ -609,6 +609,52 @@ export class Projects extends Service {
   /** @returns every project in every business, oldest first. */
   list(): BoardProject[] {
     return this.items.map(project => this.withBoard(project))
+  }
+
+  /** All projects and their published task views as of the start of a pass. */
+  boardSnapshot(): BoardPass {
+    return new Map(this.items.map(saved => {
+      const hub = this.hub(saved.id)
+      return [saved.id, { project: this.withBoard(saved), revision: hub.revision, ...hub.snapshot() }]
+    }))
+  }
+
+  /** Revalidate a selected task before acting on a decision that crossed an await. */
+  currentBoardTask(projectId: string, id: string): Task | undefined {
+    return this.boards.get(projectId)?.row(id)?.task
+  }
+
+  /** Commit the pass's field updates together, skipping decisions invalidated in the meantime. */
+  writePass(writes: readonly PassWrite[]): void {
+    const byScope = new Map<string, BoardRepair[]>()
+    for (const { scope, entity, id, fields, current } of writes) {
+      if (current && !current()) continue
+      const record = { entity, id, fields }
+      const batch = byScope.get(scope)
+      if (batch) batch.push(record)
+      else byScope.set(scope, [record])
+    }
+    const commit = () => {
+      for (const [scope, records] of byScope) this.ctx.oplog.writeBatch(scope, records)
+    }
+    if (byScope.size > 1) this.ctx.oplog.transaction(commit)
+    else commit()
+  }
+
+  /** Lifecycle transitions update the live hub immediately. Publish their notices with the pass. */
+  async batchBoardChanges<T>(run: () => Promise<T>): Promise<T> {
+    const parent = this.passChanges.getStore()
+    if (parent && !parent.finished) return run()
+    const pass = { boards: new Map<string, BoardChange[]>(), journal: new Map<string, Set<string>>(), finished: false }
+    try {
+      return await this.passChanges.run(pass, run)
+    } finally {
+      pass.finished = true
+      for (const [projectId, changed] of pass.journal) this.scheduleJournal(projectId, changed, false)
+      for (const [projectId, changes] of pass.boards) this.announceBoard(projectId, changes)
+      pass.journal.clear()
+      pass.boards.clear()
+    }
   }
 
   private sharedSettings(id: string): BoardFields | undefined {
@@ -1627,6 +1673,13 @@ export class Projects extends Service {
   }
 
   private announceBoard(projectId: string, changes: readonly BoardChange[]): void {
+    const pass = this.passChanges.getStore()
+    if (pass && !pass.finished) {
+      const queued = pass.boards.get(projectId)
+      if (queued) queued.push(...changes)
+      else pass.boards.set(projectId, [...changes])
+      return
+    }
     this.ctx.emit('board/changed', { projectId, revision: this.boardRevision(projectId), changes })
   }
 
@@ -1992,11 +2045,6 @@ export class Projects extends Service {
       this.reviewsRead.set(projectId, index)
     }
     return index
-  }
-
-  /** Task fields used to reconcile reviews against the current project state. */
-  reviewTaskMap(projectId: string): Map<string, Task> {
-    return new Map(this.hub(projectId).tasks().map(task => [task.id, task]))
   }
 
   private reviewOwner(scope: string, taskId: string, owners: Map<string, string | undefined>): string | undefined {
@@ -2757,8 +2805,35 @@ export class Projects extends Service {
     this.taskJournal.worked(taskId, durationMs)
   }
 
+  private scheduleJournal(projectId: string, changed: Iterable<string>, inPass = true): void {
+    const pass = inPass ? this.passChanges.getStore() : undefined
+    const pending = pass && !pass.finished ? pass.journal : this.journalPending
+    let tasks = pending.get(projectId)
+    if (!tasks) {
+      pending.set(projectId, tasks = new Set())
+      if (pending === this.journalPending) queueMicrotask(() => {
+        const ids = this.journalPending.get(projectId)
+        if (!ids) return
+        this.journalPending.delete(projectId)
+        const hub = this.boards.get(projectId)
+        if (!hub || !this.ctx.get('log')) return
+        this.recordPersonWait(projectId, undefined, hub.tasks())
+        for (const id of ids) {
+          const task = hub.row(id)?.task
+          if (task?.status === 'Done') this.taskJournal.done(task)
+        }
+      })
+    }
+    for (const id of changed) tasks.add(id)
+  }
+
   recordPersonWait(projectId: string, change?: Parameters<TaskJournal['people']>[3], tasks?: Task[]): void {
     if (!this.ctx.get('log')) return
+    const pass = this.passChanges.getStore()
+    if (pass && !pass.finished && !tasks && !change?.decision && !change?.by) {
+      this.scheduleJournal(projectId, [])
+      return
+    }
     const project = this.project(projectId)
     if (project) this.taskJournal.people(project, tasks ?? this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
   }

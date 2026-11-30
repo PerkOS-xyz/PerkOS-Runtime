@@ -38,6 +38,40 @@ async function core(folder = dataDir): Promise<Context> {
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
 
+it('keeps a pass snapshot stable and publishes its writes together', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Second' })
+    const capture = ctx.projects.boardSnapshot().get(project.id)!
+    const notice = vi.fn()
+    ctx.on('board/changed', notice)
+    let resume!: () => void
+    const gate = new Promise<void>(resolve => { resume = resolve })
+    const pass = ctx.projects.batchBoardChanges(async () => {
+      ctx.projects.record(first.id, { waitNotice: 'Waiting' })
+      await gate
+      ctx.projects.record(first.id, { reviewNotice: 'Review' })
+    })
+    try {
+      expect(ctx.projects.currentBoardTask(project.id, first.id)?.waitNotice).toBe('Waiting')
+      expect(capture.byId.get(first.id)?.waitNotice).toBeUndefined()
+      expect(notice).not.toHaveBeenCalled()
+      ctx.projects.record(second.id, { waitNotice: 'Another wait' })
+      expect(notice).toHaveBeenCalledOnce()
+    } finally {
+      resume()
+      await pass
+    }
+    expect(notice).toHaveBeenCalledTimes(2)
+    expect(notice.mock.calls[1]?.[0].changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first.id, fields: expect.arrayContaining(['waitNotice']) }),
+      expect.objectContaining({ id: first.id, fields: expect.arrayContaining(['reviewNotice']) }),
+    ]))
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('saves both default takeover orders when creating a project', async () => {
   const ctx = await core()
   try {
