@@ -482,7 +482,11 @@ const agent = { role: 'researcher', runtime: 'free', model: '', instructions: ''
 describe('changing only the task agent', () => {
   const peer = { id: 'omarchy', name: 'Omarchy', url: 'https://omarchy.test', state: 'online' as const, linkedAt: 0, queued: [] }
 
-  it.each(['router status', 'cached agents'] as const)('keeps the linked computer using %s', async source => {
+  it.each([
+    ['router status', 'Backlog'],
+    ['cached agents', 'Backlog'],
+    ['router status', 'In progress'],
+  ] as const)('keeps the linked computer using %s when the task is in %s', async (source, taskStatus) => {
     const ctx = await core()
     try {
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
@@ -502,11 +506,11 @@ describe('changing only the task agent', () => {
         vi.spyOn(ctx.nodes, 'knownBots').mockReturnValue([{ ...remoteAgent, avatar: 1, createdAt: 0 }])
         vi.spyOn(ctx.nodes, 'names').mockReturnValue({ node: peer.name, agent: remoteAgent.name })
       }
-      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', ownerNode: peer.id, agentId: 'codex-3' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', status: taskStatus, ownerNode: peer.id, agentId: 'codex-3' })
       const api = createApi(ctx, { ...desktop, local: false, scope: 'coordinate' }).handlers
 
       await expect(api['tasks.update']!(task.code, { agentId: remoteAgent.id }, project.id)).resolves.toMatchObject({
-        ownerNode: peer.id, ownerName: peer.name, agentId: remoteAgent.id, agentName: remoteAgent.name,
+        status: taskStatus, ownerNode: peer.id, ownerName: peer.name, agentId: remoteAgent.id, agentName: remoteAgent.name,
       })
       expect(call).toHaveBeenCalledWith(peer.id, 'projects.folderReady', expect.any(Array), expect.anything())
     } finally { await ctx.fiber.dispose() }
@@ -532,11 +536,13 @@ describe('changing only the task agent', () => {
     const ctx = await core()
     try {
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      ctx.projects.setFolder(project.id, dataDir)
       const first = ctx.bots.create({ ...agent, name: 'First' })
       const next = ctx.bots.create({ ...agent, name: 'Next' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: first.id })
+      const api = createApi(ctx, { ...desktop, local: false, scope: 'coordinate' }).handlers
 
-      expect(ctx.projects.updateTask(task.id, { agentId: next.id })).toMatchObject({
+      await expect(api['tasks.update']!(task.code, { agentId: next.id }, project.id)).resolves.toMatchObject({
         ownerNode: ctx.nodes.self().id, agentId: next.id, agentName: next.name,
       })
     } finally { await ctx.fiber.dispose() }
