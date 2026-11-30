@@ -44,7 +44,7 @@ import { ActivityThrottle, AGENT_WAIT, BUILDER_SPACING_WAIT, FULL_BUILDER_WAIT, 
 import { duration } from '../../shared/recap'
 import { describeActivity } from './activity'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { cpus, loadavg } from 'node:os'
 import { BuilderRoom, RAMP_STEP_MS } from './builder-room'
 import { builderCapacity, BUILDER_MAX_LOAD_PER_CORE } from './capacity'
@@ -66,6 +66,7 @@ import { leftover, wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removePublishedWorktree } from './git'
+import { projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { checksOf } from '../../shared/proof'
@@ -773,13 +774,14 @@ export class Work extends Service {
     for (const project of this.ctx.projects.list()) {
       const repoPath = project.folder
       if (repoPath === undefined || statSync(repoPath, { throwIfNoEntry: false })?.isDirectory() !== true) continue
-      const root = join(this.dataDir, 'worktrees', project.id)
-      let names: string[] = []
-      try { names = readdirSync(root) } catch { /* No task folders here. */ }
-      for (const taskId of names) {
+      const roots = projectWorktreeRoots(this.dataDir, project.id)
+      const folders = roots.flatMap(root => {
+        try { return realpathSync(root) === root ? readdirSync(root).map(name => join(root, name)) : [] } catch { return [] }
+      })
+      for (const path of folders) {
         if (this.gone() || this.braked()) return removed
-        const path = join(root, taskId)
-        const folder = statSync(path, { throwIfNoEntry: false })
+        const taskId = basename(path)
+        const folder = lstatSync(path, { throwIfNoEntry: false })
         if (!folder?.isDirectory()) continue
         const task = this.ctx.projects.task(taskId)
         if (task !== undefined && task.projectId !== project.id) continue
@@ -796,7 +798,9 @@ export class Work extends Service {
         try {
           // Silent: If the PR lookup fails, cleanup still requires the commit on the remote branch.
           const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
-          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now)) removed += 1
+          const [, legacy, legacyAlias] = taskWorktreePaths(this.dataDir, project.id, taskId)
+          const checkout = path === legacy && task?.worktree === legacyAlias ? legacyAlias : path
+          if (await this.tidyWorktree(repoPath, checkout, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now)) removed += 1
         } catch (error) {
           this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, taskId, taskCode: task?.code, data: error })
         }
@@ -808,7 +812,7 @@ export class Work extends Service {
             && this.ctx.projects.project(project.id)?.folder === repoPath
             && latest !== undefined && this.ctx.projects.owns(latest) && latest.updatedAt === task.updatedAt
             && latest.branch === task.branch && latest.worktree === task.worktree && leftover(latest, now) === 'folder and branch'
-            && !statSync(join(root, task.id), { throwIfNoEntry: false })
+            && !taskWorktreePaths(this.dataDir, project.id, task.id).some(existsSync)
             && (latest.worktree === undefined || !statSync(latest.worktree, { throwIfNoEntry: false }))
         }
         if (task.branch && current() && await this.tidyMergedBranch(repoPath, task.branch, current) && current()) {
@@ -1915,7 +1919,7 @@ export class Work extends Service {
 
   canRebalance(task: Task, commandRetry = false): boolean {
     if (this.ctx.projects.boardColumns(task.projectId) || task.pin !== undefined || task.branch !== undefined || task.pr !== undefined || task.reviews?.length
-      || task.reviewRounds || task.worktree !== undefined || existsSync(join(this.dataDir, 'worktrees', task.projectId, task.id))) return false
+      || task.reviewRounds || task.worktree !== undefined || taskWorktreePaths(this.dataDir, task.projectId, task.id).some(existsSync)) return false
     if (commandRetry && task.status === 'In progress') return task.dispatchState === 'working' && task.result === undefined
     return task.status === 'Backlog' && task.firstStartedAt === undefined && (task.statusAt === undefined || task.statusAt <= task.createdAt) && task.startedBy === undefined
       && task.result === undefined && task.failures === undefined && !this.runs.has(task.id)
@@ -5989,7 +5993,7 @@ export class Work extends Service {
       const readyCheckout = this.ctx.projects.readyFolder(projectId)
       if (readyCheckout?.path !== folder || readyCheckout.common !== projectCheckout.common) return wait(this.ctx.projects.folderWait(projectId))
       // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
-      const foreign = latest.worktree !== undefined && latest.worktree !== join(this.dataDir, 'worktrees', projectId, id) && !existsSync(latest.worktree)
+      const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id).includes(latest.worktree) && !existsSync(latest.worktree)
       if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
       const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
         repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
@@ -6117,8 +6121,8 @@ export class Work extends Service {
     const task = current()
     if (!task) return false
     const project = this.ctx.projects.project(task.projectId)
-    const worktree = join(this.dataDir, 'worktrees', task.projectId, task.id)
-    const movable = (latest: Task) => latest.pin === undefined && !existsSync(worktree)
+    const worktrees = taskWorktreePaths(this.dataDir, task.projectId, task.id)
+    const movable = (latest: Task) => latest.pin === undefined && !worktrees.some(existsSync)
       && canMoveBeforeBuild(latest.dispatchState === 'prerequisite_wait' ? { ...latest, dispatchState: 'failed' } : latest)
     if (!project || project.rebalanceWaiting === false || this.ctx.projects.boardColumns(project.id) || !movable(task)) return false
     const self = this.ctx.nodes.self()

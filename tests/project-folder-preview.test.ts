@@ -41,6 +41,7 @@ describe('target folder inspection', () => {
   let root: string
   let home: string
   let data: string
+  let worktrees: string
   let destination: string
   const check = vi.fn(async () => 'unusable' as const)
   const preview = () => previewNewProjectFolder(scope, undefined, data, check)
@@ -49,6 +50,7 @@ describe('target folder inspection', () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-preview-')))
     home = join(root, 'home')
     data = join(root, 'data')
+    worktrees = join(root, 'data-worktrees')
     mkdirSync(home)
     mkdirSync(data)
     vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', home)
@@ -66,10 +68,11 @@ describe('target folder inspection', () => {
   it('proposes cloning into a vacant location without creating any directories', async () => {
     expect(await preview()).toEqual({
       status: 'confirm', proposal: { version: 1, ...scope, destination, action: 'clone' },
-      volumes: [{ kind: 'shared', path: data, availableBytes: 4 * 1024 ** 3, requiredBytes: 2 * 1024 ** 3 }],
+      volumes: [{ kind: 'shared', path: root, availableBytes: 4 * 1024 ** 3, requiredBytes: 2 * 1024 ** 3 }],
     })
     expect(check).not.toHaveBeenCalled()
     expect(existsSync(join(home, 'PerkOS'))).toBe(false)
+    expect(existsSync(worktrees)).toBe(false)
   })
 
   it.each(['file', 'link', 'case collision', 'empty directory'])('blocks a conflicting %s', async kind => {
@@ -83,13 +86,33 @@ describe('target folder inspection', () => {
   })
 
   it.each(['destination', 'worktrees', 'shared'] as const)('reports low space on the %s volume', async kind => {
+    mkdirSync(worktrees)
     disk.devices.set(home, 1n)
-    disk.devices.set(data, kind === 'shared' ? 1n : 2n)
-    const path = kind === 'destination' ? home : data
+    disk.devices.set(data, 3n)
+    disk.devices.set(worktrees, kind === 'shared' ? 1n : 2n)
+    const path = kind === 'destination' ? home : worktrees
     disk.available.set(path, 16n)
     expect(await preview()).toEqual({
       status: 'blocked', reason: 'space', destination,
       volumes: [{ kind, path, availableBytes: 16 * 1024, requiredBytes: (kind === 'shared' ? 2 : 1) * 1024 ** 3 }],
     })
+  })
+
+  it('uses an existing project worktree directory on a different volume', async () => {
+    const project = join(worktrees, scope.projectId)
+    mkdirSync(project, { recursive: true })
+    disk.devices.set(worktrees, 1n)
+    disk.devices.set(home, 1n)
+    disk.devices.set(project, 2n)
+    disk.available.set(project, 16n)
+    expect(await preview()).toEqual({
+      status: 'blocked', reason: 'space', destination,
+      volumes: [{ kind: 'worktrees', path: project, availableBytes: 16 * 1024, requiredBytes: 1024 ** 3 }],
+    })
+  })
+
+  it('refuses a worktree root redirected into the app data folder', async () => {
+    symlinkSync(data, worktrees, 'junction')
+    await expect(preview()).rejects.toThrow('The task worktree path must be a directory without redirects.')
   })
 })

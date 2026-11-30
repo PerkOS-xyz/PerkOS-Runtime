@@ -3,7 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, re
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
-import { basename, delimiter, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
@@ -27,6 +27,7 @@ import { cannotRunCommands } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
+import { LEFTOVER_GRACE_MS } from '../src/shared/leftover'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
@@ -51,12 +52,15 @@ vi.mock(import('node:fs/promises'), { spy: true })
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const workTimeout = 30_000
 
+let temp: string
 let dataDir: string
 let commandReports: (request: RuntimeChatRequest) => RuntimeChunk[]
 let reply: (request: RuntimeChatRequest) => AsyncGenerator<string>
 
 beforeEach(() => {
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-agent-work-'))
+  temp = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-agent-work-')))
+  dataDir = join(temp, 'data')
+  mkdirSync(dataDir)
   commandReports = () => []
   reply = async function* (request) {
     yield `Done: ${request.messages.at(-1)?.content.split('\n').find(line => line.startsWith('Your task:')) ?? ''}`
@@ -64,7 +68,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  rmSync(dataDir, { recursive: true, force: true })
+  rmSync(temp, { recursive: true, force: true })
 })
 
 /** A runtime whose answers the test sets through `reply`. */
@@ -2782,7 +2786,7 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('isolates concurrent tasks and reuses a saved worktree when sent back', async () => {
+  it('isolates a new task from a legacy worktree and keeps the legacy task working through approval', async () => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -2805,6 +2809,13 @@ describe('agents working their tasks', () => {
       const second = ctx.projects.createTask({ projectId: first.projectId, name: 'Second', agentId: other.id })
       ctx.projects.setFolder(first.projectId, repo)
       ctx.projects.setAccess(first.projectId, 'full')
+      const legacy = join(dataDir, 'worktrees', first.projectId, first.id)
+      const { worktreePath, branch, startCommit } = await gitOperations.worktreeAdd({
+        repoPath: repo, dataDir, projectId: first.projectId, taskId: first.id, shortId: first.id.slice(0, 8), name: first.name,
+      })
+      mkdirSync(dirname(legacy), { recursive: true })
+      git(repo, 'worktree', 'move', worktreePath, legacy)
+      ctx.projects.record(first.id, { worktree: legacy, branch, diffStart: startCommit })
       const requests: RuntimeChatRequest[] = []
       const releases: (() => void)[] = []
       reply = async function* (request) {
@@ -2817,7 +2828,8 @@ describe('agents working their tasks', () => {
       await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(2)
       const a = ctx.projects.task(first.id)!
       const b = ctx.projects.task(second.id)!
-      expect(a.worktree).toBe(join(dataDir, 'worktrees', first.projectId, first.id))
+      expect(a.worktree).toBe(legacy)
+      expect(b.worktree).toBe(join(temp, 'data-worktrees', second.projectId, second.id))
       expect(a.branch).toBe(`perkos/first-${first.id.slice(0, 8)}`)
       expect(b.branch).toBe(`perkos/second-${second.id.slice(0, 8)}`)
       expect(git(repo, 'config', '--get', `branch.${a.branch}.perkos-base`)).toBe('origin/main')
@@ -2919,6 +2931,37 @@ describe('agents working their tasks', () => {
     }
     // Real git work, slower when the whole suite runs at once.
   }, 60_000)
+
+  it('cleans up finished task worktrees in both locations', async () => {
+    const repo = testCheckout(dataDir)
+    const headRefOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+    const pr = { state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', headRefOid }
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    try {
+      const { task } = setup(ctx, false)
+      const legacy = task('Legacy')
+      const fresh = task('Fresh')
+      ctx.projects.setFolder(legacy.projectId, repo)
+      for (const item of [legacy, fresh]) {
+        const worktree = join(item === legacy ? join(dataDir, 'worktrees') : join(temp, 'data-worktrees'), item.projectId, item.id)
+        const branch = item.name.toLowerCase()
+        mkdirSync(dirname(worktree), { recursive: true })
+        execFileSync('git', ['worktree', 'add', '-qb', branch, worktree], { cwd: repo })
+        ctx.projects.record(item.id, {
+          worktree, branch, pr: pr.url, status: 'Done', proof: [{ status: 'passed', label: 'Merged', at: Date.now() }],
+        })
+      }
+      const paths = [legacy, fresh].map(item => ctx.projects.task(item.id)!.worktree!)
+      expect(await ctx.work.tidy(Date.now() + LEFTOVER_GRACE_MS)).toBe(2)
+      expect(paths.some(existsSync)).toBe(false)
+      for (const item of [legacy, fresh]) {
+        expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
+        expect(ctx.projects.task(item.id)?.branch).toBeUndefined()
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 
   it('records a merge of the latest main once the builder resolved its conflicts in the files', { timeout: 60_000 }, async () => {
     const repo = join(dataDir, 'repo')
@@ -3179,7 +3222,7 @@ describe('agents working their tasks', () => {
       await until(() => ctx.work.states().length === 0)
       expect(opened).toHaveBeenCalled()
       expect(ctx.projects.task(id)?.error ?? '').not.toContain('outside this task')
-      expect(ctx.projects.task(id)?.worktree).toBe(join(dataDir, 'worktrees', projectId, id))
+      expect(ctx.projects.task(id)?.worktree).toBe(join(temp, 'data-worktrees', projectId, id))
     } finally {
       await ctx.fiber.dispose()
     }
@@ -3195,7 +3238,7 @@ describe('agents working their tasks', () => {
     git(repo, 'add', '.')
     git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
     git(repo, 'push', '-qu', 'origin', 'main')
-    const ctx = await core()
+    const ctx = await core(undefined, undefined, undefined, true)
     try {
       const { task } = setup(ctx, false)
       const item = task('Fix the menu')
@@ -3204,12 +3247,15 @@ describe('agents working their tasks', () => {
       await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
       const saved = ctx.projects.task(item.id)!
       expect(saved.branch).toBe(`perkos/fix-the-menu-${item.id.slice(0, 8)}`)
+      expect(saved.worktree).toBe(join(temp, 'data-worktrees', item.projectId, item.id))
       rmSync(saved.worktree!, { recursive: true, force: true })
       ctx.work.sendBack(item.id, 'Again')
       await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
       const again = ctx.projects.task(item.id)!
       expect(again.error ?? null).toBeNull()
       expect(again.branch).toBe(saved.branch)
+      expect(again.worktree).toBe(saved.worktree)
+      expect((await ctx.log.query({ eventPrefix: 'task.folder_elsewhere' })).entries).toEqual([])
       expect(git(again.worktree!, 'branch', '--show-current')).toBe(saved.branch)
     } finally {
       await ctx.fiber.dispose()
@@ -3241,6 +3287,7 @@ describe('agents working their tasks', () => {
       expect(done.status).toBe('Done')
       expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
       expect(existsSync(join(dataDir, 'worktrees'))).toBe(false)
+      expect(existsSync(join(temp, 'data-worktrees'))).toBe(false)
       expect(existsSync(join(folder, '.git'))).toBe(false)
       expect(find).not.toHaveBeenCalled()
       expect(open).not.toHaveBeenCalled()
