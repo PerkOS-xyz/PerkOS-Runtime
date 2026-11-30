@@ -7,13 +7,13 @@ import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-column
 import { buildApi } from '../src/shared/client'
 import { createApi } from '../src/main/api'
 import { reviewSource } from '../src/main/core/work'
-import type { BuilderLimit, Task, TaskPlanning } from '../src/shared/contract'
+import type { BuilderLimit, ReviewRecord, Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
 import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -103,6 +103,66 @@ it('saves both default takeover orders when creating a project', async () => {
     expect(project).toMatchObject(expected)
     expect(ctx.oplog.get(`project:${project.id}`, 'project', project.id)).toMatchObject(expected)
   } finally { await ctx.fiber.dispose() }
+})
+
+it('claims a review after 30 minutes without renewal and preserves authenticated review requests across sync', async () => {
+  const owner = await core(mkdirSync(join(dataDir, 'owner'), { recursive: true })!)
+  const backup = await core(mkdirSync(join(dataDir, 'backup'), { recursive: true })!)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    const ownerId = owner.nodes.self().id
+    const backupId = backup.nodes.self().id
+    const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Shared board' })
+    const scope = `project:${project.id}`
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    owner.projects.setReview(project.id, 'reviewer')
+    backup.projects.adopt(project)
+    sync(backup, owner)
+    const task = owner.projects.createTask({ projectId: project.id, name: 'Keep my history', status: 'In progress', ownerNode: ownerId })
+    const renewedAt = Date.now()
+    owner.oplog.write(scope, 'task', task.id, {
+      [TASK_LEASE]: { ...taskLease(ownerId, task.ownerCounter!, renewedAt), expiresAt: renewedAt + 5 * 60_000 },
+    })
+    owner.projects.record(task.id, { status: 'Review', reviewNotice: 'Review was interrupted.' })
+    const original: ReviewRecord = {
+      id: 'original-review', projectId: project.id, taskId: task.id, source: 'source', prompt: 'Original review evidence',
+      agentId: 'agent', agentName: 'Reviewer', nodeId: ownerId, nodeName: 'Owner', round: 1,
+      createdAt: Date.now(), state: 'queued', note: '',
+    }
+    owner.projects.createReview(original)
+    owner.projects.recordReview(original, { state: 'failed', note: 'Review was interrupted.', finishedAt: Date.now() })
+    sync(owner, backup)
+    const snapshot = backup.projects.task(task.id)!
+    const next = { ...original, id: 'backup-review', prompt: 'Backup review evidence', nodeId: backupId, nodeName: 'Backup' }
+    expect(() => backup.projects.createReview(next)).toThrow('Only the task owner')
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
+    vi.setSystemTime(renewedAt + 10 * 60_000)
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
+    expect(backup.projects.task(task.id)).toEqual(snapshot)
+    vi.setSystemTime(renewedAt + TASK_LEASE_TAKEOVER_MS - 1)
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
+    vi.setSystemTime(renewedAt + TASK_LEASE_TAKEOVER_MS)
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(true)
+    expect(backup.oplog.get(scope, 'task', task.id, TASK_LEASE)?.[TASK_LEASE]).toMatchObject({
+      ownerNode: backupId, counter: task.ownerCounter! + 1, renewedAt: Date.now(),
+    })
+    backup.projects.createReview(next)
+    owner.projects.createReview({ ...original, id: 'stale-review', createdAt: Date.now() })
+    sync(owner, backup)
+    sync(backup, owner)
+    for (const computer of [owner, backup]) {
+      const reviews = computer.projects.reviews(project.id)
+      expect(reviews).toHaveLength(2)
+      expect(reviews).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: original.id, prompt: original.prompt, state: 'failed', note: 'Review was interrupted.' }),
+        expect.objectContaining({ id: next.id, prompt: next.prompt, state: 'queued' }),
+      ]))
+    }
+  } finally {
+    await owner.fiber.dispose()
+    await backup.fiber.dispose()
+    vi.useRealTimers()
+  }
 })
 
 it('appends a joining computer to both orders without disturbing a concurrent reorder', async () => {

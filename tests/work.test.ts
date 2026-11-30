@@ -10,7 +10,7 @@ import type { PullRequests } from '../src/main/core/ship'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
-import { TASK_LEASE } from '../src/shared/routing'
+import { TASK_LEASE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -37,7 +37,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
 import * as mergeOperations from '../src/main/core/reviewer-merge'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -260,6 +260,103 @@ it('keeps syncing a task owned by a previous version without a lease', async () 
     expect(legacy?.ownerCounter).toBeUndefined()
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a backup review checkout only while its submission still matches (%s)', async scenario => {
+  const owner = await core()
+  const backupDir = join(temp, 'backup')
+  mkdirSync(backupDir)
+  const backup = await core(undefined, undefined, undefined, false, backupDir)
+  try {
+    vi.spyOn(owner.work, 'reviewTasks').mockResolvedValue(undefined)
+    vi.spyOn(backup.work, 'reviewTasks').mockResolvedValue(undefined)
+    const origin = testCheckout(dataDir)
+    const sh = (folder: string, ...args: string[]) => execFileSync('git', args, { cwd: folder, encoding: 'utf8' }).trim()
+    const base = sh(origin, 'rev-parse', 'HEAD')
+    sh(origin, 'checkout', '-qb', 'task')
+    writeFileSync(join(origin, 'task.txt'), 'The submitted changes\n')
+    sh(origin, 'add', 'task.txt')
+    sh(origin, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Task changes')
+    const head = sh(origin, 'rev-parse', 'HEAD')
+    const tree = sh(origin, 'rev-parse', (scenario === 'different tree' ? base : head) + '^{tree}')
+    sh(origin, 'checkout', '-q', 'main')
+    const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Shared review' })
+    owner.projects.setFolder(project.id, origin)
+    owner.projects.setReview(project.id, 'reviewer')
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const task = owner.projects.createTask({ projectId: project.id, name: 'Review this', status: 'In progress', ownerNode: owner.nodes.self().id })
+    const notice = 'Review was interrupted.'
+    owner.projects.record(task.id, { status: 'Review', worktree: '/other/computer', branch: 'task', diffStart: base, reviewTree: tree, reviewNotice: notice })
+    vi.setSystemTime(Date.now() + TASK_LEASE_TAKEOVER_MS)
+    const scope = `project:${project.id}`
+    backup.projects.adopt(project)
+    backup.oplog.apply(scope, owner.oplog.since(scope, backup.oplog.vector(scope)))
+    const checkout = testCheckout(backupDir, join(backupDir, 'checkout'), origin)
+    backup.projects.setFolder(project.id, checkout)
+    const snapshot = backup.projects.task(task.id)!
+    const repair = { version: 'test', count: 1, done: ['notice'], times: [Date.now()], note: 'Retry the review.' }
+    const eligible = vi.fn().mockReturnValueOnce(true).mockReturnValue(scenario !== 'owner returned')
+    expect(await backup.work.takeOverReviewRepair(snapshot, repair, eligible)).toBe(scenario === 'verified')
+    const current = backup.projects.task(task.id)!
+    if (scenario === 'verified') {
+      expect(current).toMatchObject({ ownerNode: backup.nodes.self().id, reviewTree: tree, repair })
+      expect(current.reviewNotice).toBeUndefined()
+      expect(current.worktree).not.toBe(snapshot.worktree)
+      expect(sh(current.worktree!, 'rev-parse', 'HEAD')).toBe(head)
+      expect(readFileSync(join(current.worktree!, 'task.txt'), 'utf8')).toBe('The submitted changes\n')
+    } else {
+      expect(current).toEqual(snapshot)
+    }
+    expect(sh(checkout, 'status', '--porcelain')).toBe('')
+  } finally {
+    await backup.fiber.dispose()
+    await owner.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it.each([true, false])('retries an exhausted network every hour, before or after PR publication (%s)', async published => {
+  const ctx = await core({ view: async () => undefined, find: async () => undefined, open: async () => { throw new Error('Unexpected open') } })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.spyOn(ctx.work, 'reviewTasks').mockResolvedValue(undefined)
+    const { task } = setup(ctx)
+    const item = task('Retry the network')
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    const now = () => ctx.projects.task(item.id)!
+    const notice = 'Waiting for you: fetch: Network retries exhausted: Could not resolve host'
+    const approval = { reviewer: 'Reviewer', at: Date.now() }
+    ctx.projects.record(item.id, {
+      status: 'Review', branch: 'task', worktree: dataDir, pushRepo: 'org/repo', reviewNotice: notice,
+      reviewedBy: approval.reviewer, reviewedAt: approval.at,
+      ...(published ? { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', pr: 'https://github.com/org/repo/pull/1' } : {}),
+    })
+    const review: ReviewRecord = {
+      id: 'approved-review', taskId: item.id, projectId: item.projectId, nodeId: ctx.nodes.self().id, nodeName: 'Here',
+      agentId: 'reviewer', agentName: approval.reviewer, round: 1, source: reviewSource(now()), prompt: 'Review',
+      state: 'queued', note: '', createdAt: approval.at,
+    }
+    ctx.projects.createReview(review)
+    ctx.projects.recordReview(review, { state: 'approved', finishedAt: approval.at })
+    const merge = vi.spyOn(ctx.work as unknown as { shipAndMerge: () => Promise<void> }, 'shipAndMerge').mockResolvedValue(undefined)
+    for (const tries of [1, 2]) {
+      vi.setSystemTime(Date.now() + NETWORK_RETRY_MS - 1)
+      await ctx.work.checkMerges()
+      expect(merge).toHaveBeenCalledTimes(tries - 1)
+      vi.setSystemTime(Date.now() + 1)
+      await ctx.work.checkMerges()
+      expect(merge).toHaveBeenCalledTimes(tries)
+      expect(now()).toMatchObject({ reviewedBy: approval.reviewer, mergeAgain: { tries } })
+      expect(now().reviewNotice).toContain(tries === 1 ? 'Network retries exhausted:' : 'Network still unavailable after hourly retries:')
+      expect(needsYou(ctx.projects.project(item.projectId)!, [now()])).toHaveLength(tries === 1 ? 0 : 1)
+    }
+    vi.setSystemTime(Date.now() + 2 * NETWORK_RETRY_MS)
+    await ctx.work.checkMerges()
+    expect(merge).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
   }
 })
 
