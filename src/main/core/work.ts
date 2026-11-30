@@ -62,7 +62,7 @@ import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './r
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
-import { cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice, cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
@@ -121,6 +121,7 @@ const BUILDER_MIN_FREE_MEMORY = 15
 const BUILD_SILENCE_MS = 15 * 60_000
 const BUILD_DEADLINE_MS = 60 * 60_000
 const REVIEW_SPACING_MS = 2_000
+export const ACCESS_CHECK_RETRY_MS = 5 * 60_000
 const NO_REVIEW_CONTEXT = 'Waiting for you: the complete review prompt is too large for every eligible reviewer. The person needs to review this task.'
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
@@ -637,7 +638,7 @@ export class Work extends Service {
     ctx.on('bots/accessChanged', agent => {
       const available = ctx.projects.list().filter(project => project.folder !== undefined && (agent.orgId === undefined || project.orgId === agent.orgId))
       const previous = this.accessChecks.get(agent.id)
-      const project = available.find(project => project.id === previous?.project?.id) ?? available[0]
+      const project = available.find(project => project.id === (previous?.project?.id ?? agent.accessCheck?.projectId)) ?? available[0]
       previous?.stop.abort()
       if (project) this.checkAgentAccess(agent.id, project)
     })
@@ -2448,7 +2449,7 @@ export class Work extends Service {
         agentId = task.agentId!
         agent = this.ctx.bots.get(agentId)!
       }
-      if (cannotRunCommands(agent)) {
+      if (cannotRunCommands(agent, task.projectId)) {
         this.queueCommandRetry(task, agent, by)
         return
       }
@@ -2529,9 +2530,8 @@ export class Work extends Service {
         && (task.agentId !== seat.agentId || task.ownerNode !== seat.nodeId)) {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
-      const accessBlock = agentAccessBlock(agent.accessCheck)
-      if (accessBlock) throw new Error(accessBlock)
-      if (cannotRunCommands(agent)) throw new Error(`${agent.name} cannot run commands.`)
+      const accessBlock = buildAccessNotice(agent, project.id)
+      if (accessBlock) throw new Error(`${agent.name}: ${accessBlock}`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
       const exclusion = buildAgentExclusion(project, self, agent.id) ?? (neverStarted(task) ? buildNodeExclusion(project, self) : undefined)
       if (exclusion) throw new Error(exclusion)
@@ -4283,7 +4283,7 @@ export class Work extends Service {
       if (freeOnly && commandRetry === undefined) return task
       throw new Error(exclusion)
     }
-    const eligible = (bot: Bot): boolean => !cannotRunCommands(bot)
+    const eligible = (bot: Bot): boolean => !cannotRunCommands(bot, project.id)
       && (commandRetry === undefined || (bot.id !== task.agentId && bot.commandOutcome === 'ran'))
     const retry = commandRetry === undefined ? {} : {
       status: 'Backlog' as const,
@@ -4531,7 +4531,7 @@ export class Work extends Service {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
         if (chunk.type === 'identity') observe(chunk.identity)
-        if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+        if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', subject?.projectId ?? undefined, agent.runtime)
         if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read') && !namedServers.some(name => chunk.tool.name.startsWith(`mcp__${name}__`))) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
@@ -5875,7 +5875,7 @@ export class Work extends Service {
       data: { note: trimmed.slice(0, 300), ...(delivery === undefined ? {} : { requestId: delivery.requestId }) },
     })
     const agent = this.ctx.bots.get(task.agentId ?? '')
-    if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
+    if (agent !== undefined && cannotRunCommands(agent, task.projectId)) this.queueCommandRetry(task, agent, from)
     else {
       try { this.start(taskId, from) } catch (error) {
         if (!(error instanceof Error && isFolderWait(error.message))) throw error
@@ -5924,7 +5924,7 @@ export class Work extends Service {
     const bots = this.ctx.bots.list()
     const sparky = sparkyOf(bots)
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
-    const team = bots.filter(bot => !cannotRunCommands(bot) && (bot.orgId === undefined || bot.orgId === project.orgId))
+    const team = bots.filter(bot => !cannotRunCommands(bot, project.id) && (bot.orgId === undefined || bot.orgId === project.orgId))
     const board = this.ctx.projects.board(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const prompt = [
@@ -6054,7 +6054,7 @@ export class Work extends Service {
           continue
         }
       }
-      if (cannotRunCommands(agent)) {
+      if (cannotRunCommands(agent, task.projectId)) {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -6618,7 +6618,7 @@ export class Work extends Service {
       const bots = await this.ctx.nodes.call(node.id, 'bots.list', [], BY_ITSELF) as Bot[]
       const peer = roster.find(entry => entry.nodeId === node.id)
       const agent = peerAgents(bots, peer, id => orgs.get(id)).filter(agent => !agent.sparky && agent.name !== 'Sparky'
-        && agent.role.trim().toLowerCase() !== 'reviewer' && !cannotRunCommands(agent)
+        && agent.role.trim().toLowerCase() !== 'reviewer' && !cannotRunCommands(agent, project.id)
         && (agent.business === undefined || agent.business === business || agent.business === project.orgId)
         && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)
         && buildAgentExclusion(project, node.id, agent.id) === undefined)
@@ -6651,6 +6651,27 @@ export class Work extends Service {
     return false
   }
 
+  retryFailedAccessChecks(now: number): number | undefined {
+    if (this.gone()) return
+    let next = Infinity
+    const projects = this.ctx.projects.list()
+    for (const agent of this.ctx.bots.list()) {
+      const result = agent.accessCheck
+      if (!result || !agentAccessBlock(result) || this.accessChecks.has(agent.id)) continue
+      const at = result.at + ACCESS_CHECK_RETRY_MS
+      if (at > now) {
+        next = Math.min(next, at)
+        continue
+      }
+      if (this.busy(agent.id)) continue
+      const available = projects.filter(project => agent.orgId === undefined || project.orgId === agent.orgId)
+      const project = available.find(project => project.id === result.projectId)
+        ?? available.find(project => this.ctx.projects.readyFolder(project.id) !== undefined)
+      if (project && this.ctx.projects.readyFolder(project.id) !== undefined) this.checkAgentAccess(agent.id, project)
+    }
+    return Number.isFinite(next) ? next : undefined
+  }
+
   checkAgentAccess(id: string, project?: Project): void {
     const agent = this.ctx.bots.get(id)
     if (!agent) throw new Error('That agent no longer exists.')
@@ -6673,7 +6694,7 @@ export class Work extends Service {
         journal.finish(signal)
       }
     }).then(result => {
-      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result)
+      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, project ? { ...result, projectId: project.id } : result)
     }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
     }).finally(() => {
       if (this.accessChecks.get(id)?.stop === stop) this.accessChecks.delete(id)
@@ -7137,7 +7158,7 @@ export class Work extends Service {
         if (replacement?.dispatchState === 'command_retry' && this.ctx.projects.owns(replacement) && !this.runs.has(task.id)) {
           this.start(replacement.id, { kind: 'sparky' })
         }
-      } else if (this.isCurrentBuilderTask(task)) {
+      } else if ((task.dispatchState !== undefined || project.autoRun !== true) && this.isCurrentBuilderTask(task)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: `${agent.name} cannot run commands.` })
         if (task.commandBlockId !== runId) journalCommandRepair(this.ctx, task, runId, agent, false)
       }
@@ -7367,7 +7388,10 @@ export class Work extends Service {
     let afterTool = false
     const command = (outcome: CommandOutcome): void => {
       if (this.gone() || signal.aborted) return
-      if (!accessTool && outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+      if (!accessTool && outcome === 'ran') {
+        const projectId = workspace && this.ctx.projects.task(workspace.taskId)?.projectId
+        this.ctx.bots.observeCommand(agent.id, 'ran', projectId, agent.runtime)
+      }
       onCommand?.(outcome)
     }
     const showTool = (tool: ToolView): void => {

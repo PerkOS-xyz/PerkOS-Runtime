@@ -1260,7 +1260,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+it('keeps the agent out of manual starts in the project that refused a command until a command runs', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -1269,7 +1269,7 @@ it('keeps the agent out of builds across projects and manual starts until a comm
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
     ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
@@ -1312,13 +1312,13 @@ it.each([[true, true], [true, false], [false, true]])('handles a marked backlog 
     await ctx.scheduler.look()
     await until(() => {
       const current = ctx.projects.task(queued.id)
-      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.dispatchState === 'failed'
+      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.waitNotice?.includes('Permission to run commands was denied.') === true
     })
     await ctx.scheduler.look()
     const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
-    expect(entries.map(entry => entry.event)).toEqual([replacement ? 'repair.build_commands_moved' : 'repair.build_commands_asked'])
+    expect(entries.map(entry => entry.event)).toEqual(replacement ? ['repair.build_commands_moved'] : [])
     expect(ctx.projects.task(queued.id)?.agentId).toBe(replacement?.id ?? scout)
-    if (!replacement) expect(ctx.projects.task(queued.id)?.commandBlockId).toBeDefined()
+    if (!replacement) expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
   } finally { await ctx.fiber.dispose() }
 })
 

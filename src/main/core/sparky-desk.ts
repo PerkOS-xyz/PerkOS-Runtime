@@ -38,7 +38,7 @@ import { activeMergeStalls } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -1640,7 +1640,9 @@ export class SparkyDesk extends Service {
 
   private builderNotes(project: Project, status: RouterStatus | undefined): string {
     const skipped = skippedBuilders(project, status).slice(0, 20)
-    const notices = builderAccessFailures(status?.builders ?? [])
+    const notices = builderAccessFailures(status?.builders.map(builder => ({
+      name: builder.name, buildAccessNotice: reportedBuildAccessNotice(status, project.id, builder),
+    })) ?? [])
     if (skipped.length > 0) notices.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.')
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }

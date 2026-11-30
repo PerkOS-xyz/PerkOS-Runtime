@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import type { Task } from '../src/shared/contract'
+import { runAgentAccess } from '../src/main/core/agent-access'
 import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
@@ -19,7 +21,7 @@ import { listenBoard } from '../src/main/core/board-queue'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, waitingFor } from '../src/main/core/scheduler'
-import { pickByName, Work } from '../src/main/core/work'
+import { ACCESS_CHECK_RETRY_MS, pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
@@ -762,6 +764,69 @@ it('assigns a build to the next agent when the last access check failed for edit
     expect(ctx.projects.task(task.id)?.agentId).toBe(available.id)
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+it('reruns a failed access check on the same project after the wait', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  const probe = vi.mocked(runAgentAccess)
+  try {
+    const orgId = ctx.orgs.active()
+    projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Access check project' })
+    const passed = { read: true, edit: true, run: true, commit: true, github: true }
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    await vi.advanceTimersByTimeAsync(0)
+    probe.mockClear()
+    probe.mockImplementationOnce(async () => ({ at: Date.now(), folderReady: true, passed: { ...passed, edit: false } }))
+    probe.mockImplementationOnce(async () => ({ at: Date.now(), folderReady: true, passed }))
+    ctx.work.checkAgentAccess(builder.id, project)
+    await vi.advanceTimersByTimeAsync(ACCESS_CHECK_RETRY_MS - 1)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(probe.mock.calls[1]?.[0]?.id).toBe(project.id)
+    expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(true)
+    await vi.advanceTimersByTimeAsync(ACCESS_CHECK_RETRY_MS)
+    expect(probe).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('names the excluded builders and starts the waiting build when its project refusal expires', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  try {
+    await ctx.plugin(router, { dataDir })
+    const blocked = ctx.bots.create({ ...agent, name: 'Edit blocked' })
+    const refused = ctx.bots.create({ ...agent, name: 'Command refused' })
+    const orgId = ctx.orgs.active()
+    const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Build access' })
+    const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
+    const ownerNode = ctx.nodes.self().id
+    const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting for access', ownerNode })
+    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Can build elsewhere', ownerNode })
+    const passed = { read: true, edit: false, run: true, commit: true, github: true }
+    ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true, projectId: project.id, passed })
+    ctx.bots.observeCommand(refused.id, 'denied', project.id)
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBe('Waiting for a builder. Edit blocked: Access check failed for editing files. Command refused: Permission to run commands was denied.')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(refused.id)
+
+    await vi.advanceTimersByTimeAsync(COMMAND_REFUSAL_MS - 1)
+    expect(ctx.projects.task(waiting.id)?.status).toBe('Backlog')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ctx.projects.task(waiting.id)).toMatchObject({ agentId: refused.id, status: 'In progress' })
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
   }
 })
 

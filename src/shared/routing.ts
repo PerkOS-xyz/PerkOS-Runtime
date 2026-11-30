@@ -51,7 +51,12 @@ export interface RouterStatus {
   queued: number
   load?: { cpuBusy: number; at: number }
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; githubAccessBlocked?: true }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; accessFailures?: Record<string, string>; githubAccessBlocked?: true }>
+}
+
+export function reportedBuildAccessNotice(status: RouterStatus | undefined, projectId: string, builder: RouterStatus['builders'][number]): string | undefined {
+  const failures = status?.projects[projectId]?.accessFailures
+  return failures === undefined ? builder.buildAccessNotice : Object.hasOwn(failures, builder.id) ? failures[builder.id] : undefined
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -207,7 +212,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
-    && builder.buildAccessNotice === undefined
+    && reportedBuildAccessNotice(status, input.project.id, builder) === undefined
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
@@ -460,7 +465,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const assignedRuntime = suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
     const incompatible = !runtimeAccess(assignedRuntime, suggested?.accessLevels).includes(input.project.access ?? 'ask')
     const githubBlocked = owner?.projects[input.project.id]?.githubAccessBlocked === true
-    const busy = suggested !== undefined && (!suggested.free || reservation?.agents.includes(suggested.id))
+    const busy = suggested !== undefined && (!suggested.free || reservation?.agents.includes(suggested.id)
+      || reportedBuildAccessNotice(owner, input.project.id, suggested) !== undefined)
     const localBuilders = owner === undefined || (suggested !== undefined && !incompatible) ? [] : eligibleBuilders(input, owner)
     const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
     const noCompatibleReplacement = incompatible && freeBuilders(localBuilders, reservation).length === 0

@@ -1,6 +1,7 @@
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
+import { agentAccessBlock } from '../../../shared/agent-access'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
 import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
@@ -138,7 +139,7 @@ export class RouterHand extends Service {
 
   private builder(bot: Bot): RouterStatus['builders'][number] {
     const { id, name, runtime, role } = bot
-    const notice = buildAccessNotice(bot)
+    const notice = agentAccessBlock(bot.accessCheck)
     const idleSince = this.lastEnded.get(id)
     return {
       id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime),
@@ -236,7 +237,7 @@ export class RouterHand extends Service {
     if (to.agentId !== undefined) {
       const node = roster?.find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
-      const blocked = buildAccessNotice((to.ownerNode === self.id ? bots.get(to.agentId) : undefined) ?? agent)
+      const blocked = buildAccessNotice((to.ownerNode === self.id ? bots.get(to.agentId) : undefined) ?? agent, project.id)
       if (blocked !== undefined) return refuse(blocked)
       if (agent === undefined || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)) {
         return refuse('The destination agent cannot work at this project’s access level.')
@@ -290,6 +291,8 @@ export class RouterHand extends Service {
     const bots = this.ctx.bots.list()
     const byBusiness = new Map(this.ctx.orgs.list().map(org => [org.id, buildersFor(bots, org.id).candidates.map(bot => bot.id)]))
     const builderIds = new Set([...byBusiness.values()].flat())
+    const builders = bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot))
+    const hasAccessFailure = builders.some(bot => bot.buildAccessNotice !== undefined)
 
     return {
       version: ROUTING_VERSION,
@@ -307,14 +310,19 @@ export class RouterHand extends Service {
       working: running,
       queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
-      builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
-      projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => [project.id, {
-        folder: this.folders.get(project.id)?.ready === true,
-        held: this.isHeld(project, tasks),
-        ...(work.githubAccessBlocked(project.id) ? { githubAccessBlocked: true as const } : {}),
-        // The router applies its copy of the shared project exclusions, even to status from older peers.
-        builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),
-      }])),
+      builders,
+      projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => {
+        const { candidates, accessFailures } = projectBuilders(this.ctx, project, true)
+        return [project.id, {
+          folder: this.folders.get(project.id)?.ready === true,
+          held: this.isHeld(project, tasks),
+          ...(work.githubAccessBlocked(project.id) ? { githubAccessBlocked: true as const } : {}),
+          // The router applies its copy of the shared project exclusions, even to status from older peers.
+          builders: candidates.map(bot => bot.id),
+          ...(hasAccessFailure || accessFailures.length > 0
+            ? { accessFailures: Object.fromEntries(accessFailures.map(({ id, reason }) => [id, reason])) } : {}),
+        }]
+      })),
     }
   }
 }
