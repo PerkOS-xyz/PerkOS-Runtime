@@ -71,6 +71,35 @@ it('names both lists for a mixed failure without retrying', async () => {
 })
 
 it.each([
+  'Error: Cannot find package \'@perkos/shared-types\' imported from tests/quiet.test.ts',
+  'Error: Failed to resolve import "@perkos/shared-types" from "tests/quiet.test.ts". Does the file exist?',
+  'Error: Failed to resolve entry for package "@perkos/shared-types". The package may have incorrect main/module/exports specified in its package.json.',
+  'Error: Failed to load url @perkos/shared-types. Does the file exist?',
+])('reports a suite that could not load as setup even when its diagnostic scrolls out: %s', async error => {
+  setup('')
+  vi.mocked(runShell).mockReset().mockImplementation(streamed([
+    ' ❯ tests/quiet.test.ts (0 test)',
+    ' ✓ tests/passing.test.ts (1 test)',
+    '⎯⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯',
+    '\x1b[31m FAIL \x1b[0m tests/quiet.test.ts [ tests/quiet.test.ts ]',
+    error,
+    ' ❯ resolveId node_modules/vite/dist/node/chunks/config.js:10:12',
+    'additional output\n'.repeat(60),
+  ].join('\n')))
+  const onFinished = vi.fn()
+  const [proof] = await runChecks({ folder: '/task', full: true, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished })
+  expect(proof).toMatchObject({ status: 'failed', note: expect.stringContaining('Check setup failed. ' + error) })
+  expect(proof).not.toHaveProperty('untouchedFailedFiles')
+  expect(onFinished.mock.calls[0]?.[6]).toMatchObject({ setupError: error })
+  expect(runShell).toHaveBeenCalledTimes(1)
+})
+
+it('keeps a missing-module exception from a named test in the normal failure path', async () => {
+  setup('FAIL tests/own.test.ts > checks an import\nError: Cannot find package \'expected-missing\'\nTest Files 1 failed', 'tests/own.test.ts\0')
+  expect((await run())[0]).toMatchObject({ status: 'failed', ownFailedFiles: ['tests/own.test.ts'] })
+})
+
+it.each([
   {
     output: ['FAIL tests/scan.test.ts > finds a violation', 'AssertionError: src/main/core/x.ts:12: missing reason'],
     own: ['tests/scan.test.ts'],

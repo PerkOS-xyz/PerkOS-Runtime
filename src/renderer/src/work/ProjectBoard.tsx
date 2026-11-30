@@ -3,7 +3,7 @@ import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-colu
 import { buildAgentExclusion, ROUTER_STATUS_MAX_AGE_MS, type RouterOverview } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { boardStatusLine } from '../../../shared/board-status-line'
-import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
+import { waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
 import { ColumnCount, useProgressClock } from './ColumnProgress'
 import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
@@ -653,9 +653,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const projectTasks = tasks.filter(task => task.projectId === project.id)
   const workload = useBuilderIdle(project.id)
   const [waitingFilter, setWaitingFilter] = useState<{ projectId: string; taskId: string }>()
-  const idle = hasReadyBuild(projectTasks) ? undefined : workload
-  const idleNotice = idle?.idleNotice
-  const waitingGroups = idle?.waitingGroups
+  const idleNotice = workload?.idleNotice
+  const waitingGroups = workload?.waitingGroups
   const selectedGroup = waitingFilter?.projectId === project.id
     ? waitingGroups?.find(group => group.taskIds.includes(waitingFilter.taskId)) : undefined
   const idleReason = workload?.idleReason
@@ -675,7 +674,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
-  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()), includeLargeBlockers: true })
+  const activeIds = new Set(work.filter(run => run.state === 'working').map(run => run.taskId))
+  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds })
   if (mergeStall !== undefined) {
     attention.push({ name: 'Merge turn stalled', projectId: project.id, reason: mergeStall.text, since: mergeStall.since, action: 'open' })
     attention.sort((a, b) => a.since - b.since)

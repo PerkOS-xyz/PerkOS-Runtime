@@ -141,25 +141,34 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     id, online: online && !buildsPaused, ...builderSlots,
     queued: work?.some(run => run.state === 'queued' && run.phase === undefined) ? 1 : buildQueue,
   }))
+  const activeIds = new Set(readings.flatMap(({ work }) =>
+    (work ?? []).filter(run => run.state === 'working').map(run => run.taskId)))
   let idleNotice: string | undefined
   let idled: ReturnType<typeof explainBuilderIdle>
-  if (capacity.some(computer => freeBuilderSlots(computer) > 0) && !boards.some(board => hasReadyBuild(board))) {
+  if (capacity.some(computer => freeBuilderSlots(computer) > 0)) {
+    // Silent: project metadata is optional for workload counts, but needed to explain waits.
     const projects = await (allProjects ?? client.call<BuilderIdleProject[]>('projects.list').catch(() => undefined))
     if (projects !== undefined) {
       const metadata = new Map(projects.map(each => [each.id, each]))
       if (project !== undefined && !metadata.has(project)) metadata.set(project, { id: project, name: project })
-      const knownBoards = new Map(ids.map((id, index) => [id, boards[index]!]))
-      const inputs = await Promise.all([...metadata.values()].map(async each => ({
-        project: each,
-        tasks: knownBoards.get(each.id) ?? await readBoard(each.id).catch(() => undefined),
-        messages: project === undefined || project === each.id
-          ? await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [each.id]).then(result => result?.messages ?? [], () => [])
-          : [],
+      const inputs = await Promise.all(ids.map(async (id, index) => ({
+        project: metadata.get(id)!,
+        tasks: boards[index]!,
+        activeIds,
+        // Silent: an unavailable conversation leaves the task states available.
+        messages: await client.call<{ messages: CoordinationMessage[] }>('coordination.get', [id]).then(result => result?.messages ?? [], () => []),
       })))
-      if (inputs.every(input => input.tasks !== undefined)) {
-        idled = explainBuilderIdle(inputs.map(input => ({ ...input, tasks: input.tasks! })), capacity, nodes[0]!.id, project)
-        if (idled !== undefined && includeOpenTasks) {
-          idleNotice = builderIdleNotice(idled, projects.filter(each => project === undefined || each.id === project), nodes)
+      if (!inputs.some(hasReadyBuild)) {
+        const otherBoards = await Promise.allSettled(projects.filter(each => !ids.includes(each.id)).map(async each => ({
+          project: each,
+          tasks: await readBoard(each.id),
+          activeIds,
+        })))
+        if (otherBoards.every(board => board.status === 'fulfilled')) {
+          idled = explainBuilderIdle([...inputs, ...otherBoards.map(board => board.value)], capacity, nodes[0]!.id, project)
+          if (idled !== undefined && includeOpenTasks) {
+            idleNotice = builderIdleNotice(idled, inputs.map(input => input.project), nodes)
+          }
         }
       }
     }

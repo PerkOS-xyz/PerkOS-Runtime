@@ -1198,7 +1198,7 @@ export class SparkyDesk extends Service {
    * Ask Sparky. Its answer can show workload or a requested project status.
    * @returns the answer's turn id.
    */
-  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry, onSettled?: () => void): { turnId: string } {
+  send(projectId: string, text: string, canPropose = true, asking: Asking | null = AT_THE_WINDOW, readWorkload?: () => Promise<WorkloadCharts>, window?: ProposalWindow, spokenProposalId?: string, retry?: SparkyRetry, onSettled?: () => void, projectOnlyKnowledge = false): { turnId: string } {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
@@ -1231,6 +1231,7 @@ export class SparkyDesk extends Service {
       botId: sparky.id,
       sparky: this.sparkyTurn(sparky, canPropose, retry, onSettled),
       readOnly: true,
+      projectOnlyKnowledge,
       finish: async (message, id, signal, followUp) => {
         const reply = splitWorkload(message.content)
         const builders = message.partial !== true && (wantsBuilders || reply.builders)
@@ -1292,7 +1293,7 @@ export class SparkyDesk extends Service {
         const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         signal?.throwIfAborted()
         snapshot = status
-        const knowledge = this.projectKnowledge(projectId, text)
+        const knowledge = this.projectKnowledge(projectId, text, projectOnlyKnowledge)
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(current, board, namedTasks(board, text), this.ctx.projects)
         const recent = this.recentProposals(projectId)
@@ -1826,7 +1827,7 @@ export class SparkyDesk extends Service {
     return current
   }
 
-  private projectKnowledge(projectId: string, text: string): string {
+  private projectKnowledge(projectId: string, text: string, projectOnlyKnowledge = false): string {
     const notes = this.ctx.get('knowledge')
     const rules = notes?.rules(projectId) ?? ''
     const lessons = (notes?.lessons(projectId) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
@@ -1834,7 +1835,7 @@ export class SparkyDesk extends Service {
       rules,
       lessons,
       rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
-      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):'),
+      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge),
     ].filter(Boolean).join('\n\n')
   }
 

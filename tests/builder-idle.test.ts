@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { builderIdleText, explainBuilderIdle, waitingGroupText } from '../src/shared/builder-idle'
-import type { Task } from '../src/shared/contract'
-import { CHECKS_WITHOUT_CHANGE } from '../src/shared/review-exits'
+import type { CoordinationMessage, Task } from '../src/shared/contract'
+import { CHECKS_WITHOUT_CHANGE, MERGE_TURN_WAITING } from '../src/shared/review-exits'
 
 const project = { id: 'runtime' }
 const computer = { id: 'studio', online: true, used: 3, allowed: 8, queued: 0 }
@@ -44,6 +44,37 @@ it('suppresses the explanation when a build is ready or the only free computer h
   expect(explainBuilderIdle(board, [{ ...computer, online: false }], computer.id)).toBeUndefined()
   expect(explainBuilderIdle(board, [{ ...computer, used: 8 }], computer.id)).toBeUndefined()
   expect(explainBuilderIdle([{ project, tasks: [...tasks, task(325, { status: 'In progress', dispatchState: 'queued' })] }], [computer], computer.id)).toBeUndefined()
+})
+
+it('groups automatic waits independently of questions and names each parent needing a decision once', () => {
+  const messages: CoordinationMessage[] = ['400', '402', '403', '404', '405'].map(taskId => ({
+    id: 'ask-' + taskId, kind: 'question', from: 'studio', fromName: 'Sparky', to: 'person',
+    taskId, text: 'What should I do?', ts: 10,
+  }))
+  const answer = explainBuilderIdle([{ project, messages, tasks: [
+    task(400, { status: 'Backlog' }),
+    task(401, { status: 'Backlog', dispatchState: 'held', parents: ['400'] }),
+    task(402, { status: 'Backlog', dispatchState: 'failed', parents: ['400', '401'] }),
+    ...[403, 404, 405, 406].map(i => task(i, { status: 'Backlog', parents: ['402'] })),
+    task(407, { dispatchState: 'awaiting_merge', reviewNotice: MERGE_TURN_WAITING }),
+    task(408, { status: 'In progress', dispatchState: 'queued', ownerNode: 'busy' }),
+    task(409, { status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (2 of 2 working)' }),
+    task(410, { status: 'In progress', dispatchState: 'working', reviewNotice: 'Stopped after 3 reviewer rounds.' }),
+    task(411, { reviewNotice: 'Stopped after 3 reviewer rounds.' }),
+    task(412, { status: 'Backlog', parents: ['411'] }),
+  ] }], [computer], computer.id)!
+  expect(answer.waitingGroups).toEqual([
+    { kind: 'parent', count: 4, taskIds: ['403', '404', '405', '406'], parents: ['TASK-402'] },
+    { kind: 'person', count: 2, taskIds: ['400', '411'] },
+    { kind: 'queued', count: 2, taskIds: ['408', '409'] },
+    { kind: 'merge', count: 1, taskIds: ['407'] },
+    { kind: 'parent', count: 1, taskIds: ['401'], parents: ['TASK-400'] },
+    { kind: 'parent', count: 1, taskIds: ['402'], parents: ['TASK-400', 'TASK-401'] },
+    { kind: 'parent', count: 1, taskIds: ['412'], parents: ['TASK-411'] },
+    { kind: 'running', count: 1, taskIds: ['410'] },
+  ])
+  expect(answer.idleReason).toBe('TASK-400 waits for you and holds up 6 tasks. TASK-411 waits for you and holds up 1 task. Nothing is ready to build.')
+  expect(builderIdleText(answer)).toContain('2 wait for a builder')
 })
 
 it('uses the recorded time for an untouched-test retry and leaves exhausted retries with the person', () => {

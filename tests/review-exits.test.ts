@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXITS, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
+import { commitSecretNotice, mergeAgainAfter, mergeAgainTries, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, noticeLine, PERSON_ACTIONS, reviewExit, REVIEW_EXITS, REVIEW_EXIT_WAIT_MS, REPAIR_PER_TASK } from '../src/shared/review-exits'
 import { manualMergeLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import type { Task } from '../src/shared/contract'
 
@@ -7,6 +7,7 @@ it('keeps the list of exits that wait indefinitely for the person from growing',
   // Remove entries as they gain an automatic retry or are retired. Never add entries.
   // Compare matchers because different exits can have the same reason.
   const allowed = [
+    /^Waiting for you: .*network still unavailable after hourly retries:/i,
     /^Waiting for you: the builder still declined after a size retry\./,
     /^Waiting for you: Commit secret check refused changes at\n/,
     /^Waiting for you: the latest main could not be brought in: /,
@@ -16,7 +17,6 @@ it('keeps the list of exits that wait indefinitely for the person from growing',
     /^(Waiting for you: )?task branch changed during checks$/,
     /^Both reviewers ran out of time/,
     /^The reviewer ran out of time twice/,
-    /^Waiting for you: .*network retries exhausted:/i,
     /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i,
     /^Multipart review failed\./,
     /^(Waiting for you: )?GitHub has not cleared this pull request for a merge train$/,
@@ -35,10 +35,9 @@ it('keeps the list of exits that wait indefinitely for the person from growing',
     /no project checks configured|dependency setup needs permission/,
     /no GitHub destination|person review required|only the owner computer may merge|does not target the default branch|pull request identity changed/,
   ]
-  // The blocked main-moved notice has its own merge retry schedule.
-  const retryingMerge = mergeAgainAfter(MERGE_BASE_MOVED_BLOCK, 0) === undefined
-    ? undefined : REVIEW_EXITS.find(rule => rule.match.test(MERGE_BASE_MOVED_BLOCK))
-  const waiting = REVIEW_EXITS.filter(rule => rule.kind === 'person' && rule !== retryingMerge)
+  const scheduled = [MERGE_BASE_MOVED_BLOCK, 'Waiting for you: fetch: Network retries exhausted: Could not resolve host']
+    .flatMap(notice => mergeAgainAfter(notice, 0) === undefined ? [] : [REVIEW_EXITS.find(rule => rule.match.test(notice))])
+  const waiting = REVIEW_EXITS.filter(rule => rule.kind === 'person' && !scheduled.includes(rule))
   expect(waiting.map(rule => String(rule.match)).sort()).toEqual(allowed.map(String).sort())
 
   // These notices are handled before the rule table is consulted.
@@ -63,6 +62,16 @@ it.each([
 it.each([
   'Waiting for you: fetch: Network retries exhausted: Could not resolve host: github.com',
   'Waiting for you: GitHub could not read pull request: Network retries exhausted: The command timed out.',
+])('retries %s hourly before asking the person', notice => {
+  expect([0, 1, 2].map(tries => mergeAgainAfter(notice, tries))).toEqual([NETWORK_RETRY_MS, NETWORK_RETRY_MS, undefined])
+  const publishing = { reviewedBy: 'Reviewer', reviewNotice: notice }
+  expect(mergeAgainTries(publishing)).toBe(0)
+  expect(noticeLine(notice, true, undefined, 0)).toBe('GitHub or git cannot connect. The app tries again in an hour.')
+  expect(mergeAgainTries({ ...publishing, mergeAgain: { tries: 2, at: 1 } })).toBeUndefined()
+  expect(noticeLine(notice, true, undefined, 2)).toContain('Check the connection to GitHub')
+})
+
+it.each([
   'Waiting for you: fetch: The requested URL returned error: 401',
   'Waiting for you: GitHub could not read pull request: Run gh auth login.',
   'Waiting for you: gh: gh is not signed in.',
