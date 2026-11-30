@@ -1537,7 +1537,7 @@ export class Work extends Service {
       : 'No approved task changes these tests yet.'}`, undefined, BROKEN_MAIN_NOTICE)
   }
 
-  private earlierMerge(task: Task, approvedAt: number): Task | undefined {
+  private earlierMerge(task: Task, approvedAt: number, remotePullRequestEnded?: (url: string) => boolean): Task | undefined {
     let first: Task | undefined
     let firstAt = approvedAt
     let firstRepairs = this.repairsMain(task)
@@ -1553,7 +1553,8 @@ export class Work extends Service {
       if (at !== undefined && (repairs !== firstRepairs ? repairs : at < firstAt || (at === firstAt && other.id < (first?.id ?? task.id)))) {
         const owner = other.approvalBy === 'reviewer' ? other.ownerNode : undefined
         const computerId = owner ?? this.ctx.projects.project(task.projectId)?.merger?.nodeId
-        if (computerId !== undefined && computerId !== this.ctx.nodes.self().id) {
+        const remote = computerId !== undefined && computerId !== this.ctx.nodes.self().id
+        if (remote) {
           const computer = (nodes ??= this.ctx.nodes.list()).find(node => node.id === computerId)
           if (computer?.state === 'offline' && computer.lastSeenAt !== undefined && computer.lastSeenAt < offlineBefore) continue
         }
@@ -1563,6 +1564,7 @@ export class Work extends Service {
           noticeAt ??= this.ctx.oplog.changedAt(projectScope(task.projectId), TASK, 'reviewNotice')
           if (now - Date.parse(noticeAt.get(other.id) ?? '') > MERGE_COOLING_GRACE_MS) continue
         }
+        if (remote && other.pr && remotePullRequestEnded?.(other.pr)) continue
         first = other
         firstAt = at
         firstRepairs = repairs
@@ -1587,6 +1589,24 @@ export class Work extends Service {
     this.refreshKeepAwake?.()
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
+    const remotePullRequests = new Map<string, { ended: boolean; retryAt: number; pending: Promise<void> }>()
+    const remotePullRequestEnded = (url: string): boolean => {
+      const last = remotePullRequests.get(url)
+      if (last && (last.ended || Date.now() < last.retryAt)) return last.ended
+      const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/i.exec(url)
+      if (!match || controller.signal.aborted) return false
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
+      const read = withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal }, async () => {
+        const pr = JSON.parse(await untilStopped(this.github(['api', `repos/${match[1]}/pulls/${match[2]}`]), signal))
+        return pr.state === 'closed' || pr.merged === true
+      }).catch(() => false) // Silent: keep the approval in line when GitHub cannot confirm the PR ended.
+      const check = { ended: false, retryAt: Infinity, pending: read.then(ended => {
+        check.ended = ended
+        check.retryAt = Date.now() + MERGE_TURN_POLL_MS
+      }) }
+      remotePullRequests.set(url, check)
+      return false
+    }
     const tooHot = () => this.ctx.get('nodeLoad')?.thermalPressure === true
     const park = () => {
       if (!this.waitingForMergeTurn.has(controller)) {
@@ -1617,7 +1637,7 @@ export class Work extends Service {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
       const approvedAt = task.mergeApproval?.at ?? task.reviewedAt
-      const earlier = () => approvedAt === undefined ? undefined : this.earlierMerge(task, approvedAt)
+      const earlier = () => approvedAt === undefined ? undefined : this.earlierMerge(task, approvedAt, remotePullRequestEnded)
       const previous = approvedAt === undefined ? this.mergeLine.get(task.projectId) : undefined
       const waitingHolder = () => {
         const active = this.mergeLineHolder.get(task.projectId)
@@ -1652,6 +1672,15 @@ export class Work extends Service {
         const refresh = this.refreshBrokenMain(task.projectId, this.ctx.projects.board?.(task.projectId) ?? [], queueStop)
         if (refresh) {
           await refresh
+          validateStart()
+        }
+        // Check the earlier remote PRs before reporting a wait. The turn polls can refresh open PRs.
+        for (;;) {
+          const pr = earlier()?.pr
+          const check = pr ? remotePullRequests.get(pr) : undefined
+          if (check?.retryAt !== Infinity) break
+          park()
+          await check.pending
           validateStart()
         }
         const runChecks = (turn?: MergeTurn) => {
@@ -1746,13 +1775,13 @@ export class Work extends Service {
           waitForEarlier: () => {
             const current = this.ctx.projects.task(task.id)
             const approvedAt = current?.mergeApproval?.at ?? current?.reviewedAt
-            return current !== undefined && approvedAt !== undefined && this.earlierMerge(current, approvedAt) !== undefined
+            return current !== undefined && approvedAt !== undefined && this.earlierMerge(current, approvedAt, remotePullRequestEnded) !== undefined
           },
           groupFollowers: () => {
             const current = this.ctx.projects.task(task.id)
             if (!this.trainAdvance || !current || tooHot() || this.brokenMain?.has(task.projectId)) return []
             const approvedAt = current.mergeApproval?.at ?? current.reviewedAt
-            if (approvedAt === undefined || this.earlierMerge(current, approvedAt)) return []
+            if (approvedAt === undefined || this.earlierMerge(current, approvedAt, remotePullRequestEnded)) return []
             const project = this.ctx.projects.project(task.projectId)
             if (!project) return []
             const self = this.ctx.nodes.self().id
