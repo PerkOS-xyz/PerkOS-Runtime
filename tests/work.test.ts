@@ -10,6 +10,7 @@ import type { PullRequests } from '../src/main/core/ship'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
+import { TASK_LEASE } from '../src/shared/routing'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -112,11 +113,50 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it('writes the owner lease on start and renews it every minute until the task stops', async () => {
+  const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+  reply = async function* (request) {
+    if (!request.signal.aborted) {
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    }
+  }
+  try {
+    const { task } = setup(ctx)
+    const item = task('Keep working')
+    const backlog = task('Still in Backlog')
+    const scope = `project:${item.projectId}`
+    const lease = (id: string) => ctx.oplog.get(scope, 'task', id, TASK_LEASE)?.[TASK_LEASE]
+    const started = Date.now()
+    ctx.work.start(item.id)
+    expect(lease(item.id)).toEqual({
+      ownerNode: ctx.nodes.self().id, counter: item.ownerCounter, renewedAt: started, expiresAt: started + 120_000,
+    })
+    expect(lease(backlog.id)).toBeUndefined()
+
+    for (const elapsed of [60_000, 120_000]) {
+      await vi.advanceTimersByTimeAsync(59_999)
+      expect(lease(item.id)).toMatchObject({ renewedAt: started + elapsed - 60_000 })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(lease(item.id)).toMatchObject({ counter: item.ownerCounter, renewedAt: started + elapsed, expiresAt: started + elapsed + 120_000 })
+    }
+    ctx.work.stop(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Backlog')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(lease(item.id)).toMatchObject({ renewedAt: started + 120_000 })
+    expect(lease(backlog.id)).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
 it('refuses offline writes after transfer and stops the former owner when it receives the claim', async () => {
   const ctx = await core()
   const remoteDir = join(dataDir, 'new-owner')
   mkdirSync(remoteDir)
   const remote = await core(undefined, undefined, undefined, false, remoteDir)
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
   let signal: AbortSignal | undefined
   reply = async function* (request) {
     signal = request.signal
@@ -128,22 +168,29 @@ it('refuses offline writes after transfer and stops the former owner when it rec
     const item = task('Transfer my work')
     const scope = `project:${item.projectId}`
     remote.projects.adopt(ctx.projects.project(item.projectId)!)
+    const started = Date.now()
     ctx.work.start(item.id)
     await until(() => signal !== undefined)
     ctx.projects.record(item.id, { result: 'A shared write before transfer.' })
     remote.oplog.apply(scope, ctx.oplog.since(scope, remote.oplog.vector(scope)))
     expect(remote.projects.task(item.id)?.ownerCounter).toBe(1)
+    const initialLease = remote.oplog.get(scope, 'task', item.id, TASK_LEASE)?.[TASK_LEASE]
+    expect(initialLease).toMatchObject({ ownerNode: ctx.nodes.self().id, counter: 1 })
 
     const next = remote.nodes.self()
     remote.projects.reassign(item.id, { ownerNode: next.id, ownerName: next.name })
     expect(remote.projects.task(item.id)?.ownerCounter).toBe(2)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(ctx.oplog.get(scope, 'task', item.id, TASK_LEASE)?.[TASK_LEASE]).toMatchObject({ counter: 1, renewedAt: started + 60_000 })
     ctx.projects.record(item.id, { result: 'An offline write.' })
     const later = task('Created while offline')
     const stale = ctx.oplog.since(scope, remote.oplog.vector(scope))
-    expect(remote.oplog.apply(scope, stale)).toMatchObject({ refused: 1, staleTaskWrites: true, waiting: 0 })
+    expect(remote.oplog.apply(scope, stale)).toMatchObject({ refused: 2, staleTaskWrites: true, waiting: 0 })
     expect(remote.projects.task(item.id)?.result).toBe('A shared write before transfer.')
+    expect(remote.oplog.get(scope, 'task', item.id, TASK_LEASE)?.[TASK_LEASE]).toEqual(initialLease)
     expect(remote.projects.task(later.id)?.name).toBe(later.name)
 
+    const formerTask = ctx.projects.task(item.id)!
     const loss = vi.fn()
     ctx.on('task/ownership-lost', loss)
     const transfer = remote.oplog.since(scope, ctx.oplog.vector(scope))
@@ -158,10 +205,16 @@ it('refuses offline writes after transfer and stops the former owner when it rec
     expect(ctx.projects.task(item.id)?.result).toBe('A shared write before transfer.')
     expect(ctx.projects.task(item.id)?.error).toBeUndefined()
     expect(ctx.oplog.history(scope, 'task', 'result').map(change => change.value)).toEqual(['A shared write before transfer.'])
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(ctx.oplog.since(scope, remote.oplog.vector(scope))).toEqual([])
+    loss.mockClear()
+    expect(() => ctx.projects.renewTaskLease(formerTask)).toThrow('This computer lost the task.')
+    expect(loss).toHaveBeenCalledWith(item.projectId, item.id)
     expect(ctx.oplog.since(scope, remote.oplog.vector(scope))).toEqual([])
   } finally {
     await ctx.fiber.dispose()
     await remote.fiber.dispose()
+    vi.useRealTimers()
   }
 })
 

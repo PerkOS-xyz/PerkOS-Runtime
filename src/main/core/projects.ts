@@ -33,7 +33,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, staleTaskWrite, type RouterStatus } from '../../shared/routing'
+import { neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -418,10 +418,7 @@ export class Projects extends Service {
       const self = ctx.nodes.self().id
       const lost = new Set(incoming?.filter(change => change.entity === TASK && change.field === TASK_OWNERSHIP
         && change.previousOwner === self).map(change => change.entityId))
-      for (const taskId of lost) {
-        ctx.get('log')?.write('info', 'task.stopped', { projectId, taskId, msg: 'This computer lost the task.' })
-        ctx.emit('task/ownership-lost', projectId, taskId)
-      }
+      for (const taskId of lost) this.lostTask(projectId, taskId)
       const repair = this.boardRepairs.get(projectId)
       if (repair && incoming) {
         repair.push(...incoming)
@@ -2415,11 +2412,37 @@ export class Projects extends Service {
       { ownerNode: seat.nodeId, ownerName: this.ctx.nodes.self().name, pin: null, placement: null })
   }
 
+  private lostTask(projectId: string, taskId: string): void {
+    this.ctx.get('log')?.write('info', 'task.stopped', { projectId, taskId, msg: 'This computer lost the task.' })
+    this.ctx.emit('task/ownership-lost', projectId, taskId)
+  }
+
+  private checkTaskWrite(task: Task) {
+    const owner = readTaskOwnership(this.ctx.oplog.get(projectScope(task.projectId), TASK, task.id, TASK_OWNERSHIP)?.[TASK_OWNERSHIP])
+    if (staleTaskWrite(owner?.counter, task.ownerCounter)) {
+      this.lostTask(task.projectId, task.id)
+      throw new Error('This computer lost the task.')
+    }
+    return owner
+  }
+
+  /** Record a heartbeat under the ownership that scheduled it. */
+  renewTaskLease(expected: Task): Task | undefined {
+    const { id, projectId } = expected
+    const owner = this.checkTaskWrite(expected)
+    const self = this.ctx.nodes.self().id
+    const current = this.task(id, projectId)
+    if (current?.status !== 'In progress' || current.ownerNode !== self) return
+    // Including ownerNode establishes a claim for tasks assigned before counters existed.
+    const counter = owner?.ownerNode === self ? owner.counter : nextOwnerCounter(owner?.counter)
+    this.ctx.oplog.write(projectScope(projectId), TASK, id, { ownerNode: self, [TASK_LEASE]: taskLease(self, counter, Date.now()) })
+    return this.task(id, projectId)
+  }
+
   private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {
     const { id } = current
     const scope = projectScope(current.projectId)
-    const owner = readTaskOwnership(this.ctx.oplog.get(scope, TASK, id, TASK_OWNERSHIP)?.[TASK_OWNERSHIP])
-    if (staleTaskWrite(owner?.counter, current.ownerCounter)) throw new Error('This computer lost the task.')
+    this.checkTaskWrite(current)
     const fields: Record<string, unknown> = { ...assignment }
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()

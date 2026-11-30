@@ -5,6 +5,19 @@ import { waitingFor } from './tasks'
 export const ROUTING_VERSION = 2
 export const ROUTER_STATUS_MAX_AGE_MS = 45_000
 export const OWNER_SILENCE_MS = 5 * 60_000
+export const TASK_LEASE = 'ownerLease'
+export const TASK_LEASE_RENEW_MS = 60_000
+
+export interface TaskLease {
+  ownerNode: string
+  counter: number
+  renewedAt: number
+  expiresAt: number
+}
+
+export function taskLease(ownerNode: string, counter: number, now: number): TaskLease {
+  return { ownerNode, counter, renewedAt: now, expiresAt: now + 2 * TASK_LEASE_RENEW_MS }
+}
 
 interface OwnerAnswer {
   name: string

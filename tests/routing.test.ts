@@ -1,6 +1,15 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, taskLease, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+
+it('renews the lease time without advancing the ownership counter', () => {
+  const initial = taskLease('owner', 3, 10_000)
+  const renewed = taskLease('owner', initial.counter, 70_000)
+
+  expect(initial).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 10_000, expiresAt: 130_000 })
+  expect(renewed).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 70_000, expiresAt: 190_000 })
+  expect(staleTaskWrite(nextOwnerCounter(initial.counter), renewed.counter)).toBe(true)
+})
 
 it('raises the owner counter on transfer and refuses writes under the former counter', () => {
   const first = nextOwnerCounter()
