@@ -43,7 +43,8 @@ export interface HousekeepingOptions {
 function openByProcess(folder: string): Promise<boolean> {
   return new Promise(resolve => {
     execFile('lsof', ['-t', '+D', folder], { timeout: 30_000 }, (error, out) => {
-      const code = (error as NodeJS.ErrnoException & { code?: unknown } | null)?.code
+      // `lsof` exits with 1 when it finds nothing open; any other failure counts as open.
+      const code: unknown = (error as { code?: unknown } | null)?.code
       resolve(error === null ? out.trim() !== '' : code !== 1 || out.trim() !== '')
     })
   })

@@ -2,7 +2,16 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Log } from '../src/main/core/log'
+import { Orgs } from '../src/main/core/orgs'
+import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { Work } from '../src/main/core/work'
+import { sharedData } from './shared-data'
 import { Housekeeping, type HousekeepingOptions } from '../src/main/core/housekeeping'
 
 const DAY = 24 * 60 * 60_000
@@ -100,5 +109,42 @@ describe('housekeeping', () => {
     expect(log).not.toHaveBeenCalled()
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+  })
+})
+
+describe('housekeeping with the real task folder pass', () => {
+  it('removes an old orphan task folder and keeps one with unsaved work', async () => {
+    const ctx = new Context()
+    await ctx.plugin(Log, { dataDir: data })
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Orgs, { dataDir: data })
+    await ctx.plugin(Bots, { dataDir: data })
+    await ctx.plugin(Chats, { dataDir: data })
+    await sharedData(ctx, data)
+    await ctx.plugin(Projects, { dataDir: data })
+    await ctx.plugin(Work, { dataDir: data, tidyMs: 0 })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Site', goal: '' })
+    ctx.projects.setFolder(project.id, repo)
+    ctx.projects.setAccess(project.id, 'full')
+    const make1 = (name: string) => {
+      const task = ctx.projects.createTask({ projectId: project.id, name })
+      const worktree = join(data, 'worktrees', project.id, task.id)
+      sh(repo, 'worktree', 'add', '-q', '-b', `task-${name}`, worktree)
+      return ctx.projects.record(task.id, { status: 'Review', branch: `task-${name}`, worktree })
+    }
+    const clean = make1('clean')
+    const dirty = make1('dirty')
+    writeFileSync(join(dirty.worktree!, 'draft.txt'), 'unsaved')
+    ctx.projects.removeTask(clean.id)
+    ctx.projects.removeTask(dirty.id)
+    const state = { now: Date.now() + 30 * DAY }
+    const { housekeeping } = make({ tidy: now => ctx.work.tidy(now), repos: () => [], expiredProofImages: () => [] }, state)
+    await housekeeping.run()
+    expect(existsSync(clean.worktree!)).toBe(true)
+    state.now += 2 * DAY
+    const second = await housekeeping.run()
+    expect(second).toMatchObject({ dryRun: false, tasks: 1 })
+    expect(existsSync(clean.worktree!)).toBe(false)
+    expect(existsSync(dirty.worktree!)).toBe(true)
   })
 })
