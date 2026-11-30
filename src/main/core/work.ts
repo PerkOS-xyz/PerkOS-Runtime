@@ -7508,7 +7508,12 @@ export class Work extends Service {
     const journal = trims.length ? await this.promptTrimJournal(journalFields, trims) : undefined
     signal.throwIfAborted()
     journal?.()
-    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && ['Knowledge', 'Project rules'].includes(context?.[i - 1]?.name ?? '')).join(separator), journalFields)
+    const isKnowledge = (index: number): boolean => {
+      const name = context?.[index]?.name
+      return name === 'Knowledge' || name === 'Project rules'
+    }
+    const knowledge = this.ctx.get('knowledge')
+    knowledge?.journal(fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator), journalFields)
     prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
@@ -7521,6 +7526,7 @@ export class Work extends Service {
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
+        sessionText: fitted.slice(1).map((text, index) => isKnowledge(index) ? knowledge?.sessionNotes(text) ?? '' : text).join(separator),
         earlier: '',
         signal,
         seatTools,

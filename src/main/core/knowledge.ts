@@ -970,10 +970,9 @@ export class Knowledge extends Service {
     return [...bodies, ...remaining].join('\n\n')
   }
 
-  /** Record only titles whose heading survived the context budget. */
-  journal(text: string, fields: LogFields): void {
+  private noteTitles(text: string): string[] {
     const lines = text.split('\n')
-    const titles = [...this.located().keys()].flatMap(scope => {
+    return [...this.located().keys()].flatMap(scope => {
       try { return this.all(scope).filter(note => this.safe(note)) } catch { return [] }
     }).filter(note => {
       const label = `${note.category} · ${note.title}`
@@ -982,7 +981,18 @@ export class Knowledge extends Service {
         return line === `### ${label}` || line === `- ${label}` || line.startsWith(`- ${label}: `)
       })
     }).map(note => note.title)
-    for (const line of lines) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
+  }
+
+  /** Replace a fitted knowledge section with titles from the vault. */
+  sessionNotes(text: string): string {
+    if (text === '') return ''
+    return [...new Set(this.noteTitles(text))].map(title => `- ${title}`).join('\n')
+  }
+
+  /** Record only titles whose heading survived the context budget. */
+  journal(text: string, fields: LogFields): void {
+    const titles = this.noteTitles(text)
+    for (const line of text.split('\n')) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
     this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles: [...new Set(titles)] } })
   }
 
