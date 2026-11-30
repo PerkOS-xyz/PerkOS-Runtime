@@ -450,6 +450,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
       received = true
       take(event.nodes)
     })
+    // Silent: the Nodes event subscription can still supply the queued changes if the initial read fails.
     void window.perkos.nodes?.list?.().then(nodes => { if (!received) take(nodes) }, () => undefined)
     return () => { received = true; unsubscribe() }
   }, [])
