@@ -10,6 +10,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { findCli } from '../src/main/core/cli'
+import { projectWorktreeRoots } from '../src/main/core/git'
 import { Log } from '../src/main/core/log'
 import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
@@ -226,26 +227,32 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
 }, 60_000)
 
 it('measures the app’s task folders, SQLite files, backups and temporary copies', async () => {
+  const data = join(dataDir, 'app')
+  mkdirSync(data)
   const root = join(dataDir, 'tmp')
-  const worktrees = join(dataDir, 'worktrees')
-  const backups = join(dataDir, 'backups')
+  const [worktrees, legacy] = projectWorktreeRoots(data, 'project')
+  const backups = join(data, 'backups')
   const copy = join(root, 'perkos-merge-peer-ABC123')
-  for (const dir of [worktrees, backups, copy]) mkdirSync(dir, { recursive: true })
+  for (const dir of [worktrees, legacy, backups, copy]) mkdirSync(dir, { recursive: true })
   const bytes = Buffer.alloc(4096, 1)
+  const empty = await readDiskUsage(data, root)
   writeFileSync(join(worktrees, 'task'), bytes)
-  writeFileSync(join(dataDir, 'perkos.db'), bytes)
-  writeFileSync(join(dataDir, 'perkos.db-wal'), bytes)
+  writeFileSync(join(legacy, 'old-task'), bytes)
+  writeFileSync(join(data, 'perkos.db'), bytes)
+  writeFileSync(join(data, 'perkos.db-wal'), bytes)
   writeFileSync(join(backups, 'snapshot.db'), bytes)
   writeFileSync(join(copy, 'checkout'), bytes)
-  const usage = await readDiskUsage(dataDir, root)
-  expect(usage.worktreesBytes).toBeGreaterThanOrEqual(4096)
+  const usage = await readDiskUsage(data, root)
+  expect(usage.worktreesBytes - empty.worktreesBytes).toBeGreaterThanOrEqual(8192)
   expect(usage.databaseBytes).toBeGreaterThanOrEqual(8192)
   expect(usage.backupsBytes).toBeGreaterThanOrEqual(4096)
   expect(usage.temporaryBytes).toBeGreaterThanOrEqual(4096)
 
-  linkSync(join(worktrees, 'task'), join(worktrees, 'same-file'))
+  linkSync(join(worktrees, 'task'), join(legacy, 'same-file'))
   writeFileSync(join(root, 'other-program'), Buffer.alloc(1024 ** 2, 1))
-  expect(await readDiskUsage(dataDir, root)).toEqual(usage)
+  const alias = join(dataDir, 'alias')
+  symlinkSync(data, alias, 'junction')
+  expect(await readDiskUsage(alias, root)).toEqual(usage)
 })
 
 it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {

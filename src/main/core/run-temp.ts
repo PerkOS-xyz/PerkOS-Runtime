@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs'
-import { lstat, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { lstat, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
@@ -87,12 +87,14 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
     for (const name of names) bytes += await size(join(dir, name))
     return bytes
   }
-  const worktreesBytes = await size(join(dataDir, 'worktrees'))
-  const databaseBytes = await sum(dataDir, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
-  const backupsBytes = await size(join(dataDir, 'backups'))
+  const data = await realpath(dataDir)
+  // Match projectWorktreeRoots, including the sibling location for new task folders.
+  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`)) + await size(join(data, 'worktrees'))
+  const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
+  const backupsBytes = await size(join(data, 'backups'))
   const copies = (await readdir(root).catch(missing) ?? []).filter(name =>
     mergeTempName.test(name) || legacyMergeTempName.test(name) || /^perkos-(?:main-test|review-index|update)-[a-zA-Z0-9]{6}$/.test(name))
-  const temporaryBytes = await size(join(dataDir, 'host-git')) + await sum(root, copies)
+  const temporaryBytes = await size(join(data, 'host-git')) + await sum(root, copies)
   return { worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
 }
 
