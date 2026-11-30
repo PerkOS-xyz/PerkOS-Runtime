@@ -759,7 +759,9 @@ export class Oplog extends Service {
   }
 
   unsignedComputers(): Array<{ id: string; name: string }> {
-    return [...savedNodeLinks(this.ctx.db.dataDir)].flatMap(([id, { name }]) =>
+    const { dataDir } = this.ctx.db
+    if (dataDir === undefined) return []
+    return [...savedNodeLinks(dataDir)].flatMap(([id, { name }]) =>
       id !== this.log.node && this.log.lastChangeUnsigned(id) ? [{ id, name: name ?? id }] : [])
   }
 

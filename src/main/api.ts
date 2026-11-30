@@ -1746,7 +1746,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      return { report: ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : [])), vector: ctx.oplog.vector(shared) }
+      return { report: ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer), vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
@@ -1792,7 +1792,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
     },
-    'nodes.self': () => computerForCaller(ctx.nodes.self()),
+    'nodes.self': () => {
+      const computer = computerForCaller(ctx.nodes.self())
+      return host.peer === undefined ? { ...computer, unsignedComputers: ctx.get('oplog')?.unsignedComputers() ?? [] } : computer
+    },
     'nodes.rename': name => {
       // The window names its own computer. A paired phone, a linked computer and an agent do not.
       if (!host.local || typeof name !== 'string') throw new Error('Name this computer in PerkOS Runtime on the computer itself.')
