@@ -1,7 +1,7 @@
 import { legacyComputer } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
@@ -160,6 +160,7 @@ describe('remote access', () => {
       await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(index + 1))
       expect(confirm.mock.calls[index]?.[0]).toMatchObject({ computer: 'Studio', change: { summary: expect.stringContaining(change.summary) } })
       expect(change.read(), change.method).toEqual(before)
+      expect(await call('bots.list', [])).toHaveProperty('result')
       decisions[index]!(true)
       expect(await pending).toHaveProperty('result')
       expect(change.read(), change.method).toEqual(change.value)
@@ -205,6 +206,27 @@ describe('remote access', () => {
     decisions.at(-1)!(true)
     expect(await pending).toHaveProperty('error', expect.stringContaining('not allowed'))
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  })
+
+  it('checks current instructions after a linked coordinator validates its edit', async () => {
+    const { call, confirm, decisions, bot } = await reachFixture()
+    let resolveStatuses!: (statuses: RuntimeStatus[]) => void
+    const statuses = vi.spyOn(ctx.runtimes, 'statuses').mockImplementationOnce(() =>
+      new Promise(resolve => { resolveStatuses = resolve }))
+    const pending = call('bots.update', [bot.id, { model: 'echo', instructions: bot.instructions }], {
+      for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate', agents: true,
+    })
+    await vi.waitFor(() => expect(statuses).toHaveBeenCalled())
+    ctx.bots.update(bot.id, { instructions: 'Review the menu locally.' })
+    resolveStatuses([{
+      id: 'echo', label: 'Echo', where: 'On this computer', local: true, state: 'ready',
+      detail: '', models: ['echo'], defaultModel: 'echo', actions: [],
+    }])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toBe(bot.instructions)
+    expect(ctx.bots.get(bot.id)?.instructions).toBe('Review the menu locally.')
+    decisions[0]!(true)
+    expect(await pending).toMatchObject({ result: { model: 'echo', instructions: bot.instructions } })
   })
 
   it('confirms linked calls that push allowed commands through the shared log', async () => {

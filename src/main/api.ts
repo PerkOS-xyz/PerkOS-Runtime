@@ -720,9 +720,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   }
   /** Edit an agent here for a coordinator the person let manage agents. */
   const coordinatorUpdate = async (id: unknown, value: unknown): Promise<Bot> => {
-    const current = ctx.bots.get(text(id, 'agent'))
+    const botId = text(id, 'agent')
+    const before = ctx.bots.get(botId)
+    if (before === undefined) throw new Error('That agent no longer exists.')
+    const patch = await coordinatorAgentFields(value, before)
+    const current = ctx.bots.get(botId)
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const patch = await coordinatorAgentFields(value, current)
     const changed = (Object.keys(patch) as Array<keyof typeof patch>).filter(key => patch[key] !== current[key])
     const reach = patch.instructions === undefined ? undefined : instructionsChange(current, patch.instructions)
     return withLinkReach('bots.update', [id, value], reach, () => {
