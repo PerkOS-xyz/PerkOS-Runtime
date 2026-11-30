@@ -273,6 +273,8 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
   return {
     ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}),
+    cleanupFinishedTasks: field(value, 'cleanupFinishedTasks'),
+    cleanupGraceHours: field(value, 'cleanupGraceHours'),
     theme,
     excludedBuildAgents: field(value, 'excludedBuildAgents'),
     excludedReviewAgents: field(value, 'excludedReviewAgents'),
@@ -644,7 +646,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
-    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined)
+    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
+      || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error('Change this setting in the PerkOS Runtime window.')
     }
