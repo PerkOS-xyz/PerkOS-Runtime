@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, missingAllowedFiles, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, readMissingFileRequest, suggestedScopeFiles, taskScope } from './task-scope'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
@@ -24,7 +24,7 @@ import { checkLine } from './check-line'
 import { MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnBudget, type MergeTurnHolder, type MergeTurnStore } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
-import { waitingFor } from '../../shared/tasks'
+import { waitingForTask } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 import { resolveBoardColumn } from '../../shared/board-columns'
 /**
@@ -353,7 +353,11 @@ export function workContext(input: { project: Project; business: string; task: T
   })
   return notes.concat({
     name: 'Task scope', priority: 1, required: true,
-    text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+    text: [
+      'Keep the change to what the task asks for.',
+      ...(task.files?.length ? [] : ['The board has no file scope. Treat any "Files:" line in the task description as guidance and proceed with the smallest set of files and tests needed to complete the task.']),
+      'If the change grows beyond what the task asks for, stop and report what is missing in your result.',
+    ].join(' '),
   }, input.plainFolder || buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
@@ -952,11 +956,13 @@ export class Work extends Service {
 
   private readonly readyWaits = new Map<string, ReadyWait>()
 
-  noteReady(task: Task, heldBy?: HeldBy, board?: Task[]): void {
+  noteReady(task: Task, heldBy?: HeldBy, findParent?: (id: string) => Task | undefined): void {
     const prior = this.readyWaits.get(task.id)
     const since = task.statusAt ?? task.createdAt
-    const parentsReady = board?.filter(parent => task.parents?.includes(parent.id) && parent.status === 'Done')
-      .reduce((latest, parent) => Math.max(latest, parent.statusAt ?? parent.updatedAt), since) ?? since
+    const parentsReady = task.parents?.reduce((latest, id) => {
+      const parent = findParent?.(id)
+      return parent?.status === 'Done' ? Math.max(latest, parent.statusAt ?? parent.updatedAt) : latest
+    }, since) ?? since
     const readySince = heldBy === 'parents' ? parentsReady : Math.max(prior?.readySince ?? since, parentsReady)
     this.readyWaits.set(task.id, { readySince, heldBy: heldBy ?? prior?.heldBy ?? (parentsReady > since ? 'parents' : undefined) })
     if (heldBy === 'updating') {
@@ -2214,7 +2220,7 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId, by, msg: 'Starts after the update' })
       return 'build'
     }
-    if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, this.ctx.projects.board(task.projectId))
+    if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, id => this.ctx.projects.task(id, task.projectId))
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
     this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, preflightInBacklog, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
@@ -2242,7 +2248,7 @@ export class Work extends Service {
   }
 
   private dependencyNotice(task: Task): string | undefined {
-    const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(task.id) ?? []
+    const waits = waitingForTask(task, id => this.ctx.projects.task(id, task.projectId))
     if (waits.length === 0) return
     const names = waits.map(parent => parent.code ?? parent.name).join(', ')
     return `Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`
@@ -5996,8 +6002,9 @@ export class Work extends Service {
         })
       }
     }
-    if (!current() || signal.aborted) return
-    const dependency = this.dependencyNotice(task)
+    const starting = current()
+    if (!starting || signal.aborted) return
+    const dependency = this.dependencyNotice(starting)
     if (dependency !== undefined) return wait(dependency)
     if (folder === undefined || projectCheckout === undefined) return wait(this.ctx.projects.folderWait(projectId))
     if (projectCheckout.common === undefined) return { path: projectCheckout.path }
@@ -6415,22 +6422,23 @@ export class Work extends Service {
       const proposal = readRethink(answer)
       const tree = worktree === undefined ? undefined : await reviewedTree(worktree)
       const scopeTask = this.ctx.projects.task(taskId)
-      if (worktree !== undefined && before !== undefined && before === tree && scopeTask?.files?.length
-        && scopeTask.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
+      if (proposal === undefined && worktree !== undefined && before !== undefined && before === tree
+        && scopeTask?.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
-        const added = missingAllowedFiles(answer.trim(), worktree, scopeTask.files)
-        if (added !== undefined) {
-          const file = added.join(', ')
-          if (scopeTask.scopeRetried) {
-            const notice = `The builder still needs ${file} after the automatic file-scope retry.`
+        const request = readMissingFileRequest(answer, worktree, scopeTask.files ?? [])
+        if (request !== undefined) {
+          if ('error' in request || scopeTask.scopeRetried) {
+            const notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
             this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: notice, result: answer.trim() })
             this.say(scopeTask, notice)
           } else {
+            const { added } = request
+            const existing = scopeTask.files?.length ? scopeTask.files : suggestedScopeFiles(scopeTask.prompt, worktree)
             this.ctx.projects.record(taskId, {
-              files: [...scopeTask.files, ...added], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
+              files: [...new Set([...existing, ...added])], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
             })
             run.retryBuild = true
-            this.say(scopeTask, `The builder needed ${file}. The app added ${added.length === 1 ? 'it' : 'them'} to the allowed files and queued one retry.`)
+            this.say(scopeTask, `The builder needed ${added.join(', ')}. The app added ${added.length === 1 ? 'it' : 'them'} to the allowed files and queued one retry.`)
           }
           return
         }

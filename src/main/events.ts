@@ -64,8 +64,9 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/version', computer => send({ type: 'computer', computer })),
     ctx.on('nodes/renamed', name => send({ type: 'computer-name', name })),
     ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
-    // NodeLink reconstructs linked boards for consumers of the node/event envelope.
-    ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event: snapshot ?? event })),
+    // The window gets only the change: nothing there reads another computer's board from this envelope, and the
+    // whole board NodeLink rebuilt was megabytes on every change. Devices still get that board (remote.ts publish).
+    ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event }, snapshot === undefined ? undefined : { type: 'node/event', nodeId, event: snapshot })),
     ctx.on('nodes/reset', (nodeId, sharingChanged) => send({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),

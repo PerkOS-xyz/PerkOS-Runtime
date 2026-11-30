@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task } from '../../../shared/contract'
 import { BY_ITSELF } from '../../../shared/initiator'
 import type { JournalEvent } from '../../../shared/journal-events'
-import { linkedTimeout } from '../../../shared/linked-timeout'
+import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
 import { buildNodeExclusion, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
@@ -11,24 +11,23 @@ import type {} from '../../core/roster'
 
 const SETTLE_MS = 300
 const EVERY_MS = 15_000
-const STATUS_MS = 3_000
-const HANDOVER_MS = 3_000
+const STATUS_MS = 3_000 + LINK_LAG_ALLOWANCE_MS
+const HANDOVER_MS = 3_000 + LINK_LAG_ALLOWANCE_MS
 const PROMISE_MS = 60_000
 const REFUSAL_MS = 300_000
 const BETWEEN_MS = 3_000
-const SLOW_MS = 5_000
+const SLOW_MS = 5_000 + LINK_LAG_ALLOWANCE_MS
 const HOUR_MS = 3_600_000
 /** A routing stand-in. It is not a computer, so it never appears in a stored status. */
 const NO_COMPUTER = 'router:no-computer'
 const NO_COMPUTER_TEXT = 'The task had no computer.'
 
 export async function readRouterStatus(ctx: Context, id: string): Promise<RouterStatus | undefined> {
-  const deadline = Date.now() + STATUS_MS
   let timer: NodeJS.Timeout | undefined
   try {
     const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), STATUS_MS) })
     const status = await Promise.race([ctx.nodes.call(id, 'router.status', [], BY_ITSELF), timeout]) as RouterStatus | undefined
-    return Date.now() < deadline && status?.nodeId === id ? status : undefined
+    return status?.nodeId === id ? status : undefined
   } catch {
     return undefined
   } finally {
@@ -425,7 +424,7 @@ export class RouterLook {
           this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<ReturnType<Context['router']['handover']>>,
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
         ])
-      if (move.from !== self && (result === undefined || Date.now() >= why.deadline)) {
+      if (move.from !== self && result === undefined) {
         return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
       }
       if (result?.moved === true) return undefined

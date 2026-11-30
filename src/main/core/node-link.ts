@@ -13,7 +13,7 @@ import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
-import { linkedTimeout } from '../../shared/linked-timeout'
+import { heartbeatExpired, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -22,6 +22,7 @@ import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
+const WATCH_MS = 5_000
 const RETRY_MIN_MS = 800
 const RETRY_MAX_MS = 15_000
 const POSITION_SAVE_MS = 5_000
@@ -141,9 +142,14 @@ export class NodeLink {
   /** Connect, and stay connected until `stop`. */
   start(): void {
     this.stopped = false
+    let checkedAt = performance.now()
     this.watchdog = setInterval(() => {
-      if (this.open && Date.now() - this.heard > (this.options.silenceMs ?? SILENCE_MS)) this.closeLink?.('silence')
-    }, 5_000)
+      const now = performance.now()
+      if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
+        this.closeLink?.('silence')
+      }
+      checkedAt = now
+    }, WATCH_MS)
     this.watchdog.unref()
     this.connect()
   }
@@ -190,7 +196,7 @@ export class NodeLink {
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(Object.assign(new Error(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
-      }, method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS + CALL_MS : CALL_MS)
+      }, CALL_MS + LINK_LAG_ALLOWANCE_MS + (method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS : 0))
       timer.unref()
       this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
       try {
@@ -361,7 +367,7 @@ export class NodeLink {
   private dial(target: string, byToken: boolean, key?: PublicJwk, agent?: PinnedLinkAgent, learnedPort?: number): void {
     const startedAt = Date.now()
     const started = performance.now()
-    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' } })
+    const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000, headers: { [PEER_LINK_HEADER]: '1' }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -400,13 +406,13 @@ export class NodeLink {
       if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
       opened = true
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
-      this.heard = Date.now()
+      this.heard = performance.now()
       this.attempt = 0
       this.on.state(true, agent !== undefined)
     })
     socket.on('message', raw => {
       if (this.socket !== socket) return
-      this.heard = Date.now()
+      this.heard = performance.now()
       this.receive(String(raw), data => {
         if (reported) return
         const peer = data.peerLink
@@ -418,7 +424,7 @@ export class NodeLink {
       })
     })
     socket.on('ping', () => {
-      this.heard = Date.now()
+      if (this.socket === socket) this.heard = performance.now()
     })
     socket.on('unexpected-response', (request, response) => {
       request.destroy()

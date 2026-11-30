@@ -342,14 +342,10 @@ describe('shared data between two nodes', () => {
     const link = (laptop.ctx.nodes as unknown as { links: Map<string, NodeLink> }).links.get(node.id)!
     const incoming = [...(home.remote as unknown as { sockets: { clients: Set<WebSocket> } }).sockets.clients][0]!
     incoming.emit('error', new Error('socket failed'))
-    // Let the outgoing watchdog expire without changing the wall clock or waiting for its next real tick.
-    const watchdog = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30_000)
-    try {
-      const tick = (link as unknown as { watchdog: { _onTimeout: () => void } }).watchdog._onTimeout
-      tick()
-    } finally {
-      watchdog.mockRestore()
-    }
+    // Simulate silence followed by an on-time watchdog check.
+    const outgoing = link as unknown as { heard: number; watchdog: { _onTimeout: () => void } }
+    outgoing.heard = performance.now() - 40_000
+    outgoing.watchdog._onTimeout()
     expect(link.open).toBe(false)
     for (const [machine, direction, reason] of [[laptop, 'outgoing', 'silence'], [home, 'incoming', 'socket-error']] as const) {
       await vi.waitFor(async () => expect(await log(machine, 'node.offline')).toContainEqual(expect.objectContaining({
