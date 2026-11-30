@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest } from '../src/main/core/task-scope'
+import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions } from '../src/main/core/task-scope'
 
 let folder: string
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'perkos-scope-')) })
@@ -101,4 +101,13 @@ it('counts all requested files before adding any from prose', () => {
   const paths = Array.from({ length: MOST_SCOPE_FILES + 1 }, (_, index) => `src/file-${index}.ts`)
   expect(missingAllowedFiles(`I need to edit ${paths.slice(1).join(', ')}.`, folder, [])).toHaveLength(MOST_SCOPE_FILES)
   expect(missingAllowedFiles(`I need to edit these files:\n- ${paths.join('\n- ')}`, folder, [])).toBeUndefined()
+})
+
+it('adds approved paths to the board scope or seeds an unscoped task from its brief', () => {
+  const project = { id: 'project', orgId: 'org', name: 'Project', goal: '', createdAt: 0, updatedAt: 0 }
+  const prompt = 'Files: src/shared.ts, ../outside.ts, .env.local'
+  const added = ['src/caller.ts', 'src/caller.ts']
+  expect(scopeWithAdditions({ prompt }, added, folder, project)).toEqual(['src/shared.ts', 'src/caller.ts'])
+  expect(scopeWithAdditions({ prompt, files: ['src/board.ts', 'src/caller.ts'] }, added, folder, project))
+    .toEqual(['src/board.ts', 'src/caller.ts'])
 })
