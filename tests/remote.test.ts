@@ -118,25 +118,28 @@ describe('remote access', () => {
     const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: 'Build the menu.' })
     const peer = legacyComputer(dataDir, 'Studio', 'studio')
     await remote.enable()
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${peer.token}`)
-    await new Promise(resolve => socket.once('open', resolve))
-    let nextCall = 0
-    const call = (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
-      new Promise(resolve => {
-        const id = ++nextCall
-        const receive = (raw: WebSocket.RawData) => {
-          const answer = JSON.parse(String(raw))
-          if (answer.id !== id) return
-          socket.off('message', receive)
-          resolve(answer)
-        }
-        socket.on('message', receive)
-        socket.send(JSON.stringify({ id, method, args, as }))
-      })
+    const connect = async (token: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
+      await new Promise(resolve => socket.once('open', resolve))
+      let nextCall = 0
+      return (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
+        new Promise(resolve => {
+          const id = ++nextCall
+          const receive = (raw: WebSocket.RawData) => {
+            const answer = JSON.parse(String(raw))
+            if (answer.id !== id) return
+            socket.off('message', receive)
+            resolve(answer)
+          }
+          socket.on('message', receive)
+          socket.send(JSON.stringify({ id, method, args, as }))
+        })
+    }
+    const call = await connect(peer.token)
     const decisions: Array<(allow: boolean) => void> = []
     const confirm = vi.fn((_request: LinkReachRequest, _signal: AbortSignal) => new Promise<boolean>(resolve => decisions.push(resolve)))
     remote.confirmReachAtWindow = confirm
-    return { peer, call, confirm, decisions, project, bot }
+    return { peer, call, connect, confirm, decisions, project, bot }
   }
 
   it('waits for the affected window to approve reach changes unless that link has its switch on', async () => {
@@ -205,6 +208,24 @@ describe('remote access', () => {
     remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
     decisions.at(-1)!(true)
     expect(await pending).toHaveProperty('error', expect.stringContaining('not allowed'))
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  })
+
+  it('delegates reach changes only to the link whose switch was turned on', async () => {
+    const { peer, call, connect, confirm, decisions, project } = await reachFixture()
+    const laptop = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const callFromLaptop = await connect(laptop.token)
+    remote.setLinkReach(peer.deviceId, true)
+
+    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    expect(confirm).not.toHaveBeenCalled()
+
+    const pending = callFromLaptop('projects.setAllowed', [project.id, ['npm run lint']])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].computer).toBe('Laptop')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    decisions[0]!(false)
+    expect(await pending).toHaveProperty('error', 'The affected computer did not approve the change.')
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
   })
 
