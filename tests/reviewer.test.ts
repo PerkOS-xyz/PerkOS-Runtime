@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
@@ -196,13 +196,13 @@ it('reconciles 800 historical reviews with one lightweight task scan and one rev
     })
   }
   ctx.projects['reviewsRead'].delete(project.id)
-  const tasks = vi.spyOn(ctx.projects, 'reviewTaskMap')
+  const snapshot = vi.spyOn(ctx.projects, 'boardSnapshot')
   const readTask = vi.spyOn(ctx.projects, 'task')
   const list = vi.spyOn(ctx.oplog, 'list')
   const sorts = vi.spyOn(Array.prototype, 'sort')
   const reviewSorts = () => sorts.mock.contexts.filter(records => Array.isArray(records) && records.length === 800 && records[0]?.taskId !== undefined)
   await ctx.work['reviewPass']()
-  expect(tasks).toHaveBeenCalledExactlyOnceWith(project.id)
+  expect(snapshot).toHaveBeenCalledOnce()
   expect(list.mock.calls.filter(([id, entity]) => id === scope && entity === 'task')).toHaveLength(1)
   expect(readTask).not.toHaveBeenCalled()
   expect(reviewSorts()).toHaveLength(1)
@@ -216,13 +216,13 @@ it('coalesces board events during the two-second review pass cooldown', async ()
   vi.useFakeTimers()
   try {
     const ctx = await machine(false, true)
-    const { project } = task(ctx)
+    const { project, task: t } = task(ctx)
     await vi.advanceTimersByTimeAsync(6_000)
     const pass = vi.spyOn(ctx.work as unknown as { reviewPass(): Promise<void> }, 'reviewPass')
     await ctx.work.reviewTasks()
     expect(pass).toHaveBeenCalledTimes(1)
     for (let index = 0; index < 4; index++) {
-      ctx.emit('tasks/changed', project.id, [])
+      ctx.emit('board/changed', { projectId: project.id, revision: index, changes: [{ topic: 'tasks', id: t.id, fields: ['status'] }] })
       await vi.advanceTimersByTimeAsync(400)
     }
     await vi.advanceTimersByTimeAsync(399)
@@ -455,8 +455,9 @@ it.each(['command report', 'sandbox tool result', 'retry limit', 'multi-line scr
   buildReports = [refusal]
   buildResult = refused
   const cards: unknown[] = []
-  ctx.on('tasks/changed', (_projectId, tasks) => {
-    const card = tasks.find(task => task.id === t.id)
+  ctx.on('board/changed', ({ projectId, changes }) => {
+    if (!changes.some(change => change.topic === 'tasks' && change.id === t.id)) return
+    const card = ctx.projects.task(t.id, projectId)
     if (card) cards.push([card.result, card.error, card.reviewNotice, card.blockedProof])
     if (kind !== 'retry limit' && card?.attempt?.runNumber === 2) {
       buildReports = []
@@ -768,6 +769,108 @@ it('reviews a widened file scope after a person sends the task back', async () =
     { text: 'Run the related tests.', author: 'person:window' },
     { text: older, author: 'person:window', kind: 'send-back' },
   ] })
+})
+
+it('approves allowed changes with proof captures without asking to widen scope', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  const proofFiles = ['.perkos/proof/shots.json', '.perkos/proof/shots/01-TASK-1.json']
+  for (const file of proofFiles) {
+    const path = join(folder, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, '[{"size":"1280x800","view":"board"}]\n')
+  }
+  writeFileSync(join(folder, 'shared.ts'), 'export const setting = true\n')
+  ctx.projects.updateTask(t.id, { files: ['shared.ts'] })
+  const approve = vi.spyOn(ctx.work, 'approve').mockResolvedValue(t)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Updated the setting and added capture requests.', worktree: folder })
+  await settled(ctx, t.id)
+
+  expect(approve).toHaveBeenCalledWith(t.id, true)
+  expect(ctx.projects.task(t.id)).toMatchObject({ files: ['shared.ts'], reviewedBy: 'Reviewer' })
+  const content = asked[0]?.messages.at(-1)?.content
+  for (const file of proofFiles) expect(content).toContain(file)
+  expect(content).not.toContain('scopeChanges')
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+})
+
+it.each([
+  {
+    file: 'caller.ts', verdict: 'Checked the updated caller and its tests.\nSCOPE: caller.ts must pass the newly required setting.\nVERDICT: approve',
+    approved: true, reason: 'must pass the newly required setting',
+  },
+  {
+    file: 'theme.css', verdict: 'The theme change is unrelated to passing the setting.\nDECISION: scope\nVERDICT: ask the person',
+    approved: false, reason: 'theme change is unrelated',
+  },
+  {
+    file: '.env.local', verdict: '', approved: false, reason: 'protected path',
+  },
+  {
+    file: '.perkos/proof/shots-backup.json', verdict: '', approved: false, reason: 'protected path',
+  },
+])('reviews an extra $file against the task before widening its scope', async ({ file, verdict, approved, reason }) => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  const path = join(folder, file)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, 'update\n')
+  ctx.projects.updateTask(t.id, { prompt: 'Pass the setting required by shared.ts through to its caller.', files: ['shared.ts'] })
+  const approve = vi.spyOn(ctx.work, 'approve').mockResolvedValue(t)
+  answer = async request => {
+    const content = request.messages.at(-1)!.content
+    expect(content).toContain('explain why each is needed on one SCOPE: line')
+    expect(content).toContain(`"scopeChanges":[{"file":"${file}","path":"${file}"}]`)
+    return verdict
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: `Changed ${file}`, worktree: folder })
+  await settled(ctx, t.id)
+  const current = ctx.projects.task(t.id)!
+  const questions = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')
+  if (approved) {
+    expect(current.files).toEqual(['shared.ts', file])
+    expect(current.reviewedBy).toBe('Reviewer')
+    expect(current.reviews?.[0]).toMatchObject({ state: 'approved', note: expect.stringContaining(`"${file}". caller.ts ${reason}`) })
+    expect(approve).toHaveBeenCalledWith(t.id, true)
+    expect(questions).toEqual([])
+  } else {
+    expect(current.files).toEqual(['shared.ts'])
+    expect(current.reviewNotice).toContain(file)
+    expect(noticeLine(current.reviewNotice!)).toContain(reason)
+    expect(reviewExit(current.reviewNotice)).toMatchObject({ kind: 'person' })
+    expect(approve).not.toHaveBeenCalled()
+    expect(questions).toEqual([expect.objectContaining({ taskId: t.id, detail: expect.stringContaining(file) })])
+    if (!verdict) expect(asked).toEqual([])
+  }
+})
+
+it('leaves the scope unchanged when a test owned by the change fails', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  writeFileSync(join(folder, 'caller.ts'), 'update\n')
+  ctx.projects.updateTask(t.id, { prompt: 'Pass the required setting to the caller.', files: ['shared.ts', 'tests/reviewer.test.ts'] })
+  answer = async () => 'The caller uses the setting.\nSCOPE: caller.ts must pass the required setting.\nVERDICT: approve'
+  const approve = vi.spyOn(ctx.work, 'approve')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => {})
+  ctx.projects.record(t.id, {
+    status: 'Review', result: 'Updated the caller', worktree: folder,
+    proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: ['tests/reviewer.test.ts'] }],
+  })
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  expect(sendBack).toHaveBeenCalledWith(t.id, expect.stringContaining('tests/reviewer.test.ts'), 'reviewer')
+  expect(approve).not.toHaveBeenCalled()
+  expect(ctx.projects.task(t.id)?.files).toEqual(['shared.ts', 'tests/reviewer.test.ts'])
 })
 
 it('third reviewer round stays for the person', async () => {
@@ -2775,7 +2878,8 @@ it('keeps a running review on priority edits and replaces it once after text edi
   await expect.poll(() => asked.length).toBe(1)
   const initial = ctx.projects.task(t.id)!
   const notices: string[] = []
-  ctx.on('tasks/changed', () => {
+  ctx.on('board/changed', ({ changes }) => {
+    if (!changes.some(change => change.topic === 'tasks' && change.id === t.id)) return
     const notice = ctx.projects.task(t.id)?.reviewNotice
     if (notice !== undefined) notices.push(notice)
   })
@@ -3535,13 +3639,13 @@ async function otherComputersTask(copy: () => Partial<ReturnType<typeof task>['t
   }
   const readTask = ctx.projects.task.bind(ctx.projects)
   vi.spyOn(ctx.projects, 'task').mockImplementation((id, projectId) => taskCopy(readTask(id, projectId)))
-  const readMap = ctx.projects.reviewTaskMap.bind(ctx.projects)
-  vi.spyOn(ctx.projects, 'reviewTaskMap').mockImplementation(projectId => {
-    const tasks = readMap(projectId)
-    const found = taskCopy(tasks.get(t.id))
-    if (found === undefined) tasks.delete(t.id)
-    else tasks.set(t.id, found)
-    return tasks
+  const readSnapshot = ctx.projects.boardSnapshot.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'boardSnapshot').mockImplementation(() => {
+    const snapshot = new Map(readSnapshot())
+    const board = snapshot.get(project.id)!
+    const tasks = board.tasks.flatMap(task => taskCopy(task) ?? [])
+    snapshot.set(project.id, { ...board, tasks, byId: new Map(tasks.map(task => [task.id, task])) })
+    return snapshot
   })
   return { ctx, t, project, record }
 }
@@ -3717,6 +3821,20 @@ it('shows a part reviewer the original whole-task Done when', async () => {
   expect(prompt).toContain('The whole task was done when: ' + splitFrom.acceptance)
   const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
   expect(reviewPrompt(evidence, evidence.diff)).toContain('The whole task was done when: ' + splitFrom.acceptance)
+})
+
+it('tells a part reviewer the board’s allowed files replace the whole task’s file list', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const splitFrom = { name: 'Whole change', prompt: 'Files: `src/a.ts`. Change only the files named here and their tests.' }
+  const diff = ['diff --git a/src/a.ts b/src/a.ts', '+a', 'diff --git a/src/oplog.ts b/src/oplog.ts', '+b', 'diff --git a/src/other.ts b/src/other.ts', '+c'].join('\n')
+  const prompt = reviewPrompt({ ...t, splitFrom, files: ['src/a.ts', 'src/oplog.ts', 'src/unused.ts'] }, diff)
+  const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
+  expect(evidence.allowedFiles).toEqual(['src/a.ts', 'src/oplog.ts'])
+  expect(prompt).toContain('Never send the work back for changing a file in allowedFiles.')
+  // A rendered prompt carries the list without the board's own, and keeps the rule.
+  expect(reviewPrompt(evidence, evidence.diff)).toContain('Never send the work back for changing a file in allowedFiles.')
+  // A task with no board list keeps today's prompt.
+  expect(reviewPrompt({ ...t, splitFrom }, diff)).not.toContain('allowedFiles')
 })
 
 

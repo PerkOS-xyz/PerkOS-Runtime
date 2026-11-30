@@ -2,11 +2,12 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import type { Project, Task } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
+import type { BoardStore } from './activity-store'
 import { acceptSelectedMerges, readyMerges, type MergeOutcome } from './bulk-merges'
 
 /** Review and explicitly accept ready integrations in this project's current cycle. */
-export function BulkMergeApproval({ project, tasks, onOpenTask }: {
-  project: Project; tasks: readonly Task[]; onOpenTask: (task: Task) => void
+export function BulkMergeApproval({ boards, project, tasks, onOpenTask }: {
+  boards: BoardStore; project: Project; tasks: readonly Task[]; onOpenTask: (task: Task) => void
 }) {
   const onDevice = useOnDevice()
   const [open, setOpen] = useState(false)
@@ -14,12 +15,11 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
   const [outcomes, setOutcomes] = useState<MergeOutcome[]>([])
   const [busy, setBusy] = useState(false)
   const [working, setWorking] = useState('')
-  const submitting = useRef(false)
-  const active = useRef(false)
+  const submission = useRef<AbortController>(undefined)
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
   const descriptionId = useId()
-  useEffect(() => () => { active.current = false }, [])
+  useEffect(() => () => { submission.current?.abort() }, [])
   useEffect(() => {
     if (open && dialog.current && !dialog.current.open) dialog.current.showModal()
   }, [open])
@@ -28,7 +28,7 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
   if (onDevice || (!ready.length && !open)) return null
 
   const close = () => {
-    active.current = false
+    submission.current?.abort()
     dialog.current?.close()
     setOpen(false)
   }
@@ -39,9 +39,9 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
     setOpen(true)
   }
   const merge = async () => {
-    if (submitting.current || !chosen.length) return
-    submitting.current = true
-    active.current = true
+    if (submission.current || !chosen.length) return
+    const controller = new AbortController()
+    submission.current = controller
     setBusy(true)
     setOutcomes([])
     const targets = [...chosen]
@@ -51,7 +51,7 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
     let merged = 0
     let attention = 0
     try {
-      await acceptSelectedMerges(window.perkos, project.id, targets, () => active.current, outcome => {
+      await acceptSelectedMerges(window.perkos, boards, project.id, targets, controller.signal, outcome => {
         finished++
         if (outcome.state === 'accepted') accepted++
         else if (outcome.state === 'merged') merged++
@@ -61,8 +61,7 @@ export function BulkMergeApproval({ project, tasks, onOpenTask }: {
       }, (target, position, total) => setWorking(`Sending decision ${position} of ${total}: ${target.code || target.name}. Waiting for the merger to acknowledge it…`))
     } finally {
       setWorking(`${accepted} accepted; ${merged} merged; ${attention} need attention.${finished < targets.length ? ` ${targets.length - finished} decisions were not sent.` : ''} Accepted integrations continue on the board. Close this dialog to follow them.`)
-      submitting.current = false
-      active.current = false
+      submission.current = undefined
       setBusy(false)
     }
   }

@@ -21,7 +21,8 @@ import { fileWaits, statedWait, statedWaitReason, waitNote, waitReasons } from '
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { PlanState, PlanTask, Project, ProjectPlan, RosterNode, TaskPriority } from '../../shared/contract'
-import { PROJECT, projectScope, scopeProject, TASK } from './board'
+import { PROJECT, projectScope, TASK } from './board'
+import { listenBoard } from './board-queue'
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
@@ -217,9 +218,8 @@ export class Plans extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'plans')
-    ctx.on('oplog/changed', scope => {
-      const projectId = scopeProject(scope)
-      if (projectId !== undefined) ctx.emit('plans/changed', projectId, this.get(projectId))
+    listenBoard(ctx, 'plans', { plans: true }, 1_000, batch => {
+      for (const { projectId } of batch) ctx.emit('plans/changed', projectId, this.get(projectId))
     })
   }
 

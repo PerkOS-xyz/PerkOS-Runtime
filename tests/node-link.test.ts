@@ -179,6 +179,30 @@ describe('the link to another computer', () => {
     expect([...link.boardSnapshots()]).toEqual([updated])
   })
 
+  it('handles a reply between chunks and delivers the reassembled board in order', async () => {
+    const other = await otherComputer(true, 'secret-token')
+    closing.push(other.close)
+    const event = vi.fn()
+    let connect!: () => void
+    const connected = new Promise<void>(resolve => { connect = resolve })
+    const link = new NodeLink(other.url, 'secret-token', {
+      state: () => undefined, connected: connect, event, reset: () => undefined, unpaired: () => undefined,
+    })
+    closing.unshift(() => link.stop())
+    link.start()
+    await connected
+    const initial: BoardSnapshot = { type: 'tasks', projectId: 'p', version: BOARD_VERSION, revision: 1, tasks: [] }
+    const encoded = JSON.stringify({ event: initial, seq: 1 })
+    const reply = link.call('bots.list', [], undefined)
+    other.send({ eventChunk: encoded.slice(0, 30) })
+    other.send({ id: 1, result: [] })
+    await expect(reply).resolves.toEqual([])
+    expect(event).not.toHaveBeenCalled()
+    other.send({ eventChunk: encoded.slice(30), lastChunk: true })
+    await vi.waitFor(() => expect(event).toHaveBeenCalledExactlyOnceWith(initial, undefined))
+    expect([...link.boardSnapshots()]).toEqual([initial])
+  })
+
   it('resumes from a saved position even when the last sequence was zero', async () => {
     const other = await otherComputer(true, 'secret-token')
     const dir = mkdtempSync(join(tmpdir(), 'node-position-'))

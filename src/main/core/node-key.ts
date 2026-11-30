@@ -46,6 +46,7 @@ export function proofKey(token: unknown): PublicJwk | undefined {
     const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8')) as { jwk?: unknown }
     return publicJwk(header.jwk)
   } catch {
+    // Silent: a malformed proof has no usable public key.
     return undefined
   }
 }
@@ -81,6 +82,7 @@ export function signedBy(token: unknown, jwk: PublicJwk, typ: string): Record<st
     const claims: unknown = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
     return typeof claims === 'object' && claims !== null && !Array.isArray(claims) ? claims as Record<string, unknown> : undefined
   } catch {
+    // Silent: a proof that cannot be decoded or verified is invalid.
     return undefined
   }
 }
@@ -142,6 +144,11 @@ export class NodeKey {
 
   certificate(): ReturnType<typeof linkCertificate> {
     return linkCertificate(this.privateKey)
+  }
+
+  /** Include the key when a recipient can verify its hash against the author's id. */
+  signOplogProof(author: string, digest: string): string {
+    return this.sign(OPLOG_PROOF, { digest }, author === this.thumbprint)
   }
 
   /**
@@ -206,7 +213,7 @@ async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log,
     try {
       return new NodeKey(createPrivateKey({ key: JSON.parse(kept), format: 'jwk' }))
     } catch {
-      // What is there is not a key this app made. A new one replaces it when one is asked for.
+      // Silent: an invalid stored key is replaced when a key is requested.
     }
   }
   if (!make || (kept === undefined && secrets.has?.(KEY) === true)) return undefined
@@ -214,7 +221,7 @@ async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log,
   try {
     await secrets.set(KEY, JSON.stringify(privateKey.export({ format: 'jwk' })))
   } catch {
-    // No keychain to keep it in: a key that would be gone at the next start ties nothing.
+    // Silent: without keychain storage the key cannot establish a durable identity.
     return undefined
   }
   const key = new NodeKey(privateKey)

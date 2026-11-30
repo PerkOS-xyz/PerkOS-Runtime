@@ -50,9 +50,10 @@ export const NO_BUILDER = 'No agent on this computer can build it: add a builder
 export const NO_ACCESS_BUILDER = 'No builder on this computer supports the project’s access level.'
 export const NO_ACCESS_REVIEWER = 'No reachable reviewer supports the project’s access level.'
 
-/** Older peers only announce a runtime id. Grok has always required Full access for board work. */
+/** Grok CLI loads personal permissions, so only Full access is supported for board work. */
 export function runtimeAccess(runtime?: string, levels?: readonly AccessMode[]): readonly AccessMode[] {
-  return levels ?? (runtime === 'grok' ? ['full'] : ['ask', 'full'])
+  if (runtime === 'grok') return levels?.filter(level => level === 'full') ?? ['full']
+  return levels ?? ['ask', 'full']
 }
 
 export const ACCESS_LABEL: Record<AccessMode, string> = { ask: 'Ask first', full: 'Full access' }

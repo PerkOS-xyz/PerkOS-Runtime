@@ -11,18 +11,19 @@ vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: clas
 } }))
 import { notifyWork } from '../src/main/notify'
 import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
+import type { BoardNotice } from '../src/main/core/board-queue'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
 
 function fixture(tasks: Task[] = []) {
-  const callbacks = new Map<string, () => void>()
+  const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const board = vi.fn(() => tasks)
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Project' }], board },
     profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
-    on: (event: string, callback: () => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
+    on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
   }
   const send = vi.fn()
   const ready = vi.fn()
@@ -35,14 +36,17 @@ it('does no board reads for a quiet minute and coalesces ten changes with a trai
   vi.useFakeTimers()
   vi.setSystemTime(0)
   const f = fixture()
-  f.board.mockClear()
   vi.advanceTimersByTime(60_000)
-  expect(f.board).not.toHaveBeenCalled()
+  expect(f.board).toHaveBeenCalledTimes(1)
+  f.callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
+  vi.advanceTimersByTime(0)
+  f.board.mockClear()
   for (let n = 0; n < 10; n++) {
-    f.callbacks.get('tasks/changed')!()
+    f.callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
     vi.advanceTimersByTime(20)
   }
-  vi.advanceTimersByTime(500)
+  expect(f.board).not.toHaveBeenCalled()
+  vi.advanceTimersByTime(10_000)
   expect(f.board).toHaveBeenCalledTimes(1)
   f.stop()
   expect(vi.getTimerCount()).toBe(0)
@@ -51,7 +55,7 @@ it('does no board reads for a quiet minute and coalesces ten changes with a trai
 it('does not resend unchanged notices and refreshes a reloaded window', () => {
   vi.useFakeTimers()
   const f = fixture()
-  f.callbacks.get('tasks/changed')!()
+  f.callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
   vi.advanceTimersByTime(500)
   expect(f.send).toHaveBeenCalledTimes(1)
   f.ready.mock.calls[0]![1]()
@@ -69,7 +73,7 @@ it('reminds waiting projects on the clock without reading their boards', () => {
   f.board.mockClear()
   vi.advanceTimersByTime(60_000)
   const sends = f.send.mock.calls.length
-  f.callbacks.get('tasks/changed')!()
+  f.callbacks.get('board/changed')!({ projectId: 'p', revision: 1, changes: [{ topic: 'tasks' }] })
   vi.advanceTimersByTime(500)
   expect(f.send).toHaveBeenCalledTimes(sends)
   f.board.mockClear()

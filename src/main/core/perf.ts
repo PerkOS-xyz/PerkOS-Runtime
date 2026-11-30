@@ -1,5 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { errorMonitor } from 'node:events'
+import { getCallSites } from 'node:util'
 import type { LogFields } from '../../shared/logs'
 import { MAIN_THREAD_BUSY, type MainThreadWarning } from '../../shared/main-thread'
 import type { Log } from './log'
@@ -10,11 +12,15 @@ type Outcome = { failed?: boolean; timeout?: boolean }
 type Fields = { projectId?: string; taskCode?: string; thresholdMs?: number }
 type Samples = { durations: number[]; failures: number; timeouts: number; mainThreadMs?: number }
 type BusyRun = { minutes: number; elapsedMs: number; calls: number; mainThreadMs: number }
+const BOARD_QUEUE = 'board.queue.'
+const boardTiming = new AsyncLocalStorage<{ record?: (ms: number) => void; measuring: boolean }>()
 
 export class PerfJournal {
   private readonly samples = new Map<string, Samples>()
   private readonly traffic = new Map<string, { count: number; bytes: number }>()
   private readonly busy = new Map<string, BusyRun>()
+  private readonly boardCallers = new Map<string, number>()
+  private readonly boardQueue = new Map<string, { notices: number; batches: number; mainThreadMs: number }>()
   private lastFlush = performance.now()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
@@ -39,6 +45,22 @@ export class PerfJournal {
     totals.count += 1
     totals.bytes += bytes
     this.traffic.set(event.type, totals)
+  }
+
+  boardRead(caller: string): void {
+    this.boardCallers.set(caller, (this.boardCallers.get(caller) ?? 0) + 1)
+  }
+
+  queue(topic: string, listener: string, notices: number, batches: number, mainThreadMs: number): void {
+    const add = (key: string, count: number): void => {
+      const totals = this.boardQueue.get(key) ?? { notices: 0, batches: 0, mainThreadMs: 0 }
+      totals.notices += count
+      totals.batches += batches
+      totals.mainThreadMs += mainThreadMs
+      this.boardQueue.set(key, totals)
+    }
+    add(BOARD_QUEUE + topic, listener === '' ? notices : 0)
+    if (listener !== '') add(BOARD_QUEUE + topic + '.' + listener, notices)
   }
 
   start(op: string, fields: Fields = {}): (outcome?: Outcome, synchronous?: boolean) => void {
@@ -91,7 +113,12 @@ export class PerfJournal {
     const elapsedMs = now - this.lastFlush
     this.lastFlush = now
     this.warnAboutBusyOperations(elapsedMs)
-    if (this.samples.size === 0 && this.traffic.size === 0) return
+    if (this.boardCallers.size > 0) {
+      const callers = [...this.boardCallers].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10)
+      this.boardCallers.clear()
+      this.log.write('info', 'board.read.callers', { data: { callers: callers.map(([caller, count]) => ({ caller, count })) } })
+    }
+    if (this.samples.size === 0 && this.traffic.size === 0 && this.boardQueue.size === 0) return
     const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts, mainThreadMs }]) => {
       durations.sort((a, b) => a - b)
       const count = durations.length
@@ -105,6 +132,8 @@ export class PerfJournal {
     this.samples.clear()
     for (const [type, totals] of this.traffic) data[`window.event.${type}`] = totals
     this.traffic.clear()
+    for (const [key, totals] of this.boardQueue) data[key] = totals
+    this.boardQueue.clear()
     this.log.write('info', 'perf.counters', { data })
   }
 }
@@ -135,7 +164,49 @@ export function countWindowEvent(event: { type: string }): void {
   journals.at(-1)?.windowEvent(event)
 }
 
+export function countBoardQueue(topic: string, listener: string, notices: number, batches = 0, mainThreadMs = 0): void {
+  journals.at(-1)?.queue(topic, listener, notices, batches, mainThreadMs)
+}
+
+function measureBoardTime<T>(run: () => T): T {
+  const timing = boardTiming.getStore()
+  if (timing?.record === undefined || timing.measuring) return run()
+  const started = performance.now()
+  timing.measuring = true
+  try { return run() }
+  finally {
+    timing.measuring = false
+    timing.record(performance.now() - started)
+  }
+}
+
+/** Count the callback's synchronous work and timed operations after it yields. */
+export function timeBoardListener(run: () => void | Promise<void>, record: (ms: number) => void): void | Promise<void> {
+  if (journals.length === 0) return run()
+  const timing: NonNullable<ReturnType<typeof boardTiming.getStore>> = { record, measuring: false }
+  const finish = (): void => { delete timing.record }
+  try {
+    const result = boardTiming.run(timing, () => measureBoardTime(run))
+    if (result !== undefined) return result.finally(finish)
+  } catch (error) {
+    finish()
+    throw error
+  }
+  finish()
+}
+
 const ignore = (): void => {}
+
+export function timedBoardRead<T>(projectId: string, read: () => T): T {
+  const journal = journals.at(-1)
+  if (journal === undefined) return read()
+  const site = getCallSites(3)[2]
+  const file = site?.scriptName.split('/').pop()
+  const caller = site === undefined ? 'unknown' : `${site.functionName || '<anonymous>'} ${file}:${site.lineNumber}:${site.columnNumber}`
+  journal.boardRead(caller)
+  return timed('board.read', read, { projectId, thresholdMs: 200 })
+}
+
 function start(op: string, fields?: Fields): (outcome?: Outcome, synchronous?: boolean) => void {
   return journals.at(-1)?.start(op, fields) ?? ignore
 }
@@ -151,7 +222,7 @@ export function timed<T>(op: string, fn: () => T | Promise<T>, fields?: Fields &
     throw error
   }
   let value: T | Promise<T>
-  try { value = fn() } catch (error) { return fail(error, true) }
+  try { value = measureBoardTime(fn) } catch (error) { return fail(error, true) }
   return value instanceof Promise ? value.then(result => ok(result, false), error => fail(error, false)) : ok(value, true)
 }
 
