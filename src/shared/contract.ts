@@ -823,6 +823,8 @@ export interface Task {
    */
   createdBy?: string
   startedBy?: string
+  /** Keep resumed builds of a guest-started task on project knowledge. */
+  projectOnlyKnowledge?: true
   /** GitHub owner/repo recorded by the host before the task's agent starts. */
   pushRepo?: string
   /** The branch and working copy kept for this task's runs. */

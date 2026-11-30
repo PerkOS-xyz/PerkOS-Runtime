@@ -54,7 +54,8 @@ it('sets the build suite limit from recent runs on this computer', async () => {
     kind: 'build', label: 'Tests', command: 'npm test', status: 'passed', durationMs: minutes * minute, ...data,
   } })
   const query = vi.fn(async () => ({ entries: [
-    entry(2, { reused: true }), entry(20, { status: 'skipped', timedOut: true }), entry(1, { label: 'Typecheck' }),
+    entry(2, { reused: true }), entry(3, { status: 'failed', setupError: 'Error: Cannot find package' }),
+    entry(20, { status: 'skipped', timedOut: true }), entry(1, { label: 'Typecheck' }),
     entry(23), entry(24, { kind: 'merge' }), entry(29), entry(1, { command: 'pnpm test' }),
     entry(2, { ownFailedFiles: [] }),
   ] }))

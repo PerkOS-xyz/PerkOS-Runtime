@@ -290,6 +290,7 @@ export type WorkRecord = Partial<{
   approvalBy: string | null
   /** Who had the task started (see `initiatorText`); null when nobody is known. */
   startedBy: string | null
+  projectOnlyKnowledge: true | null
   approvedHead: string | null
   mergeApproval: Task['mergeApproval'] | null
   conflictFiles: string[]
@@ -2581,6 +2582,7 @@ export class Projects extends Service {
     const scope = projectScope(current.projectId)
     this.checkTaskWrite(current)
     const fields: Record<string, unknown> = { ...assignment }
+    if (record.projectOnlyKnowledge !== undefined) fields.projectOnlyKnowledge = record.projectOnlyKnowledge
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
