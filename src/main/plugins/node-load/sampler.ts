@@ -2,16 +2,18 @@ import { readFile, statfs } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import { reviewHold } from '../../../shared/review-limit'
+import { diskFreeLine, diskLevel } from '../../../shared/computer-watch'
 import { waitingFor } from '../../../shared/tasks'
 import { checkLine } from '../../core/check-line'
 import { cliProcessCounts, MINUTE_MS } from '../../core/perf'
+import { readDiskUsage, sweepMergeTemps } from '../../core/run-temp'
 import type {} from '../../core/db'
 import type {} from '../../core/projects'
 import { pressureOf, readSwap } from './pressure'
 import { execFile } from 'node:child_process'
 import { cpus, freemem, loadavg, totalmem, type CpuInfo } from 'node:os'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { NODE_LOAD_HISTORY_MS, NODE_LOAD_INTERVAL_MS, type NodeLoad, type NodeLoadSample, type CoreEvent } from '../../../shared/contract'
+import { NODE_LOAD_HISTORY_MS, NODE_LOAD_INTERVAL_MS, type NodeDiskReading, type NodeLoad, type NodeLoadSample, type CoreEvent } from '../../../shared/contract'
 import type {} from '../../core/work'
 import type {} from '../../core/health'
 import type { Handler } from '../../api'
@@ -24,6 +26,8 @@ export { pressureOf, swapUsedPercent } from './pressure'
 const SWAP_READ_INTERVAL = 30_000
 const SWAP_MAX_AGE = SWAP_READ_INTERVAL + 10_000
 const SWAP_GROWTH_BYTES_PER_MINUTE = 128 * 1024 ** 2
+const DISK_READ_INTERVAL = 30_000
+const DISK_USAGE_INTERVAL = 5 * MINUTE_MS
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
 /** Electron process metrics, with CPU expressed as a percentage of one core. */
@@ -192,26 +196,77 @@ export class NodeLoadSampler extends Service {
     })
   }
 
-  private diskFreeBytes: number | undefined
+  private disk: NodeDiskReading = {}
+  private diskLevel: ReturnType<typeof diskLevel>
+  private readonly diskStop = new AbortController()
   private diskReadAt = -Infinity
-  private diskReading = false
+  private diskReadingInFlight = false
+  private diskUsageReadAt = -Infinity
+  private diskUsageReading = false
+  private diskTidying = false
+  readonly diskReady: Promise<void>
 
-  private refreshDisk(folder: string | undefined, now: number): void {
-    if (folder === undefined || this.diskReading || now - this.diskReadAt < 30_000) return
+  get diskLow(): boolean { return this.diskLevel !== undefined }
+  get diskHold(): string | undefined { return this.diskLevel === 'critical' ? this.diskHoldLine : undefined }
+  get diskReading(): Readonly<NodeDiskReading> { return this.disk }
+  private diskHoldLine?: string
+
+  private async refreshDisk(folder: string | undefined, now: number): Promise<void> {
+    if (folder === undefined || this.diskReadingInFlight || now - this.diskReadAt < DISK_READ_INTERVAL) return
     this.diskReadAt = now
-    this.diskReading = true
-    void statfs(folder).then(disk => {
-      this.diskFreeBytes = disk.bavail * (disk.frsize || disk.bsize)
-    }, () => {
-      this.diskFreeBytes = undefined
-    }).finally(() => { this.diskReading = false })
+    this.diskReadingInFlight = true
+    // Silent: Keep the last safety decision when the volume cannot be sampled.
+    const stat = await statfs(folder).catch(() => undefined)
+    this.diskReadingInFlight = false
+    if (this.diskStop.signal.aborted) return
+    if (stat === undefined) {
+      delete this.disk.diskFreeBytes
+      delete this.disk.diskTotalBytes
+      return
+    }
+    const block = stat.frsize || stat.bsize
+    this.disk.diskFreeBytes = stat.bavail * block
+    this.disk.diskTotalBytes = stat.blocks * block
+    const before = this.diskLevel
+    this.diskLevel = diskLevel(this.disk)
+    if (this.diskLevel === 'critical') this.diskHoldLine = `Low disk space: ${diskFreeLine(this.disk.diskFreeBytes, this.disk.diskTotalBytes)}`
+    if ((before === 'critical') !== (this.diskLevel === 'critical')) {
+      checkLine.holdMergesForDisk(this.diskLevel === 'critical')
+      this.ctx.get('nodes')?.publishVersion?.()
+    }
+    this.reportDisk()
+    const changed = this.diskLevel !== before
+    if (!this.diskUsageReading && (changed || now - this.diskUsageReadAt >= DISK_USAGE_INTERVAL)) {
+      this.diskUsageReading = true
+      this.diskUsageReadAt = now
+      const log = this.ctx.get('log')
+      void readDiskUsage(folder, undefined, this.diskStop.signal).then(usage => {
+        if (this.diskStop.signal.aborted) return
+        this.disk.diskUsage = usage
+        this.reportDisk()
+      }).catch(error => {
+        if (!this.diskStop.signal.aborted) log?.error('io.step', 'sampler.ts readDiskUsage', error, { expected: true })
+      }).finally(() => { this.diskUsageReading = false })
+    }
+    if (this.diskLow && changed && !this.diskTidying) {
+      this.diskTidying = true
+      const log = this.ctx.get('log')
+      void Promise.allSettled([this.ctx.get('work')?.tidyForDisk(), sweepMergeTemps(log)]).then(results => {
+        for (const result of results) if (result.status === 'rejected') log?.error('io.step', 'sampler.ts disk cleanup', result.reason)
+      }).finally(() => { this.diskTidying = false })
+    }
+  }
+
+  private reportDisk(): void {
+    const health = this.ctx.get('health')
+    if (health !== undefined) health.observeDisk(this.ctx.nodes.self(), this.disk)
   }
 
   constructor(ctx: Context, options: SamplerOptions) {
     super(ctx, 'nodeLoad')
     this.refreshMemory(Date.now())
     this.refreshSwap(Date.now())
-    this.refreshDisk(options.dataDir, Date.now())
+    this.diskReady = this.refreshDisk(options.dataDir, Date.now())
     const timer = setInterval(() => {
       const current = cpus()
       const busy = cpuBusy(this.previous, current)
@@ -220,7 +275,7 @@ export class NodeLoadSampler extends Service {
       const at = Date.now()
       this.refreshMemory(at)
       this.refreshSwap(at)
-      this.refreshDisk(options.dataDir, at)
+      void this.refreshDisk(options.dataDir, at)
       const total = totalmem()
       const free = freemem()
       const memoryFreePercent = process.platform === 'darwin' && this.memoryLevel !== undefined
@@ -232,7 +287,7 @@ export class NodeLoadSampler extends Service {
         at, cpuBusy: busy, cores: current.length, loadAverage: [one, five, fifteen],
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
         ...this.temperature,
-        ...(this.diskFreeBytes === undefined ? {} : { diskFreeBytes: this.diskFreeBytes }),
+        ...this.disk,
         memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad(current.length) }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
@@ -246,7 +301,11 @@ export class NodeLoadSampler extends Service {
         checks: checkLine.slots(),
       }
     }, NODE_LOAD_INTERVAL_MS).unref()
-    ctx.effect(() => () => clearInterval(timer))
+    ctx.effect(() => () => {
+      clearInterval(timer)
+      this.diskStop.abort()
+      if (this.diskLevel === 'critical') checkLine.holdMergesForDisk(false)
+    })
     this.journalLoad(options)
   }
 
@@ -288,6 +347,7 @@ export class NodeLoadSampler extends Service {
         cpuIdlePct: sample === undefined ? null : 100 - sample.cpuBusy,
         memFreePct: sample?.memoryFreePercent ?? (100 * freemem() / (totalmem() || 1)),
         ...temperature,
+        ...this.disk,
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
         processCpuUnit: NODE_LOAD_CPU_UNIT,
         window: metrics?.window ?? null,

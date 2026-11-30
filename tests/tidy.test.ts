@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -11,7 +11,7 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
-import { removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
+import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData } from './shared-data'
@@ -39,6 +39,9 @@ it('lets a folder go once its task is over, and a branch only when its work was 
   // A deleted task: the folder goes once it has been still for a while, the branch never.
   expect(leftover(undefined, now, now - 60_000)).toBe('keep')
   expect(leftover(undefined, now, 0)).toBe('folder')
+  expect(leftover(undefined, now, now + 1, 0)).toBe('folder')
+  expect(leftover({ ...done, updatedAt: now }, now, 0, 0)).toBe('folder')
+  expect(leftover({ status: 'Review', updatedAt: now }, now, 0, 0)).toBe('keep')
 })
 
 it('removes published finished and deleted folders and keeps unpublished, dirty, and active work', async () => {
@@ -134,8 +137,7 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
     expect(await ctx.work.tidy()).toBe(0)
     expect(existsSync(wasMergedTask!.worktree!)).toBe(true)
 
-    const later = Date.now() + LEFTOVER_GRACE_MS + 60_000
-    expect(await ctx.work.tidy(later)).toBe(4)
+    expect(await ctx.work.tidyForDisk()).toBe(4)
     for (const task of [wasMergedTask!, deleted!, movedAway!, fork!]) {
       expect(existsSync(task.worktree!)).toBe(false)
     }
@@ -156,7 +158,7 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
     expect(entries.map(entry => entry.data)).toEqual(expect.arrayContaining(
       [wasMergedTask!, deleted!, movedAway!, fork!].map(task => ({ path: task.worktree, bytes: expect.any(Number) })),
     ))
-    expect(await ctx.work.tidy(later + LEFTOVER_GRACE_MS)).toBe(0)
+    expect(await ctx.work.tidy(Date.now() + LEFTOVER_GRACE_MS)).toBe(0)
   } finally {
     await ctx.fiber.dispose()
     if (originalPath === undefined) delete process.env.PATH
@@ -165,6 +167,29 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
     delete process.env.PERKOS_TIDY_LISTINGS
   }
 }, 60_000)
+
+it('measures the app’s task folders, SQLite files, backups and temporary copies', async () => {
+  const root = join(dataDir, 'tmp')
+  const worktrees = join(dataDir, 'worktrees')
+  const backups = join(dataDir, 'backups')
+  const copy = join(root, 'perkos-merge-peer-ABC123')
+  for (const dir of [worktrees, backups, copy]) mkdirSync(dir, { recursive: true })
+  const bytes = Buffer.alloc(4096, 1)
+  writeFileSync(join(worktrees, 'task'), bytes)
+  writeFileSync(join(dataDir, 'perkos.db'), bytes)
+  writeFileSync(join(dataDir, 'perkos.db-wal'), bytes)
+  writeFileSync(join(backups, 'snapshot.db'), bytes)
+  writeFileSync(join(copy, 'checkout'), bytes)
+  const usage = await readDiskUsage(dataDir, root)
+  expect(usage.worktreesBytes).toBeGreaterThanOrEqual(4096)
+  expect(usage.databaseBytes).toBeGreaterThanOrEqual(8192)
+  expect(usage.backupsBytes).toBeGreaterThanOrEqual(4096)
+  expect(usage.temporaryBytes).toBeGreaterThanOrEqual(4096)
+
+  linkSync(join(worktrees, 'task'), join(worktrees, 'same-file'))
+  writeFileSync(join(root, 'other-program'), Buffer.alloc(1024 ** 2, 1))
+  expect(await readDiskUsage(dataDir, root)).toEqual(usage)
+})
 
 it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {
   const ctx = new Context()

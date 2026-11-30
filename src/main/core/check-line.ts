@@ -72,9 +72,15 @@ export class CheckLine {
   setting: CheckSlotSetting = 'auto'
   private active: { turn: CheckTurn; slot: CheckSlot }[] = []
   private holdBuilders = false
+  private holdMerges = false
 
   holdForUpdate(hold: boolean): void {
     this.holdBuilders = hold
+    if (!hold) this.pump()
+  }
+
+  holdMergesForDisk(hold: boolean): void {
+    this.holdMerges = hold
     if (!hold) this.pump()
   }
   private pending: Entry[] = []
@@ -217,13 +223,14 @@ export class CheckLine {
       if (this.active.length >= slots) break
       const workers = this.workers(Math.max(1, this.machine.cores()), this.active)
       if (workers === 0) break
-      let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
-      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
+      const mayStart = ({ turn }: Entry): boolean => turn.kind === 'merge' ? !this.holdMerges : !this.holdBuilders
+      let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge' && mayStart(entry))
+      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && mayStart(entry))
       if (index === -1) {
         if (this.active.length > 0) break
         // A held builder cannot make progress. Let queued merge retries finish
         // so their merge operations can release the update drain.
-        index = this.pending.findIndex(entry => !this.holdBuilders || entry.turn.kind === 'merge')
+        index = this.pending.findIndex(mayStart)
         if (index === -1) break
       }
       const entry = this.pending.splice(index, 1)[0]!

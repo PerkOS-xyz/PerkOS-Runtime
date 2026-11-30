@@ -18,7 +18,7 @@ import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { questionNotices, reviewNotices, Told, waitingNotice } from '../src/main/notices'
+import { DiskNotices, questionNotices, reviewNotices, Told, waitingNotice } from '../src/main/notices'
 import { allowList, claudePermissionArgs, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -30,6 +30,19 @@ afterEach(() => {
 const task = (fields: Partial<Task>): Task => ({ id: 't1', projectId: 'p', name: 'Price the menu', prompt: '', status: 'Review', priority: 'Medium', result: 'Prices.', agentName: 'Chef', createdAt: 1, updatedAt: 1, ...fields })
 
 describe('what the person is told', () => {
+  it('respects system disk notices and announces each episode and escalation once', () => {
+    const notices = new DiskNotices()
+    const warning = { nodeId: 'mini', level: 'warning' as const, text: 'Mini has 22 GB free' }
+    const critical = { ...warning, level: 'critical' as const, text: 'Mini paused work with 8 GB free' }
+    expect(notices.fresh([warning], false)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([warning])
+    expect(notices.fresh([{ ...warning, text: 'Mini has 21 GB free' }], true)).toEqual([])
+    expect(notices.fresh([critical], true)).toEqual([critical])
+    expect(notices.fresh([critical], true)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([])
+    expect(notices.fresh([], true)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([warning])
+  })
   it('shows the latest primary reason on a send-back notice when it is recorded', () => {
     const stopped = task({ reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
     const review = { id: 'r', projectId: 'p', taskId: 't1', round: 3, agentId: 'r', agentName: 'Reviewer',
@@ -255,7 +268,7 @@ describe('waiting counts by task id', () => {
 
   it('leaves out the kinds the person turned off', () => {
     const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' }, { id: 't2', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] })
-    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true }
+    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true, disk: true }
     expect(waitingNotice({ ...input, tasks, prefs }).taskIds).toEqual(['t2'])
     expect(waitingNotice({ ...input, tasks, prefs: { ...prefs, conflicts: false } }).notice).toBeUndefined()
   })

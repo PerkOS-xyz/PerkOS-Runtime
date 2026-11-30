@@ -4,7 +4,7 @@
  * every computer of a project. The computer that links the others (the
  * person's own) tells about all of them; any other tells about its own.
  */
-import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import type { CoordinationMessage, DiskAlert, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou, waitingTasksLine } from '../shared/needs-you'
 import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, reviewExit } from '../shared/review-exits'
@@ -96,6 +96,21 @@ export class Told {
   /** Forget a key, so the same thing waiting again is told again. */
   forget(key: string): void {
     this.keys.delete(key)
+  }
+}
+
+/** One system notice per low-space episode, with another when starts are paused. */
+export class DiskNotices {
+  private readonly told = new Map<string, DiskAlert['level']>()
+
+  fresh(alerts: readonly DiskAlert[], enabled: boolean): DiskAlert[] {
+    for (const id of this.told.keys()) if (!alerts.some(alert => alert.nodeId === id)) this.told.delete(id)
+    if (!enabled) return []
+    return alerts.filter(alert => {
+      const before = this.told.get(alert.nodeId)
+      this.told.set(alert.nodeId, alert.level)
+      return before === undefined || (before === 'warning' && alert.level === 'critical')
+    })
   }
 }
 

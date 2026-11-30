@@ -6,6 +6,7 @@ import type {} from './milestones'
 import type { CoreEvent } from '../shared/contract'
 import type {} from './core/account'
 import type {} from './core/knowledge'
+import type {} from './core/health'
 import type {} from './core/nodes'
 import type {} from './core/oplog'
 import type {} from './core/coordinator'
@@ -41,6 +42,7 @@ export function forOthers(event: CoreEvent): CoreEvent | undefined {
  */
 export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: CoreEvent) => void): () => void {
   const disposers = [
+    ctx.on('health/disk', alerts => send({ type: 'health/disk', alerts })),
     ctx.on('task/milestone', event => send(event)),
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('account/changed', account => send({ type: 'account', ...(account === undefined ? {} : { account }) })),

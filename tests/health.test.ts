@@ -82,6 +82,32 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('shows the app’s disk share and the reason work is paused, even without projects', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const self = ctx.nodes.self()
+  const disk = {
+    diskTotalBytes: 200e9,
+    diskFreeBytes: 22e9,
+    diskUsage: { worktreesBytes: 12e9, databaseBytes: 2e9, backupsBytes: 3e9, temporaryBytes: 4e9 },
+  }
+  ctx.health.observeDisk(self, disk)
+  const [warning] = ctx.health.diskAlerts()
+  expect(warning).toMatchObject({ level: 'warning', text: expect.stringContaining('22.0 GB free (11.0%)') })
+  expect(warning!.text).toContain('PerkOS files use 21.0 GB: 12.0 GB in task folders, 2.0 GB in the database, 3.0 GB in database copies, and 4.0 GB in temporary copies.')
+  expect(warning!.text).toContain('published folders of finished or deleted tasks and abandoned merge copies')
+  expect((await ctx.health.report()).computers).toMatchObject([{ nodeId: self.id, disk: warning }])
+
+  ctx.health.observeDisk(self, { ...disk, diskFreeBytes: 8e9 })
+  const [critical] = ctx.health.diskAlerts()
+  expect(critical).toMatchObject({ level: 'critical', text: expect.stringContaining('New builds, reviews and merge checks are paused') })
+  expect((await ctx.health.report()).computers).toMatchObject([{ nodeId: self.id, disk: critical }])
+  ctx.health.observeDisk(self, {})
+  expect(ctx.health.diskAlerts()).toEqual([critical])
+  ctx.health.observeDisk(self, { ...disk, diskFreeBytes: 40e9 })
+  expect(ctx.health.diskAlerts()).toEqual([])
+  expect((await ctx.health.report()).computers[0]).not.toHaveProperty('disk')
+})
+
 it('reads local main-thread warnings from the journal for Health', async () => {
   const { ctx } = await machine()
   const data = { op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14 }

@@ -94,24 +94,24 @@ it('shows three General cards with shared controls and saves and reloads both up
   expect(control(busy).textContent).toBe('Off')
 })
 
-it('loads the five notification settings, updates the count, and reloads saved changes', async () => {
+it('loads the notification settings, updates the count, and reloads saved changes', async () => {
   await settings('general')
   const card = container.querySelector('[aria-labelledby="notifications-title"]')
   const count = card.querySelector('[aria-live]')
-  expect(count.textContent).toBe('4 of 5 on')
-  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(6)
+  expect(count.textContent).toBe(`${NOTICE_KINDS.length - 1} of ${NOTICE_KINDS.length} on`)
+  expect(card.querySelectorAll('[role="switch"]')).toHaveLength(NOTICE_KINDS.length + 1)
   for (const { id, label } of NOTICE_KINDS) {
     const wasOn = id !== 'conflicts'
     expect(control(label).textContent).toBe(wasOn ? 'On' : 'Off')
     await click(control(label))
     expect(setPrefs).toHaveBeenLastCalledWith({ [id]: !wasOn })
-    expect(count.textContent).toBe(`${Object.values(noticePrefs).filter(Boolean).length} of 5 on`)
+    expect(count.textContent).toBe(`${Object.values(noticePrefs).filter(Boolean).length} of ${NOTICE_KINDS.length} on`)
   }
   await reopenGeneral()
   for (const { id, label } of NOTICE_KINDS) {
     expect(control(label).textContent).toBe(id === 'conflicts' ? 'On' : 'Off')
   }
-  expect(container.querySelector('[aria-live="polite"]').textContent).toBe('1 of 5 on')
+  expect(container.querySelector('[aria-live="polite"]').textContent).toBe(`1 of ${NOTICE_KINDS.length} on`)
 })
 
 it('loads and saves the in-app notice switch', async () => {

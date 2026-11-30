@@ -218,7 +218,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
-  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'stats.get',
+  'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'health.disk', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
@@ -1635,6 +1635,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       health.setWatchdog(enabled)
     },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
+    'health.disk': () => ctx.get('health')?.diskAlerts() ?? [],
     // An error the app's own window showed or survived. Refused to any other device by WINDOW_ONLY.
     'diagnostics.report': report => { reportWindowError(report) },
     // The journal, the crash list and the versions, in one file the person shares by hand. Never the crash dumps.

@@ -62,7 +62,7 @@ import { buildWorkspace, runAgentAccess } from './agent-access'
 import { cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
-import { leftover, wasMerged } from '../../shared/leftover'
+import { LEFTOVER_GRACE_MS, leftover, wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removePublishedWorktree } from './git'
@@ -758,16 +758,23 @@ export class Work extends Service {
         return () => { clearTimeout(first); clearInterval(timer) }
       })
     }
+    if (ctx.get('nodeLoad')?.diskLow) void this.tidyForDisk().catch(this.caught('work.tidy', 'work.ts startup disk cleanup'))
   }
 
   /** Reclaim published worktrees left by finished or deleted tasks on this computer. */
-  tidy(now = Date.now()): Promise<number> {
-    return this.tidying ??= this.tidyWorktrees(now).finally(() => { this.tidying = undefined })
+  tidy(now = Date.now(), graceMs = this.ctx.get('nodeLoad')?.diskLow ? 0 : LEFTOVER_GRACE_MS): Promise<number> {
+    return this.tidying ??= this.tidyWorktrees(now, graceMs).finally(() => { this.tidying = undefined })
   }
 
   private tidying: Promise<number> | undefined
 
-  private async tidyWorktrees(now: number): Promise<number> {
+  async tidyForDisk(): Promise<number> {
+    // Silent: The caller of the previous cleanup handles its error.
+    await this.tidying?.catch(() => undefined)
+    return this.tidy(Date.now(), 0)
+  }
+
+  private async tidyWorktrees(now: number, graceMs: number): Promise<number> {
     if (this.gone() || this.braked()) return 0
     let removed = 0
     for (const project of this.ctx.projects.list()) {
@@ -790,13 +797,13 @@ export class Work extends Service {
             && latest?.updatedAt === task?.updatedAt && latest?.projectId === task?.projectId
             && latest?.worktree === task?.worktree
             && (latest !== undefined || this.ctx.oplog.get(projectScope(project.id), TASK, taskId, 'deleted')?.deleted === true)
-            && leftover(latest, now, folder.mtimeMs) !== 'keep'
+            && leftover(latest, now, folder.mtimeMs, graceMs) !== 'keep'
         }
         if (!current()) continue
         try {
           // Silent: If the PR lookup fails, cleanup still requires the commit on the remote branch.
           const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
-          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now)) removed += 1
+          if (await this.tidyWorktree(repoPath, path, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now, graceMs)) removed += 1
         } catch (error) {
           this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, taskId, taskCode: task?.code, data: error })
         }
@@ -807,7 +814,7 @@ export class Work extends Service {
           return !this.gone() && !this.braked() && !this.runs.has(task.id) && !this.reviewing.has(task.id) && !this.merging.has(task.id)
             && this.ctx.projects.project(project.id)?.folder === repoPath
             && latest !== undefined && this.ctx.projects.owns(latest) && latest.updatedAt === task.updatedAt
-            && latest.branch === task.branch && latest.worktree === task.worktree && leftover(latest, now) === 'folder and branch'
+            && latest.branch === task.branch && latest.worktree === task.worktree && leftover(latest, now, 0, graceMs) === 'folder and branch'
             && !statSync(join(root, task.id), { throwIfNoEntry: false })
             && (latest.worktree === undefined || !statSync(latest.worktree, { throwIfNoEntry: false }))
         }
@@ -827,7 +834,7 @@ export class Work extends Service {
     return (await gitFresh(repoPath, ['show-ref', '--verify', '--quiet', ref])).code === 1
   }
 
-  private async tidyWorktree(repoPath: string, worktreePath: string, projectId: string, taskId: string, current: () => boolean, mergedHead?: string, now?: number): Promise<boolean> {
+  private async tidyWorktree(repoPath: string, worktreePath: string, projectId: string, taskId: string, current: () => boolean, mergedHead?: string, now?: number, graceMs?: number): Promise<boolean> {
     if (!current()) return false
     const task = this.ctx.projects.task(taskId)
     const owned = task !== undefined && this.ctx.projects.owns(task) && task.worktree === worktreePath
@@ -835,7 +842,7 @@ export class Work extends Service {
     const removed = await removePublishedWorktree({ repoPath, worktreePath, current, mergedHead, pushRepo: task?.pushRepo })
     if (removed === undefined) return false
     if (current() && owned) {
-      const deleteBranch = now !== undefined && task.branch === removed.branch && leftover(task, now) === 'folder and branch'
+      const deleteBranch = now !== undefined && task.branch === removed.branch && leftover(task, now, 0, graceMs) === 'folder and branch'
         && await this.tidyMergedBranch(repoPath, removed.branch, current)
       if (current()) this.ctx.projects.record(taskId, { ...comparison, worktree: null, ...(deleteBranch ? { branch: null } : {}) })
     }
@@ -1147,8 +1154,8 @@ export class Work extends Service {
       const self = this.ctx.nodes.self()
       const reviewer = (agent: { role: string }): boolean => agent.role.trim().toLowerCase() === 'reviewer'
       const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-      const here = this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}:${localRuntimeAccess(this.ctx, bot.runtime)}`)
-      const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId))
+      const here = this.diskHold === undefined ? this.ctx.bots.list().filter(reviewer).map(bot => `${self.id}:${bot.id}:${bot.runtime}:${localRuntimeAccess(this.ctx, bot.runtime)}`) : []
+      const there = (this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && !node.diskHeld)
         .flatMap(node => node.agents.filter(reviewer).map(agent => `${node.nodeId}:${agent.id}:${agent.runtime ?? ''}:${agent.accessLevels ?? ''}:${node.fullAccessProjects ?? ''}`))
       return [...here, ...there].sort().join(',')
     } catch { return '' }
@@ -1189,7 +1196,7 @@ export class Work extends Service {
 
   private freeForMergeChecks(remote: boolean): number | undefined {
     const nodeLoad = this.ctx.get('nodeLoad')
-    if (nodeLoad?.thermalPressure) return undefined
+    if (nodeLoad?.thermalPressure || this.diskHold !== undefined) return undefined
     const load = nodeLoad?.read()
     const work = this.load()
     if (this.gone() || this.braked() || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.holdingStarts
@@ -1428,7 +1435,11 @@ export class Work extends Service {
     this.mergeCheckStops.set(task.id, controllers)
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
-    const tooHot = () => this.ctx.get('nodeLoad')?.thermalPressure === true
+    const localHold = (): string | undefined => {
+      const disk = this.diskHold
+      if (disk !== undefined) return `Waiting for the project merge turn due to low disk space. ${disk}.`
+      if (this.ctx.get('nodeLoad')?.thermalPressure) return MERGE_COOLING_NOTICE
+    }
     const park = () => {
       if (!this.waitingForMergeTurn.has(controller)) {
         this.waitingForMergeTurn.add(controller)
@@ -1502,7 +1513,7 @@ export class Work extends Service {
         try {
           const self = this.ctx.nodes.self()
           return await withMergeTurn(store, controller.signal, validate, notice =>
-            showWaiting(!computer && tooHot() ? MERGE_COOLING_NOTICE : notice),
+            showWaiting(computer === undefined ? localHold() ?? notice : notice),
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, mergeAttemptId, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: (started, expiresAt) => {
@@ -1525,7 +1536,7 @@ export class Work extends Service {
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
                 computer = await chooseComputer(probe)
-                if (!computer && tooHot()) return undefined
+                if (!computer && localHold() !== undefined) return undefined
                 budget = {
                   computer: computer?.name ?? this.ctx.nodes.self().name, fullTime,
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
@@ -1587,7 +1598,7 @@ export class Work extends Service {
           },
           groupFollowers: () => {
             const current = this.ctx.projects.task(task.id)
-            if (!this.trainAdvance || !current || tooHot() || this.brokenMain?.has(task.projectId)) return []
+            if (!this.trainAdvance || !current || localHold() !== undefined || this.brokenMain?.has(task.projectId)) return []
             const approvedAt = current.mergeApproval?.at ?? current.reviewedAt
             if (approvedAt === undefined || this.earlierMerge(current, approvedAt)) return []
             const project = this.ctx.projects.project(task.projectId)
@@ -1677,7 +1688,7 @@ export class Work extends Service {
             const self = this.ctx.nodes.self()
             const waitSignal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
             let selected = turn ? computer : await chooseComputer(waitSignal)
-            let cooling = false
+            let held = false
             for (;;) {
               controller.signal.throwIfAborted()
               turn?.assertHeld()
@@ -1695,18 +1706,19 @@ export class Work extends Service {
                 }
                 if (turn && budget) budget.computer = self.name
               }
-              if (!tooHot()) {
+              const notice = localHold()
+              if (notice === undefined) {
                 this.waitingForMergeTurn.delete(controller)
                 return false
               }
-              if (!cooling) {
-                cooling = true
+              if (!held) {
+                held = true
                 const current = this.ctx.projects.task(task.id)
                 if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
                   && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
-                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: MERGE_COOLING_NOTICE }, fields.by)
+                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: notice }, fields.by)
                 } else {
-                  this.noteMerge(task.id, MERGE_COOLING_NOTICE)
+                  this.noteMerge(task.id, notice)
                 }
                 if (!turn) park()
                 this.mergeWaitNotifications.get(task.id)?.()
@@ -1882,8 +1894,17 @@ export class Work extends Service {
   private room?: BuilderRoom
   private get builderRoom(): BuilderRoom { return this.room ??= new BuilderRoom() }
 
+  get diskHold(): string | undefined { return this.ctx.get('nodeLoad')?.diskHold }
+
+  private requireDiskSpace(): void {
+    const reason = this.diskHold
+    if (reason !== undefined) throw new Error(reason)
+  }
+
   private builderHold(cores: number, load: number): BuilderStatus['hold'] {
     const nodeLoad = this.ctx.get('nodeLoad')
+    const disk = this.diskHold
+    if (disk !== undefined) return { kind: 'disk', reason: disk }
     if (nodeLoad?.thermalPressure) return { kind: 'pressure', reason: 'temperature' }
     const latest = nodeLoad?.latest
     if (nodeLoad?.pressure) return {
@@ -1903,7 +1924,7 @@ export class Work extends Service {
     const cores = cpus().length
     const { agents: running, queued } = this.load()
     const load = this.builderRoom.smooth(loadavg()[0] ?? 0, Date.now())
-    const hold = this.ctx.nodes.updater?.applying ? { kind: 'installing' as const } : this.builderHold(cores, load)
+    const hold = this.ctx.nodes.updater?.applying && this.diskHold === undefined ? { kind: 'installing' as const } : this.builderHold(cores, load)
     const limit = this.builderRoom.allow(builderCapacity(this.builderLimit, cores, load).limit, running, hold !== undefined && hold.kind !== 'installing', Date.now())
     return { cores, limit, running, queued, setting: this.builderLimit, load, ...(hold === undefined ? {} : { hold }) }
   }
@@ -2106,6 +2127,7 @@ export class Work extends Service {
 
   private startTask(taskId: string, by?: Initiator, resumed = false, builderSlot?: () => boolean): 'plan' | 'build' | undefined {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
+    if (!resumed) this.requireDiskSpace()
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before starting this task.')
     const task = this.ctx.projects.task(taskId)
@@ -2136,6 +2158,7 @@ export class Work extends Service {
       const agent = this.stageAgent(task, stage)
       if (!resumed || stage.kind === 'plan') this.checkDependencies(task, by, stage.kind === 'build')
       if (stage.kind === 'plan') {
+        if (resumed) this.requireDiskSpace()
         const desk = this.ctx.projects.project(task.projectId)?.desk?.descriptor
         if (desk?.seats.some(seat => seat.id === stage.seat?.seat && seat.uses?.length)) {
           throw new Error('Planning runs without tools. Select a planner seat that requires no plugin capabilities.')
@@ -2753,6 +2776,7 @@ export class Work extends Service {
    * @param by - who decides, for the journal.
    */
   async mergeDecision(taskId: string, requestId: string, accept: boolean, by?: Initiator): Promise<void> {
+    if (accept) this.requireDiskSpace()
     const task = this.ctx.projects.task(taskId)
     if (accept && requestId === taskId && task && canRetryOwnerMerge(task)) {
       await this.mergeAgain(taskId)
@@ -2766,7 +2790,7 @@ export class Work extends Service {
   }
 
   private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: Initiator | undefined = automatic ? { kind: 'sparky' } : undefined, sensitivePath?: string): Promise<void> {
-    if (accept && this.braked()) return
+    if (accept && (this.braked() || this.diskHold !== undefined)) return
     if (this.gone()) return
     const updater = this.ctx.nodes.updater
     if (accept && (updater?.holdForGap?.() || updater?.draining)) updater.holdMergeCheck?.(taskId)
@@ -2787,6 +2811,7 @@ export class Work extends Service {
         || fresh?.mergeRequest?.id !== requestId || fresh.mergeRequest.state !== request.state
         || fresh.dispatchState !== 'awaiting_merge' || fresh.approvedHead !== request.head) return
     }
+    if (accept && this.diskHold !== undefined) return
     // Older versions saved this only after an authorized merge had reached the host.
     const resumeBaseMove = (automatic || workflow) && request.state === 'retry' && request.reason === MERGE_BASE_MOVED
       && (task.approvalBy === 'person' || task.approvalBy === 'reviewer')
@@ -2954,7 +2979,7 @@ export class Work extends Service {
 
   private async prepareTaskMerge(project: Project, task: Task, reconcileOnly: boolean): Promise<void> {
     const updater = this.ctx.nodes.updater
-    const held = () => reconcileOnly || updater?.draining || updater?.applying
+    const held = () => reconcileOnly || this.diskHold !== undefined || updater?.draining || updater?.applying
     const workflow = this.ctx.projects.boardColumns?.(project.id) !== undefined
     if (workflow && (task.approvalBy !== 'person' || !task.mergeApproval || !this.ctx.projects.hasWorkflowReview(task))) return
     if (updater?.applying || !task.pr || task.dispatchState !== 'awaiting_merge' || canRetryOwnerMerge(task)) return
@@ -3193,6 +3218,10 @@ export class Work extends Service {
       const shipped = again && task.dispatchState === 'awaiting_merge' && task.pr !== undefined ? this.ctx.projects.task(task.id)! : await this.approve(task.id, true)
       if (this.gone()) return
       if (shipped.pr && shipped.worktree && shipped.dispatchState === 'awaiting_merge' && commitSecretDetails(shipped.reviewNotice) === undefined) {
+        if (this.diskHold !== undefined) {
+          this.noteMerge(shipped.id, MERGE_TURN_RESTART)
+          return
+        }
         const history = this.reviewerMergeHistory(shipped, record)
         if (await this.reviewerMerge(project, shipped, record, history, idle) === CATCH_UP_NOTICE) catchUp = history
       }
@@ -3253,7 +3282,7 @@ export class Work extends Service {
 
   /** Give each shared base failure one idle check turn, independently of the repair budget. */
   async recheckBase(projectId: string): Promise<void> {
-    const canCheck = () => !this.gone() && !this.braked() && !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
+    const canCheck = () => !this.gone() && !this.braked() && this.diskHold === undefined && !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
     if (!canCheck() || this.baseChecking.has(projectId)) return
     const project = this.ctx.projects.project(projectId)
     const folder = project?.folder
@@ -3381,6 +3410,7 @@ export class Work extends Service {
    * @returns whether a merge was tried.
    */
   private async mergeAgain(taskId: string, stoodSince?: number): Promise<boolean> {
+    if (this.diskHold !== undefined) return false
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined || this.gone() || this.braked() || this.ctx.nodes.updater?.applying || this.ctx.nodes.updater?.draining) return false
@@ -3494,6 +3524,7 @@ export class Work extends Service {
    * other head is reviewed in full. It costs no repair try.
    */
   async catchUp(taskId: string, history?: ReturnType<Work['reviewerMergeHistory']>): Promise<void> {
+    if (this.diskHold !== undefined) return
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
     if (task === undefined || project === undefined || this.gone() || this.braked() || this.ctx.nodes.updater?.applying || this.ctx.nodes.updater?.takingGap) return
@@ -3773,7 +3804,7 @@ export class Work extends Service {
         const card = task.mergeRequest
         if (task.dispatchState === 'awaiting_merge' && card?.state === 'blocked' && card.head === task.approvedHead
           && card.pr === task.pr && TRAIN_SEND_BACK.test(card.reason) && this.ctx.projects.owns(task)
-          && !this.mergeBusy.has(task.id) && !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying) {
+          && this.diskHold === undefined && !this.mergeBusy.has(task.id) && !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying) {
           try {
             this.sendBack(task.id, card.reason)
           } catch (error) {
@@ -3790,11 +3821,11 @@ export class Work extends Service {
         }
         let since = this.mergeAgainSince(project, task, noticeAt)
         const updater = this.ctx.nodes.updater
-        if (updater?.holdForGap?.() || updater?.draining) {
+        if (this.diskHold !== undefined || updater?.holdForGap?.() || updater?.draining) {
           if (task.status === 'Done') continue
           const state = await this.reconcilePullRequest(task)
           if (state === 'MERGED') { merged += 1; continue }
-          if (this.gone() || updater.applying) return merged
+          if (this.gone() || updater?.applying) return merged
           const current = this.ctx.projects.task(task.id)
           if (state === undefined && current?.dispatchState === 'awaiting_merge'
             && (current.mergeRequest?.state !== 'merged' || current.mergeRequest.pr !== current.pr)) {
@@ -3803,7 +3834,7 @@ export class Work extends Service {
           const pending = this.ctx.projects.task(task.id)
           if (pending?.status === 'Done') { merged += 1; continue }
           if (since !== undefined || (pending?.dispatchState === 'awaiting_merge' && pending.mergeRequest?.state !== 'merged'
-            && (project.merger?.nodeId === this.ctx.nodes.self().id || this.ctx.projects.owns(pending)))) updater.holdMergeCheck?.(task.id)
+            && (project.merger?.nodeId === this.ctx.nodes.self().id || this.ctx.projects.owns(pending)))) updater?.holdMergeCheck?.(task.id)
           continue
         }
         if (this.mergeTurnParked(task.id)) continue
@@ -3887,6 +3918,7 @@ export class Work extends Service {
   async assignAndStart(taskId: string, by?: Initiator): Promise<void> {
     let task: Task
     try {
+      this.requireDiskSpace()
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
       task = current
@@ -4091,6 +4123,7 @@ export class Work extends Service {
 
   /** A read-only turn, executed locally from the shared queue. */
   async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity) => void, folder?: string): Promise<string> {
+    this.requireDiskSpace()
     const summaryOnly = mode !== false
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
@@ -4456,6 +4489,7 @@ export class Work extends Service {
             tasks.set(task.id, updated)
             continue
           }
+          if (this.diskHold !== undefined) continue
           // A queued approval may finish after the third resolution. Check the limit before consuming it
           // and starting the asynchronous shipping step, leaving no fourth merge open for a builder.
           if ((task.catchUps ?? 0) >= CATCH_UP_LIMIT && task.worktree && task.pr && task.branch && task.pushRepo) {
@@ -4496,6 +4530,7 @@ export class Work extends Service {
           const exhausted = (task.reviewRetry?.attempts ?? 0) >= MAX_REVIEW_ATTEMPTS
           recordTask(task.id, { reviewAttempt: null, reviewNotice: exhausted ? REVIEW_ATTEMPTS_EXHAUSTED : null })
         } else if (record.state === 'sent back' && record.finishedAt !== undefined) {
+          if (this.diskHold !== undefined) continue
           const note = withoutPublicationRequests(record.note, task) || record.note
           const rounds = (task.reviewRounds ?? 0) + 1
           const coordinator = this.ctx.get('coordinator')
@@ -4755,7 +4790,8 @@ export class Work extends Service {
     const business = reviewBusiness(project, orgs)
     const local = { nodeId: self.id, name: self.name, fullAccessProjects: undefined, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-    const nodes = [local, ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && node.updateDraining !== true)]
+    const nodes = [...(this.diskHold === undefined ? [local] : []),
+      ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && !node.updateDraining && !node.diskHeld)]
     const verdicts = this.ctx.projects.reviewerVerdicts()
     return nodes.flatMap(node => node.agents.filter(agent => {
       const id = node.nodeId + ':' + agent.id
@@ -5402,6 +5438,7 @@ export class Work extends Service {
     // Refuse before saving a note that would leave the task half sent back.
     try {
       if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
+      this.requireDiskSpace()
       this.available()
     } catch (error) {
       this.logStartRefused(taskId, error, from)
@@ -5529,7 +5566,7 @@ export class Work extends Service {
     } finally {
       this.dispatching = false
     }
-    if (this.ctx.nodes.updater?.applying || this.gone() || this.braked()) return
+    if (this.ctx.nodes.updater?.applying || this.gone() || this.braked() || this.diskHold !== undefined) return
 
     const active = new Map<string, Run>()
     const planners = new Set([...this.planning.values()].map(run => run.agentId))
@@ -6627,6 +6664,7 @@ export class Work extends Service {
 
   async runFreshChecks(taskId: string, by: Initiator): Promise<void> {
     if (this.gone() || this.braked()) throw new Error('Resume work before running checks.')
+    this.requireDiskSpace()
     this.available()
     const task = this.ctx.projects.task(taskId)
     const project = task && this.ctx.projects.project(task.projectId)
@@ -6644,6 +6682,7 @@ export class Work extends Service {
     this.freshChecks.set(taskId, controller)
     try {
       await checkLine.run({ code: task.code ?? taskId, kind: 'build', signal, log, fields }, async ({ workers }) => {
+        this.requireDiskSpace()
         const current = () => {
           signal.throwIfAborted()
           const latest = this.ctx.projects.task(taskId)

@@ -213,11 +213,12 @@ export class Scheduler extends Service {
       || buildAgentExclusion(currentProject, chosen.computer.id, chosen.bot.id) !== undefined
       || buildAgentExclusion(currentProject, self.id, current.agentId) !== undefined
       || currentProject.rebalanceWaiting === false
-      || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
+      || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined
+        && this.ctx.work.diskHold === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
     const why = commandRetry ? `${agentName} cannot run commands`
-      : buildNodeExclusion(currentProject, self.id) ?? `${agentName} was busy`
+      : buildNodeExclusion(currentProject, self.id) ?? this.ctx.work.diskHold ?? `${agentName} was busy`
     this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}`, ...(commandRetry && (current.status !== 'Backlog' || current.dispatchState !== undefined) ? { commandRetry: true } : {}) })
     this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why, ...(skipped.length === 0 ? {} : { skipped }) } })
     this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
@@ -241,10 +242,11 @@ export class Scheduler extends Service {
     const slotAvailable = (task: Task, current = this.ctx.projects.task(task.id), bound = false): boolean => {
       if (!current || (bound ? !this.ctx.projects.owns(current)
         : current.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self))) return false
-      if (free > 0) return true
+      const disk = this.ctx.work.diskHold
+      if (free > 0 && disk === undefined) return true
       const occupied = capacity.limit - free
-      const waitNotice = `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
-      if (current.waitNotice === undefined || (bound && current.waitNotice !== waitNotice)) {
+      const waitNotice = disk ?? `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
+      if (current.waitNotice !== waitNotice && (current.waitNotice === undefined || bound || disk !== undefined)) {
         this.ctx.projects.record(task.id, { waitNotice })
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
@@ -391,6 +393,10 @@ export class Scheduler extends Service {
             continue
           }
           const hasSlot = slotAvailable(task, current)
+          if (this.ctx.work.diskHold !== undefined) {
+            if (currentProject.router?.moves !== true) await this.rebalance(current, currentProject, reserved)
+            continue
+          }
           const assigned = this.ctx.work.assignedAgent(current)
           if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', board)
           if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue

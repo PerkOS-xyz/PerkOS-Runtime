@@ -10,13 +10,14 @@ import type { ApprovalView, CoreEvent } from '../shared/contract'
 import type {} from './core/bots'
 import type {} from './core/chats'
 import type {} from './core/coordinator'
+import type {} from './core/health'
 import { closedNotice } from './core/nodes'
 import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import type {} from './milestones'
 import { activeMergeStalls, MergeStallWatch } from './merge-stall'
-import { Told, waitingNotice } from './notices'
+import { DiskNotices, Told, waitingNotice } from './notices'
 import { workReminder, type ReminderState } from '../shared/work-reminders'
 
 /** Notices shown and not yet clicked or closed. */
@@ -187,10 +188,20 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     if (event.milestone !== 'digest' || event.digest === undefined || window.isDestroyed() || !Notification.isSupported()) return
     showNotice(window, `Today in ${event.digest.projectName}`, event.digest.text, { projectId: event.projectId, taskIds: [] })
   })
+  const disks = new DiskNotices()
+  const tellDisk = (): void => {
+    const alerts = ctx.get?.('health')?.diskAlerts() ?? []
+    const enabled = ctx.profile.noticePrefs().disk && !window.isDestroyed() && Notification.isSupported()
+    for (const alert of disks.fresh(alerts, enabled)) {
+      try { showNotice(window, alert.level === 'critical' ? 'Work paused for low disk space' : 'Low disk space', alert.text) }
+      catch (error) { noticeFailed(error) }
+    }
+  }
+  const offDisk = ctx.on('health/disk', tellDisk)
   const offTasks = ctx.on('tasks/changed', schedule)
   const offQuestions = ctx.on('coordination/changed', schedule)
   const offProjects = ctx.on('projects/changed', schedule)
-  const offPrefs = ctx.on('notices/prefs', schedule)
+  const offPrefs = ctx.on('notices/prefs', () => { schedule(); tellDisk() })
   const timer = setInterval(() => {
     if (window.isDestroyed()) return
     for (const [id, value] of waiting) remind(id, value)
@@ -201,12 +212,14 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
   const ready = (): void => { sent.clear(); look(true) }
   window.webContents.on('did-finish-load', ready)
   look(true)
+  tellDisk()
   return () => {
     shownStalls.clear()
     clearInterval(timer)
     clearTimeout(pending)
     window.webContents.removeListener('did-finish-load', ready)
     offDigest()
+    offDisk()
     offTasks()
     offQuestions()
     offProjects()
