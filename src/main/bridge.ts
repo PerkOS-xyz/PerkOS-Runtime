@@ -121,7 +121,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return callerWindow.run(windows.of(event.sender) ?? window, () => handler(...args))
     }))
   }
-  const stop = forwardEvents(ctx, send)
+  const stop = forwardEvents(ctx, send, { gatherForWindow: true })
   if (load !== undefined) {
     window.webContents.on('did-start-loading', load.dispose)
     window.webContents.on('render-process-gone', load.dispose)

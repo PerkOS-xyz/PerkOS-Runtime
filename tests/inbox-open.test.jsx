@@ -154,6 +154,10 @@ it('shows where to confirm a linked proposal', () => {
 })
 
 it('opens only the selected remote task from the scoped snapshot and clears it when sharing changes', async () => {
+  expect(readRemote).toHaveBeenCalledTimes(2)
+  expect(readRemote).toHaveBeenCalledWith(other.id, [remote.id])
+  expect(readRemote).toHaveBeenCalledWith(peer.id, [remote.id])
+  readRemote.mockClear()
   await click(button('Open task', row('Remote review')))
   expect(readRemote).toHaveBeenCalledExactlyOnceWith(peer.id, [remote.id])
   expect(host.textContent).toContain(remoteTask.prompt)
