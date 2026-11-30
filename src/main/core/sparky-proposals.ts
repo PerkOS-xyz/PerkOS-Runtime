@@ -140,7 +140,8 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 
 export const agentKey = (nodeId: string, agentId: string): string => JSON.stringify([nodeId, agentId])
 
-export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonly WorkState[]> = new Map()): Map<string, Map<string, string>> {
+export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonly WorkState[]> = new Map(),
+  readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Map<string, Map<string, string>> {
   const localId = ctx.nodes.self().id
   const occupied = new Map<string, Map<string, string>>()
   const markBusy = (nodeId: string, agentId: string | undefined, taskId: string, label: string) => {
@@ -154,7 +155,7 @@ export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonl
     for (const run of runs) markBusy(id, run.agentId, run.taskId, run.taskLabel ?? run.taskId)
   }
   for (const current of ctx.projects.list()) {
-    for (const task of ctx.projects.board(current.id)) {
+    for (const task of readBoard(current.id)) {
       if (task.status === 'Done') continue
       if (task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working') {
         markBusy(task.ownerNode ?? localId, task.agentId, task.id, task.code ?? task.id)
@@ -167,19 +168,20 @@ export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonl
 }
 
 export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap<string, readonly WorkState[]>,
-  live?: ReadonlyMap<string, { routing?: RouterStatus | undefined }>): Assignment[] {
+  live?: ReadonlyMap<string, { routing?: RouterStatus | undefined }>,
+  readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Assignment[] {
   const nodes = ctx.nodes
   const roster = ctx.get('roster')?.list() ?? []
   const orgs = new Map(ctx.orgs.list().map(org => [org.id, org.name]))
   const business = orgs.get(project.orgId)
-  const occupied = assignmentWork(ctx, remote)
+  const occupied = assignmentWork(ctx, remote, readBoard)
   const localBots = ctx.bots.list()
   const self = nodes.self()
   const statuses = Object.fromEntries([...(live ?? [])].flatMap(([id, peer]) =>
     peer.routing === undefined ? [] : [[id, peer.routing]]))
   const local = live === undefined ? undefined : ctx.get('router')?.status()
   if (local !== undefined) statuses[self.id] = local
-  const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: ctx.projects.board(project.id), promised: {} }
+  const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: live === undefined ? [] : readBoard(project.id), promised: {} }
   const availability = local === undefined ? undefined : buildAvailability(self.id, input)
   const computers: Assignment[] = [
     {
@@ -288,10 +290,10 @@ function fixedCreation(
   return { ownerNode: node.id, ...(bot === undefined ? {} : { agentId: bot.id }), pin: true }
 }
 
-export function buildWaits(ctx: Context, project: Project): Record<string, BuildWait> {
+export function buildWaits(ctx: Context, project: Project, readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Record<string, BuildWait> {
   if (ctx.get('nodeLoad')?.pressure !== true && !ctx.nodes.list().some(node => node.pressure)) return {}
-  const tasks = ctx.projects.board(project.id)
-  const computers = assignments(ctx, project)
+  const tasks = readBoard(project.id)
+  const computers = assignments(ctx, project, undefined, undefined, id => id === project.id ? tasks : readBoard(id))
   const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node]))
   const free = buildCandidates(computers.flatMap(node => node.pressure || isMergingComputer(project, node.id) ? []
     : node.candidates.filter(agent => freeFor(agent)).map(agent => ({

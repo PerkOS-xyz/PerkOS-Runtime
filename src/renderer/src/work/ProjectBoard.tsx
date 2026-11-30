@@ -28,6 +28,7 @@ import { TaskSteps } from './TaskSteps'
 import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
 import { BulkMergeApproval } from './BulkMergeApproval'
+import type { BoardStore } from './activity-store'
 import { SparkyNotes } from './SparkyNotes'
 import { ProjectNotifications } from './ProjectNotifications'
 import { SettingSelect } from '../settings/SettingControls'
@@ -195,7 +196,7 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
   notificationsHost?: HTMLDivElement | null
@@ -207,6 +208,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   onFocused?: () => void
   onOpened?: (version: number) => void
   tasks: Task[]
+  boards?: BoardStore
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
   /** The agents on this computer and on each linked one that works on the project, this one first. */
@@ -263,12 +265,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [settingsOpen, setSettingsOpen] = useState<boolean>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus; terminal?: boolean } | undefined>()
   const openTask = useCallback((task: Task, terminal = false) => setDialog({ task, terminal }), [])
-  const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
+  const waitingBuilds = JSON.stringify(tasks.filter(task => task.ownerNode !== undefined
     && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
+    .map(task => [task.id, task.ownerNode, task.status, task.dispatchState]))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
   useEffect(() => {
     const read = window.perkos?.tasks?.buildWaits
-    if (!hasWaitingBuilds || read === undefined) return
+    if (waitingBuilds === '[]' || read === undefined) return
     let active = true
     let reading = false
     const refresh = async () => {
@@ -278,14 +281,14 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
         const waits = await read(project.id)
         if (active) setBuildWaits(current => current?.projectId === project.id && sameSnapshot(current.waits, waits)
           ? current : { projectId: project.id, waits })
-      } catch {
+      } catch { // Silent: a wait that could not be confirmed should not offer a move.
         if (active) setBuildWaits(undefined)
       } finally { reading = false }
     }
     void refresh()
-    const timer = setInterval(() => void refresh(), 5_000)
+    const timer = setInterval(() => void refresh(), 10_000)
     return () => { active = false; clearInterval(timer) }
-  }, [hasWaitingBuilds, project.id])
+  }, [waitingBuilds, project.id])
   const runs = new Map(work.map(run => [run.taskId, run]))
   const suppliedRun = (taskId: string): WorkState | undefined => {
     const run = runs.get(taskId)
@@ -901,7 +904,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
                     onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
                   {!readOnly && (status === 'Review' || (typeof entry !== 'string' && entry.kind === 'approve')) &&
-                    <BulkMergeApproval key={`bulk:${scope}`} project={project} tasks={column} onOpenTask={openTask} />}
+                    boards !== undefined && <BulkMergeApproval key={`bulk:${scope}`} boards={boards} project={project} tasks={column} onOpenTask={openTask} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={finishedColumn ? 10 : 20} showAll={compact && finishedColumn}
                     renderCard={(task, index) => {

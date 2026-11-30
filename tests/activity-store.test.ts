@@ -20,6 +20,22 @@ function deferredSnapshot() {
   return { promise, resolve }
 }
 
+it('shares the first on-demand load across readers and the project list', async () => {
+  const pending = deferredSnapshot()
+  const read = vi.fn(() => pending.promise)
+  const store = new BoardStore(read)
+  const first = store.ensure('project', 'peer')
+  const second = store.ensure('project', 'peer')
+  store.setLinkedProjects(new Map([['peer', { online: true, projects: [] }]]))
+  store.setLinkedProjects(new Map([['peer', { online: true, projects: ['project'] }]]))
+  const board = snapshot('project', 1, [task('project', 'a')])
+  pending.resolve(board)
+  expect(await first).toBe(board)
+  expect(await second).toBe(board)
+  expect(await store.ensure('project', 'peer')).toBe(board)
+  expect(read).toHaveBeenCalledExactlyOnceWith('project', 'peer')
+})
+
 it('loads unopened local and linked boards once and applies 200 changes without another read', async () => {
   const read = vi.fn(async (id: string, nodeId?: string) =>
     snapshot(id, 1, [task(id, 'a', nodeId), task(id, 'b')]))

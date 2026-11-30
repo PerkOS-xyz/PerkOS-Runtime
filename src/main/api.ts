@@ -1298,16 +1298,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.buildWaits': async id => {
       const project = ctx.projects.project(text(id, 'project'))
       if (project === undefined) return {}
-      const waits = buildWaits(ctx, project)
-      const tasks = ctx.projects.board(project.id).filter(task =>
-        task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
       const self = ctx.nodes.self().id
+      const nodes = ctx.nodes.list()
+      const owned = [self, ...nodes.map(node => node.id)].flatMap(owner => ctx.projects.tasks(project.id, { owner }))
+      const waits = buildWaits(ctx, project, projectId => projectId === project.id
+        ? [...owned, ...ctx.projects.publishedBoard(projectId).tasks.filter(task => task.ownerNode === undefined)]
+        : ctx.projects.publishedBoard(projectId).tasks)
+      const tasks = owned.filter(task =>
+        task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
       const local = tasks.filter(task => task.ownerNode === self)
       if (local.length > 0 && ctx.projects.readyFolder(project.id) === undefined) {
         const notice = ctx.projects.folderWait(project.id)
         for (const task of local) waits[task.id] = { ownerNode: self, notice }
       }
-      await Promise.all(ctx.nodes.list().filter(node => node.state === 'online'
+      await Promise.all(nodes.filter(node => node.state === 'online'
         && tasks.some(task => task.ownerNode === node.id)).map(async node => {
         if (await ctx.projects.computerFolderReady(project.id, node.id)) return
         for (const task of tasks) {
