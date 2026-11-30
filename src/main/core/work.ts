@@ -57,7 +57,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -2112,10 +2112,40 @@ export class Work extends Service {
     return this.builderRoom.allow(builderCapacity(this.builderLimit, cores, smoothed).limit, this.load().agents, this.builderHold(cores, smoothed) !== undefined, Date.now())
   }
 
-  canRebalance(task: Task, commandRetry = false): boolean {
+  canRebalance(task: Task, commandRetry?: boolean): boolean
+  canRebalance(task: Task, mode: 'queued'): Promise<boolean>
+  canRebalance(task: Task, mode: boolean | 'queued' = false): boolean | Promise<boolean> {
+    if (mode === 'queued') return (async () => {
+      const stillQueued = () => !this.gone() && this.ctx.projects.task(task.id) === task && this.runs.get(task.id)?.state.state !== 'working'
+        && !this.editOperations.has(task.id)
+      if (this.ctx.projects.boardColumns(task.projectId) || task.pin !== undefined || !isQueuedForRouting(task)
+        || queuedWorkRecorded(task) || !stillQueued()) return false
+      const paths = taskWorktreePaths(this.dataDir, task.projectId, task.id)
+      const folder = task.worktree
+      if (folder === undefined) {
+        return task.branch === undefined && task.diffStart === undefined && task.diffBase === undefined && !paths.some(existsSync)
+      }
+      if (!paths.includes(folder) || !task.branch || !task.diffStart || !existsSync(folder)) return false
+      const canonical = realpathSync(folder)
+      const projectCheckout = this.ctx.projects.readyFolder(task.projectId)
+      if (!paths.slice(0, 2).includes(canonical) || projectCheckout?.common === undefined
+        || folderRepository(canonical)?.common !== projectCheckout.common) return false
+      const [root, status] = await Promise.all([
+        gitFresh(canonical, ['rev-parse', '--show-toplevel'], 3_000),
+        gitFresh(canonical, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], 3_000),
+      ])
+      const lines = status.stdout.trimEnd().split('\n')
+      // The starting commit catches even a new commit that leaves the same tree.
+      return root.code === 0 && root.stdout.trimEnd() === canonical && status.code === 0
+        && lines.includes(`# branch.oid ${task.diffStart}`) && lines.includes(`# branch.head ${task.branch}`)
+        && lines.every(line => line.startsWith('# branch.')) && stillQueued()
+    })().catch(error => {
+      this.ctx.get('log')?.error('work.step', 'work.ts verify queued task folder', error, taskJournal(task))
+      return false
+    })
     if (this.ctx.projects.boardColumns(task.projectId) || task.pin !== undefined || task.branch !== undefined || task.pr !== undefined || task.reviews?.length
       || task.reviewRounds || task.worktree !== undefined || taskWorktreePaths(this.dataDir, task.projectId, task.id).some(existsSync)) return false
-    if (commandRetry && task.status === 'In progress') return task.dispatchState === 'working' && task.result === undefined
+    if (mode && task.status === 'In progress') return task.dispatchState === 'working' && task.result === undefined
     return task.status === 'Backlog' && task.firstStartedAt === undefined && (task.statusAt === undefined || task.statusAt <= task.createdAt) && task.startedBy === undefined
       && task.result === undefined && task.failures === undefined && !this.runs.has(task.id)
   }
