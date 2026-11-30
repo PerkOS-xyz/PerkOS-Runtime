@@ -443,7 +443,12 @@ function claudeDataPermissions(input: Pick<ChatInput, 'protectedData' | 'cwd'>):
 }
 
 function canonicalFolder(path: string): string {
-  try { return realpathSync(path) } catch { return resolve(path) }
+  try {
+    return realpathSync(path)
+  } catch {
+    // Silent: The absolute path is the available spelling when the workspace cannot be resolved on disk.
+    return resolve(path)
+  }
 }
 
 /** Whether a switch of the environment is on: set, and not to a word for off. */

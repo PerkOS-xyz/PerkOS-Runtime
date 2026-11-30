@@ -2066,7 +2066,7 @@ async function moveLegacyWorktree(repo: string, legacy: string, target: string, 
     for (const path of [root, parent, target]) verifyWorktreePath(path)
     await mkdir(parent, { recursive: true })
   } catch {
-    // The legacy checkout can still be used when the destination is unavailable.
+    // Silent: The legacy checkout can still be used when the destination is unavailable.
     return false
   }
   signal.throwIfAborted()

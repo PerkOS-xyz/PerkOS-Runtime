@@ -805,9 +805,11 @@ export class Health extends Service {
 
   private async taskFolders(): Promise<NonNullable<HealthReport['taskFolders']>> {
     const configured = resolve(this.config.dataDir)
+    // Silent: Health can still show the configured location when its real path is unavailable.
     const data = await realpath(configured).catch(() => configured)
     const legacyRoot = join(data, 'worktrees')
     const local = new Set<string>()
+    // Silent: The legacy root is optional, and cleanup can remove project folders during the scan.
     const subfolders = async (folder: string) => (await readdir(folder, { withFileTypes: true }).catch(() => []))
       .filter(entry => entry.isDirectory()).map(entry => join(folder, entry.name))
     for (const project of await subfolders(legacyRoot)) {
@@ -816,7 +818,9 @@ export class Health extends Service {
     for (const { tasks } of this.ctx.projects.boardSnapshot().values()) {
       for (const { worktree } of tasks) {
         if (!worktree || !(folderContains(configured, worktree) || folderContains(data, worktree))) continue
+        // Silent: A saved path can outlive its checkout after cleanup or migration.
         const path = await realpath(worktree).catch(() => undefined)
+        // Silent: A checkout removed between realpath and stat no longer needs a warning.
         if (path !== undefined && (await stat(path).catch(() => undefined))?.isDirectory()) local.add(path)
       }
     }
