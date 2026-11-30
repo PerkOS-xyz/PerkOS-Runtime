@@ -332,7 +332,7 @@ export class RemoteAccess {
   confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean>
   private reachRequests = 0
   private reachQueue = Promise.resolve()
-  private readonly reachLifetime = new AbortController()
+  private reachLifetime = new AbortController()
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
@@ -539,8 +539,9 @@ export class RemoteAccess {
           throw new Error('Open links on this device.')
         },
       }
+      const listenerSignal = this.reachLifetime.signal
       const makeApi = (apiHost: ApiHost) => createApi(this.ctx, apiHost, nodeId === undefined ? undefined
-        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, () => {
+        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, listenerSignal, () => {
           const { error } = this.authorizeLink(deviceId, nodeId, method, args)
           if (error !== undefined) throw new Error(error)
         }))
@@ -772,7 +773,8 @@ export class RemoteAccess {
     this.changed()
   }
 
-  private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, check: () => void): Promise<void> | void {
+  private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, listenerSignal: AbortSignal, check: () => void): Promise<void> | void {
+    if (listenerSignal.aborted) throw new Error(REACH_NEEDS_WINDOW)
     const currentDevice = () => {
       const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
       if (device === undefined || this.unconfirmed(device)) throw new Error('That computer is no longer linked.')
@@ -785,7 +787,7 @@ export class RemoteAccess {
     if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
     if (this.reachRequests >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
     const computer = sayable(device.name) || 'A linked computer'
-    const signal = AbortSignal.any([this.reachLifetime.signal, AbortSignal.timeout(50_000)])
+    const signal = AbortSignal.any([listenerSignal, AbortSignal.timeout(50_000)])
     const answer = this.reachQueue.then(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
@@ -1347,7 +1349,6 @@ export class RemoteAccess {
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
     ownedListeners.delete(this.ctx.root)
-    this.reachLifetime.abort()
     clearTimeout(this.permissionTimer)
     this.stopEvents()
     this.stopAgentProjects()
@@ -1383,6 +1384,8 @@ export class RemoteAccess {
 
   /** Close the server and every connection. */
   async stop(): Promise<void> {
+    this.reachLifetime.abort()
+    this.reachLifetime = new AbortController()
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()

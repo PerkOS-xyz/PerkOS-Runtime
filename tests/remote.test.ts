@@ -134,7 +134,7 @@ describe('remote access', () => {
         socket.send(JSON.stringify({ id, method, args, as }))
       })
     const decisions: Array<(allow: boolean) => void> = []
-    const confirm = vi.fn((_request: LinkReachRequest) => new Promise<boolean>(resolve => decisions.push(resolve)))
+    const confirm = vi.fn((_request: LinkReachRequest, _signal: AbortSignal) => new Promise<boolean>(resolve => decisions.push(resolve)))
     remote.confirmReachAtWindow = confirm
     return { peer, call, confirm, decisions, project, bot }
   }
@@ -227,6 +227,20 @@ describe('remote access', () => {
     expect(ctx.bots.get(bot.id)?.instructions).toBe('Review the menu locally.')
     decisions[0]!(true)
     expect(await pending).toMatchObject({ result: { model: 'echo', instructions: bot.instructions } })
+  })
+
+  it('cancels a pending reach change when this computer disables remote access', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    const setAccess = vi.spyOn(ctx.projects, 'setAccess')
+    void call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+
+    await remote.disable()
+    expect(confirm.mock.calls[0]?.[1].aborted).toBe(true)
+    decisions[0]!(true)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(setAccess).not.toHaveBeenCalled()
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
   it('confirms linked calls that push allowed commands through the shared log', async () => {
