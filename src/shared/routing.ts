@@ -231,11 +231,13 @@ function freeSlots(status: RouterStatus, promised?: Promised, limit = status.lim
 }
 
 function capacityPerSlot(status: RouterStatus, now: number): number {
-  const cores = Math.max(1, status.builderLoad?.cores ?? 1)
-  const memory = status.memory
+  const { builderLoad, hold, memory } = status
+  const cores = Math.max(1, builderLoad?.cores ?? 1)
+  if (hold !== undefined || (builderLoad !== undefined && builderLoad.load > cores)) return 0
   if (memory === undefined || Math.abs(now - memory.at) >= 60_000) return cores
-  const free = Math.max(0.1, Math.min(1, memory.freePercent / 25))
-  const swap = Math.max(0, Math.min(100, memory.swapUsedPercent ?? 0))
+  const swap = Math.max(0, memory.swapUsedPercent ?? 0)
+  if (memory.freePercent < 20 || swap > 80) return 0
+  const free = Math.min(1, memory.freePercent / 25)
   return cores * free * (1 - swap / 200)
 }
 
@@ -329,8 +331,15 @@ export function buildAvailability(nodeId: string, input: AvailabilityInput):
   return builders.length === 0 ? { reason: 'no free builder' } : { builders }
 }
 
+function moveAvailability(nodeId: string, input: AvailabilityInput) {
+  const { reason, builders } = buildAvailability(nodeId, input)
+  if (builders === undefined) return { reason }
+  const capacity = freeCapacity(input.statuses[nodeId]!, input.promised[nodeId], input.now)
+  return capacity > 0 ? { builders, capacity } : { reason: 'no free slot' as const }
+}
+
 export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
-  return buildAvailability(nodeId, input).reason
+  return moveAvailability(nodeId, input).reason
 }
 
 export function nextOwnerCounter(counter = 0): number {
@@ -375,7 +384,8 @@ export function placeNew(input: RouteInput): Array<{
   to: Pick<Destination, 'nodeId' | 'name'>
   reason: 'parent' | 'capacity'
 }> {
-  const available = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined)
+  const available = Object.keys(input.statuses).filter(id => destinationBlock(id, input) === undefined
+    && capacityPerSlot(input.statuses[id]!, input.now) > 0)
   const others = available.filter(id => id !== input.project.merger?.nodeId)
   const eligible = (input.settings?.mergerBuilds ?? 'last') === 'last' && others.length > 0 ? others : available
   if (eligible.length === 0) return []
@@ -504,8 +514,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
     const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId)).flatMap(nodeId => {
-      const { builders } = buildAvailability(nodeId, current)
-      return builders === undefined ? [] : [{ nodeId, builders }]
+      const { builders, capacity } = moveAvailability(nodeId, current)
+      return builders === undefined ? [] : [{ nodeId, builders, capacity }]
     })
     const reservation = promised[from]
     const suggested = owner?.builders.find(builder => builder.id === task.agentId)
@@ -524,8 +534,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const exclusion = buildNodeExclusion(input.project, from)
     const ownerCanStart = !expired && owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !busy && !noFreeBuilder && !freeMerger
     const ownerCapacity = ownerCanStart ? freeCapacity(owner, reservation, input.now) : 0
-    if (ownerCanStart && !eligible.some(({ nodeId }) => (mergerBuilds !== 'last' || nodeId !== merger)
-      && freeCapacity(input.statuses[nodeId]!, promised[nodeId], input.now) > ownerCapacity)) {
+    if (ownerCanStart && !eligible.some(({ nodeId, capacity }) => (mergerBuilds !== 'last' || nodeId !== merger)
+      && capacity >= 1.5 * ownerCapacity)) {
       keep('owner can start it')
       continue
     }
@@ -540,7 +550,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     }
 
     const runtime = task.route?.runtime ?? suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
-    const candidates: Candidate[] = eligible.map(({ nodeId, builders }) => {
+    const candidates: Candidate[] = eligible.map(({ nodeId, builders, capacity }) => {
       const status = input.statuses[nodeId]!
       const builder = pickBuilder(builders, runtime === undefined ? {} : { runtime })!.builder
       return {
@@ -549,7 +559,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
         runtimeMatch: runtime !== undefined && builder.runtime === runtime,
         merger: mergerBuilds === 'last' && nodeId === merger,
         updatePending: status.updatePending,
-        capacity: freeCapacity(status, promised[nodeId], input.now),
+        capacity,
         cpuBusy: status.load !== undefined && input.now - status.load.at < 60_000 ? status.load.cpuBusy : undefined,
       }
     })

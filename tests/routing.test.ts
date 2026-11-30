@@ -392,6 +392,43 @@ it('moves to a stronger computer even when the original builder can start', () =
     .toMatchObject([{ taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity', text: 'studio had more builder capacity than owner.' }])
 })
 
+it('keeps an owner at capacity 10 against capacity 12 and moves at capacity 15', () => {
+  const owner = status('owner', { limit: 1, builderLoad: { cores: 10, load: 0 } })
+  const plan = input({ statuses: { owner, mini: { ...mini, targetLimit: 1 } } })
+  expect(routeMoves(plan)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'owner can start it' }] })
+  const stronger = { ...mini, targetLimit: 1, builderLoad: { cores: 15, load: 0 } }
+  expect(routeMoves({ ...plan, statuses: { owner, mini: stronger } }).moves)
+    .toMatchObject([{ to: { nodeId: 'mini' }, rule: 'capacity' }])
+})
+
+it.each<[string, Partial<RouterStatus>]>([
+  ['load hold', { hold: { kind: 'load', cores: 14, load: 30 } }],
+  ['pressure hold', { hold: { kind: 'pressure' } }],
+  ['merge hold', { hold: { kind: 'merge' } }],
+  ['installation hold', { hold: { kind: 'installing' } }],
+  ['load above one per core without a hold', { builderLoad: { cores: 14, load: 15 } }],
+  ['15% free memory', { memory: { freePercent: 15, swapUsedPercent: 0, at: now } }],
+  ['81% swap', { memory: { freePercent: 60, swapUsedPercent: 81, at: now } }],
+])('gives the fourteen-core computer zero move capacity with %s', (_reason, patch) => {
+  const blocked = { ...studio, targetLimit: 15, ...patch }
+  const weak = status('weak', { limit: 1, builderLoad: { cores: 8, load: 0 } })
+  const plan = input({ statuses: { owner: omarchy, studio: blocked } })
+  expect(routeMoves(plan).moves).toEqual([])
+  expect(whyNot('studio', plan)).toBe('no free slot')
+  expect(routeMoves({ ...plan, statuses: { ...plan.statuses, weak } }).moves)
+    .toMatchObject([{ to: { nodeId: 'weak' } }])
+})
+
+it('excludes a held parent computer from placement even when all healthy computers are full', () => {
+  const board = [task('new', { agentId: undefined, placement: { at: now }, parents: ['parent'] }),
+    task('parent', { ownerNode: 'studio' })]
+  const held = { ...studio, hold: { kind: 'installing' } as const }
+  const plan = input({ board, statuses: { studio: held } })
+  expect(placeNew(plan)).toEqual([])
+  expect(placeNew({ ...plan, statuses: { studio: held, owner: status('owner', { working: 3 }) } }))
+    .toMatchObject([{ to: { nodeId: 'owner' }, reason: 'capacity' }])
+})
+
 it('sends the task with five distinct direct and transitive waiters to the strongest computer first', () => {
   const board = [task('newer', { createdAt: 2, priority: 'High' }), task('chain', { priority: 'Low' }),
     task('left', { parents: ['chain'] }), task('right', { parents: ['chain'] }),
@@ -420,7 +457,7 @@ it('does not count a queued task waiting on its own start as work ahead of it', 
   expect(routeMoves(input({ board, statuses: { owner, mini } })).kept).toEqual([{ taskId: 'queued', reason: 'owner can start it' }])
 })
 
-it.each([{ freePercent: 60, swapUsedPercent: 95 }, { freePercent: 8, swapUsedPercent: 0 }])(
+it.each([{ freePercent: 60, swapUsedPercent: 80 }, { freePercent: 20, swapUsedPercent: 0 }])(
   'prefers the equal computer with more memory headroom (%j)', memory => {
     const a = { ...studio, nodeId: 'a', memory: { ...memory, at: now } }
     const b = { ...studio, nodeId: 'b', memory: { freePercent: 60, swapUsedPercent: 0, at: now } }
