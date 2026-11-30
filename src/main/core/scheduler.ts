@@ -288,6 +288,7 @@ export class Scheduler extends Service {
         returned.add(task.id)
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
+      if (this.ctx.work.githubAccessBlocked(project.id)) continue
       const board = returned.size === 0 ? tasks : tasks.filter(task => !returned.has(task.id))
       const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
       const waitingHere = board.filter(task => local(task) && (task.status === 'Backlog'
@@ -348,7 +349,9 @@ export class Scheduler extends Service {
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
-      const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
+      const eligible = board.filter(task => local(task) && task.status === 'Backlog' && (task.dispatchState === undefined
+        || (task.dispatchState === 'failed' && task.error?.startsWith('Grok Ask first is unavailable:')
+          && this.ctx.work.assignedAccessNotice(task) !== undefined)))
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
       const findParent = (id: string) => byId.get(id)
@@ -445,7 +448,7 @@ export class Scheduler extends Service {
         } catch (error) {
           // A task that cannot start here waits for the person instead of being tried on every look.
           const current = this.ctx.projects.currentBoardTask(project.id, task.id)
-          if (current?.ownerNode === self) {
+          if (current?.ownerNode === self && !this.ctx.work.githubAccessBlocked(project.id)) {
             const reason = error instanceof Error ? error.message : String(error)
             if (isFolderWait(reason)) wait(current, reason)
             else writes.push({ scope: projectScope(project.id), entity: TASK, id: current.id,

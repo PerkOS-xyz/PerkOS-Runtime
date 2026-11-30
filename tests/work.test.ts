@@ -19,6 +19,9 @@ import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
+import { Health } from '../src/main/core/health'
+import { field } from '../src/main/core/json'
+import { waitingNotice } from '../src/main/notices'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -105,7 +108,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'connectionRestMs'>, log = false, folder = dataDir): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'githubAccessRetryMs'>, log = false, folder = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir: folder })
@@ -734,7 +737,7 @@ it('continues the same build after two drops without sending it to Backlog', asy
     expect(folders).toHaveLength(3)
     expect(new Set(folders).size).toBe(1)
     expect(states.every(task => task.status === 'In progress' || task.status === 'Review')).toBe(true)
-    expect(states.some(task => /Trying again at \d{2}:\d{2} \(2 of 5\)/.test(task.waitNotice ?? ''))).toBe(true)
+    expect(states.some(task => /Trying again at \d{2}:\d{2} \(2 of 3\)/.test(task.waitNotice ?? ''))).toBe(true)
     expect(new Set(states.flatMap(task => task.attempt?.attemptId ?? [])).size).toBe(1)
     expect(new Set(states.flatMap(task => task.attempt?.runId ?? [])).size).toBe(3)
     expect(ctx.projects.task(draft.id)?.connectionRetry).toBeUndefined()
@@ -851,49 +854,71 @@ it('leaves a build working while it waits for the person to answer', async () =>
   }
 })
 
-it.each([false, true])('rests the provider after five drops and tells the person once (alternate: %s)', async alternate => {
-  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5, 5], connectionRestMs: 2_000 }, true)
+it('hands the last provider error to the person after three automatic retries', async () => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [5, 5, 5] }, true)
   try {
-    await ctx.plugin(ProjectChat)
-    const note = vi.spyOn(ctx.projectChat, 'note')
     const { task, scout } = setup(ctx)
     const draft = task('Wait for the service')
-    const spare = alternate ? ctx.bots.create({ name: 'Spare', role: 'builder', runtime: 'spare', model: '', instructions: '' }) : undefined
-    if (spare !== undefined) {
-      ctx.effect(() => ctx.runtimes.add({
-        ...fake, id: 'spare',
-        status: async () => ({ ...await fake.status(), id: 'spare', label: 'Spare' }),
-        async *chat() { yield { type: 'text', delta: 'Finished on the other provider.' } },
-      }))
-    }
+    await ctx.plugin(Scheduler)
+    ctx.projects.setAutoRun(draft.projectId, true)
     let starts = 0
     reply = async function* () {
       starts++
-      if (starts <= 5) throw new Error('Connection reset without closing handshake')
-      yield 'Finished after the provider rested.'
+      if (starts <= 4) throw new Error(`Connection reset on run ${starts}`)
+      yield 'Finished after the person restarted work.'
     }
     ctx.work.start(draft.id, { kind: 'person' })
-    await until(() => alternate
-      ? ctx.projects.task(draft.id)?.status === 'Review'
-      : ctx.projects.task(draft.id)?.connectionRetry?.drops === 0)
-    expect(starts).toBe(5)
-    expect(ctx.projects.task(draft.id)).toMatchObject(alternate
-      ? { status: 'Review', agentId: spare?.id, result: 'Finished on the other provider.' }
-      : { status: 'In progress', dispatchState: 'queued', connectionRetry: { drops: 0, at: expect.any(Number) } })
-    expect(await ctx.chats.pick(ctx.bots.get(scout)!)).toHaveProperty('status.state', 'busy')
-    expect(note).toHaveBeenCalledTimes(1)
+    await until(() => ctx.projects.task(draft.id)?.dispatchState === 'failed' && ctx.work.states().length === 0)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(starts).toBe(4)
+    expect(ctx.projects.task(draft.id)).toMatchObject({
+      status: 'Backlog', dispatchState: 'failed', agentId: scout, error: 'Connection reset on run 4',
+    })
     const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_dropped' })
-    expect(entries).toHaveLength(5)
-    expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ tryNumber: 5, nextTryAt: null }) }))
-    if (!alternate) {
-      await until(() => ctx.projects.task(draft.id)?.status === 'Review')
-      expect(ctx.projects.task(draft.id)).toMatchObject({ agentId: scout, result: 'Finished after the provider rested.' })
-      expect(starts).toBe(6)
-      expect(note).toHaveBeenCalledTimes(1)
-    }
+    expect(entries).toHaveLength(4)
+    expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ tryNumber: 4, nextTryAt: null }) }))
+    ctx.work.start(draft.id, { kind: 'person' })
+    await until(() => ctx.projects.task(draft.id)?.status === 'Review')
+    expect(starts).toBe(5)
   } finally {
     await ctx.fiber.dispose()
   }
+})
+
+it.each(['503', '429', 'ENOTEMPTY'] as const)('retries a Codex %s after the wait and clears the previous run’s temporary folder', async failure => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [100] }, true)
+  try {
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'codex', status: async () => ({ ...await fake.status(), id: 'codex' }) }))
+    const { scout, task } = setup(ctx)
+    ctx.bots.update(scout, { runtime: 'codex' })
+    const item = task('Continue Codex work')
+    const starts: number[] = []
+    reply = async function* ({ workspace }) {
+      starts.push(Date.now())
+      const root = join(workspace!.folder, '.perkos')
+      const leftover = join(root, '.perkos-codex-tmp-stale')
+      if (starts.length === 1) {
+        mkdirSync(leftover, { recursive: true })
+        writeFileSync(join(leftover, 'scratch'), 'unfinished temporary work')
+        writeFileSync(join(root, 'keep'), 'keep this')
+        const reasons = {
+          '503': 'Reconnecting... 2/5 (unexpected status 503 Service Unavailable)',
+          '429': 'HTTP 429 Too Many Requests',
+          ENOTEMPTY: `ENOTEMPTY, Directory not empty: '${leftover}'`,
+        }
+        throw new Error(reasons[failure])
+      }
+      expect(existsSync(leftover)).toBe(false)
+      expect(readFileSync(join(root, 'keep'), 'utf8')).toBe('keep this')
+      yield 'Finished the work.'
+    }
+    ctx.work.start(item.id, { kind: 'person' })
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(starts).toHaveLength(2)
+    const { entries } = await ctx.log.query({ eventPrefix: 'run.connection_dropped', taskId: item.id })
+    expect(entries).toMatchObject([{ data: { tryNumber: 1, nextTryAt: expect.any(Number) } }])
+    expect(starts[1]).toBeGreaterThanOrEqual(Number(field(entries[0]?.data, 'nextTryAt')))
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('journals the builder limit loaded at startup and each saved change', async () => {
@@ -1039,6 +1064,65 @@ it.each(['gitBuildBase', 'worktreeAdd'] as const)('retries a Git failure in %s a
   } finally {
     git.mockRestore()
     await ctx.fiber.dispose()
+  }
+})
+
+it('raises one computer notice for two GitHub access failures and resumes queued work when access returns', async () => {
+  const ctx = await core(undefined, undefined, { builderSpacingMs: 0, githubAccessRetryMs: 100 }, true)
+  const repo = 'Owner/Repo'
+  const failure = `GitHub did not let this computer read ${repo}. Sign in to GitHub here with an account that can read it: run \`gh auth login\` in a terminal.`
+  const base = vi.spyOn(gitOperations, 'gitBuildBase')
+  let refuseReads!: () => void
+  const refused = new Promise<void>(resolve => { refuseReads = resolve })
+  let restored = false
+  let failedReads = 0
+  let commit: string
+  base.mockImplementation(async () => {
+    if (restored) return { ref: 'main', commit }
+    await refused
+    failedReads++
+    throw new Error(failure)
+  })
+  try {
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    await ctx.plugin(Health, { dataDir, everyMs: 0 })
+    await ctx.health.ready
+    await ctx.plugin(Scheduler)
+    ctx.work.setBuilderLimit(2)
+    const { task } = setup(ctx, false)
+    const first = task('First build')
+    const checkout = testCheckout(dataDir, join(dataDir, 'github-checkout'), `https://github.com/${repo}.git`)
+    commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: checkout, encoding: 'utf8' }).trim()
+    const project = ctx.projects.setFolder(first.projectId, checkout)
+    const secondBuilder = ctx.bots.create({ name: 'Second builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Second build', agentId: secondBuilder.id })
+    ctx.work.start(first.id)
+    ctx.work.start(second.id)
+    await until(() => base.mock.calls.length === 2)
+    refuseReads()
+    await until(() => failedReads >= 2 && ctx.work.states().every(run => run.state === 'queued'))
+
+    const pending = task('Ready but taking no new work here')
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(pending.id)?.status).toBe('Backlog')
+    expect(() => ctx.work.start(pending.id)).toThrow('Waiting for this computer to regain GitHub access')
+    expect(ctx.work.githubAccessBlocked(project.id)).toBe(true)
+    const messages = () => ctx.coordinator.messages(project.id).filter(message => message.ok !== true && message.to === 'person')
+    expect(messages()).toMatchObject([{ text: expect.stringContaining(failure) }])
+    expect(messages()[0]?.taskId).toBeUndefined()
+    expect(waitingNotice({ projectId: project.id, projectName: project.name, tasks: ctx.projects.board(project.id),
+      messages: messages(), self: ctx.nodes.self().id, hub: false })).toMatchObject({ count: 1, taskIds: [] })
+
+    restored = true
+    await until(() => [first, second, pending].every(item => ctx.projects.task(item.id)?.status === 'Review'))
+    expect(ctx.work.githubAccessBlocked(project.id)).toBe(false)
+    expect(messages()).toEqual([])
+  } finally {
+    refuseReads()
+    await ctx.fiber.dispose()
+    base.mockRestore()
   }
 })
 
@@ -1202,10 +1286,11 @@ it('keeps the normal build path for runtimes without both command outcomes', asy
   const ctx = await core()
   try {
     // This test is about command outcomes, so the runtime may work at the project's access level.
-    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'grok', reportsCommandDenials: false, accessLevels: ['ask', 'full'] }))
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'grok', reportsCommandDenials: false, accessLevels: ['full'] }))
     const { scout, task } = setup(ctx)
-    ctx.bots.update(scout, { runtime: 'grok' })
     const item = task('Grok build')
+    ctx.projects.setAccess(item.projectId, 'full')
+    ctx.bots.update(scout, { runtime: 'grok' })
     commandReports = () => [{ type: 'command', outcome: 'denied' }]
     ctx.work.start(item.id)
     await until(() => ctx.projects.task(item.id)?.status === 'Review')
@@ -1462,6 +1547,22 @@ it.each([
     expect(questions).toEqual(format === 'notice' ? [] : [
       expect.objectContaining({ taskId: item.id, detail: expect.stringContaining('still needs other.ts') }),
     ])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('hands in a builder answer that requests scope for proof captures only', async () => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Update the setting')
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const judge = vi.spyOn(ctx.work, 'consult')
+    const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', '.perkos/proof/shots/01-TASK-1.json'] })
+    reply = async function* () { yield answer }
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+    expect(ctx.projects.task(item.id)).toMatchObject({ files: ['shared.ts'], result: answer })
+    expect(ctx.projects.task(item.id)?.scopeRetried).toBeUndefined()
+    expect(judge).not.toHaveBeenCalled()
   } finally { await ctx.fiber.dispose() }
 })
 

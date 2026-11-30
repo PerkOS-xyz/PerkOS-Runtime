@@ -3,6 +3,7 @@ import { basename, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import type { Project } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
+import { isShotManifestPath } from './proof-manifest'
 import { protectedPath } from './task-files'
 
 export const scopeSource = /\.[cm]?[jt]sx?$/i
@@ -223,7 +224,9 @@ export function readMissingFilePaths(answer: string): unknown[] | undefined {
       || !('action' in reply) || reply.action !== 'missing_allowed_file') return
     asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
   }
-  return Array.isArray(asked) && asked.length > 0 ? asked : undefined
+  if (!Array.isArray(asked)) return
+  const paths = asked.filter(path => !isShotManifestPath(path))
+  return paths.length > 0 ? paths : undefined
 }
 
 export function readMissingFileRequest(answer: string, folder: string, files: readonly string[], project?: Project): ReturnType<typeof scopeExpansion> | undefined {

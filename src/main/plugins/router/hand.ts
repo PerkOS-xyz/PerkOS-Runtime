@@ -151,7 +151,8 @@ export class RouterHand extends Service {
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
     const project = this.ctx.projects.project(task.projectId)
-    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id || !this.ctx.projects.readyFolder(project.id)) return undefined
+    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id || !this.ctx.projects.readyFolder(project.id)
+      || this.ctx.work.githubAccessBlocked(project.id)) return undefined
     const { candidates } = projectBuilders(this.ctx, project)
     return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
@@ -211,6 +212,7 @@ export class RouterHand extends Service {
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     const folderRestriction = plainFolderReason(project?.plainFolderHost, to.ownerNode)
     if (folderRestriction !== undefined) return refuse(folderRestriction)
+    if (project !== undefined && to.ownerNode === self.id && work.githubAccessBlocked(project.id)) return refuse('GitHub access is blocked')
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
     const agentExclusion = project && ((expired ? undefined : buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId))
@@ -336,6 +338,7 @@ export class RouterHand extends Service {
       projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => [project.id, {
         folder: this.folders.get(project.id)?.ready === true,
         held: this.isHeld(project, tasks),
+        ...(work.githubAccessBlocked(project.id) ? { githubAccessBlocked: true as const } : {}),
         // The router applies its copy of the shared project exclusions, even to status from older peers.
         builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),
       }])),

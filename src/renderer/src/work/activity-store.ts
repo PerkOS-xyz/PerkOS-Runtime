@@ -4,11 +4,12 @@ import type { CoreEvent, Task } from '../../../shared/contract'
 import { KeyedStore, sameSnapshot } from '../snapshots'
 
 type BoardEvent = BoardSnapshot | BoardDelta
-type BoardEntry = { pending: BoardEvent[]; loading: boolean }
-type BoardSource = { online: boolean; boards: Map<string, BoardEntry> }
+type BoardEntry = { pending: BoardEvent[]; loading?: Promise<void> }
+type BoardSource = { online: boolean; listed: Set<string>; boards: Map<string, BoardEntry> }
 type ProjectSource = { online: boolean; projects: string[] }
 
 const boardKey = (projectId: string, nodeId?: string): string => JSON.stringify([nodeId, projectId])
+const boardSource = (online: boolean): BoardSource => ({ online, listed: new Set(), boards: new Map() })
 
 function retainTasks(previous: Task[], next: Task[]): Task[] {
   const byId = new Map(previous.map(task => [task.id, task]))
@@ -53,6 +54,7 @@ function advanceBoard(board: BoardSnapshot, event: BoardEvent): BoardSnapshot | 
 export class BoardStore {
   private readonly snapshots = new KeyedStore<BoardSnapshot>()
   private readonly sources = new Map<string | undefined, BoardSource>()
+  private readonly listeners = new Set<(projectId: string, nodeId?: string) => void>()
 
   constructor(private readonly readSnapshot: (projectId: string, nodeId?: string) => Promise<BoardSnapshot>) {}
 
@@ -62,6 +64,26 @@ export class BoardStore {
 
   subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
     return this.snapshots.subscribe(boardKey(projectId, nodeId), listener)
+  }
+
+  subscribeBoards(listener: (projectId: string, nodeId?: string) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  /** The caller discovers the project through a permission-filtered list. */
+  async ensure(projectId: string, nodeId?: string): Promise<BoardSnapshot | undefined> {
+    const source = this.sources.get(nodeId) ?? boardSource(true)
+    this.sources.set(nodeId, source)
+    if (!source.online) return undefined
+    const entry = source.boards.get(projectId) ?? { pending: [] }
+    source.boards.set(projectId, entry)
+    const cached = this.get(projectId, nodeId)
+    if (cached !== undefined && entry.pending.length === 0 && entry.loading === undefined) return cached
+    await this.load(source, entry, projectId, nodeId)
+    if (this.sources.get(nodeId) === source && source.boards.get(projectId) === entry && entry.pending.length === 0) {
+      return this.get(projectId, nodeId)
+    }
   }
 
   setLocalProjects(projects: string[]): void {
@@ -76,7 +98,14 @@ export class BoardStore {
   }
 
   handle(event: CoreEvent): void {
-    if (event.type === 'node/reset' && event.sharingChanged) this.forgetNode(event.nodeId)
+    if (event.type === 'node/reset') {
+      if (event.sharingChanged) this.forgetNode(event.nodeId)
+      else {
+        // A reset can skip changes while the stream reconnects.
+        const source = this.sources.get(event.nodeId)
+        if (source?.online) for (const [id, entry] of source.boards) void this.load(source, entry, id, event.nodeId)
+      }
+    }
     const nodeId = event.type === 'node/event' ? event.nodeId : undefined
     const update = event.type === 'node/event' ? event.event : event
     if (update.type !== 'tasks' && update.type !== 'tasks/delta') return
@@ -96,20 +125,22 @@ export class BoardStore {
   }
 
   private setProjects({ projects, online }: ProjectSource, nodeId?: string): void {
-    const source = this.sources.get(nodeId) ?? { online: false, boards: new Map<string, BoardEntry>() }
+    const source = this.sources.get(nodeId) ?? boardSource(false)
     this.sources.set(nodeId, source)
     const reconnected = online && !source.online
     source.online = online
     const visible = new Set(projects)
-    for (const id of source.boards.keys()) {
+    // A project discovered on demand can arrive before the overview includes it.
+    for (const id of source.listed) {
       if (visible.has(id)) continue
       source.boards.delete(id)
-      this.snapshots.set(boardKey(id, nodeId), undefined)
+      this.remove(id, nodeId)
     }
+    source.listed = visible
     for (const id of visible) {
       let entry = source.boards.get(id)
       if (entry === undefined) {
-        entry = { pending: [], loading: false }
+        entry = { pending: [] }
         source.boards.set(id, entry)
         if (online) void this.load(source, entry, id, nodeId)
       } else if (reconnected && (this.get(id, nodeId) === undefined || entry.pending.length > 0)) {
@@ -122,12 +153,20 @@ export class BoardStore {
     const source = this.sources.get(nodeId)
     if (source === undefined) return
     this.sources.delete(nodeId)
-    for (const id of source.boards.keys()) this.snapshots.set(boardKey(id, nodeId), undefined)
+    for (const id of source.boards.keys()) this.remove(id, nodeId)
   }
 
-  private async load(source: BoardSource, entry: BoardEntry, projectId: string, nodeId?: string): Promise<void> {
-    if (entry.loading) return
-    entry.loading = true
+  private remove(projectId: string, nodeId?: string): void {
+    if (this.get(projectId, nodeId) === undefined) return
+    this.snapshots.set(boardKey(projectId, nodeId), undefined)
+    for (const listener of this.listeners) listener(projectId, nodeId)
+  }
+
+  private load(source: BoardSource, entry: BoardEntry, projectId: string, nodeId?: string): Promise<void> {
+    return entry.loading ??= this.read(source, entry, projectId, nodeId)
+  }
+
+  private async read(source: BoardSource, entry: BoardEntry, projectId: string, nodeId?: string): Promise<void> {
     const through = entry.pending.at(-1)
     const current = () => this.sources.get(nodeId) === source && source.boards.get(projectId) === entry
     try {
@@ -155,7 +194,7 @@ export class BoardStore {
       entry.pending = entry.pending.slice(applied)
       this.publish(board, nodeId)
     } finally {
-      entry.loading = false
+      entry.loading = undefined
       const newest = entry.pending.at(-1)
       // An additional gap observed during the call may be newer than the reply.
       if (current() && source.online && newest !== undefined && newest !== through) {
@@ -173,6 +212,7 @@ export class BoardStore {
       board = { ...board, tasks }
     }
     this.snapshots.set(key, board)
+    if (tasks !== board.tasks) for (const listener of this.listeners) listener(board.projectId, nodeId)
   }
 }
 

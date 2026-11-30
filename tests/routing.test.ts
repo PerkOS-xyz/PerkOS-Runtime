@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, TASK_LEASE_TAKEOVER_MS, taskLease, taskLeaseExpired, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, TASK_LEASE_TAKEOVER_MS, taskLease, taskLeaseExpired, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 
 it('renews the lease time without advancing the ownership counter', () => {
   const initial = taskLease('owner', 3, 10_000)
@@ -114,6 +114,30 @@ it('filters stale project builder lists by the destination runtime’s access le
   const placing = { ...plan, statuses: { dest }, board: [task('new', { agentId: undefined, placement: { at: now } })] }
   expect(placeNew(placing)).toEqual([])
   expect(placeNew({ ...placing, project: { id: 'p', access: 'full' } })).toMatchObject([{ to: { nodeId: 'dest' } }])
+})
+
+it('moves an Ask-first task away from a computer whose assigned Grok is its only builder', () => {
+  const grok = { id: 'original', name: 'Grok', runtime: 'grok', accessLevels: ['ask', 'full'] as const, free: true }
+  const owner = status('owner', { builders: [grok], projects: { p: { folder: true, held: false, builders: [grok.id] } } })
+  const plan = input({ statuses: { owner, dest: status('dest') } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
+  expect(routeMoves({ ...plan, project: { id: 'p', access: 'full' } }).moves).toEqual([])
+})
+
+it('routes waiting work away from a computer that cannot read the project on GitHub', () => {
+  const blocked = status('owner', { projects: { p: { folder: true, held: false, builders: ['builder'], githubAccessBlocked: true } } })
+  const plan = input({ statuses: { owner: blocked, dest: status('dest') } })
+  expect(whyNot('owner', plan)).toBe('held there')
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
+})
+
+it('routes an expired lease even when the owner is answering and has capacity', () => {
+  const running = task('running', { status: 'In progress', dispatchState: 'working' })
+  const plan = input({
+    board: [running], expiredLeases: new Set([running.id]),
+    statuses: { owner: status('owner'), dest: status('dest') },
+  })
+  expect(routeMoves(plan).moves).toMatchObject([{ taskId: running.id, to: { nodeId: 'dest' }, rule: EXPIRED_TASK_LEASE_RULE }])
 })
 
 it.each(['editing files', 'running the project check'])('skips a destination whose only builder cannot perform %s', capability => {
