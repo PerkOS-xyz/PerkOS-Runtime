@@ -2950,7 +2950,10 @@ describe('agents working their tasks', () => {
       const attempt = ctx.work['inMergeLine'](approved, options => options.runAttempt!(merge, () => {}, waiting))
       if (state === 'open') {
         await expect(attempt).rejects.toBe(stopped)
-        expect(waiting).toHaveBeenCalledWith(expect.stringContaining(`held by ${earlier.code ?? earlier.id}`))
+        const holder = earlier.code ?? earlier.id
+        expect(waiting).toHaveBeenCalledExactlyOnceWith(`Waiting for the project merge turn (held by ${holder}).`, {
+          since: expect.any(Number), holder,
+        })
         expect(merge).not.toHaveBeenCalled()
       } else {
         await expect(attempt).resolves.toBeUndefined()
