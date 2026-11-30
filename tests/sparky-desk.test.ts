@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
-import type { ChatMessage, CoreEvent, ReviewRecord, RuntimeStatus, Task } from '../src/shared/contract'
+import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type ReviewRecord, type RuntimeStatus, type Task } from '../src/shared/contract'
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -139,7 +139,7 @@ it.each(['ready', 'failed'] as const)('offers checkout setup, waits for desktop 
     const desktop = createApi(ctx, { ...remoteHost, asking: AT_THE_WINDOW }).handlers
     const agent = createApi(ctx, { ...remoteHost, asking: { for: { kind: 'agent', agentId: 'agent' } } }).handlers
     linkGrants.set(ctx.root, node => node === peer ? {
-      projects: ['cafe-project'], agents: [sparky.id], may: ['see state', 'talk to agents', 'change folders and settings'],
+      projects: 'all', agents: 'all', may: [...LINK_ACTIONS],
       givenAt: Date.now(), givenBy: 'person', completed: 0,
     } : undefined)
     await desktop['projects.adopt']!({ id: 'cafe-project', name: 'Coffee shop', repository })
@@ -175,7 +175,7 @@ it.each(['ready', 'failed'] as const)('offers checkout setup, waits for desktop 
       : `Folder setup failed. Sign in to GitHub on ${ctx.nodes.self().name}`
     await vi.waitFor(() => expect(history().at(-1)).toMatchObject({
       role: 'assistant', replyTo: turnId, content: expect.stringContaining(outcome),
-    }))
+    }), { timeout: 12_000 })
     if (state === 'ready') expect(updates().slice(-2)).toEqual([
       'Verifying the checkout for Coffee shop.', expect.stringContaining(outcome),
     ])

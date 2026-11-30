@@ -49,7 +49,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
-import { linkCall, linkGrants } from './link-permission'
+import { grantedTaskChat, guestGrant, linkCall, linkGrants } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { cleanVector } from './core/oplog'
@@ -503,6 +503,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ? { kind: 'computer', nodeId: host.peer, ...(behind === undefined ? {} : { for: behind.for }) }
       : coordinate ? { kind: 'coordinator', name: host.device ?? 'a paired device' }
         : { kind: 'person', device: host.device ?? 'a paired device' }
+  const guest = () => guestGrant(ctx, host.peer)
+  const startsBy = () => guest() === undefined ? by : { ...by, projectOnlyKnowledge: true as const }
   /**
    * What this computer says to a linked one when it carries this client's call there: the person at the window,
    * or the paired device with what it may do. A linked computer's own call is never carried on.
@@ -1149,7 +1151,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
     },
     'projects.chat.history': (id, botId) => ctx.projectChat.history(text(id, 'project'), optionalText(botId, 'agent')),
-    'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent')),
+    'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent'), guest() !== undefined),
     'projects.chat.stop': (id, botId) => ctx.projectChat.stop(text(id, 'project'), optionalText(botId, 'agent')),
     'projects.chat.clear': (id, botId) => ctx.projectChat.clear(text(id, 'project'), optionalText(botId, 'agent')),
     // The person's own chat with Sparky. Its buttons are the window's own calls (approve, send back…), each under
@@ -1167,7 +1169,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.sparky.send': (id, message, spokenProposalId) => {
       const projectId = text(id, 'project')
       return ctx.sparkyDesk.send(projectId, text(message, 'message'), host.local, host.peer === undefined ? through() : null,
-        async () => (await readWorkload(projectId)).charts, proposalWindow, optionalText(spokenProposalId, 'proposal'))
+        async () => (await readWorkload(projectId)).charts, proposalWindow, optionalText(spokenProposalId, 'proposal'), undefined, undefined, guest() !== undefined)
     },
     'sparky.chat': (id, value, seconds = 120) => {
       workDevice(host)
@@ -1391,11 +1393,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.
     'tasks.start': async id => {
+      const from = startsBy()
       const task = ctx.projects.task(text(id, 'task'))
       if (task?.ownerNode !== undefined && !ctx.projects.owns(task)) {
         await ctx.projects.checkTaskComputer(task.projectId, task.ownerNode)
       }
-      return onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, by))
+      return onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, from))
     },
     'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
       ? ctx.work.stop(text(id, 'task'), by)
@@ -1408,8 +1411,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
-    'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
-    'tasks.sendBack': (id, note, request) => sendBack(id, note, by,
+    'tasks.note': (id, note, restart) => {
+      const from = startsBy()
+      return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
+    },
+    'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
       host.peer !== undefined && typeof request === 'object' && request !== null
         ? (request as { [LINKED_SEND_BACK]?: SendBackDelivery })[LINKED_SEND_BACK] : undefined),
@@ -1620,6 +1626,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const id = text(botId, 'agent')
       const words = text(message, 'message')
       const requestId = optionalText(messageId, 'message id')
+      const permission = guest()
+      if (permission !== undefined) {
+        const task = grantedTaskChat(ctx, permission, id)
+        if (task === undefined) throw new Error('This computer is not allowed to talk to agents here.')
+        return ctx.chats.sendTask(task, words, requestId)
+      }
       if (desktopPeer && SparkyDesk.asksForProjectFolder(words)) {
         const sparky = sparkyOf(ctx.bots.list())
         const grant = linkGrants.get(ctx.root)?.(host.peer!)
@@ -1632,7 +1644,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.chats.send(id, words, requestId)
     },
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
-    'chats.clear': botId => ctx.chats.clear(text(botId, 'agent')),
+    'chats.clear': botId => ctx.chats.clear(text(botId, 'agent'), { forgetSession: guest() === undefined }),
     'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
     'chats.pickFolder': async botId => {
       const chatId = text(botId, 'agent')
