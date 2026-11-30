@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
-import type { Project } from '../../shared/contract'
+import type { Project, Task } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
 import { isShotManifestPath } from './proof-manifest'
 import { protectedPath } from './task-files'
@@ -181,6 +181,12 @@ export function suggestedScopeFiles(prompt: string, folder: string, project?: Pr
   const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
   return line === undefined ? [] : prosePaths(line).filter(path =>
     scopePath(folder, path) !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
+}
+
+/** Keep the board's scope, or seed it from the brief when it has no allowed list yet. */
+export function scopeWithAdditions(task: Pick<Task, 'files' | 'prompt'>, added: readonly string[], folder: string, project: Project): string[] {
+  const existing = task.files?.length ? task.files : suggestedScopeFiles(task.prompt, folder, project)
+  return [...new Set([...existing, ...added])]
 }
 
 function proseScopePaths(answer: string): string[] | undefined {
