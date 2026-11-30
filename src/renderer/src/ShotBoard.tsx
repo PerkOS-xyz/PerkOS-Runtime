@@ -91,6 +91,7 @@ const modelShot = shotOptions.get('shot') === 'board' && shotOptions.get('chat')
 if (modelShot) Object.assign(agents[1]!, { runtime: 'codex', observedRuntime: { model: 'gpt-6.2-sol', modelSource: 'reported' } } satisfies Partial<Bot>)
 const waitShot = shotOptions.get('shot') === 'desk-sparky' && density === 'full'
 const idleBuildersShot = shotOptions.has('idleBuilders')
+const blockedWaitsShot = shotOptions.has('blockedWaits')
 const idleShot = idleBuildersShot || !activeBoard && shotOptions.get('shot') === 'board' && shotOptions.get('chat') === 'closed' && !density
 const shotCrews = crews.map(crew => ({ ...crew, offline: !density && crew.offline, runtimes: [{ id: 'builtin', state: 'ready' as const }] }))
 if (!activeBoard && shotOptions.get('shot') === 'board' && density === 'full' && shotOptions.get('chat') === 'open') {
@@ -265,11 +266,18 @@ if (notificationsShot) {
   })
   messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
 }
-const attention = needsYou(project, tasks, messages)
+let attention = needsYou(project, tasks, messages)
 if (idleShot) {
   tasks[0]!.parents = [tasks[4]!.id]
   Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
   Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
+}
+if (blockedWaitsShot) {
+  Object.assign(tasks[4]!, { code: 'TASK-797', name: 'Update the build scope', status: 'Backlog',
+    dispatchState: 'held', error: 'The builder needs more files.' })
+  Object.assign(tasks[2]!, { status: 'Backlog', parents: [tasks[0]!.id] })
+  Object.assign(tasks[5]!, { status: 'Backlog', dispatchState: undefined, parents: [tasks[2]!.id] })
+  attention = needsYou(project, tasks, messages, { includeLargeBlockers: true })
 }
 if (idleBuildersShot) project.merger = { nodeId: 'merge', agentId: agents[0]!.id, name: agents[0]!.name }
 const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [

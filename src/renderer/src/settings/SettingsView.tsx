@@ -20,6 +20,13 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 import { readToastPref, subscribeToastPref, writeToastPref } from '../toast-pref'
 
 const toastLabel = 'Notices inside the app'
+const keepAwakeLabel = 'Keep this computer awake while working'
+
+declare global {
+  interface Window {
+    runtimePower?: { keepAwake(enabled?: boolean): Promise<boolean> }
+  }
+}
 
 export type { SettingsTab } from './SettingsShell'
 
@@ -134,6 +141,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
+        ...(window.runtimePower || shot ? [{ names: [keepAwakeLabel], content: <KeepAwakeSetting shot={shot} /> }] : []),
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
       models: [{
@@ -164,6 +172,34 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: null }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
     }} />
+}
+
+function KeepAwakeSetting({ shot }: { shot?: boolean }) {
+  const [enabled, setEnabled] = useState<boolean | undefined>(shot ? true : undefined)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const showError = (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure))
+  useEffect(() => { void window.runtimePower?.keepAwake().then(setEnabled, showError) }, [])
+  const save = async (value: boolean): Promise<void> => {
+    const power = window.runtimePower
+    if (!power) return
+    setSaving(true)
+    setError('')
+    try {
+      setEnabled(await power.keepAwake(value))
+    } catch (failure) {
+      showError(failure)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <div>
+    <SettingRow label={keepAwakeLabel}
+      help="Prevent sleep during builds, reviews, merge checks and merges, or while this computer routes or merges a project with open tasks. The screen can still sleep.">
+      <SettingSwitch label={keepAwakeLabel} checked={enabled} disabled={saving} onChange={value => void save(value)} />
+    </SettingRow>
+    {error && <p className="error-line" role="alert">{error}</p>}
+  </div>
 }
 
 /**

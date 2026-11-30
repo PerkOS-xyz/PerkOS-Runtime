@@ -97,7 +97,7 @@ export function settledBy(message: Asked, find: (taskId: string) => Known | unde
     const parent = find(parentId)
     if (parent === undefined) return 'The task it waited for was deleted.'
     if (parent.status === 'Done') return `${named(parent)} is done, so ${named(task)} can start.`
-    return parent.status === 'Review' ? undefined : `${named(parent)} is no longer stuck in Review.`
+    return message.action.blockerId !== undefined || parent.status === 'Review' ? undefined : `${named(parent)} is no longer stuck in Review.`
   }
   // Messages written before `review` existed: these two kinds are only asked in Review.
   const inReview = message.review === true || message.action?.kind === 'review-again' || noticeKind(message) === 'rounds'

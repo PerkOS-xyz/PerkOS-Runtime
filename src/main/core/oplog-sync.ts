@@ -9,7 +9,7 @@
  * It runs when a link opens, when either node takes on or drops a project, and
  * every few minutes for every shared scope, and for one scope when it changes
  * here or on the other node. What arrives from
- * one node is sent on to the others in the next sync.
+ * one node is sent on to the others in the next sync with the author's proof intact.
  */
 import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -203,7 +203,7 @@ export class OplogSync extends Service {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
     }, () => this.ctx.oplog.vector(scope), ops => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops))
+      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId)
       add(report.pulled, taken)
       return taken
     })

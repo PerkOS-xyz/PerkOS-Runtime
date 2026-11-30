@@ -1,6 +1,7 @@
 import { taskScope } from './task-scope'
 import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { readThemeTemplate } from '../../shared/theme-template-file'
+import { waitNote } from '../../shared/file-waits'
 import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
@@ -30,6 +31,7 @@ import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -341,7 +343,7 @@ export class Projects extends Service {
   private readonly reviewsRead = new Map<string, ReviewIndex>()
   private verdictCache?: { snapshots: TaskReview[][]; history: ReviewerVerdicts }
   /** Each board's shared settings (runs on its own, allowed commands) as last told, so a change reaches the window. */
-  private readonly settings = new Map<string, BoardProject>()
+  private readonly settings = new Map<string, { project: BoardProject; folderOrigin: string | undefined }>()
   private readonly projectReads = new Map<string, { saved: SavedProject; project: BoardProject }>()
   private readonly projectSettings = new Map<string, BoardFields | undefined>()
   private readonly cycleReads = new Map<string, ReturnType<Projects['cycles']>>()
@@ -447,11 +449,13 @@ export class Projects extends Service {
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
       const project = this.project(projectId)
-      if (project && !isDeepStrictEqual(this.settings.get(projectId), project)) {
-        this.settings.set(projectId, project)
-        ctx.emit('projects/changed', this.list())
-      }
+      const previous = this.settings.get(projectId)
       if (!project) this.settings.delete(projectId)
+      else if (previous?.project !== project) {
+        const settings = { project, folderOrigin: this.folderOrigin(projectId) }
+        this.settings.set(projectId, settings)
+        if (!isDeepStrictEqual(previous, settings)) ctx.emit('projects/changed', this.list())
+      }
       if (touched?.some(field => field.entity === PROJECT && ['folderOrigin', 'repository', 'plainFolderHost'].includes(field.field))) ctx.emit('projects/folder', projectId)
     })
     for (const id of new Set([...this.items.map(project => project.id), ...ctx.oplog.scopes().flatMap(scope => scopeProject(scope) ?? [])])) {
@@ -609,12 +613,15 @@ export class Projects extends Service {
     const desk = this.desk(project.id)
     const takeover = this.takeoverSettings(project.id, router?.nodeId, merger?.nodeId, desk.team)
     const theme = this.projectTheme(project.id)
-    const excluded = this.sharedSettings(project.id)?.['excludedBuildNodes']
+    const settings = this.sharedSettings(project.id)
+    const excluded = settings?.excludedBuildNodes
     const excludedBuildNodes = Array.isArray(excluded) ? excluded.filter((id): id is string => typeof id === 'string') : []
-    const excludedAgents = this.sharedSettings(project.id)?.['excludedBuildAgents']
+    const excludedAgents = settings?.excludedBuildAgents
     const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
-    const excludedReviewAgents = this.sharedSettings(project.id)?.['excludedReviewAgents']
-    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.sharedSettings(project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.sharedSettings(project.id)?.['fixStoppedTasks'] === true, learnAlone: this.sharedSettings(project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.sharedSettings(project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
+    const excludedReviewAgents = settings?.excludedReviewAgents
+    project.cleanupFinishedTasks = settings?.cleanupFinishedTasks !== false
+    project.cleanupGraceHours = isCleanupGraceHours(settings?.cleanupGraceHours) ? settings.cleanupGraceHours : DEFAULT_CLEANUP_GRACE_HOURS
+    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: settings?.rebalanceWaiting !== false, fixStoppedTasks: settings?.fixStoppedTasks === true, learnAlone: settings?.learnAlone !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(settings?.key) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
   }
 
   /** Resolve the saved orders or the shared defaults for project settings and failover. */
@@ -1332,13 +1339,21 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
     const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
     const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
+    if (patch.cleanupFinishedTasks !== undefined) {
+      if (typeof patch.cleanupFinishedTasks !== 'boolean') throw new Error('Choose whether to clean up finished tasks.')
+      shared.cleanupFinishedTasks = patch.cleanupFinishedTasks
+    }
+    if (patch.cleanupGraceHours !== undefined) {
+      if (!isCleanupGraceHours(patch.cleanupGraceHours)) throw new Error('Enter a whole number of hours, 0 or more.')
+      shared.cleanupGraceHours = patch.cleanupGraceHours
+    }
     for (const field of takeoverOrders) {
       if (patch[field] === undefined) continue
       const order = readTakeoverOrder(patch[field])
@@ -1840,6 +1855,7 @@ export class Projects extends Service {
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan({ ...draft, parents }),
+      ...(draft.waitNote ? { notes: [waitNote(id, draft.waitNote, now)] } : {}),
       ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),

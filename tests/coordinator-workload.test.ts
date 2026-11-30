@@ -47,6 +47,17 @@ it('reports idle builder slots and the groups of cards that are waiting', async 
     const notice = api.handlers['home.workload']!
     expect(await notice('project')).toHaveProperty('idleNotice',
       'Nothing is ready to build. 1 task waits for another task. 1 project alert. Studio is reserved for merges and merge checks.')
+    const blocker = { id: 'blocker', projectId: 'project', code: 'TASK-797', name: 'Needs more files', status: 'Backlog', dispatchState: 'held' }
+    tasks.push(blocker, ...['blocker', 'wait-0', 'wait-1', 'wait-2'].map((parent, i) => ({
+      id: 'wait-' + i, projectId: 'project', status: 'Backlog', parents: [parent],
+    })))
+    const reason = 'TASK-797 Needs more files · 4 tasks wait behind it. Nothing is ready to build.'
+    expect(await notice('project')).toMatchObject({
+      idleReason: reason,
+      idleNotice: expect.stringMatching(/^TASK-797 Needs more files · 4 tasks wait behind it\./),
+      computers: [{ id: local.id, idleReason: reason }, { id: remote.id }],
+    })
+    tasks.splice(-5)
     otherTasks.push({ id: 'other-approval', status: 'Review' })
     expect(await notice()).toHaveProperty('idleNotice',
       'Nothing is ready to build. 1 task waits for another task. 2 project alerts. Studio is reserved for merges and merge checks for Runtime changes.')

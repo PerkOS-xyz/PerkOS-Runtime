@@ -28,7 +28,7 @@ import { DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, editedSinceReview, wai
 import { sparkyOf } from '../../shared/setup'
 import { wasMerged } from '../../shared/leftover'
 import { ASKED, ASKED_AGAIN } from '../../shared/sparky-notes'
-import { isStoppedTask } from '../../shared/needs-you'
+import { canOfferDropWait, isStoppedTask, MANY_WAITING_TASKS, stoppedTaskWaiters, waitingTasksLine } from '../../shared/needs-you'
 import { splitParts } from '../../shared/tasks'
 import type { Initiator } from '../../shared/initiator'
 import { git, type TaskPushRepair } from './git'
@@ -431,15 +431,28 @@ export class Repair extends Service {
     if (coordinator === undefined) return
     const projectIds = new Set(projects.map(project => project.id))
     const times = new Map<string, Map<string, number>>()
+    const sinceStopped = (task: Task): number | undefined => {
+      let inProject = times.get(task.projectId)
+      if (inProject === undefined) {
+        inProject = this.stopTimes(task.projectId)
+        times.set(task.projectId, inProject)
+      }
+      return inProject.get(task.id)
+    }
     const version = this.version()
     for (const project of projects) {
-      const board = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
+      const tasks = this.ctx.projects.board(project.id)
+      const board = new Map(tasks.map(task => [task.id, task]))
+      const waiters = stoppedTaskWaiters(tasks)
+      const large = [...waiters].filter(([, children]) => children.size >= MANY_WAITING_TASKS)
+        .sort(([, a], [, b]) => b.size - a.size)
       const open = new Map(coordinator.messages(project.id).filter(message => message.from === self && message.ok !== true
         && message.kind === 'question' && message.to === 'person' && message.taskId !== undefined
         && (message.action?.kind === 'drop-wait' || (message.action === undefined && message.text.startsWith(WAIT_QUESTION))))
         .map(message => [message.taskId, message]))
       for (const task of board.values()) {
-        if (task.ownerNode !== self) continue
+        const waitingHere = task.ownerNode === self
+        if (!waitingHere && (task.ownerNode ?? task.createdOn) !== self) continue
         const question = open.get(task.id)
         const canAsk = project.selfRepair !== false && task.status === 'Backlog'
           && (Boolean(task.parents?.length) || Boolean(task.outsideWaits?.length))
@@ -457,26 +470,44 @@ export class Repair extends Service {
         }
         const stopped = targets.filter(({ parent }) => isStoppedTask(parent)
           && (parent.dispatchState !== 'held' || splitParts(parent, this.ctx.projects.board(parent.projectId)).length === 0))
+        const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+        const offer = canAsk ? large.flatMap(([blockerId, children]) => {
+          const blocker = board.get(blockerId)!
+          return targets.flatMap(({ parent }) => {
+            if (parent.projectId !== project.id || !canOfferDropWait(task, parent, blockerId, children)) return []
+            const since = sinceStopped(blocker) ?? blocker.statusAt ?? blocker.updatedAt
+            const signature = repairSignature(task.id, 'drop-blocked-wait', parent.id, blockerId, String(since))
+            return repair.done.includes(signature) ? [] : [{ blocker, parent, count: children.size, signature, since }]
+          })
+        })[0] : undefined
         if (question !== undefined) {
           const action = question.action
-          if (stopped.some(({ parent, name }) => action?.kind === 'drop-wait' ? parent.id === action.parentId : question.text === waitQuestion(name))) continue
-          coordinator.close(project.id, question.id, 'The task no longer waits on that stop.')
+          if (action?.kind === 'drop-wait' && action.blockerId !== undefined) {
+            const parent = board.get(action.parentId)
+            if (parent !== undefined && canOfferDropWait(task, parent, action.blockerId, waiters.get(action.blockerId))) continue
+          } else if (offer === undefined && stopped.some(({ parent, name }) =>
+            action?.kind === 'drop-wait' ? parent.id === action.parentId : question.text === waitQuestion(name))) continue
+          coordinator.close(project.id, question.id, offer === undefined ? 'The task no longer waits on that stop.' : 'Sparky updated the offer.')
         }
-        if (!canAsk || stopped.length === 0) continue
-        const repair = task.repair?.version === version ? task.repair : this.fresh(version, task.repair)
+        if (offer !== undefined) {
+          const { blocker, parent, count, signature, since } = offer
+          const title = blocker.code ?? blocker.name
+          this.askPerson(task, repair, signature, `${title} is stopped and ${waitingTasksLine(count)}. Drop the wait for ${parent.code ?? parent.name}?`,
+            { kind: 'drop-wait', label: 'Drop the wait', parentId: parent.id, blockerId: blocker.id },
+            'The two tasks list no shared files. Keep the wait if this task needs the other task’s result.',
+            { reason: 'waits behind a task holding several others', since })
+          continue
+        }
+        if (!waitingHere || !canAsk || stopped.length === 0) continue
         for (const { parent, name } of stopped) {
-          let inProject = times.get(parent.projectId)
-          if (inProject === undefined) {
-            inProject = this.stopTimes(parent.projectId)
-            times.set(parent.projectId, inProject)
-          }
-          const since = inProject.get(parent.id)
+          const since = sinceStopped(parent)
           if (since === undefined || now - since < PARENT_STUCK_MS) continue
           const signature = repairSignature(task.id, 'drop-wait', parent.id, String(since))
           if (repair.done.includes(signature) || repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id))
             || (task.repair !== undefined && repair.done.includes(repairSignature(task.id, 'drop-wait', parent.id, task.repair.version)))) continue
           // The existing button removes same-project waits on tasks in Review.
           const canDrop = parent.projectId === project.id && parent.status === 'Review'
+            && (waiters.get(parent.id)?.size ?? 0) < MANY_WAITING_TASKS
           const reason = parent.dispatchState === 'failed' || parent.dispatchState === 'held' ? parent.error : parent.reviewNotice
           this.askPerson(task, repair, signature,
             canDrop ? `Waits for ${name}, stuck in Review for ${hours(now - since)}` : waitQuestion(name),

@@ -17,6 +17,7 @@ import { buildStatus, formatBuildVersion, latestKnownBuild, updateWaitLine, wait
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
 import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
+import { statedWaitReason } from '../../shared/file-waits'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
 import { needsYou } from '../../shared/needs-you'
@@ -340,7 +341,7 @@ function approved(task: Task | undefined): boolean {
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
 type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
-type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart; outsideWaits?: number[] }
+type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart & { waitReasons?: Record<string, string> }; outsideWaits?: number[] }
 type DelegateEntries = ReturnType<typeof parseDeskHomeActions>
 type DelegateRejection = { reason: string; label?: string }
 type DelegateResult = {
@@ -363,7 +364,7 @@ function delegateActionLabel(raw: unknown): string {
   return JSON.stringify({ kind: label(kind), key: label(key), name: label(name), task: label(task) })
 }
 
-function readDelegateReply(reply: string, existing: boolean) {
+function readDelegateReply(reply: string, existing: boolean, request: string) {
   const { text, json } = splitProposal(reply)
   const actions: ProposedAction[] = []
   const rejected: DelegateRejection[] = []
@@ -377,7 +378,7 @@ function readDelegateReply(reply: string, existing: boolean) {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50) throw new Error('Propose 1 to 50 actions.')
   for (const item of raw) {
     try {
-      const [action] = parseDeskActions(JSON.stringify([item]))
+      const [action] = parseDeskActions(JSON.stringify([item]), request)
       if (action === undefined || (existing
         ? action.kind !== 'update' && action.kind !== 'send-back' && action.kind !== 'note'
         : action.kind !== 'create')) {
@@ -419,14 +420,23 @@ function mergeDelegateRetry(kept: ProposedAction[], held: ProposedAction[], retr
     }
     if (held.includes(match)) {
       const waits = action.waits ?? match.waits
-      replacements.set(match, { ...action, ...(match.key !== undefined && { key: match.key }), ...(waits !== undefined && { waits }) })
+      const waitReasons = action.waits === undefined ? match.waitReasons : action.waitReasons
+      replacements.set(match, { ...action, ...(match.key !== undefined && { key: match.key }),
+        ...(waits !== undefined && { waits }), ...(waitReasons !== undefined && { waitReasons }) })
     }
   }
   const revised = [...replacements.values(), ...added]
   for (const action of revised) {
-    if ('waits' in action && action.waits !== undefined) action.waits = action.waits.map(ref => aliases.get(ref) ?? ref)
+    renameActionWaits(action, ref => aliases.get(ref) ?? ref)
   }
   return [...held.map(action => replacements.get(action) ?? action), ...added]
+}
+
+function renameActionWaits(action: ProposedAction, rename: (ref: string) => string): void {
+  if ('waits' in action && action.waits !== undefined) action.waits = action.waits.map(rename)
+  if (action.kind === 'create' && action.waitReasons !== undefined) {
+    action.waitReasons = Object.fromEntries(Object.entries(action.waitReasons).map(([ref, reason]) => [rename(ref), reason]))
+  }
 }
 
 function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, used: Set<string>): void {
@@ -454,7 +464,7 @@ function namespaceDelegateKeys(actions: ProposedAction[], delegateKey: string, u
   const rename = (ref: string) => keys.get(ref) ?? ref
   for (const action of actions) {
     if (action.kind === 'create' && action.key !== undefined) action.key = rename('@' + action.key).slice(1)
-    if ('waits' in action && action.waits !== undefined) action.waits = action.waits.map(rename)
+    renameActionWaits(action, rename)
     if ('task' in action) action.task = rename(action.task)
     if ('parent' in action) action.parent = rename(action.parent)
   }
@@ -1883,7 +1893,7 @@ export class SparkyDesk extends Service {
             questionSignal.throwIfAborted()
             const reply = await untilStopped(work.consult(question, questionSignal), questionSignal)
             questionSignal.throwIfAborted()
-            return readDelegateReply(reply, existing)
+            return readDelegateReply(reply, existing, request)
           } catch (error) {
             questionSignal.throwIfAborted()
             return { text: '', actions: [], rejected: [{ reason: error instanceof Error ? error.message : String(error) }] }
@@ -1979,12 +1989,15 @@ export class SparkyDesk extends Service {
         return tasks
       })
       if (blocked) return last
-      const keys = new Set(actions.flatMap(({ action }) => action.kind === 'create' && action.key !== undefined ? ['@' + action.key] : []))
-      const waitedFor = new Set(actions.flatMap(({ action }) => action.kind === 'create' ? action.waits ?? [] : []))
-      for (const row of actions) {
+      const checked = part === undefined || actions.length === 0 ? []
+        : this.check(this.projectOf(entries[index]!.projectId), actions.map(row => row.action), peers, undefined, true)
+      const keys = new Set(checked.flatMap(row => row.creates ?? []))
+      const parents = checked.map(({ call }) => call[0] === 'tasks.create' ? call[1].parents ?? [] : [])
+      const waitedFor = new Set(parents.flat())
+      for (const [actionIndex, row] of actions.entries()) {
         const { action } = row
-        if (!incomplete && action.kind === 'create' && (action.key === undefined || !waitedFor.has('@' + action.key))) last.push(rows.length)
-        const first = action.kind === 'create' && !action.waits?.some(wait => keys.has(wait))
+        if (!incomplete && action.kind === 'create' && !waitedFor.has(checked[actionIndex]?.creates ?? '')) last.push(rows.length)
+        const first = action.kind === 'create' && !parents[actionIndex]?.some(wait => keys.has(wait))
         if (first && outsideWaits.length > 20) {
           throw new Error(part!.name + ' would need more than 20 outside waits per task. Ask Sparky to split the request.')
         }
@@ -2007,7 +2020,7 @@ export class SparkyDesk extends Service {
     const sendBack = candidates.length === 1 ? candidates[0] : undefined
     if (retry === undefined && json === undefined && sendBack === undefined) return { ...message, content: text }
     const replyText = retry === undefined ? text : ''
-    const parse = (json: string) => home ? { entries: parseDeskHomeActions(json) } : { actions: parseDeskActions(json) }
+    const parse = (json: string) => home ? { entries: parseDeskHomeActions(json, request) } : { actions: parseDeskActions(json, request) }
     let firstReason: string | undefined
     try {
       if (retry === undefined && json === undefined) throw new Error('A send-back needs a note for the builder.')
@@ -2057,7 +2070,7 @@ export class SparkyDesk extends Service {
         ? { actions, cycleId: this.projectOf(scope).currentCycleId }
         : { actions, targets: homeActions.map(({ projectId, delegate, outsideWaits }) => ({
           projectId, cycleId: this.projectOf(projectId).currentCycleId,
-          ...(delegate && { delegate: { key: delegate.key, brief: delegate.brief } }),
+          ...(delegate && { delegate: { key: delegate.key, brief: delegate.brief, ...(outsideWaits && { waitReasons: delegate.waitReasons }) } }),
           ...(outsideWaits && { outsideWaits }),
         })), ...(homeActions.some(row => row.delegate) && { request }) }
       const byProject = new Map<string, ProposedAction[]>()
@@ -2119,7 +2132,13 @@ export class SparkyDesk extends Service {
           byProject.set(projectId, names)
         }
         for (const [projectId, names] of byProject) {
-          checked[index]!.details.push('Waits for ' + this.requestProjectName(projectId) + ': ' + names.join(', '))
+          const key = plan.targets!.find(each => each.projectId === projectId)?.delegate?.key
+          const quote = key === undefined ? undefined : target.delegate?.waitReasons?.['@' + key]
+          const reason = 'Waits for ' + this.requestProjectName(projectId) + ': ' + names.join(', ')
+            + (quote === undefined ? '' : ' · ' + statedWaitReason(quote))
+          const { details, call } = checked[index]!
+          details.push(reason)
+          if (call[0] === 'tasks.create') call[1].waitNote = [call[1].waitNote, reason].filter(Boolean).join('\n')
         }
       }
       const displayed = parsed.entries?.some(entry => entry.delegate !== undefined)
