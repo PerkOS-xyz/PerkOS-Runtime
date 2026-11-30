@@ -1440,6 +1440,22 @@ it.each([
   } finally { await ctx.fiber.dispose() }
 })
 
+it('hands in a builder answer that requests scope for proof captures only', async () => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Update the setting')
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const judge = vi.spyOn(ctx.work, 'consult')
+    const answer = JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots.json', '.perkos/proof/shots/01-TASK-1.json'] })
+    reply = async function* () { yield answer }
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+    expect(ctx.projects.task(item.id)).toMatchObject({ files: ['shared.ts'], result: answer })
+    expect(ctx.projects.task(item.id)?.scopeRetried).toBeUndefined()
+    expect(judge).not.toHaveBeenCalled()
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each([5, 8])('offers all %i migration files after the builder names two', async count => {
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })

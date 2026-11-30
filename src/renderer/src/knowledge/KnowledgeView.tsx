@@ -8,6 +8,7 @@ import { BrainGraph, type BrainScope } from './BrainGraph'
 import { HomeCardFrame } from '../home/HomeCard'
 import { categoryHue } from './categories'
 import { KnowledgeSummary } from './KnowledgeSummary'
+import { useOnDevice } from '../remote/device'
 
 export { categoryHue }
 
@@ -70,6 +71,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   /** Show the summary in the Home card and open the knowledge panel on request. */
   onBrowse?: () => void
 }) {
+  const onDevice = useOnDevice()
   const [mode, setMode] = useState<'brain' | 'list'>('brain')
   const [satellites, setSatellites] = useState<BrainScope[]>([])
   const [overview, setOverview] = useState('')
@@ -82,6 +84,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [accepting, setAccepting] = useState(false)
   /** The handbook Sparky is given about this app, shown as it is: it comes with the app and is not a note. */
   const [about, setAbout] = useState(false)
 
@@ -185,6 +188,23 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       load()
     }, (failure: unknown) => setError(reason(failure)))
   }
+  const accept = async (note: KnowledgeNote, revision: string): Promise<void> => {
+    setAccepting(true)
+    setError(undefined)
+    try {
+      const accepted = await window.perkos.knowledge.accept(note.scopeId, note.id, revision)
+      setOpen(current => current === note ? accepted : current)
+      load()
+    } catch (failure) {
+      setError(reason(failure))
+    } finally {
+      setAccepting(false)
+    }
+  }
+  const pendingRevision = open?.review?.pendingRevision
+  const computer = open?.review?.computer
+  const noteSource = open?.review === undefined ? sourceLabel(open?.source)
+    : computer === undefined ? 'Previously synced · origin unknown' : `Synced from ${computer.name ?? computer.id}`
 
   const chip = (category: string, count: number) => (
     <button
@@ -270,7 +290,8 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
             <button type="button" className="kn-back" onClick={() => setOpen(undefined)}><ArrowLeft aria-hidden="true" />{onBrowse === undefined ? 'All notes' : 'Back to summary'}</button>
             <span className="kn-note-category"><i aria-hidden="true" />{open.category}</span>
             <h3>{open.title}</h3>
-            <p className="kn-note-meta">{sourceLabel(open.source)} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
+            <p className="kn-note-meta">{noteSource} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
+            {pendingRevision !== undefined && <p className="kn-note-meta">Agents on this computer see this note as quoted information until you accept this version.</p>}
             <div className="kn-note-body"><AnswerText text={readable(open.body.trim())} /></div>
             {RELATIONSHIPS.map(([key, heading]) => {
               const targets = (open[key] ?? []).flatMap(target => {
@@ -301,6 +322,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
               )
             })}
             <footer className="kn-note-actions">
+              {pendingRevision !== undefined && !onDevice && <button type="button" className="primary" disabled={accepting} onClick={() => void accept(open, pendingRevision)}>Accept note</button>}
               <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, title: open.title, category: open.category, body: open.body })}><PencilLine aria-hidden="true" />Edit</button>
               {confirmDelete
                 ? (
@@ -360,7 +382,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                   <li key={note.id} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
                     <button type="button" onClick={() => read(note)}>
                       <span className="kn-fact">{note.excerpt === '' ? note.title : note.excerpt}</span>
-                      <span className="kn-fact-kind"><i aria-hidden="true" />{note.category} · {note.title}</span>
+                      <span className="kn-fact-kind"><i aria-hidden="true" />{note.category} · {note.title}{note.review?.pendingRevision !== undefined && ' · Awaiting acceptance'}</span>
                     </button>
                   </li>
                 ))}
@@ -411,7 +433,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                             <span className="kn-row-title">{note.title}</span>
                             {note.excerpt !== '' && <span className="kn-row-excerpt">{note.excerpt}</span>}
                           </span>
-                          <span className="kn-row-meta">{note.category} · {ago(note.updatedAt)}</span>
+                          <span className="kn-row-meta">{note.category} · {note.review?.pendingRevision === undefined ? ago(note.updatedAt) : 'Awaiting acceptance'}</span>
                         </button>
                       </li>
                     ))}

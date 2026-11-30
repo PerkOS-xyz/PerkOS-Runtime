@@ -1,3 +1,4 @@
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -111,7 +112,7 @@ it('cancels an older Home Inbox proposal after restart and preserves unrelated p
     const { handlers, dispose } = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
     ctx.effect(() => dispose)
     const api = buildApi(async <T>(method: string, ...args: unknown[]) => handlers[method]!(...args) as T, () => () => {})
-    const handle = createInboxActionHandler({ api, refresh: () => {}, atWindow: () => true })
+    const handle = createInboxActionHandler({ api, boards: new BoardStore(api.tasks.snapshot), refresh: () => {}, atWindow: () => true })
     const cancel = (row: InboxProposal) => handle(row, {
       id: 'cancel', label: 'Cancel', decision: {
         kind: 'proposal', nodeId: localId, chatId: row.chatId, proposalId: row.proposalId, accept: false,
