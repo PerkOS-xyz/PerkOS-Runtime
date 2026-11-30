@@ -3789,6 +3789,20 @@ it('shows a part reviewer the original whole-task Done when', async () => {
   expect(reviewPrompt(evidence, evidence.diff)).toContain('The whole task was done when: ' + splitFrom.acceptance)
 })
 
+it('tells a part reviewer the board’s allowed files replace the whole task’s file list', async () => {
+  const ctx = await machine(); const { task: t } = task(ctx)
+  const splitFrom = { name: 'Whole change', prompt: 'Files: `src/a.ts`. Change only the files named here and their tests.' }
+  const diff = ['diff --git a/src/a.ts b/src/a.ts', '+a', 'diff --git a/src/oplog.ts b/src/oplog.ts', '+b', 'diff --git a/src/other.ts b/src/other.ts', '+c'].join('\n')
+  const prompt = reviewPrompt({ ...t, splitFrom, files: ['src/a.ts', 'src/oplog.ts', 'src/unused.ts'] }, diff)
+  const evidence = JSON.parse(prompt.split('\n\n').find(part => part.startsWith('{'))!)
+  expect(evidence.allowedFiles).toEqual(['src/a.ts', 'src/oplog.ts'])
+  expect(prompt).toContain('Never send the work back for changing a file in allowedFiles.')
+  // A rendered prompt carries the list without the board's own, and keeps the rule.
+  expect(reviewPrompt(evidence, evidence.diff)).toContain('Never send the work back for changing a file in allowedFiles.')
+  // A task with no board list keeps today's prompt.
+  expect(reviewPrompt({ ...t, splitFrom }, diff)).not.toContain('allowedFiles')
+})
+
 
 it('journals one run per build, review, chat and coordinator turn and links usage to the run', async () => {
   const ctx = await machine()

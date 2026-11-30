@@ -7452,7 +7452,11 @@ interface ReviewPartContext {
 type ReviewEvidence = Omit<Task, 'proof'> & {
   proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution
   scopeChanges?: Array<{ file: string; path: string }>
+  /** The changed files on the board's allowed list, as a rendered review prompt carries them. */
+  allowedFiles?: string[]
 }
+
+const ALLOWED_FILES_RULE = 'allowedFiles names the changed files that are on the board’s allowed list for this task. The board’s list is the file scope: it replaces any file list, or any rule to change only the files named, in the task text or in the whole task’s text. Never send the work back for changing a file in allowedFiles.'
 
 function reviewScopeBasis(task: Pick<Task, 'files'>): string {
   return createHash('sha256').update(JSON.stringify(task.files ?? [])).digest('hex')
@@ -7713,6 +7717,10 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
     ? [{ label: line.label, view: line.capture?.shot.view, size: line.capture?.shot.size, reason: line.captureToolFailure }]
     : []) : []
   const scopeChanges = task.scopeChanges?.filter(change => !part || part.files.includes(change.path)) ?? []
+  // The board's list is the scope. A reviewer without it judges by any file list in the task text, which a widened
+  // task or a part of a split task outgrows (TASK-805 went back three times for files its list allowed).
+  const allowedList = new Set(task.files ?? task.allowedFiles ?? [])
+  const allowedFiles = allowedList.size === 0 ? [] : diffFiles(diff).map(({ file }) => file).filter(file => allowedList.has(file))
   const evidence = {
     ...(uncounted ? { uncountedReviews: [uncounted.id], reviews: [{ id: uncounted.id, finishedAt: uncounted.finishedAt, reasons: uncounted.reasons }] } : {}),
     name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
@@ -7720,6 +7728,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
     ...(task.resolution === undefined ? {} : { resolution: task.resolution }),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
     ...(scopeChanges.length ? { files: task.files, scopeChanges } : {}),
+    ...(allowedFiles.length ? { allowedFiles } : {}),
     result: task.result?.slice(0, 12_000), blockedProof: task.blockedProof,
     proof: typeof task.proof === 'string' ? task.proof : (task.proof ?? []).map(({ status, label, command, note, at, image, ownFailedFiles, untouchedFailedFiles, timedOut, computer }) => ({ status, label, command, note, at, ownFailedFiles, untouchedFailedFiles, timedOut, computer, ...(image ? { image: { name: image.name, width: image.width, height: image.height } } : {}) })),
     ...(part === undefined ? {} : { reviewPart: part }),
@@ -7737,6 +7746,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
       : `${task.resolution.reviewer} approved the rest of this change on ${new Date(task.resolution.at).toISOString().slice(0, 10)} and it has not changed. Main changed the same lines, and the builder resolved the conflicts in ${task.resolution.files.join(', ')}. The diff holds only those files: first against main, then against the approved change. Check only whether the approved change and main's change both still work in those files, and send back only for a problem in the resolution.`,
     ...(part === undefined ? [] : [`Review part ${part.index} of ${part.total}. Judge the supplied changes against the task. Check result claims and tests relevant to this part. Other parts will be reviewed separately, so an omission from this part alone is not a defect.`]),
     ...(task.splitFrom === undefined ? [] : [`Part of: ${task.splitFrom.name}. The whole task was: ${task.splitFrom.prompt}`, ...(task.splitFrom.acceptance === undefined ? [] : [`The whole task was done when: ${task.splitFrom.acceptance}`]), 'Judge the current part. Work already in the folder that belongs to the whole task is not a reason to send it back.']),
+    ...(allowedFiles.length ? [ALLOWED_FILES_RULE] : []),
     PROOF_IS_THE_APPS,
     ...(stoppedSuite ? ['The app stopped the whole test suite at its time limit. It did not pass. Review the diff and other proof, and do not send the builder back for the app’s suite limit. If reporting that limit in a send-back for another issue, use suite-limit for the limit.'] : []),
     ...(proofHandoff ? ['The person will decide about the blocked proof. Review the available evidence and report any other issues.'] : []),
