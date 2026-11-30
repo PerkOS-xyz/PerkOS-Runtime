@@ -192,6 +192,38 @@ it('remembers that keep-awake is off after a restart with open work', async () =
   } finally { await restarted.fiber.dispose() }
 })
 
+it('keeps the computer awake while a local reviewer works', async () => {
+  const ctx = await core()
+  const blocker = { start: vi.fn(() => 4), stop: vi.fn() }
+  ctx.work.keepComputerAwake(blocker)
+  let finish!: (answer: string) => void
+  const answer = new Promise<string>(resolve => { finish = resolve })
+  try {
+    const { task } = setup(ctx, false)
+    const item = task('Ready for a review')
+    const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'fake', model: '', instructions: '' })
+    const self = ctx.nodes.self()
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    const current = ctx.projects.record(item.id, { status: 'Review', reviewAttempt: 'awake-review' })
+    const reviewAnswer = vi.spyOn(ctx.work, 'reviewAnswer').mockReturnValue(answer)
+    ctx.projects.createReview({ id: 'awake-review', projectId: item.projectId, taskId: item.id, round: 1,
+      agentId: reviewer.id, agentName: reviewer.name, nodeId: self.id, nodeName: self.name, source: reviewSource(current),
+      prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
+
+    expect(blocker.start).not.toHaveBeenCalled()
+    await ctx.work.reviewTasks()
+    await until(() => reviewAnswer.mock.calls.length === 1)
+    expect(blocker.start).toHaveBeenCalledExactlyOnceWith('prevent-app-suspension')
+    expect(blocker.stop).not.toHaveBeenCalled()
+    finish('Looks good.\nVERDICT: approve')
+    await until(() => ctx.work.states().length === 0)
+    expect(blocker.stop).toHaveBeenCalledExactlyOnceWith(4)
+  } finally {
+    finish('Looks good.\nVERDICT: approve')
+    await ctx.fiber.dispose()
+  }
+})
+
 it('holds system sleep while running a merge check for another computer', async () => {
   const ctx = await core()
   const blocker = { start: vi.fn(() => 3), stop: vi.fn() }
@@ -2426,6 +2458,10 @@ describe('agents working their tasks', () => {
     const view = vi.fn(async () => pr)
     if (notice === 'Already merged') view.mockResolvedValueOnce({ ...pr, state: 'OPEN' })
     const ctx = await core({ view } as unknown as PullRequests)
+    const blocker = { start: vi.fn(() => 5), stop: vi.fn() }
+    ctx.work.keepComputerAwake(blocker)
+    let finish!: (result: string) => void
+    const mergeResult = new Promise<string>(resolve => { finish = resolve })
     try {
       const item = setup(ctx, false).task('Feature')
       ctx.projects.setFolder(item.projectId, dataDir)
@@ -2433,11 +2469,17 @@ describe('agents working their tasks', () => {
       const current = ctx.projects.record(item.id, { status: 'Review', worktree: join(dataDir, 'absent-worktree'), pushRepo: 'test/repo', reviewAttempt: 'review' })
       // Isolate reconciliation from Git transport and the merge checks.
       vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.record(item.id, { pr: pr.url, dispatchState: 'awaiting_merge', approvalBy: 'reviewer' }))
-      vi.spyOn(ctx.work as unknown as { inMergeLine(): Promise<string> }, 'inMergeLine').mockResolvedValue(notice)
+      const merge = vi.spyOn(ctx.work as unknown as { inMergeLine(): Promise<string> }, 'inMergeLine').mockReturnValue(mergeResult)
       const record = { id: 'review', projectId: item.projectId, taskId: item.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(current), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
       ctx.projects.createReview(record)
       ctx.projects.recordReview(record, { state: 'approved', finishedAt: Date.now() })
+      expect(blocker.start).not.toHaveBeenCalled()
       await ctx.work.reviewTasks()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(merge).toHaveBeenCalledOnce()
+      expect(blocker.start).toHaveBeenCalledExactlyOnceWith('prevent-app-suspension')
+      expect(blocker.stop).not.toHaveBeenCalled()
+      finish(notice)
       await vi.advanceTimersByTimeAsync(0)
       expect(view).toHaveBeenCalledTimes(1)
       if (notice === 'Already merged') {
@@ -2448,7 +2490,9 @@ describe('agents working their tasks', () => {
         expect(view).toHaveBeenCalledTimes(2)
       }
       expect(ctx.projects.task(item.id)?.status).toBe('Done')
+      expect(blocker.stop).toHaveBeenCalledExactlyOnceWith(5)
     } finally {
+      finish(notice)
       await ctx.fiber.dispose()
       vi.useRealTimers()
     }
