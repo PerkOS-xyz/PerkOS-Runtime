@@ -22,6 +22,7 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { CommandOutcome } from '../../shared/contract'
 import { field } from '../core/json'
+import { prepareAgentWorkspace } from '../core/git'
 import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
@@ -71,7 +72,7 @@ export interface TurnRequest {
 const SUBPROCESS = '@deepseek-ai/dsh-subprocess-local'
 
 /** The plugins of the kernel, by package, with their configuration. */
-function composition(home: string): Array<[string, Record<string, unknown>]> {
+function composition(home: string, scratch: string): Array<[string, Record<string, unknown>]> {
   return [
     ['@deepseek-ai/dsh-llm', {}],
     // Dormant until the first turn sets its route.
@@ -90,8 +91,8 @@ function composition(home: string): Array<[string, Record<string, unknown>]> {
     [SUBPROCESS, {}],
     ['@deepseek-ai/dsh-sandbox-local', {}],
     // Each session's own folder is its writable root; this one covers calls with no session.
-    ['@deepseek-ai/dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: join(home, 'scratch') }],
-    ['@deepseek-ai/dsh-fs-sandbox', { cwd: join(home, 'scratch') }],
+    ['@deepseek-ai/dsh-sandbox-policy', { mode: 'workspace-write', workspaceRoot: scratch }],
+    ['@deepseek-ai/dsh-fs-sandbox', { cwd: scratch }],
     ['@deepseek-ai/dsh-bash-sandbox', { timeoutMs: 120000 }],
     ['@deepseek-ai/dsh-user-approval', { policy: 'ask' }],
     ['@deepseek-ai/dsh-permission-presets', { defaultPreset: 'workspace-write', presets: {
@@ -161,7 +162,7 @@ export class DshKernel {
    */
   static async start(dataDir: string): Promise<DshKernel> {
     const home = join(dataDir, 'engine')
-    mkdirSync(join(home, 'scratch'), { recursive: true })
+    const scratch = prepareAgentWorkspace(dataDir, 'scratch')
     const ctx = new Context()
     await ctx.plugin(EngineCredentials)
     const credentials = ctx.get('credentials') as EngineCredentials
@@ -169,11 +170,11 @@ export class DshKernel {
     // Where `gh` in an agent's shell looks for a sign-in: an empty folder, so it finds none.
     const noGitHub = join(home, 'no-github')
     mkdirSync(noGitHub, { recursive: true })
-    for (const [name, config] of composition(home)) {
+    for (const [name, config] of composition(home, scratch)) {
       const module = await import(name) as { default?: unknown }
       // The subprocess service is the engine's own with the app's rule for the environment put on every spawn.
       const plugin = (name === SUBPROCESS ? heldSubprocess(noGitHub)
-        : name === '@deepseek-ai/dsh-bash-sandbox' ? sessionBash(join(home, 'scratch'))
+        : name === '@deepseek-ai/dsh-bash-sandbox' ? sessionBash(scratch)
         : module.default ?? module) as Parameters<Context['plugin']>[0]
       fibers.set(name, ctx.plugin(plugin, config))
     }

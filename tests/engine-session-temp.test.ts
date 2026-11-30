@@ -6,7 +6,7 @@ import { DshKernel } from '../src/main/engine/dsh'
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-temp-')))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await DshKernel.start(join(dir, 'data'))
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const folder = join(dir, 'work')
@@ -20,7 +20,7 @@ it('gives each session its own temporary environment and grants only its folder;
     const a = resolve(first)
     const b = resolve(second)
     const temp = a.env!['TMPDIR']!
-    expect(dirname(temp)).toBe(join(dir, 'engine', 'scratch'))
+    expect(dirname(temp)).toBe(join(dir, 'data-worktrees', '.runtime', 'scratch'))
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(a.env).toMatchObject({ TMPDIR: temp, TMP: temp, TEMP: temp })
     const child = kernel.ctx.get('subprocess')!.spawn({

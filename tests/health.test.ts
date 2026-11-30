@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -88,6 +88,19 @@ it('reads local main-thread warnings from the journal for Health', async () => {
   ctx.log.write('warn', MAIN_THREAD_BUSY, { data })
   expect((await ctx.health.report()).mainThreadWarnings).toEqual([{ ...data, at: expect.any(Number) }])
   expect((await ctx.health.report(Date.now() + 86_401_000)).mainThreadWarnings).toEqual([])
+})
+
+it('reports the outside worktree root and warns while a legacy task folder exists', async () => {
+  const { ctx, dir } = await machine()
+  const data = realpathSync(dir)
+  const { project: made, tasks: [task] } = project(ctx)
+  const legacy = join(data, 'worktrees', made.id, task!.id)
+  mkdirSync(legacy, { recursive: true })
+  ctx.projects.record(task!.id, { worktree: legacy })
+  const root = join(dirname(data), `${basename(data)}-worktrees`)
+  expect((await ctx.health.report()).taskFolders).toEqual({ root, data, insideData: 1 })
+  rmSync(legacy, { recursive: true })
+  expect((await ctx.health.report()).taskFolders).toEqual({ root, data, insideData: 0 })
 })
 
 it('uses local journal samples to open, update and clear memory warnings on an idle project', async () => {

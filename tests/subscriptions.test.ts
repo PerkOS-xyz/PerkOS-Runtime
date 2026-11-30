@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Bot } from '../src/shared/contract'
@@ -28,6 +28,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env['PATH'] = PATH
+  const data = realpathSync(dir)
+  rmSync(join(dirname(data), `${basename(data)}-worktrees`), { recursive: true, force: true })
   // A stand-in CLI may still be writing its .args/.stdin files while the directory goes away (ENOTEMPTY): retry.
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
@@ -234,7 +236,7 @@ echo '{"type":"turn.completed","usage":{}}'`)
       '-c', 'features.hooks=false',
       '-c', 'features.remote_plugin=false',
       '-c', 'features.skill_mcp_dependency_install=false',
-      '--sandbox', 'read-only', '-',
+      'default_permissions="perkos-data"', 'permissions.perkos-data.extends=":read-only"', '-',
     ]))
 
     const grok = await ctx.runtimes.get('grok')?.status()
@@ -830,6 +832,46 @@ JSON`)
     expect((await ctx.runtimes.get('grok')?.status())?.actions.map(action => action.id)).toEqual(['test', 'own-home', 'disconnect'])
     await ctx.fiber.dispose()
   })
+})
+
+it.each(['ask', 'live approval', 'full', 'legacy', 'review'])('limits Claude file tools in %s turns', async mode => {
+  fakeCli('protected-claude', `printf '%s' "$PWD" > "${dir}/cwd"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+  const ctx = await core([{ ...as(CLAUDE_CODE, 'protected-claude'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const data = realpathSync(dir)
+    const work = join(dirname(data), `${basename(data)}-worktrees`)
+    const workspace = mode === 'legacy' ? join(data, 'worktrees', 'project', 'task') : join(work, 'project', 'task')
+    mkdirSync(workspace, { recursive: true })
+    const request = { bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user' as const, content: 'hi', at: 0 }] }
+    for await (const _ of runtime.chat(request)) { /* Drain the turn. */ }
+    expect(readFileSync(join(dir, 'cwd'), 'utf8')).toBe(join(work, '.runtime', 'workspace'))
+    for await (const _ of runtime.chat({ ...request, reviewOnly: mode === 'review', workspace: { folder: workspace, access: mode === 'full' ? 'full' : 'ask', live: mode === 'live approval' } })) { /* Drain the turn. */ }
+    const args = readFileSync(join(dir, 'protected-claude.args'), 'utf8').split('\n')
+    const { permissions } = JSON.parse(args[args.lastIndexOf('--settings') + 1]!)
+    if (mode === 'legacy') expect(permissions).toMatchObject({ blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true })
+    else expect(permissions.deny).toEqual(expect.arrayContaining([`Read(/${data}/**)`, `Edit(/${data}/**)`]))
+    if (mode === 'live approval') expect(permissions.ask).toContain('Bash')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('refuses to give Codex a temporary grant through a redirected task folder', async () => {
+  fakeCli('protected-codex', `echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'`)
+  const ctx = await core([{ ...as(CODEX, 'protected-codex'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  try {
+    const data = realpathSync(dir)
+    const workspace = join(dirname(data), `${basename(data)}-worktrees`, 'project', 'task')
+    mkdirSync(workspace, { recursive: true })
+    symlinkSync(data, join(workspace, '.perkos'), 'junction')
+    const run = async () => {
+      for await (const _ of ctx.runtimes.get('codex')!.chat({
+        bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user', content: 'hi', at: 0 }],
+        workspace: { folder: workspace, access: 'ask' },
+      })) { /* Drain the turn. */ }
+    }
+    await expect(run()).rejects.toThrow('temporary folder is redirected')
+  } finally { await ctx.fiber.dispose() }
 })
 
 describe('where vendor CLIs are found', () => {

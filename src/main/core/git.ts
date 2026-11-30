@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, posix, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
@@ -1827,13 +1827,42 @@ function safeId(id: string): string {
   return clean === '' ? 'x' : clean
 }
 
+/** Placement shared by task worktrees and disposable agent workspaces. */
+export function agentWorkRoot(data: string): string {
+  const parent = dirname(data)
+  if (parent === data) throw new WorktreeRecoveryError('The app’s data folder must have a parent folder for task worktrees.')
+  return join(parent, `${basename(data)}-worktrees`)
+}
+
+export function folderContains(parent: string, path: string): boolean {
+  const child = relative(parent, path)
+  return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child)
+}
+
+function verifyWorktreePath(path: string): void {
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  if (entry && (!entry.isDirectory() || realpathSync(path) !== path)) {
+    throw new WorktreeRecoveryError('The task’s app-owned worktree path is redirected or is not a directory.')
+  }
+}
+
+export function prepareAgentWorkspace(dataDir: string, kind: 'workspace' | 'scratch' | 'access-checks'): string {
+  mkdirSync(dataDir, { recursive: true })
+  const root = agentWorkRoot(realpathSync(dataDir))
+  const runtime = join(root, '.runtime')
+  const folder = join(runtime, kind)
+  for (const path of [root, runtime, folder]) {
+    verifyWorktreePath(path)
+    mkdirSync(path, { recursive: true, mode: 0o700 })
+  }
+  return folder
+}
+
 /** New task folders live beside the data folder. The old root is still scanned for existing work. */
 export function projectWorktreeRoots(dataDir: string, projectId: string): readonly [current: string, legacy: string] {
   const data = realpathSync(dataDir)
-  const parent = dirname(data)
-  if (parent === data) throw new WorktreeRecoveryError('The app’s data folder must have a parent folder for task worktrees.')
   const project = safeId(projectId)
-  return [join(parent, `${basename(data)}-worktrees`, project), join(data, 'worktrees', project)]
+  return [join(agentWorkRoot(data), project), join(data, 'worktrees', project)]
 }
 
 /** The legacy path may have been saved using an alias for the data folder. */
@@ -1885,12 +1914,13 @@ async function pushedTaskCommit(repoPath: string, branch: string, signal: AbortS
  * @param options.savedStart - the immutable starting commit already recorded on the task.
  * @param options.startAt - a base commit already fetched and checked before dispatch.
  * @param options.recover - verify a transferred task's starting point against origin.
+ * @param options.restart - move a clean legacy checkout when the builder restarts.
  * @returns the worktree's folder, its branch, and the ref it started from.
  */
 export async function worktreeAdd(options: {
   repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string
-  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal
-}): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean }> {
+  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal; restart?: AbortSignal
+}): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean; moved?: true }> {
   const { repoPath } = options
   ensureFolder(repoPath)
   const branch = options.branch ?? `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
@@ -1910,12 +1940,7 @@ export async function worktreeAdd(options: {
     const worktreePath = useLegacy ? options.savedPath ?? legacy : current
     const parent = dirname(canonical)
     if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
-    for (const path of [dirname(parent), parent, canonical]) {
-      const entry = lstatSync(path, { throwIfNoEntry: false })
-      if (entry && (!entry.isDirectory() || realpathSync(path) !== path)) {
-        throw new WorktreeRecoveryError('The task’s app-owned worktree path is redirected or is not a directory.')
-      }
-    }
+    for (const path of [dirname(parent), parent, canonical]) verifyWorktreePath(path)
     const retained = lstatSync(canonical, { throwIfNoEntry: false }) !== undefined
     if (retained) {
       const checkout = gitLayout(canonical)
@@ -1978,7 +2003,13 @@ export async function worktreeAdd(options: {
           (await git(repoPath, ['merge-base', '--is-ancestor', startCommit, tip.stdout.trimEnd()])).code !== 0) {
         throw new WorktreeRecoveryError('The task branch does not contain its recorded starting commit.')
       }
-      if (retained) return { worktreePath, branch, baseRef, startCommit, retained }
+      if (retained) {
+        if (useLegacy && options.restart !== undefined && options.savedPath !== undefined
+          && await moveLegacyWorktree(repoPath, legacy, current, options.restart)) {
+          return { worktreePath: current, branch, baseRef, startCommit, retained, moved: true as const }
+        }
+        return { worktreePath, branch, baseRef, startCommit, retained }
+      }
       await mkdir(parent, { recursive: true })
       await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd())
       const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
@@ -2021,6 +2052,28 @@ export async function worktreeAdd(options: {
 }
 
 export class WorktreeRecoveryError extends Error {}
+
+/** Move the existing checkout intact, on a builder restart, only if Git can verify it is clean. */
+async function moveLegacyWorktree(repo: string, legacy: string, target: string, signal: AbortSignal): Promise<boolean> {
+  const parent = dirname(target)
+  const root = dirname(parent)
+  if (existsSync(target) || await cleanupChanges(legacy) !== undefined) return false
+  const admin = gitLayout(legacy)?.gitDir
+  if (admin === undefined || ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock']
+    .some(file => lstatSync(join(admin, file), { throwIfNoEntry: false }))) return false
+  signal.throwIfAborted()
+  try {
+    for (const path of [root, parent, target]) verifyWorktreePath(path)
+    await mkdir(parent, { recursive: true })
+  } catch {
+    // The legacy checkout can still be used when the destination is unavailable.
+    return false
+  }
+  signal.throwIfAborted()
+  // Git moves the whole folder and updates its registration. Once started, allow the move to finish.
+  const moved = await git(repo, ['worktree', 'move', '--', legacy, target], NETWORK_MS)
+  return moved.code === 0
+}
 
 /** Release the missing checkout's registration only if it has no staged work or open merge. */
 async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string): Promise<void> {

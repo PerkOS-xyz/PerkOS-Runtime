@@ -1526,6 +1526,8 @@ export interface WindowErrorReport {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** Where this computer puts new task folders, and how many older folders still sit inside app data. */
+  taskFolders?: { root: string; data: string; insideData: number }
   mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]

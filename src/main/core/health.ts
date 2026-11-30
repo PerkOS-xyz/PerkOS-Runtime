@@ -14,9 +14,11 @@
  * `health/crashes.jsonl`, for the crash list of the Health view.
  */
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readdir, realpath, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { BoardPass, PassWrite } from './projects'
+import { agentWorkRoot, folderContains } from './git'
 import { setTimeout as delay } from 'node:timers/promises'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
@@ -791,6 +793,7 @@ export class Health extends Service {
     return {
       computers,
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
+      taskFolders: await this.taskFolders(),
       day: await this.day(now),
       crashes: this.crashes(now),
       errors: await this.errors(now),
@@ -798,6 +801,26 @@ export class Health extends Service {
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
+  }
+
+  private async taskFolders(): Promise<NonNullable<HealthReport['taskFolders']>> {
+    const configured = resolve(this.config.dataDir)
+    const data = await realpath(configured).catch(() => configured)
+    const legacyRoot = join(data, 'worktrees')
+    const local = new Set<string>()
+    const subfolders = async (folder: string) => (await readdir(folder, { withFileTypes: true }).catch(() => []))
+      .filter(entry => entry.isDirectory()).map(entry => join(folder, entry.name))
+    for (const project of await subfolders(legacyRoot)) {
+      for (const folder of await subfolders(project)) local.add(folder)
+    }
+    for (const { tasks } of this.ctx.projects.boardSnapshot().values()) {
+      for (const { worktree } of tasks) {
+        if (!worktree || !(folderContains(configured, worktree) || folderContains(data, worktree))) continue
+        const path = await realpath(worktree).catch(() => undefined)
+        if (path !== undefined && (await stat(path).catch(() => undefined))?.isDirectory()) local.add(path)
+      }
+    }
+    return { root: agentWorkRoot(data), data, insideData: local.size }
   }
 
   /**
