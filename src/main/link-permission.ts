@@ -3,7 +3,8 @@ import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
-import { scopeProject } from './core/board'
+import { PROJECT, scopeProject } from './core/board'
+import { MAX_BATCH } from './core/oplog'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
@@ -48,12 +49,26 @@ export const REACH_NEEDS_WINDOW = 'Confirm this change in the PerkOS window on t
 export interface LinkReachChange {
   summary: string
   detail?: string
-  /** The same shared settings can arrive through both push and pull. */
-  syncKey?: string
 }
 
-/** Pulled data can change command permissions just like a call that pushes the same data. */
-export const confirmPulledReach = new WeakMap<Context, (nodeId: string, scope: string, change: LinkReachChange) => Promise<void> | void>()
+/** Find unseen allowed-command changes in an incoming oplog.apply call. */
+export function sharedReachChange(ctx: Context, scope: string, ops: readonly unknown[], sender: string): LinkReachChange | undefined {
+  const projectId = scopeProject(scope)
+  if (projectId === undefined) return undefined
+  const vector = ctx.oplog.vector(scope)
+  const changes = ops.slice(0, MAX_BATCH).filter(op => {
+    if (field(op, 'entity') !== PROJECT || field(op, 'field') !== 'allow' || field(op, 'entityId') !== projectId || field(op, 'scope') !== scope) return false
+    const node = field(op, 'node'), seq = field(op, 'seq')
+    // The log refuses unsigned records sent by anyone other than their author.
+    return typeof node === 'string' && (node === sender || field(op, 'signature') !== undefined)
+      && typeof seq === 'number' && seq > (Object.hasOwn(vector, node) ? vector[node]! : 0)
+  })
+  if (changes.length === 0) return undefined
+  return {
+    summary: `Change the allowed commands for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)} through sync?`,
+    detail: changes.map(op => JSON.stringify(field(op, 'value')) ?? '[]').join('\n'),
+  }
+}
 
 function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
   return bots.filter(bot => includesId(permission.agents, bot.id)).map(bot => {
