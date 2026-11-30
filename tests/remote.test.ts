@@ -814,7 +814,7 @@ describe('remote access', () => {
     for (const { socket } of [modern, legacy, back]) socket.close()
   })
 
-  it('delivers a renderable linked board update to a versioned device and the local window', async () => {
+  it('delivers a renderable linked board update to a versioned device and only the change to the local window', async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked project' })
@@ -849,7 +849,8 @@ describe('remote access', () => {
       ctx.emit('nodes/event', nodeId, delta, updated)
       await vi.waitFor(() => expect(device).toHaveLength(2))
       expect.soft(device[1]).toEqual(envelope(updated))
-      expect.soft(window).toEqual([envelope(initial), envelope(updated)])
+      // The window never gets another computer's whole board again on a change: it reads none from this envelope.
+      expect.soft(window).toEqual([envelope(initial), { type: 'node/event', nodeId, event: delta }])
     } finally {
       stop()
       socket.close()
