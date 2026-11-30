@@ -1858,6 +1858,20 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
   return match?.[1]
 }
 
+async function pushedTaskCommit(repoPath: string, branch: string, signal: AbortSignal): Promise<string | undefined> {
+  const head = `refs/heads/${branch}`
+  const remote = await git(repoPath, ['ls-remote', 'origin', head], NETWORK_MS, signal)
+  if (remote.code !== 0) throw failure(remote, 'Git could not check for a pushed task branch.')
+  if (!remote.stdout.split('\n').some(line => line.split('\t')[1] === head)) return undefined
+
+  const ref = `refs/remotes/origin/${branch}`
+  const fetched = await git(repoPath, ['fetch', '--no-tags', 'origin', `+${head}:${ref}`], NETWORK_MS, signal)
+  if (fetched.code !== 0) throw failure(fetched, 'Git could not fetch the pushed task branch.')
+  const commit = await gitFresh(repoPath, ['rev-parse', '--verify', ref + '^{commit}'], undefined, signal)
+  if (commit.code !== 0) throw failure(commit, 'Git could not read the pushed task branch.')
+  return commit.stdout.trim()
+}
+
 /**
  * Give a task its own working copy of the repository on a new branch, cut from
  * the remote's default branch (or the current HEAD when there is no remote).
@@ -1870,11 +1884,12 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
  * @param options.savedPath - the worktree path already recorded on the task.
  * @param options.savedStart - the immutable starting commit already recorded on the task.
  * @param options.startAt - a base commit already fetched and checked before dispatch.
+ * @param options.recover - verify a transferred task's starting point against origin.
  * @returns the worktree's folder, its branch, and the ref it started from.
  */
 export async function worktreeAdd(options: {
   repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string
-  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }
+  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal
 }): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean }> {
   const { repoPath } = options
   ensureFolder(repoPath)
@@ -1913,6 +1928,9 @@ export async function worktreeAdd(options: {
         branch === await baseBranch(repoPath)) {
       throw new WorktreeRecoveryError('The task’s expected branch is invalid or is the project’s base branch.')
     }
+    const pushed = options.recover && options.branch !== undefined ? await pushedTaskCommit(repoPath, branch, options.recover) : undefined
+    const recoveryHead = options.recover && (pushed ?? options.startAt?.commit)
+    options.recover?.throwIfAborted()
     const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', branchRef + '^{commit}'])
     if (tip.code !== 0 && tip.code !== 1) throw new WorktreeRecoveryError('Could not verify the task branch in the project repository.')
     const existing = tip.code === 0
@@ -1926,6 +1944,17 @@ export async function worktreeAdd(options: {
       }
       if (!existing || head.code !== 0 || head.stdout.trimEnd() !== branchRef) {
         throw new WorktreeRecoveryError('The retained worktree is off its expected task branch.')
+      }
+    }
+    if (existing && recoveryHead !== undefined) {
+      if (tip.stdout.trimEnd() !== recoveryHead) {
+        throw new WorktreeRecoveryError('An old local task branch differs from the recovery commit. Check its work before restarting.')
+      }
+      if (retained) {
+        const status = await gitFresh(canonical, ['status', '--porcelain=v1', '--untracked-files=all'], undefined, options.recover)
+        if (status.code !== 0 || status.stdout !== '') {
+          throw new WorktreeRecoveryError('An old local task folder has work that needs checking before restarting.')
+        }
       }
     }
     const baseKey = `branch.${branch}.perkos-base`
@@ -1972,14 +2001,20 @@ export async function worktreeAdd(options: {
     }
     const start = await gitFresh(repoPath, ['rev-parse', '--verify', (options.startAt?.commit ?? baseRef) + '^{commit}'])
     if (start.code !== 0) throw new WorktreeRecoveryError('Could not verify the starting commit for the task branch.')
-    const startCommit = start.stdout.trimEnd()
+    let startCommit = start.stdout.trimEnd()
+    if (pushed !== undefined) {
+      const common = await git(repoPath, ['merge-base', startCommit, pushed], undefined, options.recover)
+      if (common.code !== 0) throw new WorktreeRecoveryError('Could not find the base shared by main and the pushed task branch.')
+      startCommit = common.stdout.trim()
+    }
     // Save the immutable start before Git can leave a branch or checkout behind.
     for (const [key, value] of [[startKey, startCommit], [baseKey, baseRef]] as const) {
       const stored = await git(repoPath, ['config', '--local', '--replace-all', key, value])
       if (stored.code !== 0) throw new WorktreeRecoveryError('Could not save the task branch’s base metadata.')
     }
     await mkdir(parent, { recursive: true })
-    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, startCommit], NETWORK_MS)
+    options.recover?.throwIfAborted()
+    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
     if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not create the worktree.').message)
     return { worktreePath, branch, baseRef, startCommit, retained }
   }))

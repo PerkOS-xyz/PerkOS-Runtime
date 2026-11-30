@@ -2452,6 +2452,10 @@ export class Projects extends Service {
     return owner
   }
 
+  taskLease(task: Task): unknown {
+    return this.boardForRead(task.projectId)?.row(task.id)?.fields[TASK_LEASE]
+  }
+
   /** Record a heartbeat under the ownership that scheduled it. */
   renewTaskLease(expected: Task): Task | undefined {
     const { id, projectId } = expected
@@ -2575,12 +2579,22 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true; recoverStarted?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (this.boardColumns(current.projectId)) throw new Error('Use the board workflow actions to assign this task.')
-    const { commandRetry, ...assignment } = to
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null, ...(commandRetry ? { commandBlockId: null } : {}) })
+    const { commandRetry, recoverStarted, ...assignment } = to
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
+      ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null,
+      dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null,
+      ...(commandRetry ? { commandBlockId: null } : {}),
+      ...(recoverStarted ? {
+        [TASK_LEASE]: null, pin: null, placement: null, worktree: null, diffStart: null, diffBase: null,
+        attempt: null, connectionRetry: null, pr: null, approvedHead: null, reviewApproval: null,
+      } : {}),
+      // Publish Backlog after the assignment and checkout fields even if sync splits this write.
+      ...(current.status === 'Backlog' ? {} : { statusAt: Date.now(), status: 'Backlog' }),
+    })
     return this.task(id) as Task
   }
 

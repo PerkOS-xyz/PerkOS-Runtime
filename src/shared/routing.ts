@@ -7,6 +7,8 @@ export const ROUTER_STATUS_MAX_AGE_MS = 45_000
 export const OWNER_SILENCE_MS = 5 * 60_000
 export const TASK_LEASE = 'ownerLease'
 export const TASK_LEASE_RENEW_MS = 60_000
+export const TASK_LEASE_TAKEOVER_MS = 30 * 60_000
+export const EXPIRED_TASK_LEASE_RULE = 'expired task lease'
 
 export interface TaskLease {
   ownerNode: string
@@ -17,6 +19,14 @@ export interface TaskLease {
 
 export function taskLease(ownerNode: string, counter: number, now: number): TaskLease {
   return { ownerNode, counter, renewedAt: now, expiresAt: now + 2 * TASK_LEASE_RENEW_MS }
+}
+
+export function taskLeaseExpired(task: Pick<Task, 'status' | 'ownerNode' | 'ownerCounter'>, lease: unknown, now: number): boolean {
+  if (task.status !== 'In progress' || task.ownerNode === undefined || task.ownerCounter === undefined
+    || typeof lease !== 'object' || lease === null) return false
+  const { ownerNode, counter, renewedAt } = lease as Partial<TaskLease>
+  return ownerNode === task.ownerNode && counter === task.ownerCounter && typeof renewedAt === 'number'
+    && Number.isFinite(renewedAt) && now - renewedAt >= TASK_LEASE_TAKEOVER_MS
 }
 
 interface OwnerAnswer {
@@ -95,6 +105,7 @@ export interface RouteInput {
   usedDestinations?: ReadonlySet<string>
   moveLimit?: number
   ownerAnswers?: ReadonlyMap<string, OwnerAnswer>
+  expiredLeases?: ReadonlySet<string>
   now: number
 }
 
@@ -177,6 +188,7 @@ interface Destination {
 }
 
 type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'free slots' | 'cpu' | 'id' | 'builder role'
+  | typeof EXPIRED_TASK_LEASE_RULE
 
 interface RouteMove {
   taskId: string
@@ -361,10 +373,12 @@ export function placeNew(input: RouteInput): Array<{
 }
 
 function immovable(task: Task, input: RouteInput): KeptReason | undefined {
-  if (task.pin !== undefined) return 'pinned'
-  if (!neverStarted(task)) return 'started before'
-  if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
-  if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
+  if (!input.expiredLeases?.has(task.id)) {
+    if (task.pin !== undefined) return 'pinned'
+    if (!neverStarted(task)) return 'started before'
+    if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
+    if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
+  }
   if (input.refused.has(task.id)) return 'refused lately'
   return undefined
 }
@@ -405,6 +419,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
   const current = { ...input, promised }
   const used = new Set(input.usedDestinations)
   const ready = readyToRoute(input.board)
+    .concat(input.expiredLeases?.size ? input.board.filter(task => input.expiredLeases?.has(task.id)) : [])
     .sort((left, right) => priority[left.priority] - priority[right.priority]
       || left.createdAt - right.createdAt || byId(left.id, right.id))
   // Start from a fixed order even when only some computers have fresh load samples.
@@ -419,16 +434,17 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
     const owner = Object.hasOwn(input.statuses, from) ? input.statuses[from] : undefined
-    const offline = silentOwner(input, from)
+    const expired = input.expiredLeases?.has(task.id) === true
+    const offline = expired ? undefined : silentOwner(input, from)
     const keep = (reason: KeptReason) => kept.push({ taskId: task.id, reason,
       ...(offline === undefined ? {} : { notice: silentOwnerNotice(offline.name, offlineReason(reason)) }),
     })
-    if (owner === undefined && offline === undefined) {
+    if (!expired && owner === undefined && offline === undefined) {
       keep('owner not answering')
       continue
     }
 
-    const agentExclusion = buildAgentExclusion(input.project, from, task.agentId)
+    const agentExclusion = expired ? undefined : buildAgentExclusion(input.project, from, task.agentId)
     if (owner !== undefined && agentExclusion !== undefined) {
       keep(agentExclusion)
       continue
@@ -445,7 +461,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     const exclusion = buildNodeExclusion(input.project, from)
-    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !busy && !noFreeBuilder && !freeMerger) {
+    if (!expired && owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !busy && !noFreeBuilder && !freeMerger) {
       keep('owner can start it')
       continue
     }
@@ -476,8 +492,9 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     candidates.sort((left, right) => compare(left, right)[0])
     const winner = candidates[0]!
     const runnerUp = candidates[1]
-    const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
-    const text = owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
+    const rule = expired ? EXPIRED_TASK_LEASE_RULE : runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
+    const text = expired ? 'The task lease was last renewed at least 30 minutes ago.'
+      : owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
       : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
