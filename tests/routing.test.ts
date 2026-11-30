@@ -99,6 +99,21 @@ it('filters stale project builder lists by the destination runtime’s access le
   expect(placeNew({ ...placing, project: { id: 'p', access: 'full' } })).toMatchObject([{ to: { nodeId: 'dest' } }])
 })
 
+it('moves an Ask-first task away from a computer whose assigned Grok is its only builder', () => {
+  const grok = { id: 'original', name: 'Grok', runtime: 'grok', accessLevels: ['ask', 'full'] as const, free: true }
+  const owner = status('owner', { builders: [grok], projects: { p: { folder: true, held: false, builders: [grok.id] } } })
+  const plan = input({ statuses: { owner, dest: status('dest') } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
+  expect(routeMoves({ ...plan, project: { id: 'p', access: 'full' } }).moves).toEqual([])
+})
+
+it('routes waiting work away from a computer that cannot read the project on GitHub', () => {
+  const blocked = status('owner', { projects: { p: { folder: true, held: false, builders: ['builder'], githubAccessBlocked: true } } })
+  const plan = input({ statuses: { owner: blocked, dest: status('dest') } })
+  expect(whyNot('owner', plan)).toBe('held there')
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
+})
+
 it.each(['editing files', 'running the project check'])('skips a destination whose only builder cannot perform %s', capability => {
   const dest = status('dest')
   const plan = input({ statuses: { ...input().statuses, dest } })

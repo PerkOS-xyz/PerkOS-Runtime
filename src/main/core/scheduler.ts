@@ -276,6 +276,7 @@ export class Scheduler extends Service {
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
       if (checkedPin) board = this.ctx.projects.board(project.id)
+      if (this.ctx.work.githubAccessBlocked(project.id)) continue
       const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
       const waitingHere = board.filter(task => local(task) && (task.status === 'Backlog'
         || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
@@ -335,7 +336,9 @@ export class Scheduler extends Service {
       if (project.autoRun !== true) continue
       // Hold automatic starts when the review, merge, or person queue reaches its limit.
       const hold = reviewHold(project, board)
-      const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
+      const eligible = board.filter(task => local(task) && task.status === 'Backlog' && (task.dispatchState === undefined
+        || (task.dispatchState === 'failed' && task.error?.startsWith('Grok Ask first is unavailable:')
+          && this.ctx.work.assignedAccessNotice(task) !== undefined)))
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
       const byId = new Map(board.map(task => [task.id, task]))
@@ -433,7 +436,7 @@ export class Scheduler extends Service {
           started.push(task.id)
         } catch (error) {
           // A task that cannot start here waits for the person instead of being tried on every look.
-          if (this.ctx.projects.task(task.id)?.ownerNode === self) {
+          if (!this.ctx.work.githubAccessBlocked(project.id) && this.ctx.projects.task(task.id)?.ownerNode === self) {
             const reason = error instanceof Error ? error.message : String(error)
             this.ctx.projects.record(task.id, isFolderWait(reason)
               ? { waitNotice: reason } : { dispatchState: 'failed', error: reason })

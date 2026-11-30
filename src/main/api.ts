@@ -1008,8 +1008,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ? (await ctx.projects.folderReadiness(project.projectId))?.status === 'ready'
         : ctx.projects.readyFolder(project.projectId) !== undefined,
     }))),
-    'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
-      origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
+    'projects.folderReady': (id, origin) => {
+      const projectId = text(id, 'project')
+      const expected = origin == null ? undefined : text(origin, 'repository identity')
+      return !ctx.get('work')?.githubAccessBlocked(projectId) && ctx.projects.readyFolder(projectId, expected) !== undefined
+    },
     'projects.adopt': value => {
       const plainFolderHost = field(value, 'plainFolderHost')
       const { folder: _folder, ...adopted } = ctx.projects.adopt({

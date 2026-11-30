@@ -41,7 +41,7 @@ export interface RouterStatus {
   queued: number
   load?: { cpuBusy: number; at: number }
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; githubAccessBlocked?: true }>
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -276,6 +276,7 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   if (settings?.excluded?.includes(nodeId)) return 'excluded'
   if (isMergingComputer(project, nodeId) && settings?.mergerBuilds === 'never') return 'merger never builds'
   const local = status.projects[project.id]
+  if (local?.githubAccessBlocked) return 'held there'
   if (!local?.folder) return 'no folder'
   if (local.held) return 'held there'
   if (status.limit === 0) return 'no free slot'
@@ -440,12 +441,17 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const reservation = promised[from]
     const full = owner !== undefined && freeSlots(owner, reservation) <= 0
     const suggested = owner?.builders.find(builder => builder.id === task.agentId)
+    const assignedRuntime = suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const incompatible = !runtimeAccess(assignedRuntime, suggested?.accessLevels).includes(input.project.access ?? 'ask')
+    const githubBlocked = owner?.projects[input.project.id]?.githubAccessBlocked === true
     const busy = suggested !== undefined && (!suggested.free || reservation?.agents.includes(suggested.id))
-    const localBuilders = owner === undefined || suggested !== undefined ? [] : eligibleBuilders(input, owner)
+    const localBuilders = owner === undefined || (suggested !== undefined && !incompatible) ? [] : eligibleBuilders(input, owner)
     const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
+    const noCompatibleReplacement = incompatible && freeBuilders(localBuilders, reservation).length === 0
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     const exclusion = buildNodeExclusion(input.project, from)
-    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !busy && !noFreeBuilder && !freeMerger) {
+    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && (!busy || incompatible)
+      && !noFreeBuilder && !noCompatibleReplacement && !githubBlocked && !freeMerger) {
       keep('owner can start it')
       continue
     }
@@ -459,7 +465,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
 
-    const runtime = task.route?.runtime ?? suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const runtime = task.route?.runtime ?? assignedRuntime
     const candidates: Candidate[] = eligible.map(({ nodeId, builders }) => {
       const status = input.statuses[nodeId]!
       const builder = pickBuilder(builders, runtime === undefined ? {} : { runtime })!.builder
@@ -481,6 +487,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
+      : githubBlocked ? `${owner.name} could not read the project repository on GitHub.`
+      : noCompatibleReplacement ? `${owner.name} had no free builder that supports the project’s access level.`
       : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued${reservation ? ', ' + reservation.slots + ' reserved' : ''}).`
       : busy ? `${suggested.name} on ${owner.name} was unavailable.`
       : noFreeBuilder ? `${owner.name} had no free builder for the project.`
