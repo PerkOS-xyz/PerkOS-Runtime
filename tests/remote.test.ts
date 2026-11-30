@@ -19,6 +19,7 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
+import { NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
@@ -105,6 +106,123 @@ describe('remote access', () => {
   const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
+
+  it('resumes cached peer boards and sends a snapshot when the base is missing or too old', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Log, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Original', prompt: 'é'.repeat(8_000) })
+    const current = () => ctx.projects.publishedBoard(project.id)
+    await vi.waitFor(() => expect(current().tasks).toHaveLength(1))
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, recentEvents: 5 })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const events: CoreEvent[] = []
+    const reset = vi.fn()
+    const link = new NodeLink(base, token, {
+      state: () => undefined, reset, unpaired: () => undefined, event: event => events.push(event),
+    }, { retryMinMs: 60_000 })
+    const boots = async () => (await ctx.log.query({ eventPrefix: 'link.filtered' })).entries
+    const completed = (count: number) => vi.waitFor(async () => {
+      expect((await boots()).filter(entry => (entry.data as { complete?: boolean })?.complete)).toHaveLength(count)
+    })
+    const boards = () => events.filter(event => event.type === 'tasks' || event.type === 'tasks/delta')
+    const disconnect = async () => {
+      const { socket } = link as unknown as { socket: WebSocket }
+      const closed = new Promise(resolve => socket.once('close', resolve))
+      socket.terminate()
+      await closed
+      events.length = 0
+    }
+    const rename = async (name: string) => {
+      ctx.projects.updateTask(task.id, { name })
+      await vi.waitFor(() => expect(current().tasks[0]?.name).toBe(name))
+    }
+    link.start()
+    try {
+      await completed(1)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      const [cold] = await boots()
+      expect(cold?.data).toMatchObject({ peerNodeId: 'laptop', bytes: expect.any(Number), ms: expect.any(Number) })
+      expect((cold?.data as { ms: number }).ms).toBeGreaterThan(0)
+      expect((cold?.data as { bytes: number }).bytes).toBeGreaterThan(Buffer.byteLength(JSON.stringify(current())))
+
+      await disconnect()
+      link.wake()
+      await completed(2)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+      const [warm] = await boots()
+      expect((warm?.data as { bytes: number }).bytes).toBeLessThan((cold?.data as { bytes: number }).bytes)
+
+      await disconnect()
+      for (let i = 0; i < 10; i++) ctx.emit('task/milestone', {
+        type: 'task/milestone', projectId: project.id, taskId: task.id, milestone: 'needs-you', at: i,
+      })
+      link.wake()
+      await completed(3)
+      expect(reset).toHaveBeenCalledTimes(1)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('One publication later')
+      link.wake()
+      await completed(4)
+      await vi.waitFor(() => expect(boards()).toMatchObject([{ type: 'tasks/delta', projectId: project.id }]))
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('Two publications behind')
+      await rename('Current')
+      link.wake()
+      await completed(5)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+    } finally { link.stop() }
+  })
+
+  it('lets a heartbeat timer run while sending 16 large boards to a peer', { timeout: 15_000 }, async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const projectIds = Array.from({ length: 16 }, (_, index) => {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: `Shared ${index}` })
+      ctx.oplog.writeBatch(`project:${project.id}`, Array.from({ length: 8 }, (_, task) => ({
+        entity: 'task', id: `large-${index}-${task}`, fields: { name: `Large ${task}`, prompt: 'é'.repeat(9_000) },
+      })))
+      return project.id
+    })
+    await vi.waitFor(() => {
+      for (const id of projectIds) expect(ctx.projects.publishedBoard(id).tasks).toHaveLength(8)
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const seen: string[] = []
+    const link = new NodeLink(base, token, {
+      state: () => undefined, reset: () => undefined, unpaired: () => undefined,
+      event: event => { if (event.type === 'tasks') seen.push(event.projectId) },
+    })
+    const reads: string[] = []
+    const published = ctx.projects.publishedBoard.bind(ctx.projects)
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementation(id => {
+      if (reads.length === 0) setTimeout(() => {
+        reads.push('heartbeat')
+        const { socket } = link as unknown as { socket: WebSocket }
+        socket.ping()
+      }, 0)
+      reads.push(id)
+      return published(id)
+    })
+    link.start()
+    try {
+      await vi.waitFor(() => expect(seen).toEqual(projectIds), { timeout: 8_000 })
+      expect(reads).toEqual([projectIds[0], 'heartbeat', ...projectIds.slice(1)])
+    } finally {
+      build.mockRestore()
+      link.stop()
+    }
+  })
 
   it('delivers a reply before an earlier large event finishes on the same link', async () => {
     await remote.enable()

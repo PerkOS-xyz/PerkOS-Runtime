@@ -16,10 +16,11 @@ import { TLSSocket } from 'node:tls'
 import type { Socket } from 'node:net'
 import { networkInterfaces, platform } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
+import { setTimeout as yieldTimer } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
-import { BOARD_VERSION } from '../shared/board-events'
+import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
@@ -32,7 +33,7 @@ import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_E
 import { LinkRequests } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
-import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
+import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
@@ -115,6 +116,20 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
 type WatchedSocket = WebSocket & { deviceId?: string; pingAt?: number; tls?: boolean }
+type BoardPosition = { epoch: string; revision: number }
+
+function readBoardPositions(value: unknown): Map<string, BoardPosition> {
+  const positions = new Map<string, BoardPosition>()
+  if (!Array.isArray(value)) return positions
+  for (const entry of value.slice(0, 4_096)) {
+    if (!Array.isArray(entry) || entry.length !== 3) continue
+    const [id, epoch, revision] = entry
+    if (typeof id === 'string' && typeof epoch === 'string' && Number.isSafeInteger(revision) && revision >= 0) {
+      positions.set(id, { epoch, revision })
+    }
+  }
+  return positions
+}
 /** How long a device's terminals and session outlive its last connection. */
 const SESSION_GRACE_MS = 5 * 60_000
 
@@ -305,6 +320,7 @@ export class RemoteAccess {
   private readonly replayFile: string
   private readonly sequenceFile: string
   private readonly recent = new Map<number, CoreEvent>()
+  private readonly boardDeltas = new WeakMap<BoardSnapshot, BoardDelta>()
   private readonly snapshots = new Map<string, number>()
   private stopWatchingChats: (() => void) | undefined
   /** The last event the limit dropped from `recent`: a device that saw less than this reloads. */
@@ -446,6 +462,7 @@ export class RemoteAccess {
     if (event === undefined) return
     const seq = ++this.seq
     const full = snapshot ?? event
+    if (full.type === 'tasks' && event.type === 'tasks/delta') this.boardDeltas.set(full, event)
     if (event.type === 'node/reset' && event.sharingChanged) {
       for (const [position, recent] of this.recent) {
         if (recent.type !== 'node/event' || recent.nodeId !== event.nodeId) continue
@@ -711,9 +728,11 @@ export class RemoteAccess {
     }
   }
 
-  private sendPermissionEnd(client: WebSocket, permission: LinkPermission): void {
-    const at = permissionEnd(permission)
-    if (client.readyState === client.OPEN) client.send(JSON.stringify({ permissionEnded: at ?? null }))
+  private sendPermissionEnd(client: WebSocket, permission: LinkPermission): number {
+    if (client.readyState !== client.OPEN) return 0
+    const text = JSON.stringify({ permissionEnded: permissionEnd(permission) ?? null })
+    client.send(text)
+    return Buffer.byteLength(text)
   }
 
   private permissionsChanged(): RemoteStatus {
@@ -1225,8 +1244,9 @@ export class RemoteAccess {
           const deltas = params.get('boardVersion') === String(BOARD_VERSION)
           const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
           const eventChunks = request.headers[LINK_EVENT_CHUNKS] === '1'
+          const boardResume = request.headers[BOARD_RESUME_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, tls, request.socket.remoteAddress)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, tls, request.socket.remoteAddress)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -1481,7 +1501,8 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, tls: boolean, address?: string): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, tls: boolean, address?: string): void {
+    const bootstrapStarted = performance.now()
     const watched = client as WatchedSocket
     watched.deviceId = deviceId
     watched.tls = tls
@@ -1516,7 +1537,7 @@ export class RemoteAccess {
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
     if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
-    if (linked?.permission !== undefined) this.sendPermissionEnd(client, linked.permission)
+    let bootstrapBytes = linked?.permission === undefined ? 0 : this.sendPermissionEnd(client, linked.permission)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
     const { api } = session
@@ -1524,20 +1545,21 @@ export class RemoteAccess {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
     const chunkEvents = peer !== undefined && eventChunks
-    const events: string[] = []
-    let frame: { text: string; offset: number } | undefined
+    type EventFrame = { text: string; offset: number; done?: () => void }
+    const events: EventFrame[] = []
+    let frame: EventFrame | undefined
     let sending = false
+    let bootstrapping = peer !== undefined
     const sendNextEvent = (): void => {
       if (client.readyState !== client.OPEN) return
       if (frame === undefined) {
-        const text = events.shift()
-        if (text === undefined) {
+        frame = events.shift()
+        if (frame === undefined) {
           sending = false
           return
         }
-        frame = { text, offset: 0 }
       }
-      const { text, offset } = frame
+      const { text, offset, done } = frame
       const end = offset + LINK_EVENT_CHARS
       const lastChunk = end >= text.length
       const wire = text.length <= LINK_EVENT_CHARS ? text : JSON.stringify({ eventChunk: text.slice(offset, end), lastChunk })
@@ -1545,26 +1567,35 @@ export class RemoteAccess {
       else frame.offset = end
       // Hand over one bounded frame at a time. A reply can pass every event chunk still waiting here.
       client.send(wire, error => {
-        if (!error) setImmediate(sendNextEvent)
+        if (lastChunk || error) done?.()
+        if (error) client.terminate()
+        else setImmediate(sendNextEvent)
       })
     }
-    const enqueue = (encode: () => string): void => {
-      if (client.readyState !== client.OPEN) return
+    const enqueue = (encode: () => string, initial = bootstrapping, done?: () => void): void => {
+      if (client.readyState !== client.OPEN) { done?.(); return }
       const text = encode()
+      // Count the UTF-8 JSON payload once, before WebSocket chunk framing.
+      if (initial) bootstrapBytes += Buffer.byteLength(text)
       if (!chunkEvents || (!sending && text.length <= LINK_EVENT_CHARS && client.bufferedAmount < LINK_EVENT_CHARS)) {
-        client.send(text)
+        if (done === undefined) client.send(text)
+        else client.send(text, error => {
+          if (error) client.terminate()
+          done()
+        })
         return
       }
       if (events.length >= 2_048) {
         client.terminate() // Reconnect using the replay cursor or a fresh snapshot.
+        done?.()
         return
       }
-      events.push(text)
+      events.push({ text, offset: 0, done })
       if (sending) return
       sending = true
       setImmediate(sendNextEvent)
     }
-    const enqueuePayload = (payload: unknown): void => enqueue(() => JSON.stringify(payload))
+    const enqueuePayload = (payload: unknown, initial = bootstrapping, done?: () => void): void => enqueue(() => JSON.stringify(payload), initial, done)
     let grant = linked?.permission
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
@@ -1604,7 +1635,51 @@ export class RemoteAccess {
       sendEvent({ type: 'projects', projects: this.ctx.get('projects')?.list() ?? [] })
       sendEvent({ type: 'work', work: this.ctx.get('work')?.states() ?? [] })
     }
+    const projects = this.ctx.get('projects')
+    const sharedProjectIds = (): Set<string> => {
+      const permission = grant
+      return new Set(permission === undefined || permissionEnd(permission) !== undefined || !permission.may.includes('see state') ? []
+        : projects?.list().filter(project => includesId(permission.projects, project.id) && !projects.isLocalOnly(project.id)).map(project => project.id))
+    }
+    let pendingBoards = sharedProjectIds()
+    const readyBoards = new Set<string>()
+    const sendBoards = async (pending: Set<string>, positions: Map<string, BoardPosition>, initial: boolean): Promise<boolean> => {
+      for (const id of pending) {
+        // Let heartbeats and calls run before building the next board. Wait until this one's last frame is handed off.
+        await yieldTimer(0)
+        if (client.readyState !== client.OPEN || pendingBoards !== pending) return false
+        pending.delete(id)
+        if (projects?.project(id) === undefined) continue
+        const board = projects.publishedBoard(id)
+        const position = positions.get(id)
+        if (position !== undefined && position.epoch === board.epoch && position.revision === board.revision) {
+          readyBoards.add(id)
+          continue
+        }
+        const visible = sharedEvent(board)
+        if (visible === undefined) continue
+        const delta = deltas && grant?.agents === 'all' ? this.boardDeltas.get(board) : undefined
+        const event = delta !== undefined && position !== undefined && position.epoch === delta.epoch
+          && position.revision === (delta.baseRevision ?? delta.revision - 1) ? delta : visible
+        readyBoards.add(id)
+        await new Promise<void>(done => enqueuePayload({ event }, initial, done))
+      }
+      return client.readyState === client.OPEN && pendingBoards === pending
+    }
     const initialGrant = grant
+    let resumeTimer: NodeJS.Timeout | undefined
+    let recordBootstrap: ((complete: boolean) => void) | undefined
+    const startBoards = (positions = new Map<string, BoardPosition>(), initial = true): void => {
+      clearTimeout(resumeTimer)
+      resumeTimer = undefined
+      void sendBoards(pendingBoards, positions, initial).then(complete => {
+        if (initial) recordBootstrap?.(complete)
+      }, (error: unknown) => {
+        if (initial) recordBootstrap?.(false)
+        this.ctx.get('log')?.error('link.socket', 'remote.ts board bootstrap', error, { expected: true })
+        this.terminate(client, 'socket-error')
+      })
+    }
     if (initialGrant !== undefined) {
       sendShare(initialGrant)
       const agents = this.ctx.get('bots')?.list() ?? []
@@ -1612,17 +1687,20 @@ export class RemoteAccess {
       const visible = permissionEnd(initialGrant) === undefined && initialGrant.may.includes('see state')
       const agentsSent = visible ? agents.filter(agent => includesId(initialGrant.agents, agent.id)).length : 0
       const projectsSent = visible ? projects.filter(project => includesId(initialGrant.projects, project.id)).length : 0
-      this.ctx.get('log')?.write('info', 'link.filtered', { data: {
-        agentsSent, agentsWithheld: agents.length - agentsSent, projectsSent, projectsWithheld: projects.length - projectsSent,
-      } })
+      recordBootstrap = complete => {
+        recordBootstrap = undefined
+        this.ctx.get('log')?.write('info', 'link.filtered', { data: {
+          peerNodeId: peer, agentsSent, agentsWithheld: agents.length - agentsSent, projectsSent, projectsWithheld: projects.length - projectsSent,
+          bytes: bootstrapBytes, ms: performance.now() - bootstrapStarted, complete,
+        } })
+      }
       this.shares.set(client, permission => {
         grant = permission
         if (!sendShare(permission, true)) return
-        if (permissionEnd(permission) !== undefined || !permission.may.includes('see state')) return
-        sendSnapshots()
-        for (const project of this.ctx.get('projects')?.list() ?? []) {
-          if (includesId(permission.projects, project.id)) sendEvent(this.ctx.projects.publishedBoard(project.id))
-        }
+        readyBoards.clear()
+        pendingBoards = sharedProjectIds()
+        if (permissionEnd(permission) === undefined && permission.may.includes('see state')) sendSnapshots()
+        startBoards(undefined, resumeTimer !== undefined)
       })
     }
     const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
@@ -1645,13 +1723,15 @@ export class RemoteAccess {
     // or when its cursor cannot be replayed.
     this.reserveSequence()
     const hello = { seq: this.seq, boot: this.boot, run: this.run }
+    const resume = peer !== undefined && boardResume && deltas ? { boardResume: [...pendingBoards] } : undefined
     const replayedBoards = new Set<string>()
-    if (since === undefined) enqueuePayload({ hello })
-    else if (boot !== this.boot || since > this.seq) enqueuePayload({ reset: true, ...hello })
-    else if (since >= this.seq) enqueuePayload({ hello })
+    if (since === undefined) enqueuePayload({ hello, ...resume })
+    else if (boot !== this.boot || since > this.seq) enqueuePayload({ reset: true, ...hello, ...resume })
+    else if (since >= this.seq) enqueuePayload({ hello, ...resume })
     else if (since >= this.dropped) {
       for (const [seq, event] of this.recent) {
         if (seq <= since) continue
+        if (peer !== undefined && (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks'))) continue
         const visible = sharedEvent(event)
         if (visible === undefined) continue
         if (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks')) {
@@ -1660,28 +1740,39 @@ export class RemoteAccess {
         }
         enqueuePayload({ seq, event: visible })
       }
-      enqueuePayload({ hello })
-    } else enqueuePayload({ reset: true, ...hello })
+      enqueuePayload({ hello, ...resume })
+    } else enqueuePayload({ reset: true, ...hello, ...resume })
     // A previously linked computer may be connecting for the first time or may have lost its cursor.
     if (peer !== undefined && (since === undefined || boot !== this.boot || since > this.seq || since < this.dropped)) {
       for (const [seq, event] of this.recent) {
         if (event.type === 'link/joined' && (since === undefined || boot !== this.boot || since > this.seq || seq > since)) sendEvent(event)
       }
     }
-    const projects = this.ctx.get('projects')
-    if (projects !== undefined && (grant === undefined || (permissionEnd(grant) === undefined && grant.may.includes('see state')))) {
-      for (const project of projects.list()) {
-        if ((grant === undefined || includesId(grant.projects, project.id)) && !replayedBoards.has(`tasks:${project.id}`)) sendEvent(projects.publishedBoard(project.id))
+    if (peer === undefined) {
+      if (projects !== undefined) for (const project of projects.list()) {
+        if (!replayedBoards.has(`tasks:${project.id}`)) sendEvent(projects.publishedBoard(project.id))
       }
-    }
-    for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
-      const event = { type: 'node/event', ...board } as const
-      const key = snapshotKey(event)
-      if (key !== undefined && !replayedBoards.has(key)) sendEvent(event)
+      for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
+        const event = { type: 'node/event', ...board } as const
+        const key = snapshotKey(event)
+        if (key !== undefined && !replayedBoards.has(key)) sendEvent(event)
+      }
     }
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
+      if (peer !== undefined) {
+        // Peers consume this computer's boards. Only paired windows consume relayed boards.
+        if (event.type === 'node/event' && event.event.type === 'tasks') return
+        if (event.type === 'tasks') {
+          if (pendingBoards.has(event.projectId) || projects?.isLocalOnly(event.projectId)) return
+          if (grant !== undefined && fullShare(grant)) {
+            enqueue(() => encode(deltas && readyBoards.has(event.projectId)))
+            readyBoards.add(event.projectId)
+            return
+          }
+        }
+      }
       if (event.type !== 'link/joined' && (peer === undefined || (grant !== undefined && fullShare(grant)))) {
         enqueue(() => encode(deltas))
         return
@@ -1694,9 +1785,12 @@ export class RemoteAccess {
     for (const run of this.ctx.get('work')?.states() ?? []) {
       if (run.activityAt !== undefined) sendEvent({ type: 'activity', taskId: run.taskId, text: run.activity, ageMs: Date.now() - run.activityAt })
     }
+    bootstrapping = false
+    if (resume !== undefined && pendingBoards.size > 0) resumeTimer = setTimeout(() => startBoards(), 5_000).unref()
+    else if (peer !== undefined) startBoards()
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -1706,6 +1800,10 @@ export class RemoteAccess {
       // Text that is JSON and no message (null, a number, a list) is no call either. Reading a field of it would
       // throw here, where nothing catches it.
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
+      if (resumeTimer !== undefined && Array.isArray(message.boardPositions)) {
+        startBoards(readBoardPositions(message.boardPositions))
+        return
+      }
       const ack = message.peerLinkAck
       if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
         clearTimeout(handshakeTimer)
@@ -1828,6 +1926,10 @@ export class RemoteAccess {
         })
     })
     client.on('close', code => {
+      clearTimeout(resumeTimer)
+      recordBootstrap?.(false)
+      frame?.done?.()
+      for (const event of events) event.done?.()
       events.length = 0
       frame = undefined
       clearTimeout(handshakeTimer)

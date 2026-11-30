@@ -14,7 +14,7 @@ import { WebSocket } from 'ws'
 import type { CoreEvent } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
-import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
+import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
@@ -79,6 +79,7 @@ interface Message {
   permissionEnded?: number | null
   linkEnded?: unknown
   hello?: { seq: number; boot?: string }
+  boardResume?: string[]
   reset?: boolean
   boot?: string
   tick?: number
@@ -382,7 +383,7 @@ export class NodeLink {
     const startedAt = Date.now()
     const started = performance.now()
     const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000,
-      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1' }, allowSynchronousEvents: false })
+      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1', [BOARD_RESUME_HEADER]: '1' }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -429,10 +430,20 @@ export class NodeLink {
     })
     let chunks: string[] = []
     let chunkChars = 0
+    let sentBoardPositions = false
     socket.on('message', raw => {
       if (this.socket !== socket) return
       this.heard = performance.now()
       const handshake = (data: Message): void => {
+        if (!sentBoardPositions && Array.isArray(data.boardResume) && (data.hello !== undefined || data.reset === true)) {
+          sentBoardPositions = true
+          // Share changes have already been applied. Board revisions are independent of the event cursor.
+          const shared = new Set(data.boardResume)
+          for (const id of this.boards.keys()) if (!shared.has(id)) this.boards.delete(id)
+          const boardPositions = [...this.boards.values()].flatMap(({ projectId, epoch, revision }) =>
+            epoch === undefined || revision === undefined ? [] : [[projectId, epoch, revision]])
+          socket.send(JSON.stringify({ boardPositions }))
+        }
         if (reported) return
         const peer = data.peerLink
         if (peer != null && typeof peer === 'object') {
@@ -497,6 +508,7 @@ export class NodeLink {
       return
     }
     if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
+    if (data.reset === true && (!Array.isArray(data.boardResume) || data.boot !== this.boot)) this.boards.clear()
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
       this.on.permissionEnded?.(data.permissionEnded)
@@ -505,7 +517,6 @@ export class NodeLink {
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot
-      this.boards.clear()
       this.on.reset()
       this.savePosition()
       return

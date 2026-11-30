@@ -245,12 +245,15 @@ it('shares roster, listings and project data within the grant, then replaces the
   await expect(newcomer.ctx.nodes.call(homeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([visible])
   await newcomer.ctx.oplogSync.sync(homeId)
   expect(newcomer.ctx.oplog.get('global', 'node', homeId)).toBeUndefined()
-  const counts = (await sharing.log.query({ eventPrefix: 'link.filtered' })).entries
-  expect(counts).toContainEqual(expect.objectContaining({
-    data: {
-      agentsSent: 1, agentsWithheld: sharing.bots.list().length - 1, projectsSent: 1, projectsWithheld: 1,
-    },
-  }))
+  await vi.waitFor(async () => {
+    const counts = (await sharing.log.query({ eventPrefix: 'link.filtered' })).entries
+    expect(counts).toContainEqual(expect.objectContaining({
+      data: expect.objectContaining({
+        agentsSent: 1, agentsWithheld: sharing.bots.list().length - 1, projectsSent: 1, projectsWithheld: 1,
+        bytes: expect.any(Number), ms: expect.any(Number), complete: true,
+      }),
+    }))
+  })
 })
 
 it('withholds global history when the sharing computer initiates a sync on a reciprocal link', async () => {
