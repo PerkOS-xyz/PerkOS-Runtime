@@ -7,6 +7,9 @@ describe('terminal model connection failures', () => {
   })
 
   it.each([
+    ['unexpected status 429: upstream rate limit', 'rate-limited'],
+    ['API Error: 429 Too Many Requests', 'rate-limited'],
+    ['429 tests passed', undefined],
     ['Reconnecting... 2/5 (unexpected status 503 Service Unavailable: upstream connect error or disconnect/reset before headers)', 'server-error'],
     ['Reconnecting... 2/5 (stream disconnected before completion: WebSocket protocol error: Connection reset without closing handshake)', 'stream-disconnected'],
     ['Connection reset without closing handshake', 'connection-reset'],
@@ -22,7 +25,7 @@ describe('terminal model connection failures', () => {
     expect(connectionDrop(message)).toBe(kind)
   })
 
-  it('waits one, two, five and ten minutes between five tries', () => {
-    expect(CONNECTION_RETRY_MS).toEqual([60_000, 120_000, 300_000, 600_000])
+  it('waits two, five and fifteen minutes before the three retries', () => {
+    expect(CONNECTION_RETRY_MS).toEqual([120_000, 300_000, 900_000])
   })
 })
