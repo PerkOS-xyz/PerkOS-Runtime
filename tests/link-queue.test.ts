@@ -20,6 +20,12 @@ describe('LinkQueue', () => {
     expect(queue.queuedChars).toBeLessThan(LINK_QUEUE_CHARS)
   })
 
+  it('holds a first sync of 457 events and 37 MB without reporting full', () => {
+    const queue = new LinkQueue()
+    const event = 'z'.repeat(Math.ceil(37 * 1024 * 1024 / 457))
+    for (let index = 0; index < 457; index++) expect(queue.push(event, `tasks:p${index}`)).toBe(true)
+  })
+
   it('reports full past the size cap, counting what the socket already holds', () => {
     const queue = new LinkQueue()
     const big = 'y'.repeat(LINK_QUEUE_CHARS / 4)
