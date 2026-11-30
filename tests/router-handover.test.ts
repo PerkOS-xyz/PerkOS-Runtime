@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -18,7 +19,8 @@ import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import type { Task } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
-import { projectWithCheckout, sharedData } from './shared-data'
+import { EXPIRED_TASK_LEASE_RULE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
 const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => {} }
 const peer: ApiHost = { ...device, peer: 'routing-computer', asking: BY_ITSELF }
@@ -26,14 +28,14 @@ const target = { ownerNode: 'destination', ownerName: 'Destination', agentId: 'd
 const why = { rule: 'free slots', text: 'The destination had a free slot.' }
 
 let dataDir: string
+let testDir: string
 let ctx: Context
 let projectId: string
 let builderId: string
 let task: Task
 
-beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-handover-'))
-  ctx = new Context()
+async function computer(dataDir: string): Promise<Context> {
+  const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
@@ -44,6 +46,13 @@ beforeEach(async () => {
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
   await ctx.plugin(Roster)
+  return ctx
+}
+
+beforeEach(async () => {
+  testDir = mkdtempSync(join(tmpdir(), 'perkos-handover-'))
+  dataDir = join(testDir, 'data')
+  ctx = await computer(dataDir)
   ctx.oplog.write('global', 'node', target.ownerNode, {
     name: target.ownerName,
     agents: [{ id: target.agentId, name: target.agentName, role: 'developer', runtime: 'fake', accessLevels: ['ask', 'full'] }],
@@ -61,7 +70,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await ctx.fiber.dispose()
-  rmSync(dataDir, { recursive: true, force: true })
+  rmSync(testDir, { recursive: true, force: true })
 })
 
 function patch(fields: Record<string, unknown>) {
@@ -165,6 +174,99 @@ it('rechecks the owner, silence and start state before reclaiming a task', () =>
     })
   } finally {
     vi.useRealTimers()
+  }
+})
+
+it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the former owner on sync', async startingPoint => {
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  const origin = join(dataDir, 'origin.git')
+  git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+  const destination = testCheckout(dataDir, join(dataDir, 'destination'), origin)
+  git(destination, 'push', '-q', 'origin', 'main')
+  const main = git(destination, 'rev-parse', 'HEAD')
+  const owner = await computer(join(dataDir, 'owner'))
+  const holdBuild = (computer: Context) => {
+    const entered = vi.fn<(signal: AbortSignal) => void>()
+    computer.effect(() => computer.runtimes.add({
+      id: 'fake',
+      status: async () => ({ id: 'fake', label: 'Fake', where: 'Test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat(request) {
+        entered(request.signal)
+        await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      },
+    }))
+    return entered
+  }
+  try {
+    const self = ctx.nodes.self()
+    ctx.projects.setAutoRun(projectId, false)
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared repository' })
+    ctx.projects.setFolder(project.id, destination)
+    ctx.projects.setAutoRun(project.id, true)
+    ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
+    const scope = projectScope(project.id)
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    owner.projects.adopt(ctx.projects.project(project.id)!)
+    sync(ctx, owner)
+    const source = join(dataDir, 'source')
+    git(dataDir, 'clone', '-q', origin, source)
+    owner.projects.setFolder(project.id, source)
+    const builder = owner.bots.create({ name: 'Original builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+    const originalRun = holdBuild(owner)
+    const recoveredRun = holdBuild(ctx)
+    const item = owner.projects.createTask({ projectId: project.id, name: 'Recover me', agentId: builder.id, pin: true })
+    owner.work.start(item.id)
+    await expect.poll(() => originalRun.mock.calls.length).toBe(1)
+    const active = owner.projects.task(item.id)!
+    const { worktree, branch } = active
+    if (worktree === undefined || branch === undefined) throw new Error('Expected the original task checkout.')
+    writeFileSync(join(worktree, 'partial.txt'), 'Work in progress\n')
+    git(worktree, 'add', 'partial.txt')
+    git(worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'First part')
+    const pushed = startingPoint === 'pushed branch'
+    const expectedHead = pushed ? git(worktree, 'rev-parse', 'HEAD') : main
+    if (pushed) git(worktree, 'push', '-q', 'origin', `HEAD:refs/heads/${branch}`)
+    writeFileSync(join(worktree, 'local-only.txt'), 'Unpublished work\n')
+    sync(owner, ctx)
+
+    const counter = active.ownerCounter!
+    const loss = vi.fn()
+    owner.on('task/ownership-lost', loss)
+    const reason = { rule: EXPIRED_TASK_LEASE_RULE, text: 'The task lease was last renewed at least 30 minutes ago.' }
+    const to = { ownerNode: self.id, ownerName: self.name, agentId: builderId, agentName: 'Local builder' }
+    await ctx.roster.announce()
+    const takeoverAt = Date.now() + TASK_LEASE_TAKEOVER_MS
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(takeoverAt)
+    expect(ctx.router.reclaimStarted(item.id, to, reason, { nodeId: owner.nodes.self().id, counter })).toEqual({ moved: true })
+    const backlog = ctx.projects.task(item.id)!
+    expect(backlog).toMatchObject({ ...to, status: 'Backlog', ownerCounter: counter + 1 })
+    expect(backlog.worktree).toBeUndefined()
+    expect(backlog.dispatchState).toBeUndefined()
+    expect(backlog.pin).toBeUndefined()
+    expect(originalRun.mock.calls[0]?.[0].aborted).toBe(false)
+
+    sync(ctx, owner)
+    expect(loss).toHaveBeenCalledWith(project.id, item.id)
+    expect(originalRun.mock.calls[0]?.[0].aborted).toBe(true)
+    await expect.poll(() => owner.work.states()).toEqual([])
+    expect(owner.projects.task(item.id)).toMatchObject({ status: 'Backlog', ownerCounter: counter + 1, ownerNode: self.id })
+    expect(() => owner.projects.renewTaskLease(active)).toThrow('This computer lost the task.')
+
+    await ctx.plugin(Scheduler)
+    expect(await ctx.scheduler.look()).toEqual([item.id])
+    await expect.poll(() => recoveredRun.mock.calls.length).toBe(1)
+    const resumed = ctx.projects.task(item.id)!
+    expect(resumed).toMatchObject({ status: 'In progress', worktree: expect.any(String), branch, diffStart: main, ownerCounter: counter + 1 })
+    expect(git(resumed.worktree!, 'rev-parse', 'HEAD')).toBe(expectedHead)
+    expect(existsSync(join(resumed.worktree!, 'partial.txt'))).toBe(pushed)
+    expect(existsSync(join(resumed.worktree!, 'local-only.txt'))).toBe(false)
+    expect(resumed.worktree).not.toBe(worktree)
+    ctx.work.stop(item.id)
+    await expect.poll(() => ctx.work.states()).toEqual([])
+  } finally {
+    vi.useRealTimers()
+    await owner.fiber.dispose()
   }
 })
 

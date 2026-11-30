@@ -54,6 +54,26 @@ vi.mock(import('node:fs/promises'), { spy: true })
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const workTimeout = 30_000
 
+it('checks the merge queue from one snapshot without looking up every task', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Busy board' })
+    ctx.oplog.writeBatch('project:' + project.id, Array.from({ length: 850 }, (_, index) => ({
+      entity: 'task', id: 'waiting-' + index, fields: { name: 'Waiting ' + index, status: index % 2 ? 'Backlog' : 'Review', createdAt: index + 1 },
+    })))
+    await ctx.work.reviewTasks()
+    const snapshot = vi.spyOn(ctx.projects, 'boardSnapshot')
+    const board = vi.spyOn(ctx.projects, 'board')
+    const task = vi.spyOn(ctx.projects, 'task')
+    const current = vi.spyOn(ctx.projects, 'currentBoardTask')
+    expect(await ctx.work['lookAtMerges']()).toBe(0)
+    expect(snapshot).toHaveBeenCalledOnce()
+    expect(board).not.toHaveBeenCalled()
+    expect(task).not.toHaveBeenCalled()
+    expect(current).not.toHaveBeenCalled()
+  } finally { await ctx.fiber.dispose() }
+})
+
 let temp: string
 let dataDir: string
 let commandReports: (request: RuntimeChatRequest) => RuntimeChunk[]
@@ -1511,6 +1531,58 @@ it.each([
     expect(questions).toEqual(format === 'notice' ? [] : [
       expect.objectContaining({ taskId: item.id, detail: expect.stringContaining('still needs other.ts') }),
     ])
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([5, 8])('offers all %i migration files after the builder names two', async count => {
+  const repo = testCheckout(dataDir)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
+  const files = Array.from({ length: count }, (_, index) => 'listener-' + index + '.ts')
+  for (const file of files) writeFileSync(join(repo, file), "bus.on('tasks/changed', refresh)\n")
+  git('add', '.')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Listeners')
+  const ctx = await core()
+  try {
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const { task } = setup(ctx, false)
+    const item = task('Replace the event', 'Replace the tasks/changed event.')
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":true,"reason":"The event is used in each file."}')
+    const prompts: string[] = []
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)!.content)
+      yield prompts.length === 1
+        ? JSON.stringify({ action: 'missing_allowed_file', files: files.slice(0, 2) })
+        : 'Finished.'
+    }
+
+    ctx.work.start(item.id)
+    const needsPerson = count > 6
+    await until(() => ctx.work.states().length === 0 && (needsPerson
+      ? ctx.projects.task(item.id)?.dispatchState === 'held'
+      : ctx.projects.task(item.id)?.status === 'Review'))
+    const current = ctx.projects.task(item.id)!
+    const questions = ctx.coordinator.messages(item.projectId).filter(message => message.kind === 'question')
+    if (needsPerson) {
+      expect(judge).not.toHaveBeenCalled()
+      expect(prompts).toHaveLength(1)
+      expect(current.files).toEqual(['shared.ts'])
+      expect(current.scopeRetried).toBeUndefined()
+      const paths = files.map(path => JSON.stringify(path)).join(', ')
+      expect(current.error).toContain(paths)
+      expect(questions).toEqual([expect.objectContaining({
+        taskId: item.id, to: 'person', detail: expect.stringContaining(paths),
+      })])
+    } else {
+      expect(judge).toHaveBeenCalledOnce()
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...files]))
+      expect(current.files).toEqual(['shared.ts', ...files])
+      expect(current.scopeRetried).toBe(true)
+      expect(questions).toEqual([])
+    }
   } finally { await ctx.fiber.dispose() }
 })
 

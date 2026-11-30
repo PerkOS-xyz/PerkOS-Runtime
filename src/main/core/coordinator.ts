@@ -3,6 +3,7 @@ import { cannotRunCommands } from '../../shared/command-status'
 import { canAnswer, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { buildAgentExclusion, buildNodeExclusion } from '../../shared/routing'
 import { partSizeLine } from '../../shared/size-limits'
+import type { LogFields } from '../../shared/logs'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt, taskJournal } from './attempt-journal'
 /**
@@ -284,15 +285,16 @@ export class Coordinator extends Service {
     ctx.on('nodes/event', (_nodeId, event) => { if (event.type === 'activity/link') refreshEscalations() })
     ctx.on('brakes/changed', () => { if (this.escalationWakes.size > 0) this.requestDecision() })
     listenBoard(ctx, 'coordinator', { tasks: true, reviews: true, 'merge-requests': true, messages: true, computers: ['reachable'] }, 2_000, batch => {
+      const snapshot = ctx.projects.boardSnapshot()
       for (const { projectId, changes } of batch) {
         if (projectId === '') { refreshEscalations(); continue }
-        if (ctx.projects.project(projectId) === undefined) continue
+        const board = snapshot.get(projectId)
+        if (!board) continue
         if (changes.some(change => change.topic === 'messages')) this.publish(projectId)
         if (!changes.some(change => change.topic === 'tasks' || change.topic === 'reviews' || change.topic === 'merge-requests')) continue
-        const tasks = ctx.projects.board(projectId)
-        this.escalate(projectId, tasks)
-        this.finishSplits(projectId, tasks)
-        this.settle(projectId)
+        this.escalate(projectId, board.tasks)
+        this.finishSplits(projectId, board.tasks)
+        this.settle(projectId, board)
       }
     })
     ctx.effect(() => {
@@ -505,51 +507,53 @@ export class Coordinator extends Service {
    * answer says why, so the person can still read it under handled.
    * @returns how many it settled.
    */
-  settle(projectId: string): number {
+  settle(projectId: string, board = this.ctx.projects.boardSnapshot().get(projectId)): number {
     // Settling one changes the project, which asks to settle again: once is enough.
     if (this.settling || this.ctx.get('brakes')?.stopped === true) return 0
     this.settling = true
-    let settled = 0
+    const changes: Array<{ id: string; answer: string; log?: LogFields }> = []
     try {
       for (const proposal of this.ruleProposals(projectId)) {
         if (!proposal.stale) continue
-        this.close(projectId, proposal.id, 'Rule proposal dismissed.')
-        settled += 1
+        changes.push({ id: proposal.id, answer: 'Rule proposal dismissed.' })
       }
       let waiters: ReturnType<typeof stoppedTaskWaiters> | undefined
+      const taskFor = (id: string) => board?.byId.get(id)
       for (const message of this.messages(projectId)) {
-        let answer = settledBy(message, id => this.ctx.projects.task(id, projectId))
+        let answer = settledBy(message, taskFor)
         if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
           const { parentId, blockerId } = message.action
-          const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
-          const parent = this.ctx.projects.task(parentId, projectId)
-          waiters ??= stoppedTaskWaiters(this.ctx.projects.board(projectId))
+          const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
+          const parent = taskFor(parentId)
+          waiters ??= stoppedTaskWaiters(board?.tasks ?? [])
           if (task === undefined || parent === undefined || !canOfferDropWait(task, parent, blockerId, waiters.get(blockerId))) {
             answer = 'This wait no longer matches the offer.'
           }
         }
         if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
           && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
-          const task = this.ctx.projects.task(message.taskId, projectId)
-          const project = this.ctx.projects.project(projectId)
+          const task = taskFor(message.taskId)
+          const project = board?.project
           if (task !== undefined && project !== undefined && this.ctx.projects.owns(task)
             && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
         }
         if (answer === undefined) continue
-        const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
+        const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
         const saved = message.taskId === undefined ? undefined : this.ctx.oplog.get(projectScope(projectId), MESSAGE, message.id)
         const attempt = message.taskId === undefined ? undefined : readTaskAttempt(message.taskId, saved?.taskAttempt)
-        this.close(projectId, message.id, answer)
-        settled += 1
-        this.ctx.get('log')?.write('info', 'coordination.settled', {
+        changes.push({ id: message.id, answer, log: {
           projectId, taskId: message.taskId, taskCode: typeof saved?.taskCode === 'string' ? saved.taskCode : task?.code,
           attemptId: attempt?.attemptId ?? null, runId: attempt?.runId, agentId: attempt?.agentId ?? task?.agentId, msg: answer,
-        })
+        } })
       }
+      if (changes.length > 0) this.ctx.oplog.transaction(() => {
+        for (const { id, answer } of changes) this.close(projectId, id, answer)
+      })
+      for (const { log } of changes) if (log) this.ctx.get('log')?.write('info', 'coordination.settled', log)
     } finally { this.settling = false }
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky !== undefined && canAnswer(sparky, this.ctx.runtimes.known())) this.checkSavedRules(projectId)
-    return settled
+    return changes.length
   }
 
   /**
@@ -557,19 +561,20 @@ export class Coordinator extends Service {
    * that owns each. One finished may finish the one it was a part of.
    * @returns how many it finished.
    */
-  finishSplits(projectId: string, board?: Task[]): number {
+  finishSplits(projectId: string, board = this.ctx.projects.boardSnapshot().get(projectId)?.tasks ?? []): number {
     // Finishing one changes the board, which asks again: the loop below already looks again.
     if (this.finishing || this.ctx.get('brakes')?.stopped === true) return 0
     this.finishing = true
     let finished = 0
     try {
+      const tasks = [...board]
       while (finished < 50) {
-        const next = finishedSplits(board ?? this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
+        const next = finishedSplits(tasks).find(each => this.ctx.projects.owns(each.task))
         if (next === undefined) break
         const started = performance.now()
         const parts = next.parts.map(part => part.code ?? part.name).join(', ')
-        this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
-        board = undefined
+        const task = this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
+        tasks[tasks.indexOf(next.task)] = task
         finished += 1
         this.ctx.get('log')?.write('info', 'repair.split_done', { ...taskJournal(next.task), msg: `Done through its parts: ${parts}`, data: { durationMs: Math.round(performance.now() - started) } })
       }
@@ -1272,7 +1277,7 @@ export class Coordinator extends Service {
   private async decideAll(): Promise<void> {
     if (this.disposed || this.ctx.get('brakes')?.stopped === true) return
     const self = this.ctx.nodes.self().id
-    for (const project of this.ctx.projects.list()) {
+    for (const { project, byId } of this.ctx.projects.boardSnapshot().values()) {
       for (const message of this.messages(project.id)) {
         if (this.disposed) return
         if (!openEscalation(message) || message.taskId === undefined) continue
@@ -1281,7 +1286,9 @@ export class Coordinator extends Service {
         if (saved?.to !== 'lead' || saved.ok === true) continue
         const route = this.escalationRoute(project, message)
         if (route.node !== self) continue
-        const task = this.ctx.projects.task(message.taskId, project.id)
+        const before = byId.get(message.taskId)
+        const task = this.ctx.projects.currentBoardTask(project.id, message.taskId)
+        if (task !== before) continue
         if (task === undefined || !this.stillFailed(task, saved.attempts)) {
           this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer: task === undefined ? 'The task was deleted.' : 'The task is no longer stopped for this failure.' })
         } else if (!route.consult) {
