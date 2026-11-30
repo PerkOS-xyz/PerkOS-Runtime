@@ -31,6 +31,7 @@ import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
+import * as mergeOperations from '../src/main/core/reviewer-merge'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
@@ -106,6 +107,124 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it.each([true, false])('holds system sleep during a build only when keep-awake is enabled (%s)', async enabled => {
+  const ctx = await core()
+  const blocker = { start: vi.fn(() => 0), stop: vi.fn() }
+  const setting = ctx.work.keepComputerAwake(blocker)
+  let entered = false
+  let release!: () => void
+  const running = new Promise<void>(resolve => { release = resolve })
+  reply = async function* () {
+    entered = true
+    await running
+    yield 'Finished.'
+  }
+  try {
+    expect(setting.enabled).toBe(true)
+    if (!enabled) setting.setEnabled(false)
+    const item = setup(ctx).task('Build a change')
+    expect(blocker.start).not.toHaveBeenCalled()
+    ctx.work.start(item.id)
+    await until(() => entered)
+    expect(blocker.start.mock.calls).toEqual(enabled ? [['prevent-app-suspension']] : [])
+    expect(blocker.stop).not.toHaveBeenCalled()
+    release()
+    await until(() => ctx.work.states().length === 0)
+    expect(ctx.projects.task(item.id)?.status).toBe('Review')
+    expect(blocker.stop.mock.calls).toEqual(enabled ? [[0]] : [])
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
+
+it.each(['router', 'merger'] as const)('holds system sleep only while the local %s has open tasks', async role => {
+  const ctx = await core()
+  const blocker = { start: vi.fn(() => 1), stop: vi.fn() }
+  const setting = ctx.work.keepComputerAwake(blocker)
+  try {
+    const { scout, task } = setup(ctx, false)
+    const item = task('Open work')
+    const self = ctx.nodes.self().id
+    const assign = (nodeId: string) => {
+      if (role === 'router') ctx.projects.setRouter(item.projectId, { nodeId, name: 'Router', moves: true })
+      else ctx.projects.setMerger(item.projectId, { nodeId, agentId: scout, name: 'Merger' })
+    }
+    assign('other-computer')
+    expect(blocker.start).not.toHaveBeenCalled()
+    assign(self)
+    expect(blocker.start.mock.calls).toEqual([['prevent-app-suspension']])
+    assign('other-computer')
+    expect(blocker.stop.mock.calls).toEqual([[1]])
+
+    assign(self)
+    ctx.projects.record(item.id, { status: 'Done' })
+    expect(blocker.stop.mock.calls).toEqual([[1], [1]])
+
+    task('More work')
+    expect(blocker.start).toHaveBeenCalledTimes(3)
+    expect(setting.setEnabled(false)).toBe(false)
+    expect(blocker.stop).toHaveBeenCalledTimes(3)
+    task('Other work')
+    expect(blocker.start).toHaveBeenCalledTimes(3)
+    expect(setting.setEnabled(true)).toBe(true)
+    expect(blocker.start).toHaveBeenCalledTimes(4)
+  } finally { await ctx.fiber.dispose() }
+  expect(blocker.stop).toHaveBeenCalledTimes(4)
+})
+
+it('remembers that keep-awake is off after a restart with open work', async () => {
+  const ctx = await core()
+  const blocker = { start: vi.fn(() => 2), stop: vi.fn() }
+  try {
+    ctx.work.keepComputerAwake(blocker).setEnabled(false)
+    const { task, scout } = setup(ctx, false)
+    const item = task('Open after restart')
+    ctx.projects.setMerger(item.projectId, { nodeId: ctx.nodes.self().id, agentId: scout, name: 'Merger' })
+  } finally { await ctx.fiber.dispose() }
+
+  const restarted = await core()
+  try {
+    expect(restarted.work.keepComputerAwake(blocker).enabled).toBe(false)
+    expect(blocker.start).not.toHaveBeenCalled()
+    expect(blocker.stop).not.toHaveBeenCalled()
+  } finally { await restarted.fiber.dispose() }
+})
+
+it('holds system sleep while running a merge check for another computer', async () => {
+  const ctx = await core()
+  const blocker = { start: vi.fn(() => 3), stop: vi.fn() }
+  ctx.work.keepComputerAwake(blocker)
+  let finish!: (passed: boolean) => void
+  const running = new Promise<boolean>(resolve => { finish = resolve })
+  try {
+    const { scout, task } = setup(ctx)
+    const item = task('Change approved elsewhere')
+    const peer = 'other-computer'
+    ctx.projects.setMerger(item.projectId, { nodeId: peer, agentId: scout, name: 'Merger' })
+    ctx.projects.record(item.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: 'head', pushRepo: 'test/repo' })
+    const origin = vi.spyOn(gitOperations, 'git').mockResolvedValueOnce({ code: 0, stdout: 'https://github.com/test/repo.git', stderr: '' })
+    const check = vi.spyOn(mergeOperations, 'checkPeerMerge').mockReturnValueOnce(running)
+    try {
+      expect(blocker.start).not.toHaveBeenCalled()
+      expect(ctx.work.peerMergeCheck(peer, item.id, 'check', Date.now() + 60_000,
+        { base: 'base', head: 'head', tree: 'tree', full: false })).toBe('running')
+      await until(() => check.mock.calls.length === 1)
+      expect(blocker.start.mock.calls).toEqual([['prevent-app-suspension']])
+      expect(blocker.stop).not.toHaveBeenCalled()
+      finish(true)
+      await until(() => blocker.stop.mock.calls.length === 1)
+      expect(blocker.stop).toHaveBeenCalledWith(3)
+    } finally {
+      origin.mockRestore()
+      check.mockRestore()
+    }
+  } finally {
+    finish(false)
+    await ctx.fiber.dispose()
+  }
+})
 
 it.each([
   { label: 'a first, small documentation build', expected: 'medium' },
