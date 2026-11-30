@@ -180,10 +180,24 @@ describe('remote access', () => {
       link.wake()
       await completed(5)
       await vi.waitFor(() => expect(boards()).toEqual([current()]))
+
+      await disconnect()
+      await remote.dispose()
+      // Simulate a restart with a new event history boot, keeping the board revision the peer already has.
+      const replayFile = join(dataDir, 'remote-events.json')
+      const beforeBoot = JSON.parse(readFileSync(replayFile, 'utf8')).boot
+      rmSync(replayFile)
+      remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await remote.enable()
+      expect(JSON.parse(readFileSync(replayFile, 'utf8')).boot).not.toBe(beforeBoot)
+      link.wake()
+      await completed(6)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      expect(reset).toHaveBeenCalledTimes(2)
     } finally { link.stop() }
   })
 
-  it('lets a heartbeat timer run while sending 16 large boards to a peer', { timeout: 15_000 }, async () => {
+  it('paces all 16 large boards for a peer without resume and keeps sending updates', { timeout: 15_000 }, async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const projectIds = Array.from({ length: 16 }, (_, index) => {
@@ -198,29 +212,38 @@ describe('remote access', () => {
     })
     await remote.enable()
     const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
-    const seen: string[] = []
-    const link = new NodeLink(base, token, {
-      state: () => undefined, reset: () => undefined, unpaired: () => undefined,
-      event: event => { if (event.type === 'tasks') seen.push(event.projectId) },
-    })
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const frames: Array<{ event?: CoreEvent; boardResume?: unknown }> = []
+    socket.on('message', raw => frames.push(JSON.parse(String(raw))))
+    const pong = vi.fn()
+    socket.on('pong', pong)
     const reads: string[] = []
     const published = ctx.projects.publishedBoard.bind(ctx.projects)
     const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementation(id => {
       if (reads.length === 0) setTimeout(() => {
         reads.push('heartbeat')
-        const { socket } = link as unknown as { socket: WebSocket }
         socket.ping()
       }, 0)
       reads.push(id)
       return published(id)
     })
-    link.start()
     try {
-      await vi.waitFor(() => expect(seen).toEqual(projectIds), { timeout: 8_000 })
+      await vi.waitFor(() => expect(frames.flatMap(({ event }) => event?.type === 'tasks' ? [event.projectId] : []))
+        .toEqual(projectIds), { timeout: 8_000 })
+      expect(frames.every(frame => frame.boardResume === undefined)).toBe(true)
       expect(reads).toEqual([projectIds[0], 'heartbeat', ...projectIds.slice(1)])
+      expect(pong).toHaveBeenCalledTimes(1)
+      build.mockRestore()
+      const before = ctx.projects.publishedBoard(projectIds[0]!)
+      ctx.projects.updateTask(before.tasks[0]!.id, { name: 'Later change' })
+      await vi.waitFor(() => {
+        const delta = frames.find(({ event }) => event?.type === 'tasks/delta')?.event as BoardDelta | undefined
+        expect(delta).toBeDefined()
+        expect(applyBoardEvent(before, delta!)?.tasks[0]?.name).toBe('Later change')
+      })
     } finally {
       build.mockRestore()
-      link.stop()
+      socket.terminate()
     }
   })
 

@@ -69,7 +69,7 @@ function publishedTask(task: Task): Task {
   const cached = publishedTaskCopies.get(task)
   if (cached !== undefined) return cached
   let published = task
-  for (const key of ['waitNotice', 'reviewNotice', 'rebalanceNotice', 'error', 'result'] as const) {
+  for (const key of ['waitNotice', 'reviewNotice', 'rebalanceNotice', 'error'] as const) {
     const text = task[key]
     if (typeof text !== 'string' || text.length <= PUBLISHED_TEXT_MAX) continue
     if (published === task) published = { ...task }

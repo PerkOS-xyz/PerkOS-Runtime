@@ -114,13 +114,13 @@ it('round trips workflow evidence through oplog sync, snapshots and compact boar
   expect(cleared).toEqual(peer.projects.publishedBoard(project.id))
 })
 
-it('cuts long published task text while retaining the full values in the database', async () => {
+it('cuts long published notices while retaining the result and the original database values', async () => {
   const { ctx } = await machine(false)
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Long task notices' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Task' })
   const scope = `project:${project.id}`
   ctx.oplog.write(scope, 'task', task.id, { waitNotice: 'Waiting' })
-  await until(() => ctx.projects.publishedBoard(project.id).tasks.length === 1)
+  await until(() => ctx.projects.publishedBoard(project.id).tasks[0]?.waitNotice === 'Waiting')
   const before = ctx.projects.publishedBoard(project.id)
   const deltas: BoardDelta[] = []
   ctx.on('tasks/published', delta => { if (delta.projectId === project.id) deltas.push(delta) })
@@ -134,11 +134,12 @@ it('cuts long published task text while retaining the full values in the databas
   await until(() => deltas.length === 1)
   const snapshot = ctx.projects.publishedBoard(project.id)
   const saved = { waitNotice: long, ...fields }
-  for (const key of Object.keys(saved) as Array<keyof typeof saved>) {
+  for (const key of ['waitNotice', 'reviewNotice', 'rebalanceNotice', 'error'] as const) {
     expect(snapshot.tasks[0]?.[key]).toHaveLength(8192)
     expect(snapshot.tasks[0]?.[key]).toMatch(/\n\[cut\]$/)
     expect(ctx.projects.task(task.id)?.[key]).toBe(saved[key])
   }
+  expect(snapshot.tasks[0]?.result).toBe(text)
   expect(ctx.oplog.get(scope, 'task', task.id)).toMatchObject(saved)
   expect(applyBoardEvent(before, deltas[0]!)).toEqual(snapshot)
 })

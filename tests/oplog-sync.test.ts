@@ -1,4 +1,4 @@
-import { linkComputers } from './link-fixture'
+import { legacyComputer, linkComputers } from './link-fixture'
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
@@ -35,7 +35,7 @@ import { recoveryScript } from '../src/main/core/auto-update'
 import { MIGRATIONS, openDatabase } from '../src/main/core/db'
 import { Health } from '../src/main/core/health'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
-import type { NodeLink } from '../src/main/core/node-link'
+import { NodeLink } from '../src/main/core/node-link'
 import type { WebSocket } from 'ws'
 import { Log } from '../src/main/core/log'
 import { backupDatabase } from '../src/main/core/update-backup'
@@ -254,6 +254,37 @@ it('shares roster, listings and project data within the grant, then replaces the
       }),
     }))
   })
+})
+
+it('sends cached and live relayed boards to a peer without a direct link to the source', async () => {
+  const source = await machine(true)
+  const relay = await machine(true)
+  const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Remote board' })
+  const task = source.ctx.projects.createTask({ projectId: project.id, name: 'Before' })
+  const origin = await linkComputers(relay.ctx.nodes, source.remote!)
+  await until(() => [...relay.ctx.nodes.boardSnapshots()].some(({ event }) =>
+    event.projectId === project.id && event.tasks.some(task => task.name === 'Before')))
+
+  const { token } = legacyComputer(relay.dataDir, 'Recipient', 'recipient')
+  const heard: CoreEvent[] = []
+  const recipient = new NodeLink(`http://127.0.0.1:${relay.port}`, token, {
+    state: () => undefined, reset: () => undefined, unpaired: () => undefined, event: event => heard.push(event),
+  })
+  const boards = () => heard.filter(event => event.type === 'node/event' && event.nodeId === origin.id
+    && event.event.type === 'tasks' && event.event.projectId === project.id)
+  const expected = () => ({ type: 'node/event', nodeId: origin.id, event: source.ctx.projects.publishedBoard(project.id) })
+  recipient.start()
+  try {
+    await vi.waitFor(() => expect(boards()).toEqual([expected()]))
+    const before = boards()[0]
+    source.ctx.projects.updateTask(task.id, { name: 'After' })
+    await vi.waitFor(() => {
+      expect(source.ctx.projects.publishedBoard(project.id).tasks[0]?.name).toBe('After')
+      expect(boards()).toEqual([before, expected()])
+    })
+  } finally {
+    recipient.stop()
+  }
 })
 
 it('withholds global history when the sharing computer initiates a sync on a reciprocal link', async () => {

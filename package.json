@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "npm run build:coordinator && node scripts/name-dev-app.mjs && electron-vite dev -- --js-flags=--max-old-space-size=8192",
+    "dev": "npm run build:coordinator && node scripts/name-dev-app.mjs && electron-vite dev",
     "build": "npm run build:coordinator && electron-vite build",
     "build:desk-snapshot": "node --import tsx scripts/update-desk-snapshot.ts",
     "build:coordinator": "vite build --config coordinator.vite.config.ts",

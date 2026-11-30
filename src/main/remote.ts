@@ -1643,6 +1643,7 @@ export class RemoteAccess {
     }
     let pendingBoards = sharedProjectIds()
     const readyBoards = new Set<string>()
+    const pendingRelayedBoards = new Map<string, Extract<CoreEvent, { type: 'node/event' }>>()
     const sendBoards = async (pending: Set<string>, positions: Map<string, BoardPosition>, initial: boolean): Promise<boolean> => {
       for (const id of pending) {
         // Let heartbeats and calls run before building the next board. Wait until this one's last frame is handed off.
@@ -1663,6 +1664,14 @@ export class RemoteAccess {
           && position.revision === (delta.baseRevision ?? delta.revision - 1) ? delta : visible
         readyBoards.add(id)
         await new Promise<void>(done => enqueuePayload({ event }, initial, done))
+      }
+      for (const key of pendingRelayedBoards.keys()) {
+        await yieldTimer(0)
+        if (client.readyState !== client.OPEN || pendingBoards !== pending) return false
+        const board = pendingRelayedBoards.get(key)
+        pendingRelayedBoards.delete(key)
+        const event = board === undefined ? undefined : sharedEvent(board)
+        if (event !== undefined) await new Promise<void>(done => enqueuePayload({ event }, initial, done))
       }
       return client.readyState === client.OPEN && pendingBoards === pending
     }
@@ -1731,9 +1740,13 @@ export class RemoteAccess {
     else if (since >= this.dropped) {
       for (const [seq, event] of this.recent) {
         if (seq <= since) continue
-        if (peer !== undefined && (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks'))) continue
+        if (peer !== undefined && event.type === 'tasks') continue
         const visible = sharedEvent(event)
         if (visible === undefined) continue
+        if (peer !== undefined && event.type === 'node/event' && event.event.type === 'tasks') {
+          pendingRelayedBoards.set(snapshotKey(event)!, event)
+          continue
+        }
         if (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks')) {
           const key = snapshotKey(event)
           if (key !== undefined) replayedBoards.add(key)
@@ -1752,18 +1765,30 @@ export class RemoteAccess {
       if (projects !== undefined) for (const project of projects.list()) {
         if (!replayedBoards.has(`tasks:${project.id}`)) sendEvent(projects.publishedBoard(project.id))
       }
-      for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
-        const event = { type: 'node/event', ...board } as const
-        const key = snapshotKey(event)
-        if (key !== undefined && !replayedBoards.has(key)) sendEvent(event)
-      }
+    }
+    for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
+      const event = { type: 'node/event', ...board } as const
+      const key = snapshotKey(event)!
+      if (peer !== undefined) pendingRelayedBoards.set(key, event)
+      else if (!replayedBoards.has(key)) sendEvent(event)
     }
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
       if (peer !== undefined) {
-        // Peers consume this computer's boards. Only paired windows consume relayed boards.
-        if (event.type === 'node/event' && event.event.type === 'tasks') return
+        // Keep the latest copy for any relayed board still waiting to be sent.
+        if (event.type === 'node/event' && event.event.type === 'tasks') {
+          const key = snapshotKey(event)!
+          if (pendingRelayedBoards.has(key)) {
+            pendingRelayedBoards.set(key, event)
+            return
+          }
+        }
+        if (event.type === 'node/reset' && event.sharingChanged) {
+          for (const [key, board] of pendingRelayedBoards) {
+            if (board.nodeId === event.nodeId) pendingRelayedBoards.delete(key)
+          }
+        }
         if (event.type === 'tasks') {
           if (pendingBoards.has(event.projectId) || projects?.isLocalOnly(event.projectId)) return
           if (grant !== undefined && fullShare(grant)) {
@@ -1801,7 +1826,7 @@ export class RemoteAccess {
       // throw here, where nothing catches it.
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
       if (resumeTimer !== undefined && Array.isArray(message.boardPositions)) {
-        startBoards(readBoardPositions(message.boardPositions))
+        startBoards(boot === this.boot ? readBoardPositions(message.boardPositions) : undefined)
         return
       }
       const ack = message.peerLinkAck
