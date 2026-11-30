@@ -72,6 +72,7 @@ import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository,
 import { projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
+import { isShotManifestPath, MAX_SHOTS, SHOT_MANIFEST_DIR } from './proof-manifest'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { FILE_SCOPE_NOTICE, isMergeBaseMoveLimit, MERGE_BASE_MOVED_BLOCK, REVIEW_DECISIONS } from '../../shared/review-exits'
@@ -395,7 +396,7 @@ export function workContext(input: { project: Project; business: string; task: T
     task.feedback === undefined || task.result === undefined ? '' : `Your last attempt:\n${task.result}`,
     input.rules ?? '',
     input.knowledge ?? '',
-    input.shots ? 'For layout proof, add .perkos/proof/shots/01-<task-code>.json with up to 8 shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The app captures only the first 8 entries in filename order. Use a unique task code and the 90-inherited- prefix for retained proof groups. Keep registry proof in 90-inherited-00-capture-registry.json. The old name 01-capture-registry.json is reserved and sorts at the same inherited position, after task proof. The app runs npm run shot after checks in its desktop session. Leave capture to the app.' : '',
+    input.shots ? `For layout proof, add ${SHOT_MANIFEST_DIR}/01-${task.code ?? task.id}.json with up to ${MAX_SHOTS} shot requests as a JSON array, for example [{"size":"1280x800","view":"board","chat":"open"}]. The board’s file scope excludes these proof files. The app captures only the first ${MAX_SHOTS} entries in filename order. Use the 90-inherited- prefix for retained proof groups. Keep registry proof in 90-inherited-00-capture-registry.json. The old name 01-capture-registry.json is reserved and sorts at the same inherited position, after task proof. The app runs npm run shot after checks in its desktop session. Leave capture to the app.` : '',
     input.plainFolder ? 'Work directly in the project folder. Approval completes the task without a branch, commit or pull request.' : APP_OWNS_GIT,
     input.folder === undefined
       ? 'Do the task now. Reply with the finished work itself, ready to review. Do not ask questions; state any assumption in one line at the end.'
@@ -5227,7 +5228,8 @@ export class Work extends Service {
       const allowed = new Set(task.files)
       const changes = task.worktree && allowed.size > 0 ? (await gitTaskDiff(task.worktree, undefined, true)).files : []
       const scopeChanges = changes.flatMap(({ path, oldPath }) =>
-        [path, ...(oldPath === undefined ? [] : [oldPath])].filter(file => !allowed.has(file)).map(file => ({ file, path })))
+        [path, ...(oldPath === undefined ? [] : [oldPath])]
+          .filter(file => !allowed.has(file) && !isShotManifestPath(file)).map(file => ({ file, path })))
       const scopeFiles = reviewScopePaths({ scopeChanges })
       if (task.worktree && await reviewedTree(task.worktree) !== tree) throw new Error('Content changed while preparing review. The person needs to review.')
       if (this.gone()) return

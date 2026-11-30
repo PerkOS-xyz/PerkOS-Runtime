@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
@@ -771,6 +771,33 @@ it('reviews a widened file scope after a person sends the task back', async () =
   ] })
 })
 
+it('approves allowed changes with proof captures without asking to widen scope', async () => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  const proofFiles = ['.perkos/proof/shots.json', '.perkos/proof/shots/01-TASK-1.json']
+  for (const file of proofFiles) {
+    const path = join(folder, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, '[{"size":"1280x800","view":"board"}]\n')
+  }
+  writeFileSync(join(folder, 'shared.ts'), 'export const setting = true\n')
+  ctx.projects.updateTask(t.id, { files: ['shared.ts'] })
+  const approve = vi.spyOn(ctx.work, 'approve').mockResolvedValue(t)
+  ctx.projects.record(t.id, { status: 'Review', result: 'Updated the setting and added capture requests.', worktree: folder })
+  await settled(ctx, t.id)
+
+  expect(approve).toHaveBeenCalledWith(t.id, true)
+  expect(ctx.projects.task(t.id)).toMatchObject({ files: ['shared.ts'], reviewedBy: 'Reviewer' })
+  const content = asked[0]?.messages.at(-1)?.content
+  for (const file of proofFiles) expect(content).toContain(file)
+  expect(content).not.toContain('scopeChanges')
+  expect(ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')).toEqual([])
+})
+
 it.each([
   {
     file: 'caller.ts', verdict: 'Checked the updated caller and its tests.\nSCOPE: caller.ts must pass the newly required setting.\nVERDICT: approve',
@@ -783,6 +810,9 @@ it.each([
   {
     file: '.env.local', verdict: '', approved: false, reason: 'protected path',
   },
+  {
+    file: '.perkos/proof/shots-backup.json', verdict: '', approved: false, reason: 'protected path',
+  },
 ])('reviews an extra $file against the task before widening its scope', async ({ file, verdict, approved, reason }) => {
   const ctx = await machine()
   const { task: t, project } = task(ctx)
@@ -790,7 +820,9 @@ it.each([
   await ctx.plugin(Coordinator)
   const folder = testCheckout(machines.at(-1)!.dir)
   execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
-  writeFileSync(join(folder, file), 'update\n')
+  const path = join(folder, file)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, 'update\n')
   ctx.projects.updateTask(t.id, { prompt: 'Pass the setting required by shared.ts through to its caller.', files: ['shared.ts'] })
   const approve = vi.spyOn(ctx.work, 'approve').mockResolvedValue(t)
   answer = async request => {
