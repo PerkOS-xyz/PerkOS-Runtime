@@ -511,7 +511,7 @@ it('journals a kept task only after two minutes and once per reason', async () =
   expect(lines('router.kept')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner can start it' } }])
 })
 
-it('asks the full owner to hand over a task and lets the destination scheduler start it', async () => {
+it.each(['full computer', 'busy agent'] as const)('hands over a ready task from a %s and starts it at the destination', async blocker => {
   const owner = await computer(join(dataDir, 'owner'))
   try {
     await owner.plugin(Roster)
@@ -540,9 +540,16 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
     sync(ctx, owner)
     vi.spyOn(owner.nodes, 'call').mockImplementation(async (_id, method, args) =>
       createApi(ctx, { local: false, peer: other.id, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => {} }).handlers[method]!(...args))
-    const waiting = owner.projects.createTask({ projectId, name: 'Waiting task', ownerNode: other.id })
-    const capacity = { cores: 1, limit: 1, running: 1, queued: 0 }
+    const suggested = owner.bots.create({ name: 'Suggested builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    const assignment = { projectId, ownerNode: other.id, agentId: suggested.id }
+    const parent = owner.projects.createTask({ projectId, name: 'Parent task', ownerNode: other.id, pin: true })
+    const waiting = owner.projects.createTask({ ...assignment, name: 'Waiting task', parents: [parent.id], pin: false })
+    const pinned = owner.projects.createTask({ ...assignment, name: 'Fixed task', pin: true })
+    const started = owner.projects.createTask({ ...assignment, name: 'Previously started task', pin: false })
+    owner.oplog.write(scope, TASK, started.id, { firstStartedAt: Date.now() })
+    const capacity = { cores: 2, limit: blocker === 'full computer' ? 1 : 2, running: 1, queued: 0 }
     vi.spyOn(owner.work, 'builderStatus').mockReturnValue(capacity)
+    vi.spyOn(owner.work, 'busy').mockImplementation(id => id === suggested.id)
     sync(owner, ctx)
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...ctx.nodes.list()[0]!, id: other.id, name: other.name }])
     const local = ctx.router.status.bind(ctx.router)
@@ -557,17 +564,24 @@ it('asks the full owner to hand over a task and lets the destination scheduler s
       return api.handlers[method]!(...args)
     })
     await advance(300)
+    expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
+    owner.projects.record(parent.id, { status: 'Done' })
+    sync(owner, ctx)
+    await advance(3_000)
+    const explanation = blocker === 'full computer' ? 'no free slot' : suggested.name
     expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([
       [other.id, 'router.handover', [waiting.id, expect.objectContaining({ ownerNode: self.id, agentId: builder.id }),
-        expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining('no free slot') })], BY_ITSELF],
+        expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining(explanation) })], BY_ITSELF],
     ])
     expect(owner.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, status: 'Backlog' })
+    expect(owner.projects.task(pinned.id)?.ownerNode).toBe(other.id)
+    expect(owner.projects.task(started.id)?.ownerNode).toBe(other.id)
     expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(other.id)
     expect(ctx.work.states()).toEqual([])
     expect(lines('router.would_move')).toEqual([])
     expect(lines('router.moved')).toMatchObject([{ taskId: waiting.id, data: {
       from: other.id, to: { nodeId: self.id, agentId: builder.id }, rule: 'only candidate',
-      text: expect.stringContaining('no free slot'), candidates: [{ nodeId: self.id }],
+      text: expect.stringContaining(explanation), candidates: [{ nodeId: self.id }],
     } }])
     expect(ctx.oplog.list(scope, 'chat-note')).toMatchObject([{ fields: { text:
       expect.stringContaining(`${waiting.code} moved from ${other.name} to ${builder.name} on ${self.name}:`),
@@ -636,8 +650,10 @@ it('journals a refusal once and leaves the task alone for five minutes', async (
   await advance(300)
   expect(handover).toHaveBeenCalledOnce()
   expect(lines('router.move_refused')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner refused' } }])
+  expect(ctx.router.overview().projects[0]?.waiting).toEqual([{ taskId: waiting.id, reason: 'Move to Linked failed: owner refused' }])
   await advance(299_999)
   expect(handover).toHaveBeenCalledOnce()
+  expect(ctx.router.overview().projects[0]?.waiting).toEqual([{ taskId: waiting.id, reason: 'Move to Linked failed: owner refused' }])
   await advance(15_001)
   expect(handover).toHaveBeenCalledTimes(2)
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(waiting.ownerNode)

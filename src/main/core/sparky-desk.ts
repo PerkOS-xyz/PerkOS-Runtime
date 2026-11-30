@@ -35,9 +35,10 @@ import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsI
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls } from '../merge-stall'
-import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
+import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
+import { reviewHoldNotice } from '../../shared/review-limit'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -104,6 +105,7 @@ const statusInWords = [
 ]
 
 const aboutRuntime = /\b(?:build(?:er)?s?|merg(?:e[sd]?|ing)|pull[ -]requests?|PRs?|computers?|machines?|nodes?|Mac(?:s| Studio| mini)?)\b/i
+const whyBuildsWait = /\bwhy\b.*\b(?:tasks?|builds?|router)\b.*\b(?:wait(?:ing)?|stuck|not (?:start|move|build)\w*|won['’]t (?:start|move|build))\b/i
 
 function withLocalUpdate(message: ChatMessage, line: string | undefined): ChatMessage {
   if (line === undefined || message.partial === true) return message
@@ -147,7 +149,7 @@ export function deskBrief(input: { project: Project; business: string; status: S
     `${sparkyPmSentence(project.name)} You are one on one with the person about the project "${project.name}" for ${business}. The team does not read this chat.`,
     project.goal === '' ? 'The project has no written goal yet.' : `Project goal: ${project.goal}`,
     'Answer in the language of the person\'s last message, in a few short plain sentences, without Markdown, asterisks or headings.',
-    builderBrief,
+    'For builder availability or why ready work waits, end with BUILDERS: on its own line. The app supplies live capacity and routing reasons.',
     input.canShowWorkload ? workloadBrief : '',
     'The status cards show decisions the person can make. Answer what they asked. Only the person can press buttons, approve or merge.',
     `For a general project status question in English, reply with only ${STATUS_REPLY}. The app will supply the status lines below. In other languages, translate those lines in order, keeping their counts and one line per task. For a specific question, answer that question directly.`,
@@ -1207,7 +1209,7 @@ export class SparkyDesk extends Service {
       this.closeAnsweredProposal(projectId, previous)
       return message
     }
-    const wantsBuilders = builderQuestion.test(text)
+    const wantsBuilders = builderQuestion.test(text) || whyBuildsWait.test(text)
     const wantsDashboard = dashboardRequested.test(text)
     const wantsGeneralStatus = generalStatus.test(text.trim())
     const wantsStatus = statusInWords.some(pattern => pattern.test(text.trim()))
@@ -1230,7 +1232,8 @@ export class SparkyDesk extends Service {
         if (builders) {
           const current = await this.currentPeers(peers, asking)
           signal.throwIfAborted()
-          content = this.liveBuilderAnswer(this.projectOf(projectId), current)
+          content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking)
+          signal.throwIfAborted()
         }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
@@ -1607,9 +1610,11 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now, board: this.ctx.projects.board(project.id), promised: {} }
     const available = [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const }
+      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const, freeOnTrial: false }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
-      return { node, status, ...buildAvailability(node.id, input) }
+      const result = buildAvailability(node.id, input)
+      const freeOnTrial = result.reason === 'on trial' && buildAvailability(node.id, { ...input, board: [] }).builders !== undefined
+      return { node, status, ...result, freeOnTrial }
     })
     const freeElsewhere = available.some(({ node, builders }) => builders !== undefined && !isMergingComputer(project, node.id))
     return available.map(entry => {
@@ -1632,10 +1637,11 @@ export class SparkyDesk extends Service {
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
-  private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
+  private async liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<string> {
     const now = Date.now()
     const capacity: BuilderIdleComputer[] = []
-    const lines = this.liveBuilders(project, peers, now).map(({ node, status, builders, reason }) => {
+    const available = this.liveBuilders(project, peers, now)
+    const lines = available.map(({ node, status, builders, reason }) => {
       if (node.state === 'offline') {
         return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
       }
@@ -1657,6 +1663,38 @@ export class SparkyDesk extends Service {
     })
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
+    const board = this.ctx.projects.board(project.id)
+    const waiting = readyToRoute(board).filter(task =>
+      available.some(({ node, builders, freeOnTrial }) => node.id !== task.ownerNode && (builders !== undefined || freeOnTrial)))
+    if (waiting.length > 0) {
+      const router = project.router
+      const local = this.ctx.nodes.self().id
+      const overview = router === undefined ? undefined : router.nodeId === local ? this.ctx.get('router')?.overview()
+        : asking === null || !available.some(({ node }) => node.id === router.nodeId && node.state === 'online') ? undefined
+        // Silent: Sparky can still report builder availability when the routing computer does not reply.
+        : await this.ctx.nodes.call(router.nodeId, 'router.overview', [], asking).catch(() => undefined) as RouterOverview | undefined
+      const current = overview?.lastLook !== undefined && now - overview.lastLook.at <= ROUTER_STATUS_MAX_AGE_MS
+      const routing = current ? overview.projects.find(each => each.id === project.id) : undefined
+      const ready = new Map(waiting.map(task => [task.id, task]))
+      const reasons = (routing?.waiting ?? []).flatMap(({ taskId, reason }) => {
+        const task = ready.get(taskId)
+        return task === undefined ? [] : [taskLabel(task) + ' (' + reason + ')']
+      })
+      const blocked = router === undefined ? 'No routing computer is set.'
+        : !router.moves ? 'The routing computer only observes.'
+        : !project.autoRun ? 'Automatic building is off for this project.'
+        : project.rebalanceWaiting === false ? 'Moving waiting tasks is off for this project.'
+        : reviewHoldNotice(project, board) ?? (routing === undefined ? 'No current routing decision is available from ' + router.name + '.' : undefined)
+      if (blocked !== undefined || reasons.length > 0) {
+        lines.push('Ready tasks are waiting while another computer has free builders.')
+        if (blocked !== undefined) lines.push(blocked)
+        if (reasons.length > 0) lines.push('Router reasons: ' + reasons.slice(0, 10).join(', ') + '.')
+        for (const { node, reason } of available) {
+          const routerReason = routing?.whyNot[node.id]
+          if (routerReason && routerReason !== reason) lines.push(node.name + ': router reports ' + routerReason + '.')
+        }
+      }
+    }
     return lines.join('\n')
   }
 
@@ -1671,15 +1709,15 @@ export class SparkyDesk extends Service {
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
       ...(project.merger ? ['Merging computer: ' + project.merger.name + ' (mergerBuilds: "' + (project.router?.settings?.mergerBuilds ?? 'last') + '")'] : []),
-      'For build assignments, use only the free fitting builders below. If none are available, explain why and leave assignment to the router when it moves tasks, or leave the task unassigned.',
+      'Keep explicit assignments for new tasks, even if busy. For suggestions, use the free fitting builders below, the router if it moves tasks, or leave the task unassigned.',
       'Build availability:\n' + builders.slice(0, 4_000),
     ].join('\n')
   }
 
-  private check(project: Project, actions: readonly ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, created?: ReadonlyMap<string, string>, home = false, shown?: readonly CheckedAction[]): CheckedAction[] {
+  private check(project: Project, actions: readonly ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, created?: ReadonlyMap<string, string>, home = false, shown?: readonly CheckedAction[], request?: string): CheckedAction[] {
     const checked = checkActions(
       project, this.ctx.projects.board(project.id), assignments(this.ctx, project, this.peerWork(peers), peers),
-      actions, created, home, shown, this.ctx.projects.routines(project.id),
+      actions, created, home, shown, this.ctx.projects.routines(project.id), request,
     )
     if (!home) return checked
     return checked.map((action, index) => {
@@ -1735,7 +1773,7 @@ export class SparkyDesk extends Service {
     }
   }
 
-  private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined; checked?: CheckedAction[] }, peers: ReadonlyMap<string, PeerStatus>): CheckedAction[] {
+  private checkProposal(scope: string, proposal: Pick<PendingProposal, 'actions' | 'targets'> & { cycleId?: string | undefined; checked?: CheckedAction[] }, peers: ReadonlyMap<string, PeerStatus>, request?: string): CheckedAction[] {
     const groups = new Map<string, { cycleId: string | undefined; indices: number[] }>()
     for (const [index] of proposal.actions.entries()) {
       const { projectId, cycleId } = proposal.targets?.[index] ?? { projectId: scope, cycleId: proposal.cycleId }
@@ -1751,7 +1789,7 @@ export class SparkyDesk extends Service {
         throw new Error('The cycle changed. Ask Sparky for a new proposal.')
       }
       const shown = proposal.checked
-      this.check(project, actions, peers, undefined, proposal.targets !== undefined, shown && indices.map(index => shown[index]!))
+      this.check(project, actions, peers, undefined, proposal.targets !== undefined, shown && indices.map(index => shown[index]!), request)
         .forEach((action, index) => { checked[indices[index]!] = action })
     }
     this.checkOutsideWaitCycles(checked)
@@ -1792,12 +1830,12 @@ export class SparkyDesk extends Service {
     ].filter(Boolean).join('\n\n')
   }
 
-  private keepDelegateActions(project: Project, candidates: ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, kept: ProposedAction[] = []) {
+  private keepDelegateActions(project: Project, candidates: ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, request: string, kept: ProposedAction[] = []) {
     if (candidates.length === 0) return { actions: kept, held: [] }
     if (kept.length + candidates.length <= DELEGATE_ACTION_LIMIT) {
       const actions = [...kept, ...candidates]
       try {
-        this.check(project, actions, peers, undefined, true)
+        this.check(project, actions, peers, undefined, true, undefined, request)
         return { actions, held: [] }
       } catch {
         // Recheck individual rows to keep the valid part of the batch.
@@ -1814,7 +1852,7 @@ export class SparkyDesk extends Service {
           return true
         }
         try {
-          this.check(project, [...actions, row.action], peers, undefined, true)
+          this.check(project, [...actions, row.action], peers, undefined, true, undefined, request)
           actions.push(row.action)
           return false
         } catch (error) {
@@ -1902,7 +1940,7 @@ export class SparkyDesk extends Service {
         if (previous === undefined) {
           const first = await ask(prompt)
           if (existing && first.text.trim()) answer = project.name + ': ' + first.text.trim()
-          const initial = this.keepDelegateActions(project, first.actions, peers)
+          const initial = this.keepDelegateActions(project, first.actions, peers, request)
           accepted = initial.actions
           held = initial.held.map(({ action }) => action)
           missing = [...first.rejected, ...initial.held.map(({ action, reason }) => ({ label: delegateActionLabel(action), reason }))]
@@ -1919,7 +1957,7 @@ export class SparkyDesk extends Service {
           'Omit agent and computer when no assignment is needed. If included, each must be text.',
         ].join('\n\n'))
         const candidates = mergeDelegateRetry(accepted, held, reply.actions)
-        const repaired = this.keepDelegateActions(project, candidates, peers, accepted)
+        const repaired = this.keepDelegateActions(project, candidates, peers, request, accepted)
         const added = repaired.actions.length - accepted.length
         accepted = existing ? repaired.actions.sort((left, right) =>
           Number(left.kind === 'send-back') - Number(right.kind === 'send-back')) : repaired.actions
@@ -2087,7 +2125,7 @@ export class SparkyDesk extends Service {
         if (note !== undefined) notes.push(home ? project.name + ' (' + this.business(project) + ') — ' + note : note)
         if (signal.aborted) return { ...message, content: 'Stopped.', partial: true }
       }
-      let checked = this.checkProposal(scope, plan, peers)
+      let checked = this.checkProposal(scope, plan, peers, request)
       if (sendBack !== undefined && !checked.some(({ call }) => call[0] === 'tasks.sendBack' && call[1] === sendBack.id)) {
         throw new Error('The confirmation needs a send-back action with a note for the builder.')
       }
@@ -2114,7 +2152,7 @@ export class SparkyDesk extends Service {
           actions.push({ kind: 'send-back', task, note: [...notes].join(' ').slice(0, MOST_FEEDBACK) })
           plan.targets?.push({ projectId, cycleId: this.projectOf(projectId).currentCycleId })
         }
-        checked = this.checkProposal(scope, plan, peers)
+        checked = this.checkProposal(scope, plan, peers, request)
         if (!existingHandoff && fix !== undefined && hasOnlyFixes && fixes.length === sendBacks.size && fixes.every(repair => repair.automatic
           && this.projectOf(repair.task.projectId).fixStoppedTasks === true)) {
           const result = await this.applyStopFixes(id, fixes, checked, fix)
@@ -2373,6 +2411,7 @@ export class SparkyDesk extends Service {
       const placesWork = proposal.actions.some(action => (home && action.kind === 'start') || ((action.kind === 'create' || action.kind === 'update')
         && (action.agent !== undefined || action.computer !== undefined)))
       const readsPeers = placesWork || proposal.actions.some(action => action.kind === 'copy-agent')
+        || proposal.checked.some(({ call }) => call[0] === 'tasks.create' && call[1].pin === true)
       const asking: Asking = by.kind === 'coordinator' ? { for: by, scope: 'coordinate' } : AT_THE_WINDOW
       const peers = accept && readsPeers ? await this.peerStatus(asking, { routing: true }) : new Map<string, PeerStatus>()
       const same = (now: CheckedAction, shown: CheckedAction): void => {
