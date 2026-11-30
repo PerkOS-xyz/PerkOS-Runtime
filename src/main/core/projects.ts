@@ -26,6 +26,7 @@ import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared
 import { readRuntimeIdentity } from '../../shared/model'
 import { buildAccessNotice } from '../../shared/command-status'
 import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync, rmSync, renameSync, statSync } from 'node:fs'
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
@@ -33,7 +34,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -41,7 +42,7 @@ import { coverage, validDigest } from '../../shared/review-coverage'
 import { CHECKS_OUTSIDE_TEST, isMergeTurnWaiting, isReviewDecision, MERGE_CHECK_TIMEOUT, PERSON_APPROVED, PERSON_STOPPED, UNTOUCHED_FAILURES } from '../../shared/review-exits'
 import { BY_ITSELF, type Asking, type Initiator, initiatorText } from '../../shared/initiator'
 import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSavedTasks, readTask, readTaskFiles, readTaskPlanning, readTaskReviewApproval, ROUTINE, scopeProject, TASK, TASK_PRIORITIES, TASK_STATUSES, type BuildMove } from './board'
-import { BOARD_CHECK_MS, BoardHub, type BoardFields, type BoardRow, type TaskFilter } from './board-hub'
+import { BOARD_CHECK_MS, BoardHub, type BoardFields, type BoardRow, type BoardView, type TaskFilter } from './board-hub'
 import type { BoardChange, BoardTopic } from './board-queue'
 import type {} from './db'
 import { field } from './json'
@@ -94,6 +95,17 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 type ProjectWithFolderHost = Project & { plainFolderHost?: string }
 type TakeoverSettings = Required<Pick<Project, 'routingOrder' | 'mergingOrder' | 'takeoverComputerNames'>>
 type BoardProject = ProjectWithFolderHost & TakeoverSettings
+export type ProjectBoard = BoardView & { project: BoardProject; revision: number }
+export type BoardPass = ReadonlyMap<string, ProjectBoard>
+export type PassWrite = { scope: string; entity: string; id: string; fields: BoardFields; current?: () => boolean }
+
+/** Capture views from a board provider, including standalone callers that provide boards directly. */
+export function readBoardPass(projects: Pick<Projects, 'list' | 'board'> & Partial<Pick<Projects, 'boardSnapshot'>>): BoardPass {
+  return projects.boardSnapshot?.() ?? new Map(projects.list().map(project => {
+    const tasks = projects.board(project.id)
+    return [project.id, { project, revision: 0, tasks, byId: new Map(tasks.map(task => [task.id, task])) }]
+  }))
+}
 const TAKEOVER_COMPUTER = 'takeover-computer'
 const BOARD_TOPICS = new Map<string, BoardTopic>([
   [TASK, 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
@@ -374,6 +386,11 @@ export class Projects extends Service {
   private readonly published = new Map<string, BoardSnapshot>()
   private readonly boards = new Map<string, BoardHub>()
   private readonly boardRepairs = new Map<string, ChangedField[]>()
+  private readonly passChanges = new AsyncLocalStorage<{
+    boards: Map<string, BoardChange[]>
+    journal: Map<string, Set<string>>
+    finished: boolean
+  }>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -452,25 +469,8 @@ export class Projects extends Service {
         if (repaired.length > 0) touched = [...incoming, ...repaired]
       }
       this.scheduleBoard(projectId)
-      if (!this.journalPending.has(projectId)) {
-        this.journalPending.set(projectId, new Set())
-        queueMicrotask(() => {
-          const changed = this.journalPending.get(projectId)
-          if (!changed) return
-          this.journalPending.delete(projectId)
-          if (this.ctx.get('log')) {
-            const tasks = this.board(projectId)
-            this.recordPersonWait(projectId, undefined, tasks)
-            for (const id of changed) {
-              const task = this.boards.get(projectId)?.row(id)?.task
-              if (task?.status === 'Done') this.taskJournal.done(task)
-            }
-          }
-        })
-      }
-      for (const field of touched ?? []) {
-        if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
-      }
+      this.scheduleJournal(projectId, (touched ?? []).flatMap(field =>
+        field.entity === TASK && field.field === 'status' ? [field.entityId] : []))
       const changes = boardChanges(touched)
       if (changes.length > 0) this.announceBoard(projectId, changes)
       const project = this.project(projectId)
@@ -609,6 +609,52 @@ export class Projects extends Service {
   /** @returns every project in every business, oldest first. */
   list(): BoardProject[] {
     return this.items.map(project => this.withBoard(project))
+  }
+
+  /** All projects and their published task views as of the start of a pass. */
+  boardSnapshot(): BoardPass {
+    return new Map(this.items.map(saved => {
+      const hub = this.hub(saved.id)
+      return [saved.id, { project: this.withBoard(saved), revision: hub.revision, ...hub.snapshot() }]
+    }))
+  }
+
+  /** Revalidate a selected task before acting on a decision that crossed an await. */
+  currentBoardTask(projectId: string, id: string): Task | undefined {
+    return this.boards.get(projectId)?.row(id)?.task
+  }
+
+  /** Commit the pass's field updates together, skipping decisions invalidated in the meantime. */
+  writePass(writes: readonly PassWrite[]): void {
+    const byScope = new Map<string, BoardRepair[]>()
+    for (const { scope, entity, id, fields, current } of writes) {
+      if (current && !current()) continue
+      const record = { entity, id, fields }
+      const batch = byScope.get(scope)
+      if (batch) batch.push(record)
+      else byScope.set(scope, [record])
+    }
+    const commit = () => {
+      for (const [scope, records] of byScope) this.ctx.oplog.writeBatch(scope, records)
+    }
+    if (byScope.size > 1) this.ctx.oplog.transaction(commit)
+    else commit()
+  }
+
+  /** Lifecycle transitions update the live hub immediately. Publish their notices with the pass. */
+  async batchBoardChanges<T>(run: () => Promise<T>): Promise<T> {
+    const parent = this.passChanges.getStore()
+    if (parent && !parent.finished) return run()
+    const pass = { boards: new Map<string, BoardChange[]>(), journal: new Map<string, Set<string>>(), finished: false }
+    try {
+      return await this.passChanges.run(pass, run)
+    } finally {
+      pass.finished = true
+      for (const [projectId, changed] of pass.journal) this.scheduleJournal(projectId, changed, false)
+      for (const [projectId, changes] of pass.boards) this.announceBoard(projectId, changes)
+      pass.journal.clear()
+      pass.boards.clear()
+    }
   }
 
   private sharedSettings(id: string): BoardFields | undefined {
@@ -1627,6 +1673,13 @@ export class Projects extends Service {
   }
 
   private announceBoard(projectId: string, changes: readonly BoardChange[]): void {
+    const pass = this.passChanges.getStore()
+    if (pass && !pass.finished) {
+      const queued = pass.boards.get(projectId)
+      if (queued) queued.push(...changes)
+      else pass.boards.set(projectId, [...changes])
+      return
+    }
     this.ctx.emit('board/changed', { projectId, revision: this.boardRevision(projectId), changes })
   }
 
@@ -1994,11 +2047,6 @@ export class Projects extends Service {
     return index
   }
 
-  /** Task fields used to reconcile reviews against the current project state. */
-  reviewTaskMap(projectId: string): Map<string, Task> {
-    return new Map(this.hub(projectId).tasks().map(task => [task.id, task]))
-  }
-
   private reviewOwner(scope: string, taskId: string, owners: Map<string, string | undefined>): string | undefined {
     if (!owners.has(taskId)) owners.set(taskId, text(this.ctx.oplog.get(scope, TASK, taskId, 'ownerNode')?.ownerNode))
     return owners.get(taskId)
@@ -2129,12 +2177,12 @@ export class Projects extends Service {
       if (resolved.id !== parent) codeReferences.push(parent)
       return resolved.id
     })
-    // The same agent again, without a computer, is the assignment the task already has.
     const agentId = patch.agentId ?? current.agentId ?? ''
     const routed = !columns && this.router(project.id)?.moves === true
     const canPlace = routed && (patch.status ?? current.status) === 'Backlog' && neverStarted(current)
     const keepOwner = patch.agentId === undefined || patch.agentId === current.agentId
-    const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode : undefined)
+    const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode
+      : !keepOwner && agentId !== '' ? this.taskAgentComputer(current, agentId, routerStatus) : undefined)
     const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
     const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode, routerStatus) : current
@@ -2452,6 +2500,10 @@ export class Projects extends Service {
     return owner
   }
 
+  taskLease(task: Task): unknown {
+    return this.boardForRead(task.projectId)?.row(task.id)?.fields[TASK_LEASE]
+  }
+
   /** Record a heartbeat under the ownership that scheduled it. */
   renewTaskLease(expected: Task): Task | undefined {
     const { id, projectId } = expected
@@ -2575,12 +2627,22 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true; recoverStarted?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (this.boardColumns(current.projectId)) throw new Error('Use the board workflow actions to assign this task.')
-    const { commandRetry, ...assignment } = to
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, { ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null, ...(current.status === 'Backlog' ? {} : { status: 'Backlog', statusAt: Date.now() }), dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null, ...(commandRetry ? { commandBlockId: null } : {}) })
+    const { commandRetry, recoverStarted, ...assignment } = to
+    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
+      ...assignment, agentId: to.agentId ?? null, agentName: to.agentName ?? null, waitNotice: null,
+      dispatchState: commandRetry ? 'command_retry' : null, failures: null, error: null,
+      ...(commandRetry ? { commandBlockId: null } : {}),
+      ...(recoverStarted ? {
+        [TASK_LEASE]: null, pin: null, placement: null, worktree: null, diffStart: null, diffBase: null,
+        attempt: null, connectionRetry: null, pr: null, approvedHead: null, reviewApproval: null,
+      } : {}),
+      // Publish Backlog after the assignment and checkout fields even if sync splits this write.
+      ...(current.status === 'Backlog' ? {} : { statusAt: Date.now(), status: 'Backlog' }),
+    })
     return this.task(id) as Task
   }
 
@@ -2636,6 +2698,29 @@ export class Projects extends Service {
     return { ownerNode, ownerName: node.name }
   }
 
+  /** Resolve a different agent when the update leaves its computer unspecified. */
+  taskAgentComputer(task: Task, agentId: string, status?: RouterStatus): string {
+    const self = this.ctx.nodes.self().id
+    const owner = task.ownerNode ?? self
+    if (owner !== self && this.ctx.nodes.list().some(node => node.id === owner)
+      && (this.reportedBuilder(owner, agentId, status) !== undefined
+        || this.ctx.nodes.knownBots(owner)?.some(agent => agent.id === agentId)
+        || this.ctx.get('roster')?.list().some(node => node.nodeId === owner && node.agents.some(agent => agent.id === agentId)))) {
+      return owner
+    }
+    if (this.ctx.bots.get(agentId) === undefined) {
+      throw new Error("That agent is not on this computer or on the task's computer. Name its computer.")
+    }
+    if (owner !== self && !canMoveBeforeBuild(task)) {
+      throw new Error('This task has already started and cannot be moved to another computer.')
+    }
+    return self
+  }
+
+  private reportedBuilder(ownerNode: string, agentId: string, status?: RouterStatus) {
+    return hasFreshRouterStatus(status, ownerNode, Date.now()) ? status.builders?.find(builder => builder.id === agentId) : undefined
+  }
+
   private assignee(project: Project, agentId: string, ownerNode: string | undefined, routerStatus?: RouterStatus): Assignee {
     const self = this.ctx.nodes.self()
     if (ownerNode === undefined || ownerNode === self.id) {
@@ -2652,12 +2737,12 @@ export class Projects extends Service {
     if (node === undefined) throw new Error('That computer is not linked to this one.')
     const notice = this.remoteAssigneeAccessNotice(project, agentId, ownerNode, routerStatus)
     if (notice !== undefined) throw new Error(notice)
-    return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
+    const agentName = this.reportedBuilder(ownerNode, agentId, routerStatus)?.name ?? this.ctx.nodes.names(ownerNode, agentId).agent
+    return { agentId, agentName, ownerNode, ownerName: node.name }
   }
 
   private remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
-    const fresh = status?.nodeId === ownerNode && status.version === ROUTING_VERSION && Date.now() - status.at <= ROUTER_STATUS_MAX_AGE_MS
-    const builder = fresh ? status.builders.find(each => each.id === agentId) : undefined
+    const builder = this.reportedBuilder(ownerNode, agentId, status)
     if (builder?.buildAccessNotice !== undefined) return builder.buildAccessNotice
     if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
       const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
@@ -2720,8 +2805,35 @@ export class Projects extends Service {
     this.taskJournal.worked(taskId, durationMs)
   }
 
+  private scheduleJournal(projectId: string, changed: Iterable<string>, inPass = true): void {
+    const pass = inPass ? this.passChanges.getStore() : undefined
+    const pending = pass && !pass.finished ? pass.journal : this.journalPending
+    let tasks = pending.get(projectId)
+    if (!tasks) {
+      pending.set(projectId, tasks = new Set())
+      if (pending === this.journalPending) queueMicrotask(() => {
+        const ids = this.journalPending.get(projectId)
+        if (!ids) return
+        this.journalPending.delete(projectId)
+        const hub = this.boards.get(projectId)
+        if (!hub || !this.ctx.get('log')) return
+        this.recordPersonWait(projectId, undefined, hub.tasks())
+        for (const id of ids) {
+          const task = hub.row(id)?.task
+          if (task?.status === 'Done') this.taskJournal.done(task)
+        }
+      })
+    }
+    for (const id of changed) tasks.add(id)
+  }
+
   recordPersonWait(projectId: string, change?: Parameters<TaskJournal['people']>[3], tasks?: Task[]): void {
     if (!this.ctx.get('log')) return
+    const pass = this.passChanges.getStore()
+    if (pass && !pass.finished && !tasks && !change?.decision && !change?.by) {
+      this.scheduleJournal(projectId, [])
+      return
+    }
     const project = this.project(projectId)
     if (project) this.taskJournal.people(project, tasks ?? this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
   }

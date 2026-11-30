@@ -3,11 +3,11 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
-import { listenBoard } from '../../core/board-queue'
+import type { BoardPass } from '../../core/projects'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
@@ -36,6 +36,7 @@ interface HandoverWhy {
 }
 
 type HandoverResult = { moved: true } | { moved: false; reason: string }
+type ReclaimOwner = { nodeId: string; name: string; at: number } | { nodeId: string; counter: number }
 
 export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
   ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
@@ -47,7 +48,7 @@ export function journalHandover(ctx: Context, taskId: string, task: Task | undef
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
   private readonly projectSettings = new Map<string, Project>()
-  private readonly reviewHolds = new Map<string, { tasks: Task[]; held: boolean }>()
+  private readonly reviewHolds = new Map<string, { project: Project; tasks: Task[]; held: boolean }>()
   private readonly folders = new Map<string, FolderStatus>()
 
   private readonly look: RouterLook
@@ -55,24 +56,15 @@ export class RouterHand extends Service {
   private readonly settingsFile: string
   private acceptingTasks: boolean
 
-  constructor(ctx: Context, dataDir: string, startLook: (status: () => RouterStatus) => RouterLook) {
+  constructor(ctx: Context, dataDir: string, startLook: (status: (snapshot?: BoardPass) => RouterStatus) => RouterLook) {
     super(ctx, 'router')
     this.settingsFile = join(dataDir, 'router-settings.json')
     const saved = readJson(this.settingsFile, {}) as { takes?: boolean } | null
     this.acceptingTasks = saved?.takes !== false
-    for (const project of ctx.projects.list()) {
+    for (const { project } of ctx.projects.boardSnapshot().values()) {
       this.projectSettings.set(project.id, project)
-      this.updateReviewHold(project, ctx.projects.board(project.id))
       this.folders.set(project.id, { ready: ctx.projects.readyFolder(project.id) !== undefined })
     }
-    listenBoard(ctx, 'router-hand', { tasks: ['status', 'dispatchState', 'reviewNotice'] }, 3_000, batch => {
-      for (const { projectId } of batch) {
-        const project = this.projectSettings.get(projectId)
-        if (project === undefined) continue
-        const tasks = ctx.projects.board(projectId)
-        if (this.reviewHolds.get(projectId)?.tasks !== tasks) this.updateReviewHold(project, tasks)
-      }
-    })
     ctx.on('projects/changed', projects => {
       const ids = new Set(projects.map(project => project.id))
       for (const id of this.projectSettings.keys()) if (!ids.has(id)) {
@@ -84,9 +76,6 @@ export class RouterHand extends Service {
       for (const project of projects) {
         const previous = this.projectSettings.get(project.id)
         this.projectSettings.set(project.id, project)
-        if (previous?.reviewLimit !== project.reviewLimit) {
-          this.updateReviewHold(project, this.reviewHolds.get(project.id)?.tasks ?? [])
-        }
         if (!previous || previous.folder !== project.folder) {
           this.folders.get(project.id)?.probe?.abort()
           this.folders.set(project.id, { ready: false })
@@ -115,7 +104,7 @@ export class RouterHand extends Service {
         this.folders.clear()
       }
     })
-    this.look = startLook(() => this.status())
+    this.look = startLook(snapshot => this.status(snapshot))
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
       const current = new Map(work.filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
@@ -127,8 +116,12 @@ export class RouterHand extends Service {
     })
   }
 
-  private updateReviewHold(project: Project, tasks: Task[]): void {
-    this.reviewHolds.set(project.id, { tasks, held: reviewHold(project, tasks).held })
+  private isHeld(project: Project, tasks: Task[]): boolean {
+    const cached = this.reviewHolds.get(project.id)
+    if (cached?.tasks === tasks && cached.project.reviewLimit === project.reviewLimit) return cached.held
+    const held = reviewHold(project, tasks).held
+    this.reviewHolds.set(project.id, { project, tasks, held })
+    return held
   }
 
   private async refreshFolder(id: string, folder: FolderStatus): Promise<void> {
@@ -171,7 +164,11 @@ export class RouterHand extends Service {
     return this.moveTask(taskId, to, why, owner)
   }
 
-  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, silent?: { nodeId: string; name: string; at: number }): HandoverResult {
+  reclaimStarted(taskId: string, to: HandoverTarget, why: HandoverWhy, owner: { nodeId: string; counter: number }): HandoverResult {
+    return this.moveTask(taskId, to, why, owner)
+  }
+
+  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, reclaim?: ReclaimOwner): HandoverResult {
     const { brakes, bots, nodes, projects, work } = this.ctx
     const self = nodes.self()
     const task = projects.task(taskId)
@@ -183,15 +180,21 @@ export class RouterHand extends Service {
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
     const ownerless = task.ownerNode === undefined
-    if (silent === undefined) {
+    const expired = reclaim !== undefined && 'counter' in reclaim
+    if (reclaim === undefined) {
       if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
     } else {
       if (project?.router?.nodeId !== self.id || project.router.moves !== true) return refuse('router moves are off here')
-      if (task.ownerNode !== silent.nodeId || silent.nodeId === self.id) return refuse('owner changed')
+      if (task.ownerNode !== reclaim.nodeId || reclaim.nodeId === self.id) return refuse('owner changed')
       if (why.rule === 'placed') return refuse('placement needs its owner')
-      const link = nodes.list().find(node => node.id === silent.nodeId)
-      if (link === undefined || Date.now() - Math.max(silent.at, link.lastSeenAt ?? -Infinity) < OWNER_SILENCE_MS) {
-        return refuse('owner has not been silent for five minutes')
+      if (expired) {
+        if (task.ownerCounter !== reclaim.counter) return refuse('owner changed')
+        if (!taskLeaseExpired(task, projects.taskLease(task), Date.now())) return refuse('task lease is no longer expired')
+      } else {
+        const link = nodes.list().find(node => node.id === reclaim.nodeId)
+        if (link === undefined || Date.now() - Math.max(reclaim.at, link.lastSeenAt ?? -Infinity) < OWNER_SILENCE_MS) {
+          return refuse('owner has not been silent for five minutes')
+        }
       }
     }
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
@@ -200,7 +203,7 @@ export class RouterHand extends Service {
     if (folderRestriction !== undefined) return refuse(folderRestriction)
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
-    const agentExclusion = project && (buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId)
+    const agentExclusion = project && ((expired ? undefined : buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId))
       ?? buildAgentExclusion(project, to.ownerNode, to.agentId))
     if (agentExclusion !== undefined) return refuse(agentExclusion)
     if (why.rule === 'placed') {
@@ -215,17 +218,19 @@ export class RouterHand extends Service {
     }
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
-    if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
-    if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
-    if (task.pin !== undefined) return refuse('pinned')
-    if (task.placement !== undefined) return refuse('awaiting placement')
-    if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
     const at = Date.now()
     const route = task.route
-    if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
-    if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    if (!expired) {
+      if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+      if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
+      if (task.pin !== undefined) return refuse('pinned')
+      if (task.placement !== undefined) return refuse('awaiting placement')
+      if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
+      if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
+      if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    }
     if (to.ownerNode === task.ownerNode) return refuse('same computer')
-    const roster = to.agentId !== undefined || silent !== undefined ? this.ctx.get('roster')?.list() : undefined
+    const roster = to.agentId !== undefined || reclaim !== undefined ? this.ctx.get('roster')?.list() : undefined
     if (to.agentId !== undefined) {
       const node = roster?.find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
@@ -240,12 +245,13 @@ export class RouterHand extends Service {
       }
     }
 
-    const sourceAgent = silent === undefined ? bots.get(task.agentId ?? '')
-      : roster?.find(node => node.nodeId === silent.nodeId)?.agents.find(agent => agent.id === task.agentId)
+    const sourceAgent = reclaim === undefined ? bots.get(task.agentId ?? '')
+      : roster?.find(node => node.nodeId === reclaim.nodeId)?.agents.find(agent => agent.id === task.agentId)
     const runtime = route === undefined ? sourceAgent?.runtime : route.runtime
     const agentName = to.agentId === undefined ? undefined : to.agentName
     const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
-    const fromName = silent?.name ?? (ownerless ? 'no computer' : self.name)
+    const fromName = reclaim === undefined ? (ownerless ? 'no computer' : self.name)
+      : expired ? task.ownerName ?? reclaim.nodeId : reclaim.name
     const move = {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
@@ -254,6 +260,7 @@ export class RouterHand extends Service {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
       rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${fromName} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
+      ...(expired ? { recoverStarted: true } : {}),
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
@@ -273,7 +280,7 @@ export class RouterHand extends Service {
     return takes
   }
 
-  status(): RouterStatus {
+  status(snapshot = this.ctx.projects.boardSnapshot()): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
     const { limit, running, queued, setting, hold, load, cores } = work.builderStatus()
@@ -299,9 +306,9 @@ export class RouterHand extends Service {
       queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
       builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
-      projects: Object.fromEntries([...this.projectSettings.values()].map(project => [project.id, {
+      projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => [project.id, {
         folder: this.folders.get(project.id)?.ready === true,
-        held: this.reviewHolds.get(project.id)?.held === true,
+        held: this.isHeld(project, tasks),
         // The router applies its copy of the shared project exclusions, even to status from older peers.
         builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),
       }])),

@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Task } from '../../shared/contract'
 import { projectScope, TASK } from './board'
+import type { BoardPass, PassWrite } from './projects'
 
 /** Resolve the live task, distinguishing a deleted task from an unavailable project. */
-export function outsideWaitTarget(ctx: Context, projects: ReadonlySet<string>, wait: NonNullable<Task['outsideWaits']>[number]): Task | 'unknown' | undefined {
-  return projects.has(wait.projectId) ? ctx.projects.task(wait.taskId, wait.projectId) : 'unknown'
+export function outsideWaitTarget(boards: BoardPass, wait: NonNullable<Task['outsideWaits']>[number]): Task | 'unknown' | undefined {
+  const board = boards.get(wait.projectId)
+  return board ? board.byId.get(wait.taskId) : 'unknown'
 }
 
 export function watchOutsideWaits(ctx: Context): void {
@@ -13,14 +15,16 @@ export function watchOutsideWaits(ctx: Context): void {
       try {
         // Reads and writes are synchronous, so timer passes cannot overlap.
         const ownerNode = ctx.nodes.self().id
-        const projects = new Set(ctx.projects.list().map(project => project.id))
-        for (const projectId of projects) {
-          for (const task of ctx.projects.board(projectId)) {
+        const boards = ctx.projects.boardSnapshot()
+        const writes: PassWrite[] = []
+        const completions: Array<{ task: Task; label: string }> = []
+        for (const [projectId, { tasks }] of boards) {
+          for (const task of tasks) {
             if (task.ownerNode !== ownerNode || task.status === 'Done' || !task.outsideWaits?.length) continue
             const previous = task.outsideWaits
             let completedLabel: string | undefined
             const outsideWaits = previous.flatMap(wait => {
-              const target = outsideWaitTarget(ctx, projects, wait)
+              const target = outsideWaitTarget(boards, wait)
               const status = target === 'unknown' ? target : target?.status
               if (status === undefined) return []
               if (status === wait.status) return [wait]
@@ -28,11 +32,15 @@ export function watchOutsideWaits(ctx: Context): void {
               return [{ ...wait, status }]
             })
             if (outsideWaits.length === previous.length && outsideWaits.every((wait, index) => wait === previous[index])) continue
-            ctx.oplog.write(projectScope(projectId), TASK, task.id, { outsideWaits })
+            writes.push({ scope: projectScope(projectId), entity: TASK, id: task.id, fields: { outsideWaits } })
             if (completedLabel !== undefined && outsideWaits.every(wait => wait.status === 'Done')) {
-              ctx.log.write('info', 'task.outside_wait_done', { projectId, taskId: task.id, taskCode: task.code, data: { label: completedLabel } })
+              completions.push({ task, label: completedLabel })
             }
           }
+        }
+        ctx.projects.writePass(writes)
+        for (const { task, label } of completions) {
+          ctx.log.write('info', 'task.outside_wait_done', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { label } })
         }
       } catch (error) {
         ctx.log.error('scheduler.look', 'outside-waits.ts refresh', error)

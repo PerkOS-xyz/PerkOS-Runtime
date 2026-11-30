@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { readBoardPass } from './projects'
 import { join } from 'node:path'
 import { needsYou } from '../../shared/needs-you'
 import { sparkyOf } from '../../shared/setup'
@@ -122,7 +123,9 @@ export function watchRequests(ctx: Context, dataDir: string): void {
         if (requests.length === 0) return
         const sparky = sparkyOf(ctx.bots.list())
         if (sparky === undefined) return
-        const projects = new Map(ctx.projects.list().map(project => [project.id, project]))
+        const boards = readBoardPass(ctx.projects)
+        const changed = new Set<SparkyRequest>()
+        const needsPerson = new Map<string, ReturnType<typeof needsYou>>()
         const post = (key: string[], content: string, sparkyProjectName?: string) => ctx.chats.postOnce(sparky.id, {
           id: 'request-report-' + JSON.stringify(key), role: 'assistant', source: 'PerkOS Runtime', at: Date.now(), content,
           ...(sparkyProjectName === undefined ? {} : { sparkyProjectName }),
@@ -131,22 +134,27 @@ export function watchRequests(ctx: Context, dataDir: string): void {
           const subject = request.words ? `"${request.words}"` : 'the Sparky Admin request'
           let finished = 0
           for (const part of request.parts) {
-            const project = projects.get(part.projectId)
-            if (project === undefined) continue
-            const board = ctx.projects.board(project.id)
+            const board = boards.get(part.projectId)
+            if (board === undefined) continue
+            const { project, tasks, byId } = board
             const report = (outcome: 'finished' | 'needs-person', content: string, taskId?: string) => {
               post([request.id, part.key, outcome, ...(taskId === undefined ? [] : [taskId])], content, project.name)
               if (taskId === undefined) part.reportedFinished = true
               else (part.reportedNeedsPerson ??= []).push(taskId)
-              store.save(request)
+              changed.add(request)
               ctx.log.write('info', 'sparky.request_part', { projectId: project.id, taskId, data: { requestId: request.id, outcome } })
             }
-            if (part.taskIds.every(id => board.some(task => task.id === id && task.status === 'Done'))) {
+            if (part.taskIds.every(id => byId.get(id)?.status === 'Done')) {
               finished++
               if (!part.reportedFinished) report('finished', `${project.name} finished its part of ${subject} (${part.taskIds.length} tasks).`)
               continue
             }
-            for (const item of needsYou(project, board, ctx.coordinator.messages(project.id))) {
+            let waits = needsPerson.get(project.id)
+            if (waits === undefined) {
+              waits = needsYou(project, tasks, ctx.coordinator.messages(project.id))
+              needsPerson.set(project.id, waits)
+            }
+            for (const item of waits) {
               if (item.taskId === undefined || !part.taskIds.includes(item.taskId) || part.reportedNeedsPerson?.includes(item.taskId)) continue
               const label = [item.code, item.name].filter(Boolean).join(' ')
               report('needs-person', `${project.name} needs you for its part of ${subject}: ${label}.`, item.taskId)
@@ -155,8 +163,9 @@ export function watchRequests(ctx: Context, dataDir: string): void {
           if (finished !== request.parts.length) continue
           post([request.id, 'closed'], `${finished} projects finished ${subject}.`)
           request.closed = true
-          store.save(request)
+          changed.add(request)
         }
+        if (changed.size > 0) ctx.oplog.transaction(() => { for (const request of changed) store.save(request) })
       } catch (error) {
         ctx.log.error('scheduler.look', 'sparky-requests.ts refresh', error)
       }
