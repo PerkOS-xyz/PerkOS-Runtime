@@ -214,7 +214,7 @@ export class OplogSync extends Service {
     if (!canPush()) return
     let vector = cleanVector(await call('oplog.vector', [scope]))
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)
+      const ops = this.ctx.oplog.sinceForPush(scope, vector)
       if (ops.length === 0 || !canPush()) break
       const answer = await call('oplog.apply', [scope, ops]) as { report?: unknown; vector?: unknown } | undefined
       add(report.pushed, answer?.report)

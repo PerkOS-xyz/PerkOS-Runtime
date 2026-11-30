@@ -50,7 +50,8 @@ function useUnsignedComputers(): UnsignedComputer[] {
     let request = 0
     const refresh = (): void => {
       const current = ++request
-      void window.perkos.nodes.self().then((computer: { unsignedComputers?: UnsignedComputer[]; id: string }) => {
+      // Silent: keep the last report if refreshing the local computer's status fails.
+      void window.perkos.nodes.self().then((computer: { name: string; unsignedComputers?: UnsignedComputer[] }) => {
         if (current === request) setComputers(computer.unsignedComputers ?? [])
       }).catch(() => undefined)
     }
@@ -76,6 +77,7 @@ function readMode(): NodesMode | undefined {
     const value = window.localStorage.getItem(MODE_KEY)
     return value === 'list' || value === 'map' ? value : undefined
   } catch {
+    // Silent: use the default mode if storage is unavailable.
     return undefined
   }
 }
@@ -170,7 +172,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const missingLinks = computer.missingOwnedLinks ?? []
   const unsignedComputers = useUnsignedComputers()
   const unsignedReport = unsignedComputers.length > 0 && <section className="notice" aria-label="Unsigned changes" role="status">
-    <p>These computers last sent an unsigned change</p>
+    <p>Computers whose last change was unsigned</p>
     <ul>{unsignedComputers.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
   </section>
   const linkReport = missingLinks.length > 0 && <section className="notice" aria-label="Own computer links" role="status">
@@ -225,7 +227,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     : (activeLinkScreen === 'join' || linking) ? <JoinComputer busy={linking} setBusy={setLinking} onLinked={finishAdding} /> : null
   const choose = (next: NodesMode): void => {
     setChosen(next)
-    try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
+    try { window.localStorage.setItem(MODE_KEY, next) } catch { /* Silent: the mode still changes for this session. */ }
   }
   const slots = useCheckSlots(mode === 'map', nodes)
   const here: NetworkLocal = {

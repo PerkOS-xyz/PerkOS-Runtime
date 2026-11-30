@@ -69,7 +69,7 @@ function routerOverview(): RouterOverview {
 
 if (shot.get('shot') === 'nodes') {
   // This fixture proves the list and its load panels.
-  try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* The page then picks its default. */ }
+  try { window.localStorage.setItem(MODE_KEY, 'list') } catch { /* Silent: the page uses its default mode without storage. */ }
   window.perkos = {
     router: { overview: async () => routerOverview() },
     home: { workload: async () => ({ computers: [{ id: 'studio', builderSlots: { used: 0, allowed: 3 }, idleReason: builderIdleLine(3) }] }) },
@@ -77,6 +77,7 @@ if (shot.get('shot') === 'nodes') {
     nodes: {
       self: async () => ({
         name: 'MacBook Pro', fingerprint: '07C5-A6F2-D320-1B4F', version: '0.1.1234', versionCommit: '21843bd', latestBuild: 1236,
+        unsignedComputers: [{ id: 'mini', name: 'Mac mini' }],
         keepLatest: true, updatingTo: 'abcdef0', updatePendingSince: now - 45 * 60_000, updateWaitReason: 'current work', updateForcedUntil: now + 7 * 60_000,
         ...(shot.has('updateBatch') ? {
           updateForcedUntil: undefined,
