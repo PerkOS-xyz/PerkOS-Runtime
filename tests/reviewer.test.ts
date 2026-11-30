@@ -196,13 +196,13 @@ it('reconciles 800 historical reviews with one lightweight task scan and one rev
     })
   }
   ctx.projects['reviewsRead'].delete(project.id)
-  const tasks = vi.spyOn(ctx.projects, 'reviewTaskMap')
+  const snapshot = vi.spyOn(ctx.projects, 'boardSnapshot')
   const readTask = vi.spyOn(ctx.projects, 'task')
   const list = vi.spyOn(ctx.oplog, 'list')
   const sorts = vi.spyOn(Array.prototype, 'sort')
   const reviewSorts = () => sorts.mock.contexts.filter(records => Array.isArray(records) && records.length === 800 && records[0]?.taskId !== undefined)
   await ctx.work['reviewPass']()
-  expect(tasks).toHaveBeenCalledExactlyOnceWith(project.id)
+  expect(snapshot).toHaveBeenCalledOnce()
   expect(list.mock.calls.filter(([id, entity]) => id === scope && entity === 'task')).toHaveLength(1)
   expect(readTask).not.toHaveBeenCalled()
   expect(reviewSorts()).toHaveLength(1)
@@ -3607,13 +3607,13 @@ async function otherComputersTask(copy: () => Partial<ReturnType<typeof task>['t
   }
   const readTask = ctx.projects.task.bind(ctx.projects)
   vi.spyOn(ctx.projects, 'task').mockImplementation((id, projectId) => taskCopy(readTask(id, projectId)))
-  const readMap = ctx.projects.reviewTaskMap.bind(ctx.projects)
-  vi.spyOn(ctx.projects, 'reviewTaskMap').mockImplementation(projectId => {
-    const tasks = readMap(projectId)
-    const found = taskCopy(tasks.get(t.id))
-    if (found === undefined) tasks.delete(t.id)
-    else tasks.set(t.id, found)
-    return tasks
+  const readSnapshot = ctx.projects.boardSnapshot.bind(ctx.projects)
+  vi.spyOn(ctx.projects, 'boardSnapshot').mockImplementation(() => {
+    const snapshot = new Map(readSnapshot())
+    const board = snapshot.get(project.id)!
+    const tasks = board.tasks.flatMap(task => taskCopy(task) ?? [])
+    snapshot.set(project.id, { ...board, tasks, byId: new Map(tasks.map(task => [task.id, task])) })
+    return snapshot
   })
   return { ctx, t, project, record }
 }

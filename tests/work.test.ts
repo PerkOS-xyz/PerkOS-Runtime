@@ -57,6 +57,26 @@ vi.mock(import('node:fs/promises'), { spy: true })
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 })
 const workTimeout = 30_000
 
+it('checks the merge queue from one snapshot without looking up every task', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Busy board' })
+    ctx.oplog.writeBatch('project:' + project.id, Array.from({ length: 850 }, (_, index) => ({
+      entity: 'task', id: 'waiting-' + index, fields: { name: 'Waiting ' + index, status: index % 2 ? 'Backlog' : 'Review', createdAt: index + 1 },
+    })))
+    await ctx.work.reviewTasks()
+    const snapshot = vi.spyOn(ctx.projects, 'boardSnapshot')
+    const board = vi.spyOn(ctx.projects, 'board')
+    const task = vi.spyOn(ctx.projects, 'task')
+    const current = vi.spyOn(ctx.projects, 'currentBoardTask')
+    expect(await ctx.work['lookAtMerges']()).toBe(0)
+    expect(snapshot).toHaveBeenCalledOnce()
+    expect(board).not.toHaveBeenCalled()
+    expect(task).not.toHaveBeenCalled()
+    expect(current).not.toHaveBeenCalled()
+  } finally { await ctx.fiber.dispose() }
+})
+
 let temp: string
 let dataDir: string
 let commandReports: (request: RuntimeChatRequest) => RuntimeChunk[]

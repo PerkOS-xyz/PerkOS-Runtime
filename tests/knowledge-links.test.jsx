@@ -92,3 +92,18 @@ it('shows the scope label and opens a cross-scope entry in its own scope', async
   expect(container.querySelector('.kn-note h3').textContent).toBe(guide.title)
   expect(container.querySelector('.kn-note-body').textContent).toBe(guide.body)
 })
+
+it('shows where a synced note came from and accepts the version the person opened', async () => {
+  const computer = { id: 'studio', name: 'Studio Mac' }
+  const pending = { ...source, review: { computer, pendingRevision: 'shown-revision' } }
+  read.mockResolvedValueOnce(pending)
+  const accept = vi.fn().mockResolvedValue({ ...pending, review: { computer } })
+  window.perkos.knowledge.accept = accept
+  await click(source.title)
+  expect(container.querySelector('.kn-note').textContent).toContain('Synced from Studio Mac')
+  expect(container.querySelector('.kn-note').textContent).toContain('quoted information')
+  await click('Accept note')
+  expect(accept).toHaveBeenCalledWith(project.id, source.id, 'shown-revision')
+  expect(container.querySelector('.kn-note').textContent).toContain('Synced from Studio Mac')
+  expect(container.querySelector('.kn-note').textContent).not.toContain('Accept note')
+})
