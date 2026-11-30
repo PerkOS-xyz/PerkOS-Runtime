@@ -106,7 +106,9 @@ export function secretInNote(path: string, content: string): string | undefined 
 
 function requireSafeText(text: string): void {
   const reason = looksSecret(text)
-  if (reason !== undefined) throw new Error('This note looks like it contains ' + reason + '. Remove it before saving. Notes are plain files that can travel to your other computers.')
+  if (reason !== undefined) {
+    throw new Error(`This note looks like it has a key, a token or a password in it. Detected ${reason}. Remove it before saving. Notes are plain files that can travel to your other computers.`)
+  }
 }
 
 function checkNote(path: string, content: string, ...original: string[]): PersonalData[] {

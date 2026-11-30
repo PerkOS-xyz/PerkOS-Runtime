@@ -17,6 +17,9 @@ describe('secret scanning', () => {
     ['a JSON web token', ['eyJ' + 'a'.repeat(12), 'eyJ' + 'b'.repeat(12), 'c'.repeat(12)].join('.')],
     ['a seed phrase', ['Seed phrase:', seed12.join(' ')].join('\n')],
     ['a seed phrase', ['Wallet backup', seed12.join(' '), 'Store offline'].join('\n')],
+    ['a seed phrase', [...Array(14).fill('abandon'), 'address'].join(' ')],
+    ['a seed phrase', [...Array(17).fill('abandon'), 'agent'].join(' ')],
+    ['a seed phrase', [...Array(20).fill('abandon'), 'admit'].join(' ')],
     ['a seed phrase', ['Wallet backup', seed24.slice(0, 12).join(' '), seed24.slice(12).join(' ')].join('\r\n')],
     ['a raw private key', rawKey],
     ['a raw private key', '0x' + rawKey],
@@ -34,6 +37,7 @@ describe('secret scanning', () => {
     'We chose skeleton loaders and asked for a new password.',
     'const password = getPassword()\nif (password === input) submit()',
     ['password', 'process.env.PASSWORD'].join(' = '),
+    'PASSWORD=sample',
     ['export API_TOKEN', '"$' + '{SHARED_TOKEN}"'].join('='),
     'TOKEN_LIMIT=1000\nPUBLIC_KEY_PATH=~/.ssh/id_rsa.pub',
     'https://user@example.test:8443',
@@ -44,6 +48,7 @@ describe('secret scanning', () => {
     [...seed12, 'ability'].join(' '),
     'sha256: ' + rawKey,
     rawKey + '0',
+    '3aZ2'.repeat(22) + 'a',
   ])('accepts harmless text %#', text => {
     expect(looksSecret(text)).toBeUndefined()
   })

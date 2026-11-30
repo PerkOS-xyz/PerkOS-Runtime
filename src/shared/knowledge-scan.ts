@@ -131,9 +131,10 @@ wheel when where whip whisper wide width wife wild will win window wine wing win
 winter wire wisdom wise wish witness wolf woman wonder wood wool word work world worry worth
 wrap wreck wrestle wrist write wrong yard year yellow you young youth zebra zero zone zoo`.split(/\s+/).map((word, index) => [word, index]))
 
-function validSeed(words: readonly number[], start = 0): boolean {
+const seedLengths = [12, 15, 18, 21, 24]
+
+function validSeed(words: readonly number[], start: number): boolean {
   const count = words.length - start
-  if (count !== 12 && count !== 24) return false
   const bits = words.slice(start).map(word => word.toString(2).padStart(11, '0')).join('')
   const checksumLength = count / 3
   const entropy = Buffer.from(bits.slice(0, -checksumLength).match(/.{8}/g)!.map(byte => parseInt(byte, 2)))
@@ -145,9 +146,10 @@ function hasSeed(text: string): boolean {
   const words: number[] = []
   const lineStarts = new Set<number>()
   let end = 0
-  const validRun = () => validSeed(words)
-    || (lineStarts.has(words.length - 12) && validSeed(words, words.length - 12))
-    || (lineStarts.has(words.length - 24) && validSeed(words, words.length - 24))
+  const validRun = () => seedLengths.some(length => {
+    const start = words.length - length
+    return (start === 0 || lineStarts.has(start)) && validSeed(words, start)
+  })
   // Check whole runs, including wrapped lines. Sliding windows over prose can pass the short checksum by chance.
   for (const { 0: token, index } of text.matchAll(/[\p{L}\p{N}_]+/gu)) {
     const word = bip39.get(token.toLowerCase())
@@ -187,7 +189,7 @@ function hasEnvSecret(text: string): boolean {
   for (const [, name, doubleQuoted, singleQuoted, bare] of text.matchAll(envAssignment)) {
     if (!envName.test(name ?? '')) continue
     const value = (doubleQuoted ?? singleQuoted ?? bare ?? '').trim()
-    if (value && !envReference.test(value)) return true
+    if (value.length >= 8 && !envReference.test(value)) return true
   }
   return false
 }
@@ -198,6 +200,7 @@ export function looksSecret(text: string): string | undefined {
   // Explicit SHA-256 digests have the same shape as an unprefixed raw key.
   const withoutDigests = text.replace(/\bsha[-_ ]?256["']?[ \t]*[:=][ \t]*["']?[\da-f]{64}\b/gi, '')
   if (/\b(?:0x)?[\da-f]{64}\b/i.test(withoutDigests)) return 'a raw private key'
+  if (/\b[1-9A-HJ-NP-Za-km-z]{87,88}\b/.test(text)) return 'a raw private key'
   if (hasEnvSecret(text)) return 'a secret in a .env assignment'
   if (hasSeed(text)) return 'a seed phrase'
   return undefined

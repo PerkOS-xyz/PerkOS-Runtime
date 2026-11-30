@@ -75,6 +75,8 @@ describe('checking notes before save', () => {
     ['a seed phrase', [...Array(11).fill('abandon'), 'about'].join(' ')],
     ['a seed phrase', [...Array(23).fill('abandon'), 'art'].join(' ')],
     ['a raw private key', 'ab019e3d'.repeat(8)],
+    ['a raw private key', '3aZ2'.repeat(22).slice(1)],
+    ['a raw private key', '3aZ2'.repeat(22)],
     ['a PEM private key', ['-----BEGIN ', 'PRIVATE KEY', '-----\nkey data'].join('')],
     ['a Stripe secret key', ['sk', 'live', 'example0123456789'].join('_')],
     ['a Stripe restricted key', ['rk', 'live', 'example0123456789'].join('_')],
@@ -82,7 +84,7 @@ describe('checking notes before save', () => {
     ['a password in a URL', ['https:', '//alice:sample@example.test'].join('')],
   ])('refuses %s with its reason', (reason, body) => {
     expect(() => ctx.knowledge.write('global', { title: 'Sensitive draft', body }))
-      .toThrow('This note looks like it contains ' + reason)
+      .toThrow(`This note looks like it has a key, a token or a password in it. Detected ${reason}.`)
     expect(ctx.knowledge.notes('global')).toEqual([])
   })
 
