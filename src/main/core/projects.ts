@@ -33,7 +33,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -2129,12 +2129,12 @@ export class Projects extends Service {
       if (resolved.id !== parent) codeReferences.push(parent)
       return resolved.id
     })
-    // The same agent again, without a computer, is the assignment the task already has.
     const agentId = patch.agentId ?? current.agentId ?? ''
     const routed = !columns && this.router(project.id)?.moves === true
     const canPlace = routed && (patch.status ?? current.status) === 'Backlog' && neverStarted(current)
     const keepOwner = patch.agentId === undefined || patch.agentId === current.agentId
-    const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode : undefined)
+    const ownerNode = patch.ownerNode ?? (keepOwner && !(canPlace && patch.agentId === '') ? current.ownerNode
+      : !keepOwner && agentId !== '' ? this.taskAgentComputer(current, agentId, routerStatus) : undefined)
     const place = canPlace && agentId === '' && ownerNode === undefined
     const reassigned = (patch.agentId !== undefined || patch.ownerNode !== undefined) && (agentId !== (current.agentId ?? '') || ownerNode !== current.ownerNode)
     const assignment = reassigned || place ? this.assign(project, agentId, place ? this.ctx.nodes.self().id : ownerNode, routerStatus) : current
@@ -2636,6 +2636,29 @@ export class Projects extends Service {
     return { ownerNode, ownerName: node.name }
   }
 
+  /** Resolve a different agent when the update leaves its computer unspecified. */
+  taskAgentComputer(task: Task, agentId: string, status?: RouterStatus): string {
+    const self = this.ctx.nodes.self().id
+    const owner = task.ownerNode ?? self
+    if (owner !== self && this.ctx.nodes.list().some(node => node.id === owner)
+      && (this.reportedBuilder(owner, agentId, status) !== undefined
+        || this.ctx.nodes.knownBots(owner)?.some(agent => agent.id === agentId)
+        || this.ctx.get('roster')?.list().some(node => node.nodeId === owner && node.agents.some(agent => agent.id === agentId)))) {
+      return owner
+    }
+    if (this.ctx.bots.get(agentId) === undefined) {
+      throw new Error("That agent is not on this computer or on the task's computer. Name its computer.")
+    }
+    if (owner !== self && !canMoveBeforeBuild(task)) {
+      throw new Error('This task has already started and cannot be moved to another computer.')
+    }
+    return self
+  }
+
+  private reportedBuilder(ownerNode: string, agentId: string, status?: RouterStatus) {
+    return hasFreshRouterStatus(status, ownerNode, Date.now()) ? status.builders?.find(builder => builder.id === agentId) : undefined
+  }
+
   private assignee(project: Project, agentId: string, ownerNode: string | undefined, routerStatus?: RouterStatus): Assignee {
     const self = this.ctx.nodes.self()
     if (ownerNode === undefined || ownerNode === self.id) {
@@ -2652,12 +2675,12 @@ export class Projects extends Service {
     if (node === undefined) throw new Error('That computer is not linked to this one.')
     const notice = this.remoteAssigneeAccessNotice(project, agentId, ownerNode, routerStatus)
     if (notice !== undefined) throw new Error(notice)
-    return { agentId, agentName: this.ctx.nodes.names(ownerNode, agentId).agent, ownerNode, ownerName: node.name }
+    const agentName = this.reportedBuilder(ownerNode, agentId, routerStatus)?.name ?? this.ctx.nodes.names(ownerNode, agentId).agent
+    return { agentId, agentName, ownerNode, ownerName: node.name }
   }
 
   private remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
-    const fresh = status?.nodeId === ownerNode && status.version === ROUTING_VERSION && Date.now() - status.at <= ROUTER_STATUS_MAX_AGE_MS
-    const builder = fresh ? status.builders.find(each => each.id === agentId) : undefined
+    const builder = this.reportedBuilder(ownerNode, agentId, status)
     if (builder?.buildAccessNotice !== undefined) return builder.buildAccessNotice
     if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
       const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')

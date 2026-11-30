@@ -750,13 +750,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return handler(...args)
   }
 
-  const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task) => {
+  const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task | Promise<Task>) => {
     if (host.peer !== undefined || !agentId || !ownerNode || ownerNode === ctx.nodes.self().id) return save()
     if (ctx.projects.project(projectId) === undefined) return save()
     // Use current builder access when the linked computer can report it.
     return ctx.nodes.call(ownerNode, 'router.status', [], through()).then(
       status => save(status as RouterStatus | undefined),
-      () => save(),
+      () => save(), // Silent: assignment can use the last known agent list when the peer cannot report its status.
     )
   }
 
@@ -1357,11 +1357,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (update.agentId !== undefined || update.ownerNode !== undefined || update.status === 'In progress') {
         const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
         if (current !== undefined) {
-          const keepOwner = update.agentId === undefined || update.agentId === current.agentId
-          const owner = update.ownerNode ?? (keepOwner ? current.ownerNode : undefined)
+          const agentId = update.agentId ?? current.agentId
+          if (update.ownerNode === undefined && agentId && agentId !== current.agentId) {
+            return withAssigneeStatus(current.projectId, agentId, current.ownerNode, async status => {
+              const owner = ctx.projects.taskAgentComputer(current, agentId, status)
+              await ctx.projects.checkTaskComputer(current.projectId, owner)
+              if (ctx.projects.task(current.id, current.projectId)?.ownerNode !== current.ownerNode) {
+                throw new Error('The task changed computers. Try the assignment again.')
+              }
+              return save(status)
+            })
+          }
+          const owner = update.ownerNode ?? current.ownerNode
           if (update.ownerNode !== undefined || update.agentId || (update.agentId === undefined && (owner !== undefined || current.agentId))) {
             return ctx.projects.checkTaskComputer(current.projectId, owner ?? ctx.nodes.self().id).then(() => {
-              const agentId = update.agentId ?? current.agentId
               if (agentId === current.agentId && owner === current.ownerNode) return save()
               return withAssigneeStatus(current.projectId, agentId, owner, save)
             })
