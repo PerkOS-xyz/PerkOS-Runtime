@@ -467,7 +467,8 @@ export class RemoteAccess {
     if (this.listeners.size > 0) this.reserveSequence()
     let encodedFull: string | undefined
     let encodedDelta: string | undefined
-    const encode = (deltas: boolean): string => deltas && snapshot !== undefined
+    // A device renders another computer's board from the whole board NodeLink rebuilt, never from its changes.
+    const encode = (deltas: boolean): string => deltas && snapshot !== undefined && event.type !== 'node/event'
       ? (encodedDelta ??= JSON.stringify({ seq, event }))
       : (encodedFull ??= JSON.stringify({ seq, event: full }))
     for (const listener of this.listeners) listener(encode, full, seq)
