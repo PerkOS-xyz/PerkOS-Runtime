@@ -112,6 +112,81 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it('refuses offline writes after transfer and stops the former owner when it receives the claim', async () => {
+  const ctx = await core()
+  const remoteDir = join(dataDir, 'new-owner')
+  mkdirSync(remoteDir)
+  const remote = await core(undefined, undefined, undefined, false, remoteDir)
+  let signal: AbortSignal | undefined
+  reply = async function* (request) {
+    signal = request.signal
+    await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+    yield 'Result from the former owner.'
+  }
+  try {
+    const { task } = setup(ctx)
+    const item = task('Transfer my work')
+    const scope = `project:${item.projectId}`
+    remote.projects.adopt(ctx.projects.project(item.projectId)!)
+    ctx.work.start(item.id)
+    await until(() => signal !== undefined)
+    ctx.projects.record(item.id, { result: 'A shared write before transfer.' })
+    remote.oplog.apply(scope, ctx.oplog.since(scope, remote.oplog.vector(scope)))
+    expect(remote.projects.task(item.id)?.ownerCounter).toBe(1)
+
+    const next = remote.nodes.self()
+    remote.projects.reassign(item.id, { ownerNode: next.id, ownerName: next.name })
+    expect(remote.projects.task(item.id)?.ownerCounter).toBe(2)
+    ctx.projects.record(item.id, { result: 'An offline write.' })
+    const later = task('Created while offline')
+    const stale = ctx.oplog.since(scope, remote.oplog.vector(scope))
+    expect(remote.oplog.apply(scope, stale)).toMatchObject({ refused: 1, staleTaskWrites: true, waiting: 0 })
+    expect(remote.projects.task(item.id)?.result).toBe('A shared write before transfer.')
+    expect(remote.projects.task(later.id)?.name).toBe(later.name)
+
+    const loss = vi.fn()
+    ctx.on('task/ownership-lost', loss)
+    const transfer = remote.oplog.since(scope, ctx.oplog.vector(scope))
+    const claim = transfer.findIndex(op => op.field === 'ownership')
+    expect(claim).toBeGreaterThanOrEqual(0)
+    ctx.oplog.apply(scope, transfer.slice(0, claim + 1))
+    expect(loss).toHaveBeenCalledWith(item.projectId, item.id)
+    expect(signal?.aborted).toBe(true)
+    ctx.oplog.apply(scope, transfer.slice(claim + 1))
+    await until(() => ctx.work.states().every(state => state.taskId !== item.id))
+    expect(ctx.projects.task(item.id)).toMatchObject({ ownerNode: next.id, ownerCounter: 2 })
+    expect(ctx.projects.task(item.id)?.result).toBe('A shared write before transfer.')
+    expect(ctx.projects.task(item.id)?.error).toBeUndefined()
+    expect(ctx.oplog.history(scope, 'task', 'result').map(change => change.value)).toEqual(['A shared write before transfer.'])
+    expect(ctx.oplog.since(scope, remote.oplog.vector(scope))).toEqual([])
+  } finally {
+    await ctx.fiber.dispose()
+    await remote.fiber.dispose()
+  }
+})
+
+it('keeps syncing a task owned by a previous version without a lease', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Mixed versions', goal: '' })
+    const scope = `project:${project.id}`
+    const node = 'legacy-computer'
+    const at = new Date().toISOString()
+    const ops = Object.entries({ name: 'Legacy task', ownerNode: node, status: 'In progress', result: 'Still working' })
+      .map(([field, value], index) => ({
+        id: `legacy-op-${index}`, scope, node, seq: index + 1, lamport: index + 1,
+        entity: 'task', entityId: 'legacy-task', field, value, base: null, at,
+      }))
+    expect(ctx.oplog.apply(scope, ops)).toMatchObject({ applied: ops.length, refused: 0 })
+    await Promise.resolve()
+    const legacy = ctx.projects.task('legacy-task', project.id)
+    expect(legacy).toMatchObject({ ownerNode: node, status: 'In progress', result: 'Still working' })
+    expect(legacy?.ownerCounter).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it.each([true, false])('holds system sleep during a build only when keep-awake is enabled (%s)', async enabled => {
   const ctx = await core()
   const blocker = { start: vi.fn(() => 0), stop: vi.fn() }

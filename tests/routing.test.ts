@@ -1,6 +1,20 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { canMoveBeforeBuild, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+
+it('raises the owner counter on transfer and refuses writes under the former counter', () => {
+  const first = nextOwnerCounter()
+  const next = nextOwnerCounter(first)
+  expect(first).toBe(1)
+  expect(next).toBe(first + 1)
+  expect(staleTaskWrite(next, first)).toBe(true)
+  expect(staleTaskWrite(next, next)).toBe(false)
+})
+
+it('accepts writes from a previous version with no owner counter', () => {
+  expect(staleTaskWrite(undefined, undefined)).toBe(false)
+  expect(staleTaskWrite(2, undefined)).toBe(false)
+})
 
 const older = { id: 'z', runtime: 'local', free: true, idleSince: 1 }
 const newer = { id: 'a', runtime: 'remote', free: true, idleSince: 2 }
@@ -173,6 +187,21 @@ it('routes an unstarted task once its owner has been silent for five minutes', (
   })
   expect(routeMoves({ ...plan, statuses: { ...plan.statuses, owner: status('owner') } }).kept)
     .toEqual([{ taskId: 'ready', reason: 'owner can start it' }])
+})
+
+it('keeps started, reviewed, failed and held tasks with a silent owner', () => {
+  const board = [
+    task('ready'),
+    task('building', { status: 'In progress' }),
+    task('review', { status: 'Review' }),
+    task('failed', { dispatchState: 'failed' }),
+    task('held', { dispatchState: 'held' }),
+  ]
+  const plan = input({
+    board, statuses: { dest: status('dest') },
+    ownerAnswers: new Map([['owner', { name: 'Laptop', at: now - OWNER_SILENCE_MS }]]),
+  })
+  expect(routeMoves(plan).moves.map(move => move.taskId)).toEqual(['ready'])
 })
 
 it.each<[Partial<Task>, RouteInput['settings'], string]>([

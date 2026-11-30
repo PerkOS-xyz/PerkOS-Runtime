@@ -289,6 +289,15 @@ export function whyNot(nodeId: string, input: RouteInput): DestinationReason | u
   return buildAvailability(nodeId, input).reason
 }
 
+export function nextOwnerCounter(counter = 0): number {
+  return counter + 1
+}
+
+/** A previous version's writes have no counter. */
+export function staleTaskWrite(current: number | undefined, written: number | undefined): boolean {
+  return current !== undefined && written !== undefined && written < current
+}
+
 export function neverStarted(task: Task): boolean {
   return task.firstStartedAt === undefined && (task.statusAt ?? task.createdAt) <= task.createdAt
     && task.startedBy === undefined && task.branch === undefined && task.worktree === undefined

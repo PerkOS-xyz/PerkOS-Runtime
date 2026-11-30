@@ -694,6 +694,8 @@ export interface Task {
   /** The computer whose agent does the task, and its name as last known. */
   ownerNode?: string
   ownerName?: string
+  /** Increases when the task gets a new owner. */
+  ownerCounter?: number
   /** Assignment explicitly pinned by a person or program. */
   pin?: { nodeId: string; agentId?: string }
   placement?: { at: number }

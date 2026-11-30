@@ -311,6 +311,41 @@ describe('shared data between two nodes', () => {
     expect(self()).toMatchObject({ unsignedComputers: [] })
   })
 
+  it('tells the former owner about a transfer made between the pull and push', async () => {
+    const { home, laptop, homeId } = await pair()
+    const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Shared project' })
+    laptop.ctx.projects.adopt(project)
+    const scope = `project:${project.id}`
+    const sync = () => laptop.ctx.oplogSync.sync(homeId, [scope])
+    const item = laptop.ctx.projects.createTask({
+      projectId: project.id, name: 'Transfer', ownerNode: laptop.ctx.nodes.self().id,
+    })
+    await sync()
+    expect(home.ctx.projects.task(item.id)?.ownerCounter).toBe(1)
+
+    laptop.ctx.projects.record(item.id, { result: 'Written while the transfer was unseen' })
+    const loss = vi.fn()
+    laptop.ctx.on('task/ownership-lost', loss)
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    let transferred = false
+    const spy = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((...args) => {
+      if (!transferred && args[1] === 'oplog.apply') {
+        transferred = true
+        home.ctx.projects.reassign(item.id, { ownerNode: homeId, ownerName: home.ctx.nodes.self().name })
+      }
+      return call(...args)
+    })
+    try {
+      await expect(sync()).resolves.toMatchObject([{ scope, pushed: { refused: 1 } }])
+      expect(laptop.ctx.projects.task(item.id)).toMatchObject({ ownerNode: homeId, ownerCounter: 2 })
+      expect(loss).toHaveBeenCalledExactlyOnceWith(project.id, item.id)
+      expect(home.ctx.projects.task(item.id)?.result).toBeUndefined()
+      expect(laptop.ctx.projects.task(item.id)?.result).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
   it('refuses unsigned and wrongly signed pushes naming another computer and accepts its signed change through a relay', async () => {
     const { home, laptop, homeId } = await pair()
     const author = await machine(false)
