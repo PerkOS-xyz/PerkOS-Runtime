@@ -57,7 +57,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -6301,14 +6301,19 @@ export class Work extends Service {
       // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
       const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id).includes(latest.worktree) && !existsSync(latest.worktree)
       if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
+      const recovering = latest.worktree === undefined && latest.route?.last.at(-1)?.rule === EXPIRED_TASK_LEASE_RULE
       const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
         repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
         ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base,
+        ...(recovering ? { recover: signal } : {}),
       })
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
         ? await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined, diffStart: startCommit }, worktree)
         : undefined
+      if (!current() || signal.aborted) return
+      // Keep the recovered checkout for retries once it is safe to merge main into it.
+      if (recovering && comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       const open = await gitTaskMergePending(worktree, base)
       const unmerged = await git(worktree, ['diff', '--name-only', '--diff-filter=U', '-z'], undefined, signal)
       if (!current() || signal.aborted) return
@@ -6371,7 +6376,7 @@ export class Work extends Service {
       if (ready.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
       const newWait = this.dependencyNotice(ready)
       if (newWait !== undefined) return wait(newWait)
-      if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
+      if (!recovering && comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       if (commitSecretLocations !== undefined) this.say(ready, `Possible secret at ${commitSecretLocations}. The builder can fix the flagged lines in the task folder.`)
       return { path: folder, worktree, mainCommit: base?.commit, commitSecretLocations }
     }

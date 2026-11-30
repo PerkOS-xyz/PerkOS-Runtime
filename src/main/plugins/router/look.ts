@@ -5,7 +5,7 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type {} from '../../core/roster'
@@ -281,8 +281,10 @@ export class RouterLook {
     const plans = active.map(({ project, board }) => {
       const moving = project.router?.moves === true
       const claimed = withOwner(board, statuses, self)
+      const expiredLeases = new Set(board.filter(task => task.status === 'In progress' && task.ownerNode !== self
+        && taskLeaseExpired(task, this.ctx.projects.taskLease(task), now)).map(task => task.id))
       const plan = routeMoves({
-        ...ownerStatus, project, board: claimed.board, statuses: claimed.statuses, agents, settings: project.router?.settings,
+        ...ownerStatus, project, board: claimed.board, statuses: claimed.statuses, agents, settings: project.router?.settings, expiredLeases,
         ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
           : { promised: {}, refused: new Set<string>() }),
       })
@@ -343,7 +345,7 @@ export class RouterLook {
         const asked = task?.placement?.at
         if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
           || task.ownerNode !== placement.from || this.placed.get(task.id) === asked || statuses[placement.from] === undefined) continue
-        const reason = await this.handover(project.id, { ...placement, rule: 'placed', text: placement.reason }, self, undefined, asked)
+        const reason = await this.handover(project.id, { ...placement, rule: 'placed', text: placement.reason }, self, task, asked)
         if (reason !== undefined) continue
         this.placed.set(task.id, asked)
         this.write('router.placed', { projectId: project.id, taskId: task.id, taskCode: task.code,
@@ -380,7 +382,8 @@ export class RouterLook {
           || task.status !== before.status || task.pin?.nodeId !== before.pin?.nodeId
           || task.pin?.agentId !== before.pin?.agentId || task.dispatchState !== before.dispatchState) continue
 
-        const reason = await this.handover(project.id, move, self, before.agentId)
+        const reason = await this.handover(project.id, move, self, before)
+        if (reason === 'task lease is no longer expired') continue
         const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
         // The winner also appears in candidates. Keep both in the journal.
         const ownerless = before.ownerNode === undefined
@@ -431,15 +434,22 @@ export class RouterLook {
   private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
     silentOwner?: { name: string; at: number }
-  }, self: string, agentId: string | undefined, expectedPlacementAt?: number): Promise<string | undefined> {
+  }, self: string, task: Task, expectedPlacementAt?: number): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
-    const why = { rule: move.rule, text: move.text, expectedAgentId: agentId ?? null, ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
+    const why = { rule: move.rule, text: move.text, expectedAgentId: expectedPlacementAt === undefined ? task.agentId ?? null : null,
+      ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
     let timer: NodeJS.Timeout | undefined
     try {
-      if ((move.from === self || move.silentOwner !== undefined)
+      const expired = move.rule === EXPIRED_TASK_LEASE_RULE
+      if ((move.from === self || move.silentOwner !== undefined || expired)
         && !await this.ctx.projects.computerFolderReady(projectId, to.ownerNode)) return 'no folder'
+      if (this.disposed) return 'router stopped'
+      if (expired) {
+        if (task.ownerCounter === undefined) return 'owner changed'
+        const result = this.ctx.router.reclaimStarted(move.taskId, to, why, { nodeId: move.from, counter: task.ownerCounter })
+        return result.moved ? undefined : result.reason
+      }
       if (move.silentOwner !== undefined) {
-        if (this.disposed) return 'router stopped'
         const result = this.ctx.router.reclaim(move.taskId, to, why, { nodeId: move.from, ...move.silentOwner })
         return result.moved ? undefined : result.reason
       }
