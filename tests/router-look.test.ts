@@ -20,7 +20,7 @@ import * as router from '../src/main/plugins/router'
 import type { NodeView, Project } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import type { LogEntry } from '../src/shared/logs'
-import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { EXPIRED_TASK_LEASE_RULE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { projectWithCheckout, sharedData } from './shared-data'
 
 const remote = 'linked'
@@ -775,6 +775,49 @@ it('restarts the silence clock on a reply and explains when there is no eligible
     ownerNode: remote, rebalanceNotice: 'Waiting for Linked to answer. No other computer can take this task.',
   })
   expect(reclaim).not.toHaveBeenCalled()
+})
+
+it.each([false, true])('rechecks started leases after folder confirmation (renewal during confirmation %s)', async renewDuringConfirmation => {
+  chooseRouter(true)
+  fullOwner()
+  const owner = 'offline'
+  const stale = task(owner)
+  const renewed = task(owner)
+  const scope = projectScope(projectId)
+  const now = Date.now()
+  const old = now - TASK_LEASE_TAKEOVER_MS - 1
+  const renew = (item: typeof stale) => ctx.oplog.write(scope, TASK, item.id, {
+    [TASK_LEASE]: taskLease(owner, item.ownerCounter!, Date.now()),
+  })
+  ctx.oplog.write('global', 'node', remote, {
+    name: 'Linked', agents: [{ id: 'free', name: 'Free', runtime: 'fake', role: 'developer' }],
+  })
+  for (const item of [stale, renewed]) {
+    ctx.oplog.write(scope, TASK, item.id, {
+      status: 'In progress', dispatchState: 'working', firstStartedAt: old,
+      [TASK_LEASE]: taskLease(owner, item.ownerCounter!, old),
+    })
+  }
+  renew(renewed)
+  const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  if (renewDuringConfirmation) {
+    vi.mocked(ctx.projects.computerFolderReady).mockImplementationOnce(async () => {
+      renew(stale)
+      return true
+    })
+  }
+  await advance(300)
+  if (renewDuringConfirmation) {
+    expect(ctx.projects.task(stale.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
+    expect(lines('router.moved')).toEqual([])
+  } else {
+    expect(ctx.projects.task(stale.id)).toMatchObject({
+      ownerNode: remote, ownerCounter: stale.ownerCounter! + 1, status: 'Backlog',
+    })
+    expect(lines('router.moved')).toMatchObject([{ taskId: stale.id, data: { rule: EXPIRED_TASK_LEASE_RULE } }])
+  }
+  expect(ctx.projects.task(renewed.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
+  expect(call.mock.calls.every(([id, method]) => id === remote && method === 'router.status')).toBe(true)
 })
 
 it('assigns an ownerless ready task once while another owner is briefly silent', async () => {
