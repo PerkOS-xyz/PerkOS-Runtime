@@ -109,6 +109,7 @@ export const journalEvents = {
   'link.cancelled': ['id', 'fingerprint'],
   'link.ended': ['endedBy', 'delivery'],
   'link.filtered': ['agentsSent', 'agentsWithheld', 'projectsSent', 'projectsWithheld'],
+  'link.queue_full': ['deviceId', 'peerNodeId', 'chars', 'socketBytes', 'entries'],
   'link.refused': ['peerNodeId', 'action'],
   'link.permission_migrated': ['peerNodeId'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
