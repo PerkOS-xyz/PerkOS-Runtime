@@ -38,6 +38,28 @@ async function core(folder = dataDir): Promise<Context> {
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
 
+it('confirms a peer folder on the second check when the peer takes seven seconds to answer', async () => {
+  const ctx = await core()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(() =>
+      new Promise(resolve => { setTimeout(() => resolve(true), 7_000) }))
+    const ready = vi.fn()
+    const check = ctx.projects.computerFolderReady(project.id, 'peer').then(ready)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(call).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(6_999)
+    expect(ready).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    await check
+    expect(ready).toHaveBeenCalledWith(true)
+  } finally {
+    vi.useRealTimers()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('keeps a pass snapshot stable and publishes its writes together', async () => {
   const ctx = await core()
   try {

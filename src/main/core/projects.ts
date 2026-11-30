@@ -1524,24 +1524,37 @@ export class Projects extends Service {
   }
 
   async computerFolderReady(id: string, nodeId: string): Promise<boolean> {
+    return await this.computerFolderReadiness(id, nodeId) === true
+  }
+
+  computerFolderBusy(nodeId: string): string {
+    return this.computer(nodeId).ownerName + ' is busy and hasn’t confirmed its project folder yet.'
+  }
+
+  /** Only an explicit reply or a known folder restriction can rule out the folder. */
+  async computerFolderReadiness(id: string, nodeId: string): Promise<boolean | undefined> {
     if (nodeId === this.ctx.nodes.self().id) return this.readyFolder(id) !== undefined
     if (plainFolderReason(this.plainFolderHost(id), nodeId) !== undefined) return false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', [id, this.folderOrigin(id) ?? null], BY_ITSELF)
-      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 5_000) })
-      return await Promise.race([response, deadline]) === true
-    } catch { // Silent: a peer that cannot confirm its checkout is ineligible for task delivery.
-      return false
-    } finally {
-      clearTimeout(timer)
+    const args = [id, this.folderOrigin(id) ?? null]
+    for (const timeout of [5_000, 15_000]) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', args, BY_ITSELF)
+        const deadline = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeout) })
+        const ready = await Promise.race([response, deadline])
+        if (typeof ready === 'boolean') return ready
+      } catch { // Silent: retry a folder check when the link could not supply an answer.
+      } finally {
+        clearTimeout(timer)
+      }
     }
   }
 
   async checkTaskComputer(id: string, nodeId: string): Promise<void> {
     this.computer(nodeId)
-    if (await this.computerFolderReady(id, nodeId)) return
-    throw new Error(this.folderWait(id, nodeId))
+    const ready = await this.computerFolderReadiness(id, nodeId)
+    if (ready === true) return
+    throw new Error(ready === false ? this.folderWait(id, nodeId) : this.computerFolderBusy(nodeId))
   }
 
   /**

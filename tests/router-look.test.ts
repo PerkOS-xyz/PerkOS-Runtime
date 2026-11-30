@@ -131,6 +131,47 @@ it('keeps a task local when the destination cannot confirm its advertised folder
   expect(lines('router.placed')).toEqual([])
 })
 
+it.each(['answers later', 'is stopped'])('retries a start after a busy folder check unless the task %s', async outcome => {
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  const call = vi.spyOn(ctx.nodes, 'call')
+  let answers = false
+  call.mockImplementation(async (_id, method) => method === 'projects.folderReady' && !answers
+    ? new Promise(() => {})
+    : true)
+  try {
+    const waiting = task(remote)
+    const started = expect(api.handlers['tasks.start']!(waiting.id)).rejects.toThrow(
+      /^Linked is busy and hasn’t confirmed its project folder yet\. The start will retry automatically\.$/)
+    await advance(19_999)
+    expect(call.mock.calls.filter(([, method]) => method === 'projects.folderReady')).toHaveLength(2)
+    expect(call.mock.calls.some(([, method]) => method === 'tasks.start')).toBe(false)
+    await advance(1)
+    await started
+    await expect(api.handlers['tasks.buildWaits']!(projectId)).resolves.toMatchObject({
+      [waiting.id]: { ownerNode: remote, notice: expect.stringContaining('will retry automatically') },
+    })
+    if (outcome === 'is stopped') await api.handlers['tasks.stop']!(waiting.id)
+    answers = true
+    await advance(5_000)
+    expect(call.mock.calls.filter(([, method]) => method === 'tasks.start')).toHaveLength(outcome === 'is stopped' ? 0 : 1)
+  } finally {
+    api.dispose()
+  }
+})
+
+it('shows the Folders notice as soon as the remote computer rules out its checkout', async () => {
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+  const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(false)
+  try {
+    const waiting = task(remote)
+    await expect(api.handlers['tasks.start']!(waiting.id)).rejects.toThrow(/has no checked folder.*Choose it in the project’s Folders/)
+    await advance(25_000)
+    expect(call.mock.calls).toEqual([[remote, 'projects.folderReady', [projectId, ctx.projects.folderOrigin(projectId)], BY_ITSELF]])
+  } finally {
+    api.dispose()
+  }
+})
+
 it.each([false, true])('skips an excluded remote computer (has parent: %s)', async hasParent => {
   chooseRouter(true, { excluded: [remote] })
   const parent = hasParent ? task(remote) : undefined
