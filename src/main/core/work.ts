@@ -1900,7 +1900,9 @@ export class Work extends Service {
   private room?: BuilderRoom
   private get builderRoom(): BuilderRoom { return this.room ??= new BuilderRoom() }
 
-  get diskHold(): string | undefined { return this.ctx.get('nodeLoad')?.diskHold }
+  get diskHold(): string | undefined {
+    return this.gone() ? undefined : this.ctx?.get?.('nodeLoad')?.diskHold
+  }
 
   private requireDiskSpace(): void {
     const reason = this.diskHold
@@ -2767,8 +2769,9 @@ export class Work extends Service {
         await this.ctx.nodes.checkUpdateFor(folder)
       }
       this.updatedRepositories.clear()
+      if (this.gone()) return
       const updater = this.ctx.nodes.updater
-      if (updater?.takingGap && !this.gone() && !this.braked()) await updater.check(true)
+      if (updater?.takingGap && !this.braked()) await updater.check(true)
     })
     return this.checking
   }
