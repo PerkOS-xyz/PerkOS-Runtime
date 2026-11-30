@@ -284,6 +284,100 @@ describe('remote access', () => {
     } finally { socket.close() }
   })
 
+  const chunkedPeer = async (token: string, receive?: (event: CoreEvent) => void): Promise<WebSocket> => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, {
+      headers: { [LINK_EVENT_CHUNKS]: '1' },
+    })
+    let pending = ''
+    const hello = new Promise<void>((resolve, reject) => {
+      socket.once('error', reject)
+      socket.on('message', raw => {
+        const frame = JSON.parse(String(raw)) as { hello?: unknown; event?: CoreEvent; eventChunk?: string; lastChunk?: boolean }
+        if (frame.hello !== undefined) resolve()
+        if (receive === undefined) return
+        if (frame.event !== undefined) receive(frame.event)
+        if (frame.eventChunk === undefined) return
+        pending += frame.eventChunk
+        if (!frame.lastChunk) return
+        const { event } = JSON.parse(pending) as { event?: CoreEvent }
+        pending = ''
+        if (event !== undefined) receive(event)
+      })
+    })
+    await hello
+    return socket
+  }
+
+  const relayBoard = (nodeId: string, projectId: string, revision: number, result: string): void => {
+    const board: BoardSnapshot = {
+      type: 'tasks', projectId, version: BOARD_VERSION, epoch: 'relay', revision,
+      tasks: [{ id: 'task', projectId, name: `Revision ${revision}`, prompt: '', status: 'Done', priority: 'Medium',
+        createdAt: 1, updatedAt: revision, result }],
+    }
+    if (revision === 1) {
+      ctx.emit('nodes/event', nodeId, board)
+      return
+    }
+    ctx.emit('nodes/event', nodeId, {
+      type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: board.epoch, revision,
+      added: [], removed: [], changed: [{ id: 'task', fields: { name: `Revision ${revision}`, updatedAt: revision }, unset: [] }],
+    }, board)
+  }
+
+  it('keeps only the newest queued full board per node and project for a peer that is not reading', async () => {
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: Array<[string, string, number | undefined]> = []
+    const socket = await chunkedPeer(token, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') {
+        boards.push([event.nodeId, event.event.projectId, event.event.revision])
+      }
+    })
+    try {
+      socket.pause()
+      // Publish more than 32 MiB before the sender can drain the queue.
+      const result = 'x'.repeat(192 * 1024)
+      for (let revision = 1; revision <= 200; revision++) {
+        relayBoard('mini', 'shared', revision, result)
+        if (revision === 100) {
+          relayBoard('omarchy', 'shared', 1, result)
+          relayBoard('mini', 'other', 1, result)
+        }
+      }
+      relayBoard('mini', 'last', 1, '')
+      socket.resume()
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(['mini', 'last', 1]), { timeout: 3_000 })
+      expect(boards).toHaveLength(4)
+      expect(boards).toEqual([
+        ['omarchy', 'shared', 1], ['mini', 'other', 1], ['mini', 'shared', 200], ['mini', 'last', 1],
+      ])
+      expect(socket.readyState).toBe(WebSocket.OPEN)
+    } finally { socket.terminate() }
+  })
+
+  it('disconnects a slow peer whose distinct queued boards exceed the byte cap and logs the queue size', async () => {
+    await ctx.plugin(Log, { dataDir })
+    await remote.enable()
+    const { token, deviceId } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = await chunkedPeer(token)
+    try {
+      socket.pause()
+      const result = 'x'.repeat(1024 * 1024)
+      for (let project = 1; project <= 33; project++) relayBoard('mini', `project-${project}`, 1, result)
+      socket.resume()
+      await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.CLOSED), { timeout: 2_000 })
+      await vi.waitFor(async () => {
+        const { entries } = await ctx.log.query({ eventPrefix: 'link.queue_full' })
+        expect(entries).toHaveLength(1)
+        const data = entries[0]!.data as Record<string, unknown>
+        expect(data).toMatchObject({ bytes: expect.any(Number), entries: expect.any(Number) })
+        expect(data.bytes).toBeGreaterThan(32_000_000)
+        expect(data.entries).toBeGreaterThan(0)
+        expect(Object.values(data).some(value => value === deviceId || value === 'laptop')).toBe(true)
+      })
+    } finally { socket.terminate() }
+  })
+
   it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
     let socket: WebSocket | undefined
