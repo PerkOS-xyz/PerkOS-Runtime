@@ -72,6 +72,12 @@ export type Vector = Record<string, number>
 
 const ROLLBACK_GAP = 'update-rollback-gap'
 
+export const OPLOG_REFUSAL_REASONS = [
+  'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
+] as const
+type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
+type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
+
 /** What `apply` did with the changes it got. */
 export interface ApplyReport {
   applied: number
@@ -81,6 +87,7 @@ export interface ApplyReport {
   waiting: number
   /** Malformed, unauthenticated, claiming to come from this node, or out of date. */
   refused: number
+  refusedBy?: RefusalCounts
   conflicts: number
   staleTaskWrites?: true
 }
@@ -674,52 +681,53 @@ export class OpLog {
   apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
+    const refuse = (reason: RefusalReason, count = 1) => {
+      report.refused += count
+      const counts = report.refusedBy ??= {}
+      counts[reason] = (counts[reason] ?? 0) + count
+    }
     const parsed: Array<{ op: OpMetadata; json: string }> = []
-    let links: ReturnType<typeof savedNodeLinks> | undefined
     for (const value of incoming.slice(0, MAX_BATCH)) {
       const each = this.parse(scope, value)
-      if (each === undefined) {
-        report.refused += 1
-        continue
-      }
-      const { op, json } = each
-      // An unsigned change can only be authenticated by its author's own link.
-      if (op.signature === undefined && sender !== undefined && op.node !== sender) {
-        report.refused += 1
-        continue
-      }
-      if (op.signature !== undefined) {
-        links ??= this.identity?.links()
-        const pinned = op.node === this.node ? this.identity?.localKey()?.jwk : links?.get(op.node)?.key
-        if (this.insertSignature === undefined || !verifiesOplogProof(op.signature, op.node, opDigest(op, json), pinned)) {
-          report.refused += 1
-          continue
-        }
-      }
-      parsed.push(each)
+      if (each === undefined) refuse('malformed')
+      else parsed.push(each)
     }
-    report.refused += Math.max(0, incoming.length - MAX_BATCH)
+    if (incoming.length > MAX_BATCH) refuse('batchLimit', incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
+    let links: ReturnType<typeof savedNodeLinks> | undefined
     this.transaction(() => {
       for (const { op, json } of parsed) {
         if (this.knownOp.get(op.id) !== undefined) {
           report.known += 1
           continue
         }
+        // An unsigned change can only be authenticated by its author's own link.
+        if (op.signature === undefined && sender !== undefined && op.node !== sender) {
+          refuse('unsigned')
+          continue
+        }
+        if (op.signature !== undefined) {
+          links ??= this.identity?.links()
+          const pinned = op.node === this.node ? this.identity?.localKey()?.jwk : links?.get(op.node)?.key
+          if (this.insertSignature === undefined || !verifiesOplogProof(op.signature, op.node, opDigest(op, json), pinned)) {
+            refuse('badSignature')
+            continue
+          }
+        }
         // Only startup recovery can take back this node's own changes.
         if (op.node === this.node && recovering?.get(op.id) !== op.seq) {
-          report.refused += 1
+          refuse('ownChange')
           continue
         }
         const seen = this.seen(scope, op.node)
         // Another change already holds this number: the sender's copy is not the node's own.
         if (op.seq <= seen) {
-          report.refused += 1
+          refuse('sequenceUsed')
           continue
         }
         const base = op.base === null ? undefined : this.opScope.get(op.base) as { scope: string } | undefined
         if (base !== undefined && base.scope !== scope) {
-          report.refused += 1
+          refuse('baseScope')
           continue
         }
         // An earlier change from the same node, or the change this one replaced, has not arrived yet.
@@ -740,7 +748,7 @@ export class OpLog {
           if (claiming) {
             if (claim && this.applyOwnership(op, json, claim, touched)) report.applied += 1
             else {
-              report.refused += 1
+              refuse(claim === undefined ? 'malformed' : 'staleClaim')
               if (claim) report.staleTaskWrites = true
             }
             return
@@ -750,7 +758,7 @@ export class OpLog {
             if ((owner?.id !== write.claimId || owner.claim.counter !== write.counter)
               && !this.acceptsTaskWrite(this.taskEpochs(scope, op.entityId), op, write)) {
               // Keep the original sequence and ID available to peers and later bases.
-              report.refused += 1
+              refuse('staleTaskWrite')
               report.staleTaskWrites = true
               return
             }

@@ -8,7 +8,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
 import type { UpdateRelaunch } from './auto-update'
-import { connectionDrop, connectionRetryNotice, CONNECTION_REST_MS, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
+import { connectionDrop, connectionRetryNotice, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
 import { isFolderWait, readBoardPass, type PassWrite, type ProjectBoard, type WorkRecord } from './projects'
 import { listenBoard } from './board-queue'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
@@ -67,7 +67,7 @@ import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
-import { makeMergeTemp, removeMergeTemp } from './run-temp'
+import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
 import { projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
@@ -114,6 +114,9 @@ declare module '@deepseek-ai/cordis' {
 const PROGRESS_MS = 400
 const BUILDER_SPACING_MS = 30_000
 const BUILD_GIT_RETRY_MS = [250, 500]
+const GITHUB_READ_WAIT = 'Waiting for this computer to regain GitHub access to the project repository.'
+const GITHUB_READ_NOTICE = 'github-repository-access'
+const GITHUB_READ_PROBE_MS = 60_000
 const BUILDER_MIN_FREE_MEMORY = 15
 const BUILD_SILENCE_MS = 15 * 60_000
 const BUILD_DEADLINE_MS = 60 * 60_000
@@ -225,6 +228,7 @@ type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
 type BuildFolder = { path: string; worktree?: string; mainCommit?: string; commitSecretLocations?: string }
 type BuildTimeout = 'build-silent' | 'build-deadline'
+type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
 
 class BuildDeadline {
   private readonly controller = new AbortController()
@@ -495,7 +499,8 @@ export interface WorkConfig {
   builderSpacingMs?: number
   /** Override connection retry delays for tests. */
   connectionRetryMs?: readonly number[]
-  connectionRestMs?: number
+  /** Override the interval for rechecking blocked repository access in tests. */
+  githubAccessRetryMs?: number
   /** Override the pause between review passes for tests. */
   reviewSpacingMs?: number
   /** How often to take away what finished tasks left behind, in milliseconds; 0 only when asked (tests). */
@@ -580,7 +585,8 @@ export class Work extends Service {
   private readonly started = Date.now()
   private readonly runtimeGraceMs: number
   private readonly connectionRetryMs: readonly number[]
-  private readonly connectionRestMs: number
+  private readonly githubAccess = new Map<string, string>()
+  private checkingGithubAccess = false
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
@@ -690,7 +696,6 @@ export class Work extends Service {
     ctx.effect(() => () => { for (const timer of this.reviewerTimers) clearTimeout(timer) })
     this.runtimeGraceMs = config.runtimeGraceMs ?? 0
     this.connectionRetryMs = config.connectionRetryMs ?? CONNECTION_RETRY_MS
-    this.connectionRestMs = config.connectionRestMs ?? CONNECTION_REST_MS
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global') reviewersChanged()
       const projectId = scopeProject(scope)
@@ -748,6 +753,17 @@ export class Work extends Service {
     this.trainAdvance = config.trainAdvance ?? (this.github === hostGithub ? gitAdvanceCheckedMain : undefined)
     this.pullRequests = config.pullRequests ?? githubPullRequests
     const noted = readJson(this.journal, [])
+    const githubAccess = field(noted, 'githubAccess')
+    if (Array.isArray(githubAccess)) for (const entry of githubAccess) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string') this.githubAccess.set(entry[0], entry[1])
+    }
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        if (this.githubAccess.size === 0 || this.checkingGithubAccess || this.gone() || this.braked()) return
+        void this.recheckGithubAccess().catch(this.caught('work.step', 'work.ts recheck GitHub access'))
+      }, config.githubAccessRetryMs ?? GITHUB_READ_PROBE_MS).unref()
+      return () => clearInterval(timer)
+    })
     const restarts = field(noted, 'updateRestarts')
     if (Array.isArray(restarts)) this.updateRestarts = restarts as UpdateRestart[]
     const tasks = Array.isArray(noted) ? noted : field(noted, 'tasks')
@@ -2133,6 +2149,56 @@ export class Work extends Service {
       && task.result === undefined && task.failures === undefined && !this.runs.has(task.id)
   }
 
+  githubAccessBlocked(projectId: string): boolean {
+    const origin = this.githubAccess?.get(projectId)
+    return origin !== undefined && this.ctx.projects.folderOrigin(projectId) === origin
+  }
+
+  private holdGithubAccess(projectId: string, origin: string, reason: string): void {
+    if (this.githubAccess.get(projectId) === origin) return
+    const first = this.githubAccess.size === 0
+    this.githubAccess.set(projectId, origin)
+    this.note()
+    if (first) {
+      const self = this.ctx.nodes.self()
+      this.ctx.get('health')?.tellOnce(GITHUB_READ_NOTICE, GITHUB_READ_NOTICE, `${self.name} is waiting for GitHub repository access. ${reason}`, undefined, self.id, projectId)
+    }
+  }
+
+  private async recheckGithubAccess(): Promise<void> {
+    this.checkingGithubAccess = true
+    const signal = this.baseCheckStop.signal
+    let released = false
+    try {
+      for (const [id, origin] of [...this.githubAccess]) {
+        if (signal.aborted) return
+        if (this.ctx.projects.project(id) !== undefined && this.ctx.projects.folderOrigin(id) === origin) {
+          const checkout = this.ctx.projects.readyFolder(id, origin)
+          if (checkout?.common === undefined) continue
+          try {
+            if (await gitBuildBase(checkout.path, signal) === undefined) continue
+          } catch {
+            // Silent: keep the project on hold until a fresh read succeeds.
+            continue
+          }
+        }
+        if (signal.aborted) return
+        if (this.githubAccess.get(id) !== origin) continue
+        this.githubAccess.delete(id)
+        released = true
+      }
+      if (!released) return
+      this.note()
+      if (this.githubAccess.size === 0) {
+        this.ctx.get('health')?.over(GITHUB_READ_NOTICE, GITHUB_READ_NOTICE, undefined, 'The computer can take project work again.')
+      }
+      this.next()
+      await this.ctx.get('scheduler')?.look()
+    } finally {
+      this.checkingGithubAccess = false
+    }
+  }
+
   load(): NodeWorkLoad {
     let agents = 0
     // reviewing tracks dispatch/preparation by task ID, not executing reviews.
@@ -2141,7 +2207,7 @@ export class Work extends Service {
     let queued = 0
     for (const run of this.runs.values()) {
       if (run.state.state === 'queued') {
-        if (!run.review && !isFolderWait(run.state.text)) queued += 1
+        if (!run.review && !isFolderWait(run.state.text) && !this.githubAccessBlocked(run.state.projectId)) queued += 1
       } else if (run.review) reviews += 1
       else agents += 1
     }
@@ -2322,7 +2388,7 @@ export class Work extends Service {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before starting this task.')
-    const task = snapshot ?? this.ctx.projects.task(taskId)
+    let task = snapshot ?? this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
     const checkout = this.ctx.projects.readyFolder(task.projectId)
@@ -2341,6 +2407,7 @@ export class Work extends Service {
       }
       return
     }
+    if (!resumed && this.githubAccessBlocked(task.projectId)) throw new Error(GITHUB_READ_WAIT)
     const stage = this.ctx.projects.taskStage(task)
     if (builderSlot && (stage.kind === 'legacy' || task.status !== 'Backlog' || task.dispatchState !== undefined
       || this.ctx.projects.project(task.projectId)?.autoRun !== true)) return
@@ -2370,13 +2437,16 @@ export class Work extends Service {
       return
     }
     if (stage.kind === 'legacy') {
-      const agent = this.ctx.bots.get(agentId)
+      let agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       const project = this.ctx.projects.project(task.projectId)
       const accessNotice = project && this.ctx.projects.localAssigneeAccessNotice(project, agent.runtime)
-      if (accessNotice !== undefined) {
-        const waiting = this.waitForAssignedAccess(task, accessNotice)
-        throw new Error(waiting.waitNotice)
+      if (project !== undefined && accessNotice !== undefined) {
+        const replacement = this.replaceIncompatibleBuilder(task, project, accessNotice, false)
+        if (replacement === undefined) throw new Error(this.waitForAssignedAccess(task, accessNotice).waitNotice)
+        task = replacement
+        agentId = task.agentId!
+        agent = this.ctx.bots.get(agentId)!
       }
       if (cannotRunCommands(agent)) {
         this.queueCommandRetry(task, agent, by)
@@ -2416,9 +2486,10 @@ export class Work extends Service {
 
   private recordQueuedBuild(task: Task, by?: Initiator, resumed = false, defer = false): void {
     const retrying = resumed && task.connectionRetry !== undefined
+    const waitingForGitHub = resumed && this.githubAccessBlocked(task.projectId)
     const keepError = retrying || (resumed && this.movingBuild(task))
     const editRetries = task.dispatchState === 'command_retry' && task.editRetries === EDIT_HANDOFF_RETRY ? task.editRetries : null
-    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: retrying ? task.waitNotice ?? null : null, error: keepError ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
+    this.ctx.projects.recordBuild(task.id, { ...(resumed ? {} : { startedBy: by === undefined ? null : initiatorText(by), connectionRetry: null, editRetries }), status: 'In progress', blockedProof: null, commandBlockId: null, waitNotice: waitingForGitHub ? GITHUB_READ_WAIT : retrying ? task.waitNotice ?? null : null, error: keepError ? task.error ?? null : null, dispatchState: defer ? 'after_update' : 'queued', reviewNotice: task.reviewNotice === PERSON_SENT_BACK || task.reviewNotice === PERSON_STOPPED ? task.reviewNotice : null, reviewAttempt: null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null, mergeCheckOutput: null, checksWithout: null })
   }
 
   private checkDependencies(task: Task, by?: Initiator, reset = false): void {
@@ -4112,6 +4183,7 @@ export class Work extends Service {
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
       task = current
+      if (this.githubAccessBlocked(task.projectId)) throw new Error(GITHUB_READ_WAIT)
       if (!this.ctx.projects.boardColumns(task.projectId) && task.ownerNode !== undefined && !this.runs.has(taskId)
         && !this.deferred.has(taskId) && this.assignedAgent(task) === undefined) await this.pickAgent(taskId)
     } catch (error) {
@@ -4155,6 +4227,23 @@ export class Work extends Service {
     return this.ctx.projects.record(task.id, { status: 'Backlog', dispatchState: null, error: null, waitNotice })
   }
 
+  private replaceIncompatibleBuilder(task: Task, project: Project, reason: string, freeOnly: boolean): Task | undefined {
+    const waiting = task.status === 'Backlog' || (task.status === 'In progress' && (task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
+    if (!waiting || task.ownerNode === undefined || buildNodeExclusion(project, task.ownerNode) !== undefined
+      || buildAgentExclusion(project, task.ownerNode, task.agentId) !== undefined) return
+    const router = this.ctx.get('router')
+    const eligible = (bot: Bot): boolean => bot.id !== task.agentId && (!freeOnly || !this.busy(bot.id))
+    const builder = router === undefined
+      ? projectBuilders(this.ctx, project).candidates.find(eligible)
+      : router.pick(task, eligible)?.builder
+    if (builder === undefined || (freeOnly && 'free' in builder && !builder.free)) return
+    const previous = this.ctx.bots.get(task.agentId ?? '')
+    return this.ctx.projects.reassign(task.id, {
+      ownerNode: task.ownerNode, ownerName: this.ctx.nodes.self().name, agentId: builder.id, agentName: builder.name, pin: null,
+      rebalanceNotice: `${builder.name} took over from ${previous?.name ?? task.agentName ?? 'the assigned agent'}. ${reason}`,
+    })
+  }
+
   /**
    * Pick a local builder through the router. Without it, Sparky picks by role
    * when there is more than one candidate.
@@ -4183,13 +4272,13 @@ export class Work extends Service {
     const previous = commandRetry === undefined && task.agentId !== undefined ? this.ctx.bots.get(task.agentId) : undefined
     const exclusion = buildAgentExclusion(project, task.ownerNode, task.agentId)
     const accessNotice = previous && this.ctx.projects.localAssigneeAccessNotice(project, previous.runtime)
-    const waitForAccess = (reason: string): Task => {
-      const waiting = this.waitForAssignedAccess(task, reason)
+    if (accessNotice !== undefined) {
+      const replacement = this.replaceIncompatibleBuilder(task, project, accessNotice, freeOnly)
+      if (replacement !== undefined) return replacement
+      const waiting = this.waitForAssignedAccess(task, accessNotice)
       if (!freeOnly) throw new Error(waiting.waitNotice)
       return waiting
     }
-    if (accessNotice !== undefined && (router === undefined || project.router?.moves !== true || task.status !== 'Backlog'
-      || exclusion !== undefined || buildNodeExclusion(project, task.ownerNode) !== undefined)) return waitForAccess(accessNotice)
     if (exclusion !== undefined) {
       if (freeOnly && commandRetry === undefined) return task
       throw new Error(exclusion)
@@ -4209,19 +4298,13 @@ export class Work extends Service {
     }
     if (router !== undefined) {
       const picked = router.pick(task, eligible)
-      if (accessNotice !== undefined && (picked === undefined || (freeOnly && !picked.builder.free))) return waitForAccess(accessNotice)
       if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
       if (freeOnly && !picked.builder.free) {
         if (commandRetry !== undefined) return noBuilder()
         return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
       }
       const { builder, rule } = picked
-      const assigned = accessNotice === undefined
-        ? this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null, ...retry })
-        : this.ctx.projects.reassign(taskId, {
-            ownerNode: task.ownerNode, ownerName: this.ctx.nodes.self().name, agentId: builder.id, agentName: builder.name, pin: null,
-            rebalanceNotice: `${builder.name} took over from ${previous?.name ?? task.agentName ?? 'the assigned agent'}. ${accessNotice}`,
-          })
+      const assigned = this.ctx.projects.record(taskId, { agentId: builder.id, agentName: builder.name, waitNotice: null, ...retry })
       this.ctx.get('log')?.write('info', 'router.picked', { taskId, taskCode: task.code, projectId: task.projectId, agentId: builder.id, data: { rule } })
       return assigned
     }
@@ -5581,7 +5664,7 @@ export class Work extends Service {
   /** @returns whether the agent works a task now, or has one ready to run. */
   busy(agentId: string): boolean {
     return [...this.runs.values()].some(run => run.state.agentId === agentId
-      && !(run.state.state === 'queued' && isFolderWait(run.state.text)))
+      && !(run.state.state === 'queued' && (isFolderWait(run.state.text) || (!run.review && this.githubAccessBlocked(run.state.projectId)))))
       || [...this.planning.values()].some(run => run.agentId === agentId)
   }
 
@@ -5949,10 +6032,15 @@ export class Work extends Service {
         continue
       }
       if (isFolderWait(task.waitNotice)) this.ctx.projects.record(id, { waitNotice: null })
-      if (isFolderWait(run.state.text)) {
+      const githubBlocked = this.githubAccessBlocked(task.projectId)
+      if (githubBlocked && run.state.text !== GITHUB_READ_WAIT) {
+        run.state.text = GITHUB_READ_WAIT
+        this.push(true)
+      } else if (!githubBlocked && (isFolderWait(run.state.text) || run.state.text === GITHUB_READ_WAIT)) {
         run.state.text = ''
         this.push(true)
       }
+      if (githubBlocked) continue
       if (stage && stage.kind !== 'legacy') {
         try {
           this.stageAgent(task, stage)
@@ -5977,6 +6065,26 @@ export class Work extends Service {
       const retryAt = Math.max(task.connectionRetry?.at ?? 0, this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime) ?? 0)
       if (retryAt > Date.now()) {
         nextConnectionTry = Math.min(nextConnectionTry, retryAt)
+        continue
+      }
+      const accessNotice = this.assignedAccessNotice(task)
+      if (accessNotice !== undefined) {
+        this.removeRun(id)
+        this.slotWaits.delete(id)
+        this.activity.forget(id)
+        const project = this.ctx.projects.project(task.projectId)
+        const replacement = project && this.replaceIncompatibleBuilder(task, project, accessNotice, false)
+        if (replacement === undefined) this.waitForAssignedAccess(task, accessNotice)
+        else {
+          queueMicrotask(() => {
+            if (this.gone()) return
+            const latest = this.ctx.projects.task(id)
+            if (latest?.status !== 'Backlog' || latest.agentId !== replacement.agentId) return
+            try { this.startTask(id, run.by, true) } catch (error) { this.logStartRefused(id, error, run.by) }
+          })
+        }
+        this.note()
+        this.push(true)
         continue
       }
       builders.push({ run, task, behindReview: reviews.has(agentId) })
@@ -6145,7 +6253,7 @@ export class Work extends Service {
           observedRuntime: null,
           ...(task.reviewNotice === PERSON_STOPPED ? { reviewNotice: null } : {}),
           ...(waiting !== undefined ? { waitNotice: waiting }
-            : run.moved || task.connectionRetry !== undefined ? { waitNotice: null } : {}),
+            : run.moved || task.connectionRetry !== undefined || task.waitNotice === GITHUB_READ_WAIT ? { waitNotice: null } : {}),
         })
         if (waiting !== undefined) {
           orderTimer = setInterval(() => {
@@ -6232,7 +6340,7 @@ export class Work extends Service {
       if (run.retryBuild) {
         const task = this.ctx.projects.task(run.state.taskId)
         if (task?.status === 'In progress' && task.dispatchState === 'queued' && this.ctx.projects.owns(task)) {
-          try { this.startTask(task.id, undefined, true) } catch (error) {
+          try { this.startTask(task.id, run.by, true) } catch (error) {
             this.logStartRefused(task.id, error)
             this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', error: String(error) })
           }
@@ -6456,6 +6564,14 @@ export class Work extends Service {
           const reason = preparation.step === 'gitBuildBase' ? 'Could not read the latest main. Check access to the project’s Git remote.'
             : 'Could not prepare the task branch. Check Git in the task folder.'
           const firstLine = message.trim().split(/\r?\n/, 1)[0]!.replace(/\s+/g, ' ')
+          const origin = this.ctx.projects.folderOrigin(projectId)
+          if (preparation.step === 'gitBuildBase' && origin !== undefined
+            && /^GitHub did not let this computer read [\w-]+\/[\w.-]+\. Sign in to GitHub here\b/.test(firstLine)) {
+            this.holdGithubAccess(projectId, origin, firstLine)
+            if (run.preflightInBacklog) return wait(GITHUB_READ_WAIT)
+            run.retryBuild = true
+            return
+          }
           // Recovery errors already describe the task folder problem. Reserve room for the restart instruction.
           const recovery = error instanceof WorktreeRecoveryError && firstLine !== ''
           const limit = recovery ? 123 : 50
@@ -6607,6 +6723,18 @@ export class Work extends Service {
         }
         return
       }
+      if (worktree !== undefined && task.connectionRetry !== undefined && agent.runtime === 'codex') {
+        const root = join(worktree, '.perkos')
+        try {
+          if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory() && realpathSync(root) === root) {
+            for (const entry of readdirSync(root, { withFileTypes: true })) {
+              if (entry.isDirectory() && entry.name.startsWith('.perkos-codex-tmp-')) await removeRunTemp(join(root, entry.name), checkFields)
+            }
+          }
+        } catch (error) {
+          this.ctx.get('log')?.error('work.step', 'work.ts check Codex temporary folders', error, checkFields)
+        }
+      }
       // Setup reads the checked checkout configuration and runs in the task worktree.
       if (worktree !== undefined) await runWorktreeSetup({ projectRoot: checkout.path, worktreePath: worktree, signal: seatTools?.signal ?? run.controller.signal, implicitNpm: true, allow: command => (project.access ?? 'ask') === 'full' || isSafeSetup(command), onFinished: checkJournal(this.ctx.get('log'), checkFields, { phase: 'setup' }) })
       if (this.gone()) return
@@ -6669,16 +6797,23 @@ export class Work extends Service {
       } catch (error) {
         if (deadline.kind !== undefined && !stop.aborted) {
           const timeout: Error = deadline.signal.reason
-          this.retryDroppedConnection(run, attempt, agent, picked, deadline.kind, timeout.message)
+          this.retryBuildAfterFailure(run, attempt, agent, picked, deadline.kind, timeout.message)
           journalRun.finish(run.controller.signal, true, true)
           throw timeout
         }
         const reason = error instanceof Error ? error.message : String(error)
-        const drop = denied || run.controller.signal.aborted ? undefined : connectionDrop(reason)
-        if (!refusedEdit && (!denied || ran)) {
-          if (drop !== undefined) this.retryDroppedConnection(run, attempt, agent, picked, drop, reason)
+        const tempCleanupFailed = worktree !== undefined && agent.runtime === 'codex'
+          && /\bENOTEMPTY\b[^\r\n]*[/\\]\.perkos[/\\]\.perkos-codex-tmp-/.test(reason)
+        const drop = stop.aborted ? undefined : tempCleanupFailed ? 'codex-temp-cleanup' : connectionDrop(reason)
+        if (drop !== undefined) {
+          if (drop !== 'codex-temp-cleanup' && !('error' in picked)) {
+            const until = Date.now() + (this.connectionRetryMs[0] ?? CONNECTION_RETRY_MS[0]!)
+            this.ctx.get('runtimes')?.restConnection(picked.runtime.id, until)
+          }
+          this.retryBuildAfterFailure(run, attempt, agent, picked, drop, reason)
           throw error
         }
+        if (!refusedEdit && (!denied || ran)) throw error
         answer = ''
       } finally {
         if (!this.gone()) {
@@ -6686,8 +6821,8 @@ export class Work extends Service {
           if ((denied || ran || current?.commandAttempt?.denied) && current?.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
             this.ctx.projects.record(taskId, { commandAttempt: { id: attempt.runId, denied, ran } })
           }
-          if (!ran && !refusedEdit) this.ctx.bots.observeCommand(agent.id, denied ? 'denied' : undefined, project.id, agent.runtime)
-          if (denied && !ran && !refusedEdit) {
+          if (!ran && !refusedEdit && run.connectionFailure === undefined) this.ctx.bots.observeCommand(agent.id, denied ? 'denied' : undefined, project.id, agent.runtime)
+          if (denied && !ran && !refusedEdit && run.connectionFailure === undefined) {
             this.ctx.get('log')?.write('warn', 'build.no_commands', { ...taskJournal(task), attemptId: attempt.attemptId, runId: attempt.runId, agentId: agent.id })
           }
         }
@@ -6921,47 +7056,32 @@ export class Work extends Service {
     }
   }
 
-  private retryDroppedConnection(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, reasonKind: ConnectionDrop | BuildTimeout, reason: string): void {
+  private retryBuildAfterFailure(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, reasonKind: BuilderRetry, reason: string): void {
     if (this.gone()) return
     const task = this.ctx.projects.task(run.state.taskId)
     if (task?.status !== 'In progress' || task.attempt?.runId !== attempt.runId || task.agentId !== agent.id || !this.ctx.projects.owns(task)) return
     const tryNumber = (task.connectionRetry?.drops ?? 0) + 1
-    const exhausted = tryNumber >= CONNECTION_TRIES
+    const exhausted = tryNumber > CONNECTION_TRIES
     const now = Date.now()
     const nextTryAt = exhausted ? null : now + (this.connectionRetryMs[tryNumber - 1] ?? CONNECTION_RETRY_MS[tryNumber - 1]!)
     const runtime = 'error' in picked ? agent.runtime : picked.runtime.id
-    const timeout = reasonKind === 'build-silent' || reasonKind === 'build-deadline'
-    const taskError = timeout ? { error: reason } : {}
+    const detail = reasonKind === 'codex-temp-cleanup' ? 'Codex left a temporary folder in the task workspace.'
+      : reasonKind === 'build-silent' || reasonKind === 'build-deadline' ? reason : undefined
+    const taskError = detail === undefined ? {} : { error: detail }
     run.connectionFailure = reason
     this.ctx.get('log')?.write('warn', 'run.connection_dropped', {
       ...taskJournal(task), ...attempt, by: run.by, data: { runtime, reasonKind, tryNumber, nextTryAt },
     })
     if (nextTryAt !== null) {
-      const time = timeout ? new Date(nextTryAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : undefined
+      const time = detail === undefined ? undefined : new Date(nextTryAt).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
       this.ctx.projects.record(task.id, {
         dispatchState: 'queued', connectionRetry: { drops: tryNumber, at: nextTryAt }, ...taskError,
-        waitNotice: time === undefined ? connectionRetryNotice(nextTryAt, tryNumber) : `${reason} Trying again at ${time} (${tryNumber} of ${CONNECTION_TRIES})`,
+        waitNotice: time === undefined ? connectionRetryNotice(nextTryAt, tryNumber) : `${detail} Trying again at ${time} (${tryNumber} of ${CONNECTION_TRIES})`,
       })
       return
     }
 
-    const restUntil = now + this.connectionRestMs
-    this.ctx.get('runtimes')?.restConnection(runtime, restUntil)
-    const notice = timeout ? `${reason} The provider is resting on this computer.`
-      : 'The model service dropped the connection five times. The provider is resting on this computer.'
-    this.ctx.projects.record(task.id, { dispatchState: 'queued', connectionRetry: { drops: 0, at: restUntil }, waitNotice: notice, ...taskError })
-    this.ctx.get('projectChat')?.note(task.projectId, `${task.code ?? task.name}: ${notice}`, `connection-rest:${attempt.attemptId}`)
-    const project = this.ctx.projects.project(task.projectId)
-    if (project === undefined || this.ctx.projects.boardColumns(task.projectId) || task.pin?.agentId !== undefined || buildAgentExclusion(project, task.ownerNode, task.agentId) !== undefined) return
-    const eligible = (bot: Bot) => bot.runtime !== runtime && bot.id !== agent.id && !this.busy(bot.id)
-      && this.ctx.get('runtimes')?.known().find(status => status.id === bot.runtime)?.state === 'ready'
-    const router = this.ctx.get('router')
-    const alternate = router === undefined
-      ? projectBuilders(this.ctx, project).candidates.find(eligible)
-      : router.pick(task, eligible)?.builder
-    if (alternate !== undefined) this.ctx.projects.record(task.id, {
-      agentId: alternate.id, agentName: alternate.name, dispatchState: 'queued', connectionRetry: { drops: 0, at: now }, waitNotice: null,
-    })
+    this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', error: String(redact(reason)), waitNotice: null })
   }
 
   private queueCommandRetry(task: Task, agent: Bot, by?: Initiator): void {
@@ -7424,6 +7544,7 @@ export class Work extends Service {
       tasks: [...tasks], slotWaits: [...this.slotWaits],
       readyWaits: [...this.readyWaits].filter(([, wait]) => wait.heldBy === 'updating'),
       updateRestarts: this.updateRestarts,
+      ...(this.githubAccess.size === 0 ? {} : { githubAccess: [...this.githubAccess] }),
     })
   }
 

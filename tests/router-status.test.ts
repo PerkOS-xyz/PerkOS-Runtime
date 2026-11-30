@@ -83,11 +83,11 @@ it('reports builder capability failures and only picks builders that can edit an
   expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
 })
 
-it.each([false, true])('explains an incompatible existing assignment when router moves are %s', async moves => {
+it.each([[false, true], [true, true], [false, false]])('handles an incompatible assignment with router moves %s and a replacement %s', async (moves, replacement) => {
   await core()
   const self = ctx.nodes.self()
   const grok = ctx.bots.create({ ...agent, name: 'Grok 2', runtime: 'grok' })
-  const sol = ctx.bots.create({ ...agent, name: 'Sol' })
+  const sol = replacement ? ctx.bots.create({ ...agent, name: 'Sol' }) : undefined
   const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Social Video desk' })
   ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves })
   ctx.projects.setAccess(project.id, 'full')
@@ -95,7 +95,7 @@ it.each([false, true])('explains an incompatible existing assignment when router
   ctx.projects.setAccess(project.id, 'ask')
   const reason = 'Grok works only in projects with Full access. This project uses Ask first.'
 
-  if (moves) {
+  if (sol) {
     await ctx.work.assignAndStart(task.id, { kind: 'person' })
     expect(ctx.projects.task(task.id)).toMatchObject({
       agentId: sol.id, agentName: sol.name, rebalanceNotice: `Sol took over from Grok 2. ${reason}`,
@@ -193,6 +193,25 @@ it('answers linked status from cached projects, folders and review holds', async
   expect(projects).not.toHaveBeenCalled()
   expect(readStore.mock.calls.filter(([, entity]) => entity === 'task' || entity === 'review' || entity === 'merge-request')).toEqual([])
   expect(getFromStore.mock.calls.filter(([, entity]) => entity === 'task' || entity === 'review' || entity === 'merge-request')).toEqual([])
+})
+
+it('advertises a GitHub access hold and declines build routing until it clears', async () => {
+  await core()
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Private repository' })
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Build', ownerNode: ctx.nodes.self().id })
+  const { handlers } = createApi(ctx, peer)
+  const blocked = vi.spyOn(ctx.work, 'githubAccessBlocked').mockReturnValue(true)
+  try {
+    expect(handlers['router.status']!()).toMatchObject({ projects: { [project.id]: { githubAccessBlocked: true } } })
+    expect(handlers['projects.folderReady']!(project.id, ctx.projects.folderOrigin(project.id))).toBe(false)
+    expect(ctx.router.pick(task)).toBeUndefined()
+    blocked.mockReturnValue(false)
+    expect(handlers['projects.folderReady']!(project.id, ctx.projects.folderOrigin(project.id))).toBe(true)
+    expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
+  } finally {
+    blocked.mockRestore()
+  }
 })
 
 it('reports only the CPU measurement and timestamp from the latest load sample', async () => {
