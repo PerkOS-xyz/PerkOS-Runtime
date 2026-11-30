@@ -1,5 +1,6 @@
 import { watchDigest } from '../digest'
 import { watchMilestones } from '../milestones'
+import { watchNoticeWebhook } from '../notices'
 import { RemoteAccess, type RemoteOptions } from '../remote'
 /**
  * Builds the core: one Cordis context with the core services, then the
@@ -173,6 +174,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
+  watchNoticeWebhook(ctx, options.dataDir)
   await ctx.plugin(ProjectChat)
   // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
   await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
