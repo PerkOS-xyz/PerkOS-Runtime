@@ -46,7 +46,7 @@ export async function recentSuiteTimes(log: Log | undefined, projectId: string, 
     if ((kind !== 'build' && kind !== 'merge') || field(data, 'phase') === 'setup' ||
       field(data, 'scope') === 'comparison' || field(data, 'label') !== 'Tests' ||
       (command !== undefined && field(data, 'command') !== command) || field(data, 'reused') === true ||
-      field(data, 'ownFailedFiles') !== undefined) continue
+      field(data, 'ownFailedFiles') !== undefined || field(data, 'setupError') !== undefined) continue
     const ms = field(data, 'durationMs')
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) continue
     if (field(data, 'status') === 'passed') passed.push(ms)
