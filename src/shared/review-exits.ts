@@ -2,6 +2,7 @@ import type { ReviewDecision, Task, TaskRepair, TaskReview } from './contract'
 
 export const INVALID_REVIEW_VERDICT = 'Reviewer returned an invalid verdict.'
 export const BUILDER_STOPPED = 'The builder stopped: '
+export const FILE_SCOPE_NOTICE = 'File scope needs your decision. '
 
 export function invalidReviewerVerdict(review: Pick<TaskReview, 'state' | 'note' | 'decision'>): boolean {
   return (review.state === 'failed' && review.note.startsWith(INVALID_REVIEW_VERDICT))
@@ -14,6 +15,7 @@ export const REVIEW_DECISIONS: Readonly<Record<ReviewDecision, string>> = {
   security: 'security',
   direction: 'product direction',
   data: 'deleting data',
+  scope: 'file scope',
 }
 
 /** @returns whether a value names one of the person's decisions. */
@@ -308,6 +310,9 @@ export function reviewExit(notice: string | undefined): ReviewExit {
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice)) return { kind: 'none', reason: 'waiting for the project merge turn' }
   if (notice.startsWith(MERGE_TURN_STOP)) return { kind: 'person', reason: 'merge checks take longer than the project allows' }
   if (notice.startsWith(BLOCKED_PROOF_NOTICE)) return { kind: 'person', reason: 'the builder could not run the proof' }
+  if (notice.startsWith(FILE_SCOPE_NOTICE) || notice.startsWith(`${ASKS_TO_DECIDE} (${REVIEW_DECISIONS.scope}):`)) {
+    return { kind: 'person', reason: 'the file scope needs a decision' }
+  }
   if (notice === PERSON_APPROVED || notice === PERSON_SENT_BACK) return { kind: 'none', reason: 'nothing' }
   if (isReviewAfterMain(notice)) return { kind: 'none', reason: 'waiting for a fresh approval' }
   if (notice === UNTOUCHED_REGRESSION || notice.startsWith(UNTOUCHED_REGRESSION + '\n')) {
@@ -346,6 +351,7 @@ export const PERSON_ACTIONS: Readonly<Record<string, string>> = {
   'the reviewer sent it back three times': 'Read the reviewer notes, then approve it, send it back with your note, or split it.',
   'diff too large for every reviewer': 'Split the task or review it yourself.',
   'the reviewer asks you to decide': "Read the reviewer's question, then approve it or send it back with your note.",
+  'the file scope needs a decision': 'Review the listed paths, then adjust the task or send it back with your note.',
   'the reviewer asks you to look': 'Look at it in the running app, then approve it or send it back with your note.',
   'it needs a manual merge on GitHub': 'Open the pull request and merge it yourself.',
   'the pull request needs GitHub merge clearance': 'Open the pull request on GitHub, resolve what is blocking the merge, then try merging again.',
@@ -400,7 +406,7 @@ export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepa
   if (exit.kind === 'person') {
     // An unknown notice keeps its own words, without the app's "Waiting for you" prefix.
     // What the reviewer asks the person to decide, or to look at, is the cause: it keeps the reviewer's words.
-    if (exit.reason === 'the reviewer asks you to decide' || exit.reason === 'the reviewer asks you to look' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') {
+    if (exit.reason === 'the reviewer asks you to decide' || exit.reason === 'the reviewer asks you to look' || exit.reason === 'the file scope needs a decision' || exit.reason === 'both reviewers ran out of time' || exit.reason === 'the reviewer ran out of time twice') {
       // A reviewer's question keeps its own question mark.
       const words = sentenceCase(notice)
       return `${words}${/[?!…]$/.test(words) ? '' : '.'} ${personAction}`

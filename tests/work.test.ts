@@ -1228,17 +1228,26 @@ it.each([
   const ctx = await core()
   try {
     await ctx.plugin(ProjectChat)
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const sparky = ctx.bots.update(ctx.bots.list()[0]!.id, { runtime: 'fake', instructions: '' })
     const item = setup(ctx, false).task('Update the shared type', 'Update the shared type.\nFiles: shared.ts')
     ctx.projects.setFolder(item.projectId, testCheckout(dataDir, repo))
     if (scoped) ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
     const notes = vi.spyOn(ctx.projectChat, 'note')
     const prompts: string[] = []
+    const decisions: string[] = []
     reply = async function* (request) {
+      if (request.bot.id === sparky.id) {
+        decisions.push(request.messages.at(-1)!.content)
+        yield '{"needed":true,"reason":"The caller and helper both consume the shared type."}'
+        return
+      }
       prompts.push(request.messages.at(-1)!.content)
       if (format === 'notice') {
         yield prompts.length === 1
           ? 'I traced the change first.\n' + JSON.stringify({ action: 'missing_allowed_file', files: ['caller.ts', 'helper.ts'] })
-          : JSON.stringify({ action: 'missing_allowed_file', file: 'other.ts' })
+          : 'Finished the updated callers.'
       } else {
         yield prompts.length === 1
           ? 'I made no changes. To finish I would need to update caller.ts and `helper.ts` outside the named files.'
@@ -1247,8 +1256,10 @@ it.each([
     }
 
     ctx.work.start(item.id)
-    await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
-    expect(prompts).toHaveLength(2)
+    await until(() => ctx.work.states().length === 0 && (format === 'notice'
+      ? ctx.projects.task(item.id)?.status === 'Review'
+      : ctx.projects.task(item.id)?.dispatchState === 'held'))
+    expect(prompts, ctx.projects.task(item.id)?.error).toHaveLength(2)
     if (scoped) {
       expect(prompts[0]).toContain('["shared.ts"]')
       expect(prompts[0]).toContain('"files":["relative/path"')
@@ -1258,19 +1269,28 @@ it.each([
     }
     expect(prompts[1]).toContain('["shared.ts","caller.ts","helper.ts"]')
     expect(ctx.projects.task(item.id)).toMatchObject({
-      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts', 'helper.ts'],
-      error: expect.stringContaining('still needs other.ts'),
+      scopeRetried: true, files: ['shared.ts', 'caller.ts', 'helper.ts'],
     })
-    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('caller.ts, helper.ts. The app added them to the allowed files'))
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]).toContain('"files":[{"path":"caller.ts"},{"path":"helper.ts"}]')
+    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('Sparky added caller.ts, helper.ts to the allowed files and queued one retry.'))
+    const questions = ctx.coordinator.messages(item.projectId).filter(message => message.kind === 'question')
+    expect(questions).toEqual(format === 'notice' ? [] : [
+      expect.objectContaining({ taskId: item.id, detail: expect.stringContaining('still needs other.ts') }),
+    ])
   } finally { await ctx.fiber.dispose() }
 })
 
 it.each([
   { paths: 'src/caller.ts and ../outside.ts', error: 'invalid file path' },
+  { paths: 'src/caller.ts and .env.local', error: 'protected path' },
   { paths: Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`).join(', '), error: 'more than 6 files' },
 ])('holds an unchanged prose scope stop for the person for $error', async ({ paths, error }) => {
   const ctx = await core()
   try {
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const judge = vi.spyOn(ctx.work, 'consult')
     const item = setup(ctx).task('Update the shared type', 'Files: shared.ts')
     const answer = `No changes made. I need to edit ${paths}.`
     const build = vi.fn()
@@ -1282,6 +1302,32 @@ it.each([
     expect(current.files).toBeUndefined()
     expect(current.scopeRetried).toBeUndefined()
     expect(build).toHaveBeenCalledTimes(1)
+    expect(judge).not.toHaveBeenCalled()
+    expect(ctx.coordinator.messages(item.projectId)).toContainEqual(expect.objectContaining({
+      kind: 'question', taskId: item.id, detail: expect.stringContaining(paths.split(' ').at(-1)!.replace(/,$/, '')),
+    }))
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('holds the whole builder request when Sparky finds an unrelated path', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const item = setup(ctx).task('Update the shared type')
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":false,"reason":"Theme changes are unrelated to the shared type."}')
+    const build = vi.fn()
+    reply = async function* () { build(); yield 'I need to edit caller.ts and theme.css.' }
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
+    expect(judge).toHaveBeenCalledOnce()
+    expect(build).toHaveBeenCalledOnce()
+    expect(ctx.projects.task(item.id)?.files).toEqual(['shared.ts'])
+    expect(ctx.coordinator.messages(item.projectId)).toContainEqual(expect.objectContaining({
+      taskId: item.id, kind: 'question',
+      detail: 'The builder requested "caller.ts", "theme.css". Theme changes are unrelated to the shared type.',
+    }))
   } finally { await ctx.fiber.dispose() }
 })
 

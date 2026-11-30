@@ -770,6 +770,76 @@ it('reviews a widened file scope after a person sends the task back', async () =
   ] })
 })
 
+it.each([
+  {
+    file: 'caller.ts', verdict: 'Checked the updated caller and its tests.\nSCOPE: caller.ts must pass the newly required setting.\nVERDICT: approve',
+    approved: true, reason: 'must pass the newly required setting',
+  },
+  {
+    file: 'theme.css', verdict: 'The theme change is unrelated to passing the setting.\nDECISION: scope\nVERDICT: ask the person',
+    approved: false, reason: 'theme change is unrelated',
+  },
+  {
+    file: '.env.local', verdict: '', approved: false, reason: 'protected path',
+  },
+])('reviews an extra $file against the task before widening its scope', async ({ file, verdict, approved, reason }) => {
+  const ctx = await machine()
+  const { task: t, project } = task(ctx)
+  reviewer(ctx)
+  await ctx.plugin(Coordinator)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  writeFileSync(join(folder, file), 'update\n')
+  ctx.projects.updateTask(t.id, { prompt: 'Pass the setting required by shared.ts through to its caller.', files: ['shared.ts'] })
+  const approve = vi.spyOn(ctx.work, 'approve').mockResolvedValue(t)
+  answer = async request => {
+    const content = request.messages.at(-1)!.content
+    expect(content).toContain('explain why each is needed on one SCOPE: line')
+    expect(content).toContain(`"scopeChanges":[{"file":"${file}","path":"${file}"}]`)
+    return verdict
+  }
+  ctx.projects.record(t.id, { status: 'Review', result: `Changed ${file}`, worktree: folder })
+  await settled(ctx, t.id)
+  const current = ctx.projects.task(t.id)!
+  const questions = ctx.coordinator.messages(project.id).filter(message => message.kind === 'question')
+  if (approved) {
+    expect(current.files).toEqual(['shared.ts', file])
+    expect(current.reviewedBy).toBe('Reviewer')
+    expect(current.reviews?.[0]).toMatchObject({ state: 'approved', note: expect.stringContaining(`"${file}". caller.ts ${reason}`) })
+    expect(approve).toHaveBeenCalledWith(t.id, true)
+    expect(questions).toEqual([])
+  } else {
+    expect(current.files).toEqual(['shared.ts'])
+    expect(current.reviewNotice).toContain(file)
+    expect(noticeLine(current.reviewNotice!)).toContain(reason)
+    expect(reviewExit(current.reviewNotice)).toMatchObject({ kind: 'person' })
+    expect(approve).not.toHaveBeenCalled()
+    expect(questions).toEqual([expect.objectContaining({ taskId: t.id, detail: expect.stringContaining(file) })])
+    if (!verdict) expect(asked).toEqual([])
+  }
+})
+
+it('leaves the scope unchanged when a test owned by the change fails', async () => {
+  const ctx = await machine()
+  const { task: t } = task(ctx)
+  reviewer(ctx)
+  const folder = testCheckout(machines.at(-1)!.dir)
+  execFileSync('git', ['config', 'branch.main.perkos-base', 'main'], { cwd: folder })
+  writeFileSync(join(folder, 'caller.ts'), 'update\n')
+  ctx.projects.updateTask(t.id, { prompt: 'Pass the required setting to the caller.', files: ['shared.ts', 'tests/reviewer.test.ts'] })
+  answer = async () => 'The caller uses the setting.\nSCOPE: caller.ts must pass the required setting.\nVERDICT: approve'
+  const approve = vi.spyOn(ctx.work, 'approve')
+  const sendBack = vi.spyOn(ctx.work, 'sendBack').mockImplementation(() => {})
+  ctx.projects.record(t.id, {
+    status: 'Review', result: 'Updated the caller', worktree: folder,
+    proof: [{ label: 'Tests', status: 'failed', at: 1, ownFailedFiles: ['tests/reviewer.test.ts'] }],
+  })
+  await expect.poll(() => sendBack.mock.calls.length).toBe(1)
+  expect(sendBack).toHaveBeenCalledWith(t.id, expect.stringContaining('tests/reviewer.test.ts'), 'reviewer')
+  expect(approve).not.toHaveBeenCalled()
+  expect(ctx.projects.task(t.id)?.files).toEqual(['shared.ts', 'tests/reviewer.test.ts'])
+})
+
 it('third reviewer round stays for the person', async () => {
   const ctx = await machine(); const { task: t, author } = task(ctx); reviewer(ctx)
   let calls = 0

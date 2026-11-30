@@ -1823,7 +1823,7 @@ export class Projects extends Service {
     const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
       ? progress.reasons.filter((reason): reason is string => typeof reason === 'string' && isReviewReason(reason))
       : []
-    const { covers, read: _read, ...requestFields } = request
+    const { covers, read: _read, scopeReason: _scopeReason, ...requestFields } = request
     const summary = {
       ...requestFields,
       ...(covers === undefined ? {} : { covers: validDigest(covers) ? covers : null }),
@@ -1833,6 +1833,7 @@ export class Projects extends Service {
       state: progress.state ?? 'queued', note: progress.note ?? '',
       ...(typeof progress.look === 'string' ? { look: progress.look } : {}),
       ...(isReviewDecision(progress.decision) ? { decision: progress.decision } : {}),
+      ...(typeof progress.scopeReason === 'string' && progress.scopeReason.trim() !== '' ? { scopeReason: progress.scopeReason } : {}),
       startedAt: progress.startedAt, starts: progress.starts, finishedAt: progress.finishedAt, id, projectId,
     } as unknown as TaskReview
     if (typeof request.expiredAt === 'number') Object.assign(summary, { state: 'failed', note: 'Reviewer did not finish before the deadline.', finishedAt: request.expiredAt })
@@ -1843,7 +1844,7 @@ export class Projects extends Service {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
-    const { state: _state, note: _note, reasons: _reasons, read: _read, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
+    const { state: _state, note: _note, reasons: _reasons, read: _read, scopeReason: _scopeReason, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
     this.event(task, 'review.queued', { reviewerNode: record.nodeId, tree: record.tree ?? null }, record.id, record.agentId)
   }
@@ -1865,7 +1866,7 @@ export class Projects extends Service {
    * Only the reviewer's computer writes progress on a record.
    * @param by - who set this step of the review going, for the journal.
    */
-  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator, cancellation?: { reason: string; half?: 'work' | 'text' }, metadata?: VerdictMetadata): void {
+  recordReview(record: TaskReview, patch: Partial<Pick<ReviewRecord, 'state' | 'note' | 'reasons' | 'look' | 'decision' | 'scopeReason' | 'startedAt' | 'finishedAt' | 'observedRuntime' | 'firstLineMs' | 'read'>>, by?: Initiator, cancellation?: { reason: string; half?: 'work' | 'text' }, metadata?: VerdictMetadata): void {
     if (record.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the reviewer computer records progress.')
     const progress = this.ctx.oplog.authored(projectScope(record.projectId), 'review', record.id, record.nodeId, 'summary')
     const starts = patch.startedAt === undefined ? undefined : [
@@ -2171,7 +2172,7 @@ export class Projects extends Service {
   }
 
   /** Park a current approval from the bound reviewer for the person's decision. */
-  recordTaskReviewApproval(id: string, reviewId: string, record: Pick<WorkRecord, 'reviewedBy' | 'reviewedOn' | 'reviewedAt' | 'lookAfterMerge'> = {}): Task {
+  recordTaskReviewApproval(id: string, reviewId: string, record: Pick<WorkRecord, 'reviewedBy' | 'reviewedOn' | 'reviewedAt' | 'lookAfterMerge' | 'files'> = {}): Task {
     const task = this.task(id)
     const review = task?.reviews?.find(each => each.id === reviewId)
     const reviewApproval = readTaskReviewApproval({ reviewId, source: review?.source, tree: review?.tree, at: review?.finishedAt })

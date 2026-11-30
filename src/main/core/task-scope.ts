@@ -1,6 +1,8 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
+import type { Project } from '../../shared/contract'
+import { sensitiveMergePath } from './merge-sensitive'
 import { protectedPath } from './task-files'
 
 const source = /\.[cm]?[jt]sx?$/i
@@ -9,7 +11,7 @@ const ignored = new Set(['.agents', '.aws', '.codex', 'node_modules', 'vendor', 
 
 function safePath(path: string): boolean {
   return path.length <= 300 && path.trim() === path && !/[:\\\x00-\x1f\x7f]/.test(path)
-    && !path.split('/').some(part => !part || part === '.' || part === '..' || ignored.has(part)) && !protectedPath(path)
+    && !path.split('/').some(part => !part || part === '.' || part === '..' || ignored.has(part.toLowerCase())) && !protectedPath(path)
 }
 
 function stem(path: string): string {
@@ -113,32 +115,48 @@ export const MOST_SCOPE_FILES = 6
 
 function readScopeStop(answer: string): unknown {
   try { return JSON.parse(answer) } catch {
-    // A builder often says what it looked at first: the notice also counts when it stands alone on the last line.
+    // Silent: a builder may put the notice after a short explanation on the last line.
     const last = answer.trim().split('\n').at(-1)?.trim()
     if (!last?.startsWith('{')) return
+    // Silent: an invalid last line may still be a prose scope request.
     try { return JSON.parse(last) } catch { return undefined }
   }
 }
 
-/** A path inside the folder that is a file, or a new file in a folder that exists, never through a link. */
+/** An existing or new file path inside the folder, with no symbolic links. */
 function scopePath(folder: string, path: unknown): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
-  const root = resolve(folder)
-  let current = resolve(root, path)
-  let leaf = true
-  let existing = false
-  while (current !== root) {
+  let current = resolve(folder)
+  const parts = path.split('/')
+  for (const [index, part] of parts.entries()) {
+    current = join(current, part)
     try {
-      const stat = lstatSync(current)
-      if (stat.isSymbolicLink() || (leaf ? !stat.isFile() : !stat.isDirectory())) return
-      existing = true
-    } catch (error) {
-      if (existing || (error as NodeJS.ErrnoException).code !== 'ENOENT') return
-    }
-    current = dirname(current)
-    leaf = false
+      const stat = lstatSync(current, { throwIfNoEntry: false })
+      if (stat === undefined) return path
+      if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) return
+    // Silent: an inaccessible path cannot be added automatically.
+    } catch { return undefined }
   }
   return path
+}
+
+export function scopePathList(paths: readonly unknown[]): string {
+  return paths.map(path => typeof path === 'string' ? JSON.stringify(path) : '(invalid path)').join(', ')
+}
+
+/** A scope addition is all-or-nothing. Both review and build use the same path rules. */
+export function scopeExpansion(
+  asked: readonly unknown[], folder: string, files: readonly string[], project?: Project,
+): { added: string[] } | { error: string } {
+  if (asked.length > MOST_SCOPE_FILES) {
+    return { error: `Adding more than ${MOST_SCOPE_FILES} files needs your decision. Requested paths are ${scopePathList(asked)}.` }
+  }
+  const invalid = asked.filter(path => scopePath(folder, path) === undefined
+    || (project !== undefined && typeof path === 'string' && sensitiveMergePath(project, path)))
+  if (invalid.length > 0) {
+    return { error: `The request includes an invalid file path or a protected path (${scopePathList(invalid)}). Requested paths are ${scopePathList(asked)}.` }
+  }
+  return { added: [...new Set(asked as string[])].filter(path => !files.includes(path)) }
 }
 
 function prosePaths(text: string): string[] {
@@ -149,9 +167,10 @@ function prosePaths(text: string): string[] {
 }
 
 /** Keep safe suggested files available when an unscoped task gets a file-scope retry. */
-export function suggestedScopeFiles(prompt: string, folder: string): string[] {
+export function suggestedScopeFiles(prompt: string, folder: string, project?: Project): string[] {
   const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
-  return line === undefined ? [] : prosePaths(line).map(path => scopePath(folder, path)).filter(path => path !== undefined)
+  return line === undefined ? [] : prosePaths(line).filter(path =>
+    scopePath(folder, path) !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
 }
 
 function proseScopePaths(answer: string): string[] | undefined {
@@ -185,7 +204,7 @@ function proseScopePaths(answer: string): string[] | undefined {
 }
 
 /** Read a structured scope stop or an explicit request for files in the builder's answer. */
-export function readMissingFileRequest(answer: string, folder: string, files: readonly string[]): { added: string[] } | { error: string } | undefined {
+export function readMissingFileRequest(answer: string, folder: string, files: readonly string[], project?: Project): ReturnType<typeof scopeExpansion> | undefined {
   const reply = readScopeStop(answer)
   let asked: unknown
   if (reply === undefined) {
@@ -196,11 +215,8 @@ export function readMissingFileRequest(answer: string, folder: string, files: re
     asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
   }
   if (!Array.isArray(asked) || asked.length === 0) return
-  if (asked.length > MOST_SCOPE_FILES) return { error: `The builder requested more than ${MOST_SCOPE_FILES} files. Review the requested file scope.` }
-  const paths = asked.map(path => scopePath(folder, path))
-  if (paths.some(path => path === undefined)) return { error: 'The builder requested an invalid file path. Review the requested file scope.' }
-  const added = [...new Set(paths as string[])].filter(path => !files.includes(path))
-  return added.length ? { added } : undefined
+  const request = scopeExpansion(asked, folder, files, project)
+  return 'error' in request || request.added.length > 0 ? request : undefined
 }
 
 /** The validated paths to add, if any. */
