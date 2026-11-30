@@ -131,15 +131,6 @@ it('routes waiting work away from a computer that cannot read the project on Git
   expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
 })
 
-it('routes an expired lease even when the owner is answering and has capacity', () => {
-  const running = task('running', { status: 'In progress', dispatchState: 'working' })
-  const plan = input({
-    board: [running], expiredLeases: new Set([running.id]),
-    statuses: { owner: status('owner'), dest: status('dest') },
-  })
-  expect(routeMoves(plan).moves).toMatchObject([{ taskId: running.id, to: { nodeId: 'dest' }, rule: EXPIRED_TASK_LEASE_RULE }])
-})
-
 it.each(['editing files', 'running the project check'])('skips a destination whose only builder cannot perform %s', capability => {
   const dest = status('dest')
   const plan = input({ statuses: { ...input().statuses, dest } })
@@ -402,6 +393,20 @@ const omarchy = status('owner', {
   limit: 3, targetLimit: 3, working: 1, builderLoad: { cores: 8, load: 1 }, workAhead: ['original'],
   builders: [{ id: 'original', name: 'Codex 3', runtime: 'local', free: false }],
   projects: { p: { folder: true, held: false, builders: ['original'] } },
+})
+
+it('recovers an expired lease on the strongest free computer and keeps the lease reason when tasks are waiting', () => {
+  const expired = task('expired', { status: 'In progress', dispatchState: 'working' })
+  const running = task('running', { status: 'In progress', dispatchState: 'working' })
+  const plan = input({
+    board: [expired, running, task('waiting', { parents: [expired.id] })],
+    expiredLeases: new Set([expired.id]),
+    statuses: { owner: status('owner'), mini, studio },
+  })
+  expect(routeMoves(plan).moves).toMatchObject([{
+    taskId: expired.id, to: { nodeId: 'studio' }, rule: EXPIRED_TASK_LEASE_RULE,
+    text: 'The task lease was last renewed at least 30 minutes ago.',
+  }])
 })
 
 it('routes from an eight-core busy computer to the fourteen-core computer ahead of the twelve-core one', () => {
