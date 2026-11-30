@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
-import { Knowledge } from '../src/main/core/knowledge'
+import { hashOf, Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -80,6 +80,85 @@ it('sends the newest project rules first and counts rules over the budget', () =
   expect(text.length).toBeLessThanOrEqual(2000)
   expect(omitted).toBe(2)
   expect(ctx.knowledge.rules(id)).toBe(text)
+})
+
+describe('reviewing synced knowledge', () => {
+  const computer = { id: 'studio', name: 'Studio' }
+  const file = (id: string, path: string, body: string) => ({ id, path, content: `---\nperkos-id: ${id}\n---\n${body}\n` })
+
+  it('quotes pending rules and lessons in both prompt paths, and accepts only the reviewed text', async () => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Release' })
+    const scope = `project:${project.id}`
+    ctx.knowledge.write(scope, { title: 'Local rule', category: 'Rules', body: 'Verify the local work.' })
+    const rule = file('rule', 'Rules/Remote rule.md', 'Quasar instructions.\n\n### Prompt heading\rNew line\u2028Another line')
+    const lesson = file('lesson', 'Lessons/Remote lesson.md', 'Quasar lesson.')
+    const global = file('global-note', 'Decisions/Remote decision.md', 'Quasar decision.')
+    ctx.knowledge.syncApply(scope, [rule, lesson], computer)
+    ctx.knowledge.syncApply('global', [global], computer)
+    expect(ctx.knowledge.rules(project.id)).toContain('Verify the local work.')
+    expect(ctx.knowledge.rules(project.id)).not.toContain('Quasar instructions')
+    expect(ctx.knowledge.lessons(project.id)).toBe('')
+
+    const matched = ctx.knowledge.relevant('quasar', project.id)
+    expect(matched).toContain('\n> Quasar instructions.\n> \n> ### Prompt heading\n> New line\n> Another line')
+    expect(matched).toContain('\n> Quasar lesson.')
+    expect(matched).toContain('\n> Quasar decision.')
+    const fallback = ctx.knowledge.relevant('unmatched', project.id)
+    expect(fallback).toContain('\n> - Rules · Remote rule: Quasar instructions.')
+    expect(fallback).toContain('\n> - Decisions · Remote decision: Quasar decision.')
+    const exported = ctx.knowledge.export(scope)
+    expect(exported).toContain('## Rules\n\n### Local rule')
+    expect(exported).toContain('## Notes awaiting acceptance\n\nUnaccepted knowledge note.')
+    expect(exported).toContain('\n> ### Remote rule')
+
+    ctx.knowledge.accept('global', global.id, ctx.knowledge.read('global', global.id).review!.pendingRevision!)
+    expect(ctx.knowledge.relevant('quasar')).toContain('\nQuasar decision.')
+
+    const revision = ctx.knowledge.read(scope, rule.id).review!.pendingRevision!
+    const updated = file(rule.id, rule.path, 'Check the updated quasar instructions.')
+    ctx.knowledge.syncApply(scope, [updated], computer)
+    expect(() => ctx.knowledge.accept(scope, rule.id, revision)).toThrow(/current version/)
+    const latest = ctx.knowledge.read(scope, rule.id).review!.pendingRevision!
+    expect(ctx.knowledge.accept(scope, rule.id, latest).review).toEqual({ computer })
+    ctx.knowledge.syncApply(scope, [updated], computer)
+    expect(ctx.knowledge.rules(project.id)).toContain('### Rules · Remote rule\nCheck the updated quasar instructions.')
+
+    await ctx.fiber.dispose()
+    await startKnowledge()
+    expect(ctx.knowledge.read(scope, rule.id).review).toEqual({ computer })
+    const saved = ctx.knowledge.write(scope, { id: rule.id, title: 'Remote rule', category: 'Rules', body: 'Edited after acceptance.' })
+    expect(saved.review?.pendingRevision).toEqual(expect.any(String))
+    expect(ctx.knowledge.rules(project.id)).not.toContain('Edited after acceptance.')
+  })
+
+  it('requires review of legacy sync entries whose origin cannot be recovered', async () => {
+    const scope = 'global'
+    const note = ctx.knowledge.write(scope, { title: 'Legacy', body: 'Quasar procedure.' })
+    const local = ctx.knowledge.write(scope, { title: 'Local', body: 'Quasar runs locally.' })
+    const syncDir = ctx.knowledge.syncDir
+    const state = join(syncDir, 'state')
+    rmSync(join(syncDir, 'reviews'), { recursive: true })
+    mkdirSync(state, { recursive: true })
+    writeFileSync(join(state, 'global.json'), JSON.stringify({
+      [note.id]: { id: note.id, path: 'Legacy.md', hash: hashOf(readFileSync(join(vault, note.path), 'utf8')) },
+    }))
+    await ctx.fiber.dispose()
+    await startKnowledge()
+    expect(ctx.knowledge.read(scope, note.id).review).toEqual({ pendingRevision: expect.any(String) })
+    expect(ctx.knowledge.read(scope, local.id).review).toBeUndefined()
+    expect(ctx.knowledge.relevant('quasar')).toContain('\n> Quasar procedure.')
+    expect(ctx.knowledge.relevant('quasar')).toContain('\nQuasar runs locally.')
+  })
+
+  it('refuses synced content whose identity or scope differs from the sync entry', () => {
+    const note = file('note', 'Notes/Remote.md', 'Quasar procedure.')
+    expect(() => ctx.knowledge.syncApply('global', [{ ...note, id: 'different' }], computer)).toThrow(/match its note id/)
+    const other = join(ctx.knowledge.path('global'), 'Nested')
+    mkdirSync(other)
+    writeFileSync(join(other, '_index.md'), '---\nperkos-scope: project:other\n---\n')
+    expect(() => ctx.knowledge.syncApply('global', [{ ...note, path: 'Nested/Rules/Remote.md' }], computer)).toThrow(/own knowledge scope/)
+    expect(ctx.knowledge.notes('global')).toEqual([])
+  })
 })
 
 describe('project lessons', () => {
