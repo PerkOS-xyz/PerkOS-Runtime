@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -635,6 +636,15 @@ describe('idle source updates', () => {
     expect(f.updater.status.updateError).toContain(`Update to ${f.target.slice(0, 7)} failed at npm run build`)
     expect(f.updater.status.updateError).toContain('last build line')
     expect(f.relaunch).not.toHaveBeenCalled()
+  })
+  it('leaves no temporary folder behind when the build fails', async () => {
+    const f = await setup(true)
+    f.fail()
+    await f.updater.check()
+    const build = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')
+    expect(build).toBeDefined()
+    expect(existsSync(dirname(build![0]))).toBe(false)
+    expect(await f.git('worktree', 'list', '--porcelain')).not.toContain('perkos-update-')
   })
   it.each([false, true])('activates a successful build once, installing only for lock changes (%s)', async changed => {
     const f = await setup(changed)
