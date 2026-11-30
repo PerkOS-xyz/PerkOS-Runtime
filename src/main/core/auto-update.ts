@@ -7,6 +7,7 @@ import { promisify, stripVTControlCharacters } from 'node:util'
 import { projectEnvironment } from './project-env'
 import { trackGitMutation } from './git'
 import { redact } from './log'
+import { removeRunTemp } from './run-temp'
 import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
@@ -652,9 +653,11 @@ export class AutoUpdate {
       this.recordFailure(target, stage, error)
     } finally {
       if (temporary) {
-        // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
-        await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
-        if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+        const checkout = join(temporary, 'checkout')
+        // A failed update should release its files even if unregistering the checkout hangs.
+        if (!ready) await removeRunTemp(temporary)
+        await git('worktree', 'remove', '--force', checkout).catch(() => undefined)
+        if (ready) await removeRunTemp(checkout)
       }
       if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
         this.oneShot = false
@@ -689,8 +692,7 @@ export class AutoUpdate {
         })
       } catch (error) {
         await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: updateOutputTail(String(rollbackError)) }))
-        // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
-        if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+        if (temporary) await removeRunTemp(temporary)
         this.options.log?.('update.step_failed', { step: 'relaunch', reason: updateOutputTail(String(error)) })
         this.oneShot = false
         this.sparkyRestartAccepted = false

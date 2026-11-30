@@ -84,11 +84,13 @@ async function main(): Promise<void> {
   // Other devices get the same window, built next to this file.
   let startLinks = (): void => undefined
   const linksReady = new Promise<void>(resolve => { startLinks = resolve })
+  const root = resolve(import.meta.dirname, '../..')
   const { ctx, remote } = await startCore({
     statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
     linksReady,
+    applicationRepo: app.isPackaged ? undefined : root,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
   })
@@ -99,7 +101,6 @@ async function main(): Promise<void> {
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))
   journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
-  const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
   const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
   const restartFile = join(dataDir, 'update-window.json')

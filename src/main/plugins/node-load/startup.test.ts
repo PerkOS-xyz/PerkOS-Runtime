@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -25,6 +25,14 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
   const leftover = join(temporary, 'perkos-merge-ABC123')
   mkdirSync(leftover, { recursive: true })
   writeFileSync(join(leftover, 'scratch'), 'leftover')
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60_000)
+  utimesSync(leftover, old, old)
+  const inUse = join(temporary, 'perkos-merge-group-open')
+  mkdirSync(inUse)
+  const file = join(inUse, 'open-file')
+  writeFileSync(file, 'open')
+  const handle = openSync(file, 'r')
+  utimesSync(inUse, old, old)
   vi.stubEnv('TMPDIR', temporary)
   vi.stubEnv('TMP', temporary)
   vi.stubEnv('TEMP', temporary)
@@ -35,9 +43,14 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
       remote: { webRoot: join(dataDir, 'web') },
     })
     try {
-      expect(existsSync(leftover)).toBe(false)
-      const { entries } = await ctx.log.query({ eventPrefix: 'merge.temp_removed' })
-      expect(entries).toMatchObject([{ data: { path: leftover, bytes: 8 } }])
+      await vi.waitFor(async () => {
+        const { entries } = await ctx.log.query({ eventPrefix: 'housekeeping.preview' })
+        expect(entries).toMatchObject([{ data: { tempFolders: process.platform === 'darwin' ? 1 : expect.any(Number) } }])
+        expect((await ctx.health.report()).problems).toContainEqual(expect.objectContaining({
+          id: 'housekeeping.preview', text: expect.stringContaining('would remove'),
+        }))
+      }, { timeout: 15_000 })
+      expect(existsSync(leftover)).toBe(true)
       const window = { isDestroyed: () => false, webContents: { send: vi.fn() } } as unknown as BrowserWindow
       const disconnect = connectBridge(ctx, window)
       try {
@@ -57,9 +70,10 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
     checks.mockRestore()
     vi.unstubAllEnvs()
     setHostFolder(undefined)
+    closeSync(handle)
     rmSync(dataDir, { recursive: true, force: true })
   }
-})
+}, 25_000)
 
 it('times window calls and counts only forwarded events, per type and minute', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })

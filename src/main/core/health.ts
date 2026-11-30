@@ -38,6 +38,7 @@ import { readRouterStatus } from '../plugins/router/look'
 import { updateOutputTail } from './auto-update'
 import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
+import { housekeepingPreview } from './housekeeping'
 import { mainThreadWarnings } from './main-thread'
 import type {} from './coordinator'
 import type {} from './nodes'
@@ -775,9 +776,18 @@ export class Health extends Service {
       }
     }
     // What still happens first, then the latest: the view shows what needs the person at the top.
+    const preview = housekeepingPreview(this.config.dataDir)
+    const ordered = [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at)
+    if (preview) {
+      ordered.splice(Math.min(ordered.length, 29), 0, {
+        id: 'housekeeping.preview', nodeId: self.id, computer: self.name,
+        text: preview.text, fix: '', version: self.version ?? 'unknown',
+        at: preview.at, times: 1, over: true, projects: [],
+      })
+    }
     return {
       computers,
-      problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
+      problems: ordered.slice(0, 30),
       day: await this.day(now),
       crashes: this.crashes(now),
       errors: await this.errors(now),

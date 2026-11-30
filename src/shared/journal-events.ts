@@ -53,6 +53,8 @@ export const journalEvents = {
   'health.reviewer_proposed': healthFields,
   'health.settled': ['settled'],
   'health.signed-out': healthFields,
+  'housekeeping.preview': ['taskFolders', 'worktrees', 'branches', 'tempFolders', 'proofImages'],
+  'housekeeping.swept': ['taskFolders', 'worktrees', 'branches', 'tempFolders', 'proofImages'],
   'knowledge.sent': ['titles'],
   'log.capped': [],
   'log.sizes': ['day', 'bytes', 'lines', 'dropped', 'topEvents'],

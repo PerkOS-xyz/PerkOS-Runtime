@@ -18,7 +18,7 @@ import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
-import { sweepMergeTemps } from './run-temp'
+import { Housekeeping } from './housekeeping'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -69,6 +69,7 @@ export interface CoreOptions {
   mailProvider?: ListenerMailProvider
   /** Folder for bots, chats and settings. */
   dataDir: string
+  applicationRepo?: string
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
   electronMetrics?: (() => nodeLoad.ElectronMetrics) | undefined
   /** Enable the built-in computer load monitor. Defaults to true. */
@@ -134,7 +135,6 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   const remote = new RemoteAccess(ctx, { ...options.remote, dataDir: options.dataDir })
   await ctx.plugin(Log, { dataDir: options.dataDir })
   ctx.effect(() => journalPerformance(ctx.log))
-  await sweepMergeTemps(ctx.log)
   await ctx.plugin(Runtimes)
   await ctx.plugin(ProfileService, { dataDir: options.dataDir, defaultName: options.defaultName })
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
@@ -208,6 +208,16 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   watchRoutines(ctx, options.now)
   watchOutsideWaits(ctx)
   watchRequests(ctx, options.dataDir)
+  const housekeeping = new Housekeeping({
+    dataDir: options.dataDir,
+    applicationRepo: options.applicationRepo,
+    projects: ctx.projects,
+    log: ctx.log,
+    now: options.now,
+    idle: () => ctx.brakes.stopped !== true && ctx.nodes.updater?.applying !== true
+      && !ctx.work.computerBusy(true) && !ctx.work.checkingMerges() && ctx.work.load().merges === 0,
+  })
+  ctx.effect(() => housekeeping.start())
   // The checks run while the welcome screen is up; the app does not wait for them.
   void ctx.checks.run()
   return { ctx, remote }

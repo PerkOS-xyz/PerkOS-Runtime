@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
@@ -92,7 +93,11 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
   let failBuild = false
   const relaunch = vi.fn()
   const run = vi.fn(async (cwd: string, command: string, args: string[]) => {
-    if (command === 'git') return runUpdateCommand(cwd, command, args)
+    if (command === 'git') {
+      // The mock relaunch has no recovery watchdog to remove the successful update's backup.
+      if (args[0] === 'worktree' && args[1] === 'add' && args[2] === '--detach' && args[3]) folders.push(dirname(args[3]))
+      return runUpdateCommand(cwd, command, args)
+    }
     if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) await mkdir(join(cwd, 'node_modules'))
     if (args[0] === 'run') {
       if (failBuild) throw new Error('compiler failed\nlast build line')
@@ -635,6 +640,25 @@ describe('idle source updates', () => {
     expect(f.updater.status.updateError).toContain(`Update to ${f.target.slice(0, 7)} failed at npm run build`)
     expect(f.updater.status.updateError).toContain('last build line')
     expect(f.relaunch).not.toHaveBeenCalled()
+  })
+  it('removes a failed update’s temporary folder even when Git cannot remove the checkout', async () => {
+    const f = await setup()
+    const run = f.run.getMockImplementation()!
+    let temporary = ''
+    let existedAtUnregister: boolean | undefined
+    f.fail()
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'git' && args[0] === 'worktree' && args[1] === 'remove') {
+        existedAtUnregister = existsSync(temporary)
+        throw new Error('Cannot unregister checkout')
+      }
+      if (command === 'npm' && args[0] === 'run') temporary = dirname(cwd)
+      return run(cwd, command, args)
+    })
+    await f.updater.check()
+    expect(temporary).toContain('perkos-update-')
+    await expect(stat(temporary)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(existedAtUnregister).toBe(false)
   })
   it.each([false, true])('activates a successful build once, installing only for lock changes (%s)', async changed => {
     const f = await setup(changed)

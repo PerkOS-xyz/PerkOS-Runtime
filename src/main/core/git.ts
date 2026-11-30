@@ -161,6 +161,7 @@ interface GitRun {
   /** The most output read, for a run that may print more than a usual one. */
   maxBuffer?: number
   fresh?: boolean
+  current?: () => boolean
 }
 
 /** Read the current answer immediately before acting on it. */
@@ -176,7 +177,7 @@ export function trackGitMutation<T>(folder: string, args: readonly string[], run
   }, args, run)
 }
 
-async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh }: GitRun): Promise<Run> {
+async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh, current }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
   if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) {
     return trackGitMutation(folder, args, () => fromOrigin(folder, args, timeoutMs, signal))
@@ -256,7 +257,7 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     const key = args.length === 3 && args[0] === 'config' && args[1] === '--get' ? args[2] : undefined
     const answer = key === undefined ? undefined : cached?.reads.get(key)
     if (answer && !signal?.aborted && cached && cached.expires > performance.now()) return { ...answer }
-    const execute = () => run(binary, [
+    const execute = () => current?.() === false ? Promise.resolve(refused('Housekeeping was interrupted.')) : run(binary, [
       '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
@@ -1966,19 +1967,135 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
   if (lstatSync(join(admin, 'MERGE_HEAD'), { throwIfNoEntry: false })) {
     throw new WorktreeRecoveryError('The missing checkout still has an unfinished merge.')
   }
-  const index = join(admin, 'index')
-  const entry = lstatSync(index, { throwIfNoEntry: false })
   if (lstatSync(join(admin, 'index.lock'), { throwIfNoEntry: false })) {
     throw new WorktreeRecoveryError('The missing checkout’s index is locked.')
   }
-  if (entry) {
-    if (!entry.isFile()) throw new WorktreeRecoveryError('The missing checkout’s index could not be verified.')
-    const staged = await gitWith(repoPath, ['diff', '--cached', '--quiet', '--ignore-submodules=none', tip, '--'], { config: { GIT_INDEX_FILE: index } })
-    if (staged.code !== 0) throw new WorktreeRecoveryError('The missing checkout may still have staged work in its Git index. Recover it before recreating the folder.')
+  if (!await worktreeIndexClean(repoPath, admin, tip)) {
+    throw new WorktreeRecoveryError('The missing checkout may still have staged work in its Git index. Recover it before recreating the folder.')
   }
   if (lstatSync(path, { throwIfNoEntry: false })) throw new WorktreeRecoveryError('The task folder reappeared during recovery.')
   const removed = await git(repoPath, ['worktree', 'remove', '--', path])
   if (removed.code !== 0) throw new WorktreeRecoveryError(failure(removed, 'Git could not release the missing task checkout.').message)
+}
+
+async function worktreeIndexClean(repo: string, admin: string, commit: string): Promise<boolean> {
+  const index = join(admin, 'index')
+  const entry = lstatSync(index, { throwIfNoEntry: false })
+  if (!entry) return true
+  return entry.isFile() && (await gitWith(repo, ['diff', '--cached', '--quiet', '--ignore-submodules=none', commit, '--'], {
+    config: { GIT_INDEX_FILE: index },
+  })).code === 0
+}
+
+/** Resolve verified linked checkouts back to the repository that registered them. */
+export function housekeepingRepository(folder: string, linkedOnly = false): string | undefined {
+  if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) return
+  const top = realpathSync(folder)
+  const layout = gitLayout(top)
+  if (!layout || tieOf(top) !== 'own') return
+  if (layout.gitDir === layout.common) return linkedOnly ? undefined : top
+  const main = dirname(layout.common)
+  if (dirname(layout.gitDir) === join(layout.common, 'worktrees') && gitLayout(main)?.gitDir === layout.common) return main
+  return linkedOnly ? undefined : top
+}
+
+const unfinishedCheckout = (admin: string): boolean =>
+  ['locked', 'index.lock', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer', 'BISECT_START']
+    .some(name => lstatSync(join(admin, name), { throwIfNoEntry: false }) !== undefined)
+
+const checkoutMissing = (path: string): boolean => isAbsolute(path) && lstatSync(path, { throwIfNoEntry: false }) === undefined
+
+function branchOperationInProgress(repo: string): boolean {
+  const layout = gitLayout(repo)
+  if (!layout) return true
+  const registry = join(layout.common, 'worktrees')
+  const linked = lstatSync(registry, { throwIfNoEntry: false })?.isDirectory() ? readdirSync(registry, { withFileTypes: true }) : []
+  // Rebase and bisect can use a branch while the checkout itself has a detached HEAD.
+  return [layout.common, ...linked.filter(entry => entry.isDirectory()).map(entry => join(registry, entry.name))]
+    .some(admin => ['rebase-apply', 'rebase-merge', 'BISECT_START'].some(name => lstatSync(join(admin, name), { throwIfNoEntry: false })))
+}
+
+/** Inspect all registrations Git would prune, including the index of a missing checkout. */
+export async function housekeepingPrune(repo: string, dryRun: boolean, current: () => boolean): Promise<string[]> {
+  return serialized(repo, async () => {
+    if (!current()) return []
+    const layout = gitLayout(repo)
+    if (!layout) return []
+    const root = join(layout.common, 'worktrees')
+    if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return []
+    const args = ['worktree', 'prune', '--expire', 'now', '--verbose']
+    const preview = await gitFresh(repo, [...args, '--dry-run'])
+    if (preview.code !== 0) throw failure(preview, 'Git could not inspect stale worktrees.')
+    const lines = (preview.stdout + preview.stderr).trim().split('\n').filter(Boolean)
+    const missing: { admin: string; path: string; indexStamp: string; headStamp: string }[] = []
+    for (const line of lines) {
+      if (!current()) return []
+      const name = /^Removing worktrees\/([^/]+): gitdir file points to non-existent location$/.exec(line)?.[1]
+      if (!name || name === '.' || name === '..') continue
+      const admin = join(root, name)
+      if (!lstatSync(admin, { throwIfNoEntry: false })?.isDirectory() || unfinishedCheckout(admin)) continue
+      const backlink = join(admin, 'gitdir')
+      const headFile = join(admin, 'HEAD')
+      if (![backlink, headFile].every(path => lstatSync(path, { throwIfNoEntry: false })?.isFile())) continue
+      const marker = resolve(admin, readFileSync(backlink, 'utf8').trimEnd())
+      const path = dirname(marker)
+      if (basename(marker) !== '.git' || !checkoutMissing(path)) continue
+      const headStamp = fileStamp(headFile)
+      const indexStamp = fileStamp(join(admin, 'index'))
+      const head = readFileSync(headFile, 'utf8').trimEnd()
+      const ref = head.startsWith('ref: refs/heads/') ? head.slice(5) : undefined
+      const tip = ref === undefined ? head : (await gitFresh(repo, ['rev-parse', '--verify', '--end-of-options', ref])).stdout.trim()
+      if (!/^[a-f0-9]{40,64}$/.test(tip) || !await worktreeIndexClean(repo, admin, tip)) continue
+      // A detached checkout may hold the only reference to a commit.
+      if (ref === undefined && (await gitFresh(repo, ['merge-base', '--is-ancestor', tip, 'refs/heads/main'])).code !== 0) continue
+      missing.push({ admin, path, indexStamp, headStamp })
+    }
+    const stillMissing = ({ admin, path, indexStamp, headStamp }: (typeof missing)[number]) =>
+      checkoutMissing(path) && !unfinishedCheckout(admin)
+      && fileStamp(join(admin, 'index')) === indexStamp && fileStamp(join(admin, 'HEAD')) === headStamp
+    if (!missing.length || !current()) return []
+    if (dryRun) return missing.filter(stillMissing).map(({ path }) => path)
+    if (missing.length === lines.length) {
+      const removed = await gitWith(repo, args, { current: () => current() && missing.every(stillMissing) })
+      if (removed.code !== 0 && current()) throw failure(removed, 'Git could not prune stale worktrees.')
+    } else {
+      // The repository-wide prune would also discard an entry we could not verify.
+      for (const worktree of missing) {
+        if (!current()) break
+        await gitWith(repo, ['worktree', 'remove', '--', worktree.path], { current: () => current() && stillMissing(worktree) })
+      }
+    }
+    return missing.filter(({ admin }) => checkoutMissing(admin)).map(({ path }) => path)
+  })
+}
+
+/** Git supplies both ancestry and checkout state. Delete only the inspected ref tip. */
+export async function housekeepingBranches(repo: string, dryRun: boolean, planned: Set<string>, current: (branch?: string) => boolean): Promise<number> {
+  return serialized(repo, async () => {
+    const main = 'refs/heads/main'
+    if (!current() || branchOperationInProgress(repo) || (await gitFresh(repo, ['show-ref', '--verify', '--quiet', main])).code !== 0) return 0
+    const args = ['for-each-ref', '--merged=' + main, '--format=%(refname)%00%(objectname)%00%(worktreepath)']
+    const candidates = await gitFresh(repo, [...args, 'refs/heads/perkos/'])
+    if (candidates.code !== 0) throw failure(candidates, 'Git could not inspect merged task branches.')
+    let count = 0
+    for (const line of candidates.stdout.trimEnd().split('\n').filter(Boolean)) {
+      const [ref = '', tip = '', checkout] = line.split('\0')
+      const branch = ref.slice('refs/heads/'.length)
+      if (!current()) break
+      if (checkout === undefined || (checkout !== '' && !(dryRun && planned.has(checkout)))
+        || !ref.startsWith('refs/heads/perkos/') || !/^[a-f0-9]{40,64}$/.test(tip) || !current(branch)) continue
+      if (!dryRun) {
+        const latest = await gitFresh(repo, [...args, ref])
+        if (latest.code !== 0 || !latest.stdout.split('\n').includes(ref + '\0' + tip + '\0')) continue
+        const removed = await gitWith(repo, ['update-ref', '--no-deref', '-d', ref, tip], {
+          current: () => current(branch) && !branchOperationInProgress(repo),
+        })
+        if (removed.code !== 0) continue
+      }
+      count++
+    }
+    return count
+  })
 }
 
 /**
@@ -2006,10 +2123,14 @@ export async function removePublishedWorktree(options: {
   worktreePath: string
   mergedHead?: string
   pushRepo?: string
+  mainOnly?: boolean
+  dryRun?: boolean
   current: () => boolean
 }): Promise<{ bytes: number | null; branch: string } | undefined> {
-  const { repoPath, worktreePath, mergedHead, pushRepo, current } = options
+  const { repoPath, worktreePath, mergedHead, pushRepo, current, mainOnly, dryRun } = options
   if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
+  const admin = mainOnly ? gitLayout(worktreePath)?.gitDir : undefined
+  if (mainOnly && (!admin || unfinishedCheckout(admin))) return
   const [branch, head, status] = await Promise.all([
     gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
     gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
@@ -2019,9 +2140,15 @@ export async function removePublishedWorktree(options: {
   const oid = head.stdout.trim()
   if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
   if (oid !== mergedHead) {
-    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
-    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+    if (mainOnly) {
+      if ((await gitFresh(repoPath, ['merge-base', '--is-ancestor', oid, 'refs/heads/main'])).code !== 0) return
+    } else {
+      const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
+      if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+    }
   }
+  const result = { bytes: null, branch: ref.slice('refs/heads/'.length) }
+  if (dryRun) return current() ? result : undefined
   // Silent: Size is only for the removal log.
   const bytes = await folderBytes(worktreePath).catch(() => null)
   return serialized(repoPath, async () => {
@@ -2031,9 +2158,11 @@ export async function removePublishedWorktree(options: {
     ])
     if (latest.code !== 0 || latest.stdout.trim() !== oid || latestBranch.code !== 0 || latestBranch.stdout.trim() !== ref || !current()) return
     // Git also checks tracked and untracked files at removal time.
-    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+    const removed = await gitWith(repoPath, ['worktree', 'remove', worktreePath], {
+      current: () => current() && (admin === undefined || !unfinishedCheckout(admin)),
+    })
     if (removed.code !== 0) return
-    return { bytes, branch: ref.slice('refs/heads/'.length) }
+    return { ...result, bytes }
   })
 }
 
