@@ -1,6 +1,46 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { canMoveBeforeBuild, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, TASK_LEASE_TAKEOVER_MS, taskLease, taskLeaseExpired, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+
+it('renews the lease time without advancing the ownership counter', () => {
+  const initial = taskLease('owner', 3, 10_000)
+  const renewed = taskLease('owner', initial.counter, 70_000)
+
+  expect(initial).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 10_000, expiresAt: 130_000 })
+  expect(renewed).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 70_000, expiresAt: 190_000 })
+  expect(staleTaskWrite(nextOwnerCounter(initial.counter), renewed.counter)).toBe(true)
+})
+
+it('allows takeover thirty minutes after renewal for the current owner of an in-progress task', () => {
+  const task = { status: 'In progress', ownerNode: 'owner', ownerCounter: 3 } as const
+  const start = 10_000
+  const initial = taskLease('owner', 3, start)
+  const deadline = start + TASK_LEASE_TAKEOVER_MS
+  expect(TASK_LEASE_TAKEOVER_MS).toBe(30 * 60_000)
+  expect(taskLeaseExpired(task, initial, initial.expiresAt)).toBe(false)
+  expect(taskLeaseExpired(task, initial, deadline - 1)).toBe(false)
+  expect(taskLeaseExpired(task, initial, deadline)).toBe(true)
+  expect(taskLeaseExpired(task, taskLease('owner', 3, start + 60_000), deadline)).toBe(false)
+  expect(taskLeaseExpired(task, undefined, deadline)).toBe(false)
+  expect(taskLeaseExpired(task, { ...initial, renewedAt: NaN }, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, ownerCounter: 4 }, initial, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, ownerNode: 'other' }, initial, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, status: 'Backlog' }, initial, deadline)).toBe(false)
+})
+
+it('raises the owner counter on transfer and refuses writes under the former counter', () => {
+  const first = nextOwnerCounter()
+  const next = nextOwnerCounter(first)
+  expect(first).toBe(1)
+  expect(next).toBe(first + 1)
+  expect(staleTaskWrite(next, first)).toBe(true)
+  expect(staleTaskWrite(next, next)).toBe(false)
+})
+
+it('accepts writes from a previous version with no owner counter', () => {
+  expect(staleTaskWrite(undefined, undefined)).toBe(false)
+  expect(staleTaskWrite(2, undefined)).toBe(false)
+})
 
 const older = { id: 'z', runtime: 'local', free: true, idleSince: 1 }
 const newer = { id: 'a', runtime: 'remote', free: true, idleSince: 2 }
@@ -132,15 +172,22 @@ it('skips computers that are excluded, updating, or not answering', () => {
   ])
 })
 
-it.each([
+it.each<[Partial<RouterStatus>, string]>([
   [{ working: 2, queued: 1 }, 'owner had no free slot (2 of 3 working, 1 queued).'],
   [{ updating: true }, 'owner was updating.'],
   [{ stopped: true }, 'owner was stopped.'],
-] as const)('routes a ready task when its owner cannot start (%j)', (patch, text) => {
+  [{ working: 1, builders: [{ id: 'original', name: 'Original', runtime: 'local', free: false }] }, 'Original on owner was unavailable.'],
+])('routes a ready task when its owner cannot start (%j)', (patch, text) => {
   const to = { nodeId: 'dest', name: 'dest', agentId: 'builder', agentName: 'Builder' }
   expect(routeMoves(input({ statuses: { owner: status('owner', patch), dest: status('dest') } }))).toEqual({
     moves: [{ taskId: 'ready', from: 'owner', to, rule: 'only candidate', text, candidates: [to] }], kept: [],
   })
+})
+
+it('routes an unassigned ready task when its owner has slots but all project builders are busy', () => {
+  const owner = status('owner', { working: 1, builders: [{ id: 'builder', name: 'Builder', runtime: 'local', free: false }] })
+  const plan = input({ board: [task('ready', { agentId: undefined })], statuses: { owner, dest: status('dest') } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest' }, text: 'owner had no free builder for the project.' }])
 })
 
 it.each([
@@ -168,6 +215,21 @@ it('routes an unstarted task once its owner has been silent for five minutes', (
     .toEqual([{ taskId: 'ready', reason: 'owner can start it' }])
 })
 
+it('keeps started, reviewed, failed and held tasks with a silent owner', () => {
+  const board = [
+    task('ready'),
+    task('building', { status: 'In progress' }),
+    task('review', { status: 'Review' }),
+    task('failed', { dispatchState: 'failed' }),
+    task('held', { dispatchState: 'held' }),
+  ]
+  const plan = input({
+    board, statuses: { dest: status('dest') },
+    ownerAnswers: new Map([['owner', { name: 'Laptop', at: now - OWNER_SILENCE_MS }]]),
+  })
+  expect(routeMoves(plan).moves.map(move => move.taskId)).toEqual(['ready'])
+})
+
 it.each<[Partial<Task>, RouteInput['settings'], string]>([
   [{ pin: { nodeId: 'owner' } }, {}, 'This task is pinned.'],
   [{ firstStartedAt: 2 }, {}, 'This task already started.'],
@@ -185,6 +247,7 @@ it.each<[Partial<Task>, RouteInput['settings'], string]>([
 it.each<[Partial<Task>, string]>([
   [{ pin: { nodeId: 'owner' } }, 'pinned'],
   [{ branch: 'work' }, 'started before'],
+  [{ attempt: { runNumber: 1, attemptId: 'attempt', runId: 'run', agentId: 'original' } }, 'started before'],
   [{ statusAt: 2 }, 'started before'],
   [{ route: { moves: 2, at: 0, last: [] } }, 'moved twice'],
   [{ route: { moves: 1, at: now - 120_000, last: [] } }, 'moved lately'],
@@ -217,18 +280,18 @@ it.each<[Partial<RouterStatus> | undefined, Partial<RouteInput>, string]>([
   expect(routeMoves(args)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'no computer can take it' }] })
 })
 
-it('uses the original runtime before free slot share and picks a free matching builder', () => {
+it('prefers the most free slots and uses the original runtime when slots are tied', () => {
   const snapshot = input()
-  const freer = status('freer', { builders: [{ id: 'builder', name: 'Remote', runtime: 'remote', free: true }] })
+  const freer = status('freer', { limit: 8, working: 6, builders: [{ id: 'builder', name: 'Remote', runtime: 'remote', free: true }] })
   const dest = status('dest', {
     working: 2,
     builders: [...freer.builders, { id: 'local', name: 'Local', runtime: 'local', free: true }],
     projects: { p: { folder: true, held: false, builders: ['builder', 'local'] } },
   })
   const args = { ...snapshot, statuses: { ...snapshot.statuses, dest, freer } }
-  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'dest', agentId: 'local' }, rule: 'runtime' })
-  const board = [task('ready', { route: { moves: 1, at: 0, runtime: 'remote', last: [] } })]
-  expect(routeMoves({ ...args, board }).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'free slots' })
+  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'free slots' })
+  expect(routeMoves({ ...args, promised: { freer: { slots: 1, agents: [] } } }).moves[0])
+    .toMatchObject({ to: { nodeId: 'dest', agentId: 'local' }, rule: 'runtime' })
 })
 
 it('uses the merger as a fallback by default and excludes it with never', () => {

@@ -28,6 +28,7 @@ function distribution(samples: Array<number | undefined>) {
 async function readComputer(client: Coordinator, self: Computer, node: Computer, filter: LogQuery, minutes: number) {
   const load: Array<Record<string, unknown>> = []
   const operations = new Map<string, { calls: number; mainThreadMs: number; estimated: boolean }>()
+  const boardQueue = new Map<string, { notices: number; batches: number; mainThreadMs: number }>()
   const counts = { runsFinished: 0, checksFinished: 0, sendBacks: 0, failedMergeChecks: 0 }
   const cursors = new Set<string>()
   let cursor: string | null = null
@@ -53,6 +54,15 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
           for (const [op, value] of Object.entries(data)) {
             if (op.startsWith('window.event.')) continue
             const metric = record(value)
+            if (op.startsWith('board.queue.')) {
+              const key = op.slice('board.queue.'.length)
+              const totals = boardQueue.get(key) ?? { notices: 0, batches: 0, mainThreadMs: 0 }
+              totals.notices += numeric(metric.notices) ?? 0
+              totals.batches += numeric(metric.batches) ?? 0
+              totals.mainThreadMs += numeric(metric.mainThreadMs) ?? 0
+              boardQueue.set(key, totals)
+              continue
+            }
             const calls = numeric(metric.count)
             if (!calls) continue
             const measured = numeric(metric.mainThreadMs)
@@ -101,6 +111,7 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
       worst: distribution(load.map(sample => numeric(record(sample.eventLoopLagMs).max))).max,
     },
     topOperations,
+    ...(boardQueue.size === 0 ? {} : { boardQueue: Object.fromEntries(boardQueue) }),
     counts,
   }
 }

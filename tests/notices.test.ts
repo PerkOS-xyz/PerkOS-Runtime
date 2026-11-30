@@ -6,9 +6,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CoordinationMessage, Task } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Checks } from '../src/main/core/checks'
 import { Coordinator, type CoordinationMessageView } from '../src/main/core/coordinator'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Home } from '../src/main/core/home'
+import { fileBox } from '../src/main/core/file-box'
+import { setHostFolder } from '../src/main/core/git'
 import { LiveTurns } from '../src/main/core/live'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
@@ -175,6 +178,77 @@ describe('a project\'s allowed commands and what waits on each computer', () => 
 
 
 describe('test notice API', () => {
+  it('configures a headless core through Settings and keeps the address across restarts', async () => {
+    const { startCore } = await import('../src/main/core/app')
+    const { createApi } = await import('../src/main/api')
+    const { buildApi } = await import('../src/shared/client')
+    const dataDir = mkdtempSync(join(tmpdir(), 'perkos-notice-webhook-'))
+    folders.push(dataDir)
+    const checks = vi.spyOn(Checks.prototype, 'run').mockResolvedValue(undefined)
+    const post = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => init?.method === 'POST'
+      ? post(url, init) : Response.json({ models: [] }))
+    const address = 'https://notify.example.com/perkos?key=example'
+    const host = { local: false, scope: 'act' as const, pickFolder: async () => undefined, openExternal: async () => {} }
+    const start = async () => {
+      const { ctx, remote } = await startCore({
+        dataDir, box: fileBox(dataDir), defaultName: 'Test', nodeLoad: false, router: false, remote: { webRoot: dataDir },
+      })
+      const settings = createApi(ctx, host)
+      const api = buildApi(async <T>(name: string, ...args: unknown[]) => settings.handlers[name]!(...args) as T, () => () => {})
+      return { ctx, api, close: async () => { settings.dispose(); await remote.dispose(); await ctx.fiber.dispose() } }
+    }
+    try {
+      const first = await start()
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      try {
+        expect(await first.api.notices.prefs()).toMatchObject({ webhookUrl: null, stopped: true })
+        const project = first.ctx.projects.create({ orgId: first.ctx.orgs.active(), name: 'Webhook' })
+        const stop = (name: string) => {
+          const task = first.ctx.projects.createTask({ projectId: project.id, name })
+          first.ctx.projects.record(task.id, { dispatchState: 'held', error: 'The assigned agent is unavailable.' })
+          return task
+        }
+        stop('Already held')
+        for (const webhookUrl of ['http://notify.example.com', 'https://', 'https://user:pass@notify.example.com', 'https://notify.example.com/#fragment']) {
+          await expect(first.api.notices.setPrefs({ webhookUrl, stopped: false })).rejects.toThrow(/HTTPS webhook URL/)
+        }
+        expect(await first.api.notices.prefs()).toMatchObject({ webhookUrl: null, stopped: true })
+        expect(await first.api.notices.setPrefs({ webhookUrl: ` ${address} `, stopped: false })).toMatchObject({ webhookUrl: address, stopped: false })
+        expect(post).not.toHaveBeenCalled()
+        for (const caller of [{ ...host, scope: 'coordinate' as const }, { ...host, scope: 'view' as const }, { ...host, peer: 'another' }]) {
+          const restricted = createApi(first.ctx, caller)
+          try {
+            expect(restricted.handlers['notices.prefs']!()).not.toHaveProperty('webhookUrl')
+            expect(() => restricted.handlers['notices.setPrefs']!({ webhookUrl: null })).toThrow()
+          } finally { restricted.dispose() }
+        }
+        const held = stop('Newly held')
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(post).toHaveBeenCalledExactlyOnceWith(address, expect.objectContaining({
+          body: JSON.stringify({ taskCode: held.code, cause: 'The assigned agent is unavailable.', action: 'Open the task in PerkOS to resolve the stop.' }),
+        }))
+      } finally {
+        await first.close()
+        vi.useRealTimers()
+      }
+
+      const resumed = await start()
+      try {
+        expect(await resumed.api.notices.prefs()).toMatchObject({ webhookUrl: address, stopped: false })
+        expect(await resumed.api.notices.setPrefs({ webhookUrl: null })).toMatchObject({ webhookUrl: null, stopped: false })
+        const project = resumed.ctx.projects.list().find(each => each.name === 'Webhook')!
+        const next = resumed.ctx.projects.createTask({ projectId: project.id, name: 'Held with webhooks off' })
+        resumed.ctx.projects.record(next.id, { dispatchState: 'failed', error: 'The builder could not start.' })
+        expect(post).toHaveBeenCalledTimes(1)
+      } finally { await resumed.close() }
+    } finally {
+      checks.mockRestore()
+      fetch.mockRestore()
+      setHostFolder(undefined)
+    }
+  })
+
   it('routes the client request to the desktop host and rejects other devices', async () => {
     const { createApi } = await import('../src/main/api')
     const { buildApi } = await import('../src/shared/client')

@@ -1,7 +1,8 @@
 import { accessSync, constants, lstatSync, readdirSync, realpathSync, statfsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, posix, win32 } from 'node:path'
+import { dirname, posix, win32 } from 'node:path'
 import type { ProjectFolderPreview, ProjectFolderStatus, ProjectRepository } from '../../shared/contract'
+import { projectWorktreeRoots } from './git'
 
 const HEADROOM = 1024 ** 3
 const invalidPath = 'Choose a full folder path inside this computer’s home folder using valid folder names.'
@@ -73,10 +74,15 @@ export async function previewNewProjectFolder(
     accessSync(found.directory, constants.W_OK | constants.X_OK)
   }
 
-  const worktreeRoot = join(dataDir, 'worktrees')
-  const root = statSync(worktreeRoot, { throwIfNoEntry: false })
-  if (root !== undefined && !root.isDirectory()) throw new Error('The task worktree path must be a directory.')
-  const worktrees = realpathSync(root === undefined ? dataDir : worktreeRoot)
+  const [projectRoot] = projectWorktreeRoots(dataDir, scope.projectId)
+  const worktreeRoot = dirname(projectRoot)
+  let worktrees = dirname(worktreeRoot)
+  for (const path of [worktreeRoot, projectRoot]) {
+    const entry = lstatSync(path, { throwIfNoEntry: false })
+    if (entry === undefined) break
+    if (!entry.isDirectory() || realpathSync(path) !== path) throw new Error('The task worktree path must be a directory without redirects.')
+    worktrees = path
+  }
   const clone = !found.exists
   const shared = clone && statSync(found.directory, { bigint: true }).dev === statSync(worktrees, { bigint: true }).dev
   const volumes = shared

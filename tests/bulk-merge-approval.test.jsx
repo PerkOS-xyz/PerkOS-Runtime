@@ -2,6 +2,7 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { BulkMergeApproval } from '../src/renderer/src/work/BulkMergeApproval'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
@@ -9,21 +10,26 @@ const project = { id: 'p', name: 'Runtime changes', review: 'person', merger: { 
 const task = id => ({ id, projectId: 'p', name: `Change ${id}`, code: `TASK-${id}`, status: 'Review',
   dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'abc', pr: `https://github.com/a/b/pull/${id}`,
   mergeRequest: { id: `r${id}`, head: 'abc', pr: `https://github.com/a/b/pull/${id}`, state: 'ready', summary: 'A reviewed change', reason: '' } })
-let root, host, tasks, onOpenTask
+let root, host, tasks, onOpenTask, boards, read
+const snapshot = () => ({ type: 'tasks', projectId: project.id, tasks: structuredClone(tasks) })
+const publish = () => boards.handle(snapshot())
 const button = label => [...host.querySelectorAll('button')].find(button => button.textContent === label)
 const click = element => act(async () => element.click())
 const render = (device = false) => act(async () => root.render(<OnDevice.Provider value={device}>
-  <BulkMergeApproval project={project} tasks={tasks} onOpenTask={onOpenTask} />
+  <BulkMergeApproval boards={boards} project={project} tasks={tasks} onOpenTask={onOpenTask} />
 </OnDevice.Provider>))
-beforeEach(() => {
+beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   tasks = [task('1'), task('2')]
+  read = vi.fn(async () => snapshot())
+  boards = new BoardStore(read)
+  await boards.ensure(project.id)
   onOpenTask = vi.fn()
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   HTMLDialogElement.prototype.showModal = vi.fn(function () { this.open = true })
   HTMLDialogElement.prototype.close = vi.fn(function () { this.open = false })
   window.perkos = { projects: { list: vi.fn(async () => [project]) }, tasks: {
-    list: vi.fn(async () => tasks), mergeDecision: vi.fn(async id => { tasks.find(task => task.id === id).status = 'Done' }),
+    list: vi.fn(async () => tasks), mergeDecision: vi.fn(async id => { tasks.find(task => task.id === id).status = 'Done'; publish() }),
   } }
 })
 afterEach(async () => {
@@ -43,12 +49,15 @@ it('opens a real dialog, selects nothing initially and shows the reviewed PRs be
   await click(button('Merge selected (1)'))
   expect(window.perkos.tasks.mergeDecision.mock.calls).toEqual([['1', 'r1', true]])
   expect(host.querySelector('.bulk-merge-results').textContent).toContain('Merged')
+  expect(window.perkos.tasks.list).not.toHaveBeenCalled()
+  expect(read).toHaveBeenCalledOnce()
 })
 
 it('selects all ready merges and reports a failed request without clearing it', async () => {
   window.perkos.tasks.mergeDecision.mockImplementation(async id => {
     if (id === '1') throw new Error('Checks failed')
     tasks.find(task => task.id === id).status = 'Done'
+    publish()
   })
   await render(); await click(button('Review ready merges (2)'))
   await click(host.querySelector('.bulk-merge-body > label input'))
@@ -88,6 +97,7 @@ it('blocks duplicate clicks and stops remaining decisions when the person closes
 it('finishes submission while remote checks continue and explains that the person can close the dialog', async () => {
   window.perkos.tasks.mergeDecision.mockImplementation(id => {
     tasks.find(task => task.id === id).mergeRequest.state = 'merging'
+    publish()
     return new Promise(() => {})
   })
   await render(); await click(button('Review ready merges (2)'))

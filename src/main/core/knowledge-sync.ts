@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
-import { GLOBAL_SCOPE, hashOf } from './knowledge'
+import { GLOBAL_SCOPE, hashOf, type KnowledgeSyncEntry } from './knowledge'
 import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
@@ -51,7 +51,7 @@ export interface SyncReport {
   conflicts: number
 }
 
-const isEntry = (value: unknown): value is SyncEntry => typeof value === 'object' && value !== null && typeof (value as SyncEntry).id === 'string' && typeof (value as SyncEntry).path === 'string'
+const isEntry = (value: unknown): value is KnowledgeSyncEntry => typeof value === 'object' && value !== null && typeof (value as SyncEntry).id === 'string' && typeof (value as SyncEntry).path === 'string'
 
 export class KnowledgeSync extends Service {
   static readonly inject = ['knowledge', 'nodes', 'projects']
@@ -192,7 +192,8 @@ export class KnowledgeSync extends Service {
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesScope(grant, scopeId))
     }
     const writable = canPush()
-    const steps = planSync(local, remote, base).filter(step => writable || step.kind === 'pull')
+    const discarded = (id: string) => local.get(id)?.discarded === true || remote.get(id)?.discarded === true
+    const steps = planSync(local, remote, base).filter(({ id, kind }) => !discarded(id) && (writable || kind === 'pull'))
 
     // Read what each side must send, in one call each.
     const needRemote = steps.filter(step => (step.kind === 'pull' || step.kind === 'merge') && remote.get(step.id)?.deleted !== true).map(step => step.id)
@@ -204,7 +205,7 @@ export class KnowledgeSync extends Service {
 
     const here: Change[] = []
     const there: Change[] = []
-    const next = writable ? new Map<string, SyncEntry>() : new Map(base)
+    const next = writable ? new Map([...base].filter(([id]) => discarded(id))) : new Map(base)
     const deleted = (entry: SyncEntry): SyncEntry => ({ id: entry.id, path: entry.path, hash: '', deleted: true })
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
@@ -265,7 +266,9 @@ export class KnowledgeSync extends Service {
       if (!canPush()) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
       await call('knowledge.sync.apply', [scopeId, there])
     }
-    this.ctx.knowledge.syncApply(scopeId, here)
+    // Unlinking may have completed while we waited for the other computer.
+    if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
+    this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) })
     // Both sides now hold this: it is the base the next sync compares with. A note that landed
     // at another path here (its place was taken) shows as a move next time, and settles.
     writeJson(this.baseFile(nodeId, scopeId), Object.fromEntries(next))

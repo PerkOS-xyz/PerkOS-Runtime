@@ -18,12 +18,12 @@ import { networkInterfaces, platform } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
-import { heartbeatExpired } from '../shared/linked-timeout'
+import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
 import { BOARD_VERSION } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
-import { type ApiHost, createApi, type Handler, WORK_CALLS, WORK_PERMISSION } from './api'
+import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
@@ -34,6 +34,7 @@ import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
+import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
@@ -311,6 +312,7 @@ export class RemoteAccess {
   /** The last evicted event that would otherwise survive a restart. */
   private replayDropped = 0
   private readonly listeners = new Set<(encoded: (deltas: boolean) => string, event: CoreEvent, seq: number) => void>()
+  private readonly sendBacks = new Map<string, { payload: string; done: Promise<{ error?: string }> }>()
   private readonly shares = new WeakMap<WebSocket, (permission: LinkPermission) => void>()
   /** One API session per device, kept across reconnects so its terminals survive a dropped network. */
   private readonly sessions = new Map<string, Session>()
@@ -363,7 +365,9 @@ export class RemoteAccess {
     this.stopAgentProjects = ctx.on('projects/changed', () => this.scopeAgentBuilders())
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
-      ctx.on('tasks/changed', (projectId, tasks) => this.countDone(projectId, tasks)),
+      listenBoard(ctx, 'remote', { tasks: ['status'] }, 1_000, batch => {
+        for (const { projectId, changes } of batch) this.countDone(projectId, changes)
+      }),
       ctx.on('account/list-wanted', want => { if (this.invitations.hasAccountRequests() || this.devices().some(device => device.account !== undefined)) want() }),
       // The computers that linked themselves to this one, for whoever must not take one of their names.
       ctx.on('nodes/names-wanted', add => { for (const device of this.devices()) if (device.nodeId !== undefined) add(device.name) }),
@@ -668,16 +672,30 @@ export class RemoteAccess {
     } else this.doneByProject.clear()
   }
 
-  private countDone(projectId: string, tasks: Task[]): void {
+  private countDone(projectId: string, changes: readonly BoardChange[]): void {
     if (!this.permissionsReady) return
     const devices = this.devices()
     const now = Date.now()
     const limited = devices.filter(({ permission }) => permission?.taskLimit !== undefined && permissionEnd(permission, now) === undefined)
     if (limited.length === 0) return
-    const previous = this.doneByProject.get(projectId)
-    const done = tasks.filter(task => task.status === 'Done')
-    this.doneByProject.set(projectId, new Set(done.map(task => task.id)))
-    const completed = done.filter(task => !previous?.has(task.id))
+    const previous = this.doneByProject.get(projectId) ?? new Set<string>()
+    const completed: Task[] = []
+    if (changes.some(({ id }) => id === undefined)) {
+      const done = this.ctx.projects.tasks(projectId, { status: 'Done' })
+      this.doneByProject.set(projectId, new Set(done.map(task => task.id)))
+      completed.push(...done.filter(task => !previous.has(task.id)))
+    } else {
+      for (const { id } of changes) {
+        if (id === undefined) continue
+        const task = this.ctx.projects.task(id, projectId)
+        if (task?.status !== 'Done') previous.delete(id)
+        else if (!previous.has(id)) {
+          previous.add(id)
+          completed.push(task)
+        }
+      }
+      this.doneByProject.set(projectId, previous)
+    }
     let changed = false
     for (const device of limited) {
       const permission = device.permission!
@@ -1206,8 +1224,9 @@ export class RemoteAccess {
           const boot = params.get('boot') ?? undefined
           const deltas = params.get('boardVersion') === String(BOARD_VERSION)
           const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
+          const eventChunks = request.headers[LINK_EVENT_CHUNKS] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, tls, request.socket.remoteAddress)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, tls, request.socket.remoteAddress)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -1462,7 +1481,7 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, tls: boolean, address?: string): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, tls: boolean, address?: string): void {
     const watched = client as WatchedSocket
     watched.deviceId = deviceId
     watched.tls = tls
@@ -1504,6 +1523,48 @@ export class RemoteAccess {
     const send = (payload: unknown): void => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
+    const chunkEvents = peer !== undefined && eventChunks
+    const events: string[] = []
+    let frame: { text: string; offset: number } | undefined
+    let sending = false
+    const sendNextEvent = (): void => {
+      if (client.readyState !== client.OPEN) return
+      if (frame === undefined) {
+        const text = events.shift()
+        if (text === undefined) {
+          sending = false
+          return
+        }
+        frame = { text, offset: 0 }
+      }
+      const { text, offset } = frame
+      const end = offset + LINK_EVENT_CHARS
+      const lastChunk = end >= text.length
+      const wire = text.length <= LINK_EVENT_CHARS ? text : JSON.stringify({ eventChunk: text.slice(offset, end), lastChunk })
+      if (lastChunk) frame = undefined
+      else frame.offset = end
+      // Hand over one bounded frame at a time. A reply can pass every event chunk still waiting here.
+      client.send(wire, error => {
+        if (!error) setImmediate(sendNextEvent)
+      })
+    }
+    const enqueue = (encode: () => string): void => {
+      if (client.readyState !== client.OPEN) return
+      const text = encode()
+      if (!chunkEvents || (!sending && text.length <= LINK_EVENT_CHARS && client.bufferedAmount < LINK_EVENT_CHARS)) {
+        client.send(text)
+        return
+      }
+      if (events.length >= 2_048) {
+        client.terminate() // Reconnect using the replay cursor or a fresh snapshot.
+        return
+      }
+      events.push(text)
+      if (sending) return
+      sending = true
+      setImmediate(sendNextEvent)
+    }
+    const enqueuePayload = (payload: unknown): void => enqueue(() => JSON.stringify(payload))
     let grant = linked?.permission
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
@@ -1514,10 +1575,10 @@ export class RemoteAccess {
     }
     const sendEvent = (event: CoreEvent): void => {
       const visible = sharedEvent(event)
-      if (visible !== undefined) send({ event: visible })
+      if (visible !== undefined) enqueuePayload({ event: visible })
     }
     let lastShare = ''
-    const sendShare = (permission: LinkPermission): boolean => {
+    const sendShare = (permission: LinkPermission, discardPending = false): boolean => {
       const visible = permissionEnd(permission) === undefined && permission.may.includes('see state')
       const agents = visible ? permission.agents : []
       const projects = visible ? permission.projects : []
@@ -1529,8 +1590,13 @@ export class RemoteAccess {
         roster: roster ?? (!fullShare(permission) && self !== undefined
           ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
       if (payload === lastShare || client.readyState !== client.OPEN) return false
+      // Reconnect with the new grant before draining any events filtered using the old one.
+      if (discardPending && chunkEvents && (frame !== undefined || events.length > 0)) {
+        client.terminate()
+        return false
+      }
       lastShare = payload
-      client.send(payload)
+      enqueue(() => payload)
       return true
     }
     const sendSnapshots = (): void => {
@@ -1551,7 +1617,7 @@ export class RemoteAccess {
       } })
       this.shares.set(client, permission => {
         grant = permission
-        if (!sendShare(permission)) return
+        if (!sendShare(permission, true)) return
         if (permissionEnd(permission) !== undefined || !permission.may.includes('see state')) return
         sendSnapshots()
         for (const project of this.ctx.get('projects')?.list() ?? []) {
@@ -1566,7 +1632,7 @@ export class RemoteAccess {
     if (journal !== undefined) {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
-        send({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version } })
+        enqueuePayload({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version, queuedCalls: true } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
       } else journal.connect()
     }
@@ -1580,9 +1646,9 @@ export class RemoteAccess {
     this.reserveSequence()
     const hello = { seq: this.seq, boot: this.boot, run: this.run }
     const replayedBoards = new Set<string>()
-    if (since === undefined) send({ hello })
-    else if (boot !== this.boot || since > this.seq) send({ reset: true, ...hello })
-    else if (since >= this.seq) send({ hello })
+    if (since === undefined) enqueuePayload({ hello })
+    else if (boot !== this.boot || since > this.seq) enqueuePayload({ reset: true, ...hello })
+    else if (since >= this.seq) enqueuePayload({ hello })
     else if (since >= this.dropped) {
       for (const [seq, event] of this.recent) {
         if (seq <= since) continue
@@ -1592,10 +1658,10 @@ export class RemoteAccess {
           const key = snapshotKey(event)
           if (key !== undefined) replayedBoards.add(key)
         }
-        send({ seq, event: visible })
+        enqueuePayload({ seq, event: visible })
       }
-      send({ hello })
-    } else send({ reset: true, ...hello })
+      enqueuePayload({ hello })
+    } else enqueuePayload({ reset: true, ...hello })
     // A previously linked computer may be connecting for the first time or may have lost its cursor.
     if (peer !== undefined && (since === undefined || boot !== this.boot || since > this.seq || since < this.dropped)) {
       for (const [seq, event] of this.recent) {
@@ -1617,12 +1683,12 @@ export class RemoteAccess {
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
       if (event.type !== 'link/joined' && (peer === undefined || (grant !== undefined && fullShare(grant)))) {
-        client.send(encode(deltas))
+        enqueue(() => encode(deltas))
         return
       }
       if (grant !== undefined && event.type === 'oplog' && event.scope === 'global') sendShare(grant)
       const visible = sharedEvent(event)
-      if (visible !== undefined) send({ seq, event: visible })
+      if (visible !== undefined) enqueuePayload({ seq, event: visible })
     }
     this.listeners.add(listener)
     for (const run of this.ctx.get('work')?.states() ?? []) {
@@ -1630,7 +1696,7 @@ export class RemoteAccess {
     }
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -1733,6 +1799,18 @@ export class RemoteAccess {
         send({ id, error: `Unknown call ${method}.` })
         return
       }
+      if (peer !== undefined && method === 'tasks.sendBack' && message.requestId !== undefined) {
+        if (!isLinkedRequestId(message.requestId)) {
+          send({ id, error: 'Invalid linked request ID.' })
+          return
+        }
+        void this.receiveSendBack(deviceId, message.requestId, values, message.as, handler)
+          .then(outcome => send({ id, ...outcome }), (error: unknown) => {
+            this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
+            send({ id, error: error instanceof Error ? error.message : String(error) })
+          })
+        return
+      }
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       Promise.resolve()
         .then(() => timed(`remote.call.${method}`, () => handler(...values)))
@@ -1750,6 +1828,8 @@ export class RemoteAccess {
         })
     })
     client.on('close', code => {
+      events.length = 0
+      frame = undefined
       clearTimeout(handshakeTimer)
       const remaining = Math.max((this.online.get(deviceId) ?? 1) - 1, 0)
       const lastSeenAt = remaining === 0 ? this.computerLastHeard.get(deviceId) : undefined
@@ -1778,6 +1858,32 @@ export class RemoteAccess {
       this.online.set(deviceId, remaining)
       this.changed()
     })
+  }
+
+  private async receiveSendBack(deviceId: string, requestId: string, args: unknown[], asking: unknown, handler: Handler): Promise<{ error?: string }> {
+    const payload = hash(JSON.stringify([args.slice(0, 2), asking]))
+    const key = hash(JSON.stringify([deviceId, requestId]))
+    const file = join(this.options.dataDir, 'linked-send-backs', `${key}.json`)
+    const running = this.sendBacks.get(key)
+    const saved = readJson(file, undefined) as { payload: string; error?: string } | undefined
+    const known = running ?? saved
+    if (known !== undefined && known.payload !== payload) throw new Error('This request ID already belongs to another send-back.')
+    if (running !== undefined) return running.done
+    if (saved !== undefined) return { error: saved.error }
+    const done = Promise.resolve()
+      .then(() => timed('remote.call.tasks.sendBack', () => handler(args[0], args[1], { [LINKED_SEND_BACK]: { requestId, noteId: key } })))
+      .then(() => ({}), (error: unknown) => {
+        this.ctx.get('log')?.error('remote.call', 'remote.ts tasks.sendBack', error)
+        return { error: error instanceof Error ? error.message : String(error) }
+      })
+      .then(outcome => {
+        try { writeJson(file, { payload, ...outcome }) } catch (error) {
+          this.ctx.get('log')?.error('remote.call', 'remote.ts send-back receipt', error)
+        }
+        return outcome
+      })
+    this.sendBacks.set(key, { payload, done })
+    try { return await done } finally { this.sendBacks.delete(key) }
   }
 
   private authorizeLink(deviceId: string, peerNodeId: string, method: string, args: unknown[]): { error?: string; filter?: (result: unknown) => unknown } {

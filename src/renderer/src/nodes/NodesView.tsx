@@ -42,6 +42,28 @@ interface SavedAgent {
   previous: Bot | undefined
 }
 
+type UnsignedComputer = { id: string; name: string }
+
+function useUnsignedComputers(): UnsignedComputer[] {
+  const [computers, setComputers] = useState<UnsignedComputer[]>([])
+  useEffect(() => {
+    let request = 0
+    const refresh = (): void => {
+      const current = ++request
+      // Silent: keep the last report if refreshing the local computer's status fails.
+      void window.perkos.nodes.self().then((computer: { name: string; unsignedComputers?: UnsignedComputer[] }) => {
+        if (current === request) setComputers(computer.unsignedComputers ?? [])
+      }).catch(() => undefined)
+    }
+    refresh()
+    const stop = window.perkos.onEvent(event => {
+      if (event.type === 'oplog' || event.type === 'nodes' || event.type === 'remote') refresh()
+    })
+    return () => { request += 1; stop() }
+  }, [])
+  return computers
+}
+
 export { nodeLine }
 
 type NodesMode = 'list' | 'map'
@@ -55,6 +77,7 @@ function readMode(): NodesMode | undefined {
     const value = window.localStorage.getItem(MODE_KEY)
     return value === 'list' || value === 'map' ? value : undefined
   } catch {
+    // Silent: use the default mode if storage is unavailable.
     return undefined
   }
 }
@@ -147,6 +170,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     missingOwnedLinks?: Array<{ computers: [{ id: string; name: string }, { id: string; name: string }]; unconfirmed?: true }>
   } = useComputer()
   const missingLinks = computer.missingOwnedLinks ?? []
+  const unsignedComputers = useUnsignedComputers()
+  const unsignedReport = unsignedComputers.length > 0 && <section className="notice" aria-label="Unsigned changes" role="status">
+    <p>Computers whose last change was unsigned</p>
+    <ul>{unsignedComputers.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
+  </section>
   const linkReport = missingLinks.length > 0 && <section className="notice" aria-label="Own computer links" role="status">
     <ul>
       {missingLinks.map(({ computers: [first, second], unconfirmed }) =>
@@ -190,6 +218,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     </ul>}
   </div>
   const [dialog, setDialog] = useState<{ node: NodeView; bot?: Bot }>()
+  const [unlinking, setUnlinking] = useState<NodeView>()
   const [saved, setSaved] = useState<Record<string, SavedAgent[]>>({})
   const [chosen, setChosen] = useState<NodesMode | undefined>(readMode)
   // The first approval can update the roster before its poll returns. Keep the form mounted until it does.
@@ -199,7 +228,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     : (activeLinkScreen === 'join' || linking) ? <JoinComputer busy={linking} setBusy={setLinking} onLinked={finishAdding} /> : null
   const choose = (next: NodesMode): void => {
     setChosen(next)
-    try { window.localStorage.setItem(MODE_KEY, next) } catch { /* The choice then lasts while the page is open. */ }
+    try { window.localStorage.setItem(MODE_KEY, next) } catch { /* Silent: the mode still changes for this session. */ }
   }
   const slots = useCheckSlots(mode === 'map', nodes)
   const here: NetworkLocal = {
@@ -290,6 +319,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         <div className="overview-scroll">
           {updateReport}
           {linkReport}
+          {unsignedReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
           {linkPanel}
           <div className="netmap-wrap">
@@ -324,6 +354,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       ) : (
       <div className="overview-scroll">
         {updateReport}
+        {unsignedReport}
         {overview !== undefined && <RouterSummary overview={overview} />}
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">
@@ -361,7 +392,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
-              <UnlinkButton node={node} />
+              {!onDevice && <button type="button" className="ghost computer-unlink" onClick={() => setUnlinking(node)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>}
               {loadPanel(node.id, node.state !== 'online')}
               {routing(node.id, node.state === 'online')}
             </header>
@@ -381,6 +412,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       </div>
       )}
       {linkedNotice !== undefined && <p className="notice link-notices" role="status">{linkedNotice} <button type="button" className="ghost" onClick={() => setLinkedNotice(undefined)}>Dismiss</button></p>}
+      {unlinking !== undefined && <UnlinkDialog node={unlinking} onClose={() => setUnlinking(undefined)} />}
       {addingLocalAgent && <BotDialog runtimes={here.runtimes} onClose={() => setAddingLocalAgent(false)} onSaved={() => setAddingLocalAgent(false)} />}
       {dialog !== undefined && <BotDialog key={dialog.node.id} computer={dialog.node} {...(dialog.bot === undefined ? {} : { bot: dialog.bot })} runtimes={[]} onClose={() => setDialog(undefined)} onSaved={bot => {
         const nodeId = dialog.node.id
@@ -445,6 +477,34 @@ function AgentList({ stats, node, team, agents, showTaskCounts, onChat, onEdit }
   )
 }
 
-function UnlinkButton({ node }: { node: NodeView }) {
-  return <button type="button" className="ghost computer-unlink" onClick={() => void window.perkos.nodes.unlink(node.id)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>
+function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }) {
+  const title = useId()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const unlink = async (removeNotes: boolean): Promise<void> => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await window.perkos.nodes.unlink(node.id, removeNotes)
+      onClose()
+    } catch (failure) {
+      setError(reason(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="scrim" role="presentation" onKeyDown={event => { if (event.key === 'Escape' && !busy) onClose() }}>
+      <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={title}>
+        <h2 id={title}>Unlink {node.name}?</h2>
+        <p className="dialog-lead">You can keep the knowledge notes received from this computer or move them to the trash here.</p>
+        {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+        <div className="dialog-actions">
+          <button type="button" className="ghost" disabled={busy} onClick={onClose} autoFocus>Cancel</button>
+          <button type="button" className="ghost" disabled={busy} onClick={() => void unlink(false)}>Unlink and keep notes</button>
+          <button type="button" className="danger" disabled={busy} onClick={() => void unlink(true)}>Unlink and remove notes</button>
+        </div>
+      </div>
+    </div>
+  )
 }

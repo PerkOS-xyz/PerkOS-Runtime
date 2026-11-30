@@ -140,7 +140,8 @@ const errorText = (error: unknown): string => error instanceof Error ? error.mes
 
 export const agentKey = (nodeId: string, agentId: string): string => JSON.stringify([nodeId, agentId])
 
-export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonly WorkState[]> = new Map()): Map<string, Map<string, string>> {
+export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonly WorkState[]> = new Map(),
+  readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Map<string, Map<string, string>> {
   const localId = ctx.nodes.self().id
   const occupied = new Map<string, Map<string, string>>()
   const markBusy = (nodeId: string, agentId: string | undefined, taskId: string, label: string) => {
@@ -154,7 +155,7 @@ export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonl
     for (const run of runs) markBusy(id, run.agentId, run.taskId, run.taskLabel ?? run.taskId)
   }
   for (const current of ctx.projects.list()) {
-    for (const task of ctx.projects.board(current.id)) {
+    for (const task of readBoard(current.id)) {
       if (task.status === 'Done') continue
       if (task.status === 'In progress' || task.dispatchState === 'queued' || task.dispatchState === 'working') {
         markBusy(task.ownerNode ?? localId, task.agentId, task.id, task.code ?? task.id)
@@ -167,19 +168,20 @@ export function assignmentWork(ctx: Context, remote: ReadonlyMap<string, readonl
 }
 
 export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap<string, readonly WorkState[]>,
-  live?: ReadonlyMap<string, { routing?: RouterStatus | undefined }>): Assignment[] {
+  live?: ReadonlyMap<string, { routing?: RouterStatus | undefined }>,
+  readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Assignment[] {
   const nodes = ctx.nodes
   const roster = ctx.get('roster')?.list() ?? []
   const orgs = new Map(ctx.orgs.list().map(org => [org.id, org.name]))
   const business = orgs.get(project.orgId)
-  const occupied = assignmentWork(ctx, remote)
+  const occupied = assignmentWork(ctx, remote, readBoard)
   const localBots = ctx.bots.list()
   const self = nodes.self()
   const statuses = Object.fromEntries([...(live ?? [])].flatMap(([id, peer]) =>
     peer.routing === undefined ? [] : [[id, peer.routing]]))
   const local = live === undefined ? undefined : ctx.get('router')?.status()
   if (local !== undefined) statuses[self.id] = local
-  const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: ctx.projects.board(project.id), promised: {} }
+  const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: live === undefined ? [] : readBoard(project.id), promised: {} }
   const availability = local === undefined ? undefined : buildAvailability(self.id, input)
   const computers: Assignment[] = [
     {
@@ -261,10 +263,40 @@ function freeFor(agent: Agent, taskId?: string): boolean {
   return agent.busyOn === undefined || (taskId !== undefined && agent.busyOn.size === 1 && agent.busyOn.has(taskId))
 }
 
-export function buildWaits(ctx: Context, project: Project): Record<string, BuildWait> {
+function fixedCreation(
+  computers: readonly Assignment[], agent: string | undefined, computer: string | undefined,
+  request: string, singleCreate: boolean,
+): Pick<TaskDraft, 'ownerNode' | 'agentId' | 'pin'> | undefined {
+  if (request === '') return undefined
+  const suggested = computers.filter(node => computer === undefined ? node.agents.some(bot => bot.id === agent) : node.id === computer)
+  const candidates = singleCreate ? computers : suggested
+  if (candidates.length === 0) return undefined
+  const clauses = request.split(/[.!?;](?=\s|$)|\n/).filter(clause => !/\b(?:don['’]t|do not|never|avoid|instead of)\b/i.test(clause))
+  // Match a full name before a shorter one that it starts with, such as Codex 2 and Codex.
+  const names = new Set(candidates.flatMap(node => [node, ...node.agents]).flatMap(({ name, id }) => [name, id].filter(Boolean)))
+  const targets = [...names].sort((a, b) => b.length - a.length).map(name => name.replace(/[.*+?^()|[\]\\{}$]/g, '\\$&')).join('|')
+  const target = new RegExp("\\b(?:to|on|with|for|use|by|named|let|have|give|ask)\\s+(?:(?:agent|computer)\\s+)?[“\"'‘`]*("
+    + targets + ')(?![\\p{L}\\p{N}_-])', 'giu')
+  const named = new Set(clauses.flatMap(clause => Array.from(clause.matchAll(target), match => match[1]!.toLowerCase())))
+  const namesTarget = ({ name, id }: { name: string; id: string }) => named.has(name.toLowerCase()) || named.has(id.toLowerCase())
+  const namedComputers = candidates.filter(namesTarget)
+  const namedAgents = (namedComputers.length > 0 ? namedComputers : candidates).flatMap(node =>
+    node.agents.filter(bot => (singleCreate || bot.id === agent) && namesTarget(bot))
+      .map(bot => ({ ownerNode: node.id, agentId: bot.id })))
+  if (namedAgents.length === 1) return { ...namedAgents[0]!, pin: true }
+  if (namedComputers.length === 1) return { ownerNode: namedComputers[0]!.id, pin: true }
+  const keep = singleCreate && suggested.length === 1 && clauses.some(clause =>
+    /\b(?:keep|leave|pin|fix) (?:it|this task|the task) (?:right )?(?:there|where it is|on (?:that|the same) (?:computer|agent))\b/i.test(clause))
+  if (!keep) return undefined
+  const node = suggested[0]!
+  const bot = node.agents.find(each => each.id === agent)
+  return { ownerNode: node.id, ...(bot === undefined ? {} : { agentId: bot.id }), pin: true }
+}
+
+export function buildWaits(ctx: Context, project: Project, readBoard: (id: string) => readonly Task[] = id => ctx.projects.board(id)): Record<string, BuildWait> {
   if (ctx.get('nodeLoad')?.pressure !== true && !ctx.nodes.list().some(node => node.pressure)) return {}
-  const tasks = ctx.projects.board(project.id)
-  const computers = assignments(ctx, project)
+  const tasks = readBoard(project.id)
+  const computers = assignments(ctx, project, undefined, undefined, id => id === project.id ? tasks : readBoard(id))
   const pressured = new Map(computers.filter(node => node.pressure).map(node => [node.id, node]))
   const free = buildCandidates(computers.flatMap(node => node.pressure || isMergingComputer(project, node.id) ? []
     : node.candidates.filter(agent => freeFor(agent)).map(agent => ({
@@ -407,7 +439,7 @@ function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId:
 export function checkActions(
   project: Project, tasks: readonly Task[], computers: readonly Assignment[], actions: readonly ProposedAction[],
   created: ReadonlyMap<string, string> = new Map(), home = false, shown?: readonly CheckedAction[],
-  routines: readonly Routine[] = [],
+  routines: readonly Routine[] = [], request = '',
 ): CheckedAction[] {
   project = { ...project }
   const settings = new Set<SettingAction['field']>()
@@ -431,6 +463,7 @@ export function checkActions(
   const cannotSee = (names: string[]) => 'I cannot see yet which builders are free on ' + names.join(' and ')
     + '. Ask me again when its status arrives, or pick an agent.'
   let closed = false
+  const singleCreate = actions.filter(action => action.kind === 'create').length === 1
   return actions.map((action, index) => {
     try {
       const task = 'task' in action ? get(action.task) : undefined
@@ -521,7 +554,24 @@ export function checkActions(
           let assignmentReason: string | undefined
           let moveLabel: string | undefined
           const freeOnOtherComputer = freeElsewhere(task?.id)
-          if (confirmedCreate !== undefined) {
+          const fixed = confirmedCreate?.pin === true ? confirmedCreate
+            : action.kind === 'create' && confirmedCreate === undefined ? fixedCreation(computers, agent, computer, request, singleCreate)
+            : undefined
+          if (fixed !== undefined) {
+            const node = computers.find(each => each.id === fixed.ownerNode)
+            if (node === undefined) throw new Error('The fixed computer is no longer linked.')
+            const bot = node.agents.find(each => each.id === fixed.agentId)
+            if (fixed.agentId !== undefined && bot === undefined) throw new Error('The fixed agent is no longer available on ' + node.name + '.')
+            const accessFailures = bot === undefined ? [] : builderAccessFailures([bot])
+            if (accessFailures.length > 0) throw new Error(accessFailures.join(' '))
+            patch.ownerNode = node.id
+            if (bot !== undefined) patch.agentId = bot.id
+            patch.pin = true
+            group = 'on ' + node.name
+            details.push('Fixed assignment: ' + (bot === undefined ? node.name : bot.name + ' on ' + node.name))
+            const blocked = mergerBuildBlock(project, node.id, freeOnOtherComputer) ?? node.reason
+            if (blocked !== undefined) assignmentReason = node.name + ': ' + blocked + '. The task will wait there.'
+          } else if (confirmedCreate !== undefined) {
             const { ownerNode, agentId } = confirmedCreate
             const node = computers.find(each => each.id === ownerNode)
             const builder = node?.candidates.find(each => each.id === agentId)
@@ -604,7 +654,7 @@ export function checkActions(
               : missing.length > 0 ? missing.map(node => node.name + ': ' + STATUS_NOT_RECEIVED + '.').join(' ')
               : unseen.length === 0 ? undefined : cannotSee(unseen.map(node => node.name))
           }
-          if (action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined
+          if (action.kind === 'create' && project.router?.moves !== true && patch.ownerNode === undefined
             && (home || (assignmentReason !== undefined && (agent !== undefined || computer !== undefined || unseen.length > 0)))) {
             assignmentReason = [assignmentReason, 'This task will be created unassigned.'].filter(Boolean).join(' ')
           }
@@ -643,10 +693,8 @@ export function checkActions(
                 }
               }
             }
-            // The agent Sparky suggests is not the person's own choice: leave it free for the routing computer and
-            // the scheduler to move to a free builder. The person can still fix it to an agent from the card.
-            const suggested = patch.agentId !== undefined || patch.ownerNode !== undefined
-            const draft = { ...patch, ...(suggested && patch.pin === undefined ? { pin: false } : {}), name: action.name, projectId: project.id }
+            const assigned = patch.ownerNode !== undefined
+            const draft = { ...patch, ...(assigned ? { pin: patch.pin === true } : {}), name: action.name, projectId: project.id }
             if (creates !== undefined) {
               board.push({ ...draft, id: creates, status: 'Backlog' })
             }

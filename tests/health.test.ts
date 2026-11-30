@@ -513,6 +513,7 @@ it('prefers the saved order over free capacity and announces the links from the 
 })
 
 it('assigns and starts ready work on the new router after an ordered takeover', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
   const peers = [await machine({ everyMs: 0 }), await machine({ everyMs: 0 })] as const
   const [winner, runnerUp] = peers
   for (const { ctx, dir } of peers) {
@@ -556,7 +557,6 @@ it('assigns and starts ready work on the new router after an ordered takeover', 
   }))
   await ctx.roster.announce()
   const start = Date.now()
-  vi.useFakeTimers({ toFake: ['Date'], now: start })
   await Promise.all(peers.map(peer => peer.ctx.health.watchComputers()))
   expect(ctx.projects.task(ready.id)?.ownerNode).toBeUndefined()
   expect(ctx.router.overview().projects).toEqual([])
@@ -573,7 +573,9 @@ it('assigns and starts ready work on the new router after an ordered takeover', 
   expect(runnerUp.ctx.projects.router(made.id)?.nodeId).toBe(self.id)
   expect(questions(runnerUp.ctx, made.id)).toEqual(questions(ctx, made.id))
   expect(questions(ctx, made.id)).toHaveLength(1)
-  await vi.waitFor(() => expect(ctx.projects.task(ready.id)).toMatchObject({ ownerNode: self.id, agentId: builder.id }))
+  await vi.waitFor(() => expect(ctx.router.status().projects[made.id]?.folder).toBe(true))
+  await vi.advanceTimersByTimeAsync(4_000)
+  expect(ctx.projects.task(ready.id)).toMatchObject({ ownerNode: self.id, agentId: builder.id })
   await ctx.plugin(Scheduler)
   expect(await ctx.scheduler.look()).toEqual([ready.id])
   await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce(), { timeout: 5_000 })

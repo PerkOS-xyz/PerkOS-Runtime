@@ -17,6 +17,7 @@ import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { listenBoard } from '../src/main/core/board-queue'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, waitingFor } from '../src/main/core/scheduler'
@@ -94,16 +95,66 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
-it('reads each board once during a pass with no pin returns', async () => {
+it('gathers 500 task writes in two seconds into at most three scheduler wakes', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Busy board' })
+    const scope = 'project:' + project.id
+    const taskIds = Array.from({ length: 500 }, (_, index) => 'task-' + index)
+    ctx.oplog.writeBatch(scope, taskIds.map((id, index) => ({
+      entity: 'task', id, fields: { name: id, status: 'Backlog', createdAt: index + 1 },
+    })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const look = vi.spyOn(ctx.scheduler, 'look')
+    const ids: string[] = []
+    listenBoard(ctx, 'scheduler-test', { tasks: true }, 1_000, batch => {
+      for (const { changes } of batch) for (const { id } of changes) ids.push(id!)
+    })
+    for (const id of taskIds) {
+      ctx.oplog.write(scope, 'task', id, { waitNotice: 'Waiting for a computer' })
+      await vi.advanceTimersByTimeAsync(4)
+    }
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(look.mock.calls.length).toBeGreaterThan(0)
+    expect(look.mock.calls.length).toBeLessThanOrEqual(3)
+    expect(ids).toEqual(taskIds)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('shares one snapshot and commits one batch for an 850-task scheduler pass', async () => {
   const ctx = await core()
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Waiting board' })
-    ctx.projects.createTask({ projectId: project.id, name: 'Unassigned task' })
+    const scope = 'project:' + project.id
+    ctx.oplog.writeBatch(scope, Array.from({ length: 850 }, (_, index) => ({
+      entity: 'task', id: 'waiting-' + index, fields: {
+        name: 'Waiting ' + index, status: 'Backlog', createdAt: index + 1, ownerNode: ctx.nodes.self().id,
+      },
+    })))
     ctx.projects.setAutoRun(project.id, true)
     await ctx.work.reviewTasks()
+    vi.spyOn(ctx.work, 'reviewBeforeDispatch').mockResolvedValue()
+    const snapshot = vi.spyOn(ctx.projects, 'boardSnapshot')
     const board = vi.spyOn(ctx.projects, 'board')
+    const task = vi.spyOn(ctx.projects, 'task')
+    const current = vi.spyOn(ctx.projects, 'currentBoardTask')
+    const write = vi.spyOn(ctx.oplog, 'writeBatch')
+    const notice = vi.fn()
+    ctx.on('board/changed', notice)
+
     expect(await ctx.scheduler.look()).toEqual([])
-    expect(board).toHaveBeenCalledExactlyOnceWith(project.id)
+    expect(snapshot).toHaveBeenCalledOnce()
+    expect(board).not.toHaveBeenCalled()
+    expect(task).not.toHaveBeenCalled()
+    expect(current).not.toHaveBeenCalled()
+    expect(write).toHaveBeenCalledOnce()
+    expect(write.mock.calls[0]?.[1]).toHaveLength(850)
+    expect(notice).toHaveBeenCalledOnce()
+    expect(ctx.projects.board(project.id).every(task => task.waitNotice?.includes('has no folder'))).toBe(true)
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -979,7 +1030,7 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     ctx.work.setBuilderLimit(1)
     await ctx.plugin(Log, { dataDir })
     const journal = vi.spyOn(ctx.log, 'write')
-    const record = vi.spyOn(ctx.projects, 'record')
+    const writes = vi.spyOn(ctx.oplog, 'writeBatch')
     const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Slots' })
     const tasks = ([['First', 'High'], ['Second', 'Medium'], ['Third', 'Low']] as const).map(([name, priority]) => {
       const bot = ctx.bots.create({ ...agent, name })
@@ -993,7 +1044,7 @@ it('keeps ready tasks in Backlog once builder slots are reserved and records eac
     })
     await look()
     await look()
-    expect(record.mock.calls.filter(([, fields]) => typeof fields.waitNotice === 'string')).toHaveLength(2)
+    expect(writes.mock.calls.flatMap(([, records]) => records).filter(({ fields }) => typeof fields.waitNotice === 'string')).toHaveLength(2)
     expect(journal.mock.calls.filter(([, event]) => event === 'scheduler.slot_wait')).toHaveLength(2)
     await finishRun(ctx, tasks[0]!)
     expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 0 })

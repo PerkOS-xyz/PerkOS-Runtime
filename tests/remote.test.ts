@@ -2,6 +2,7 @@ import { legacyComputer } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -104,6 +105,43 @@ describe('remote access', () => {
   const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
+
+  it('delivers a reply before an earlier large event finishes on the same link', async () => {
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, { headers: { [LINK_EVENT_CHUNKS]: '1' } })
+    let greeted!: () => void
+    let delivered!: () => void
+    const hello = new Promise<void>(resolve => { greeted = resolve })
+    const done = new Promise<void>(resolve => { delivered = resolve })
+    const seen: string[] = []
+    const chunks: string[] = []
+    socket.on('message', raw => {
+      const frame = JSON.parse(String(raw))
+      if (frame.hello) greeted()
+      if (frame.id === 77) seen.push(frame.error ?? 'reply')
+      if (frame.eventChunk === undefined) return
+      chunks.push(frame.eventChunk)
+      if (chunks.length === 1) {
+        seen.push('first chunk')
+        socket.send(JSON.stringify({ id: 77, method: 'bots.list', args: [] }))
+      }
+      if (frame.lastChunk) {
+        seen.push('last chunk')
+        delivered()
+      }
+    })
+    try {
+      await hello
+      const event = { type: 'task/milestone', projectId: 'p', taskId: 't', milestone: 'finished', at: 1,
+        summary: 'a🏗'.repeat(LINK_EVENT_CHARS * 24) } as const
+      ctx.emit('task/milestone', event)
+      await done
+      expect(seen).toEqual(['first chunk', 'reply', 'last chunk'])
+      expect(JSON.parse(chunks.join(''))).toMatchObject({ event })
+      expect(chunks.every(chunk => chunk.length <= LINK_EVENT_CHARS)).toBe(true)
+    } finally { socket.close() }
+  })
 
   it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })

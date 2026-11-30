@@ -25,6 +25,8 @@ export const journalEvents = {
   'app.terminal_lost': ['stream', 'code', 'version', 'commit'],
   'brakes.resumed': ['resumed'],
   'brakes.stopped': ['stopped'],
+  'board.hub.drift': ['count'],
+  'board.read.callers': ['callers'],
   'build.no_commands': [],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
   'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'savedMs', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure', 'setupMode', 'workerCap', 'effectiveWorkers', 'proofSource', 'proofProducer', 'scope', 'diagnosticMs', 'diagnosticStatus'],

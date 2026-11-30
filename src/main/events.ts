@@ -33,13 +33,43 @@ export function forOthers(event: CoreEvent): CoreEvent | undefined {
   return { ...event, remote: { ...remote, devices: remote.devices.map(({ permission: _permission, ...device }) => device) } }
 }
 
+const WINDOW_EVENT_INTERVAL_MS = 1_000
+
 /**
- * Send every core event to one client.
+ * Forward core events to one client.
  * @param ctx - the core context.
  * @param send - delivers an event to the client.
+ * @param options - gather the window's state notices by computer, scope and project.
  * @returns a disposer that stops sending.
  */
-export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: CoreEvent) => void): () => void {
+export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: CoreEvent) => void,
+  { gatherForWindow = false }: { gatherForWindow?: boolean } = {}): () => void {
+  let pending = new Map<string | undefined, Map<string, CoreEvent>>()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const forward = (event: CoreEvent, snapshot?: CoreEvent): void => {
+    if (gatherForWindow) {
+      if (event.type === 'node/reset') pending.delete(event.nodeId)
+      if (event.type === 'nodes') {
+        const allowed = new Set(event.nodes.filter(node => node.permissionEnded === undefined).map(node => node.id))
+        for (const nodeId of pending.keys()) if (nodeId !== undefined && !allowed.has(nodeId)) pending.delete(nodeId)
+      }
+      const notice = event.type === 'node/event' ? event.event : event
+      if (notice.type === 'oplog' || notice.type === 'plan' || notice.type === 'coordination') {
+        const nodeId = event.type === 'node/event' ? event.nodeId : undefined
+        const notices = pending.get(nodeId) ?? new Map<string, CoreEvent>()
+        notices.set(notice.type + ':' + (notice.type === 'oplog' ? notice.scope : notice.projectId), event)
+        pending.set(nodeId, notices)
+        timer ??= setTimeout(() => {
+          timer = undefined
+          const batch = pending
+          pending = new Map()
+          for (const notices of batch.values()) for (const notice of notices.values()) send(notice)
+        }, WINDOW_EVENT_INTERVAL_MS).unref()
+        return
+      }
+    }
+    send(event, snapshot)
+  }
   const disposers = [
     ctx.on('task/milestone', event => send(event)),
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
@@ -61,18 +91,19 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('terminal/exit', (terminalId, code) => send({ type: 'terminal/exit', terminalId, code })),
     ctx.on('nodes/version', computer => send({ type: 'computer', computer })),
     ctx.on('nodes/renamed', name => send({ type: 'computer-name', name })),
-    ctx.on('nodes/changed', nodes => send({ type: 'nodes', nodes })),
-    // The window gets only the change: nothing there reads another computer's board from this envelope, and the
-    // whole board NodeLink rebuilt was megabytes on every change. Devices still get that board (remote.ts publish).
-    ctx.on('nodes/event', (nodeId, event, snapshot) => send({ type: 'node/event', nodeId, event }, snapshot === undefined ? undefined : { type: 'node/event', nodeId, event: snapshot })),
-    ctx.on('nodes/reset', (nodeId, sharingChanged) => send({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
+    ctx.on('nodes/changed', nodes => forward({ type: 'nodes', nodes })),
+    // Linked board deltas go straight to the window. Devices can use the corresponding full board.
+    ctx.on('nodes/event', (nodeId, event, snapshot) => forward({ type: 'node/event', nodeId, event }, snapshot === undefined ? undefined : { type: 'node/event', nodeId, event: snapshot })),
+    ctx.on('nodes/reset', (nodeId, sharingChanged) => forward({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
-    ctx.on('oplog/changed', scope => send({ type: 'oplog', scope })),
-    ctx.on('plans/changed', (projectId, plan) => send({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
+    ctx.on('oplog/changed', scope => forward({ type: 'oplog', scope })),
+    ctx.on('plans/changed', (projectId, plan) => forward({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
     ctx.on('brakes/changed', brakes => send({ type: 'brakes', brakes })),
-    ctx.on('coordination/changed', (projectId, lead, messages) => send({ type: 'coordination', projectId, ...(lead === undefined ? {} : { lead }), messages })),
+    ctx.on('coordination/changed', (projectId, lead, messages) => forward({ type: 'coordination', projectId, ...(lead === undefined ? {} : { lead }), messages })),
   ]
   return () => {
+    clearTimeout(timer)
+    pending.clear()
     for (const dispose of disposers) dispose()
   }
 }

@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
-import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { projectChatId } from '../src/shared/chats'
 import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
@@ -22,6 +22,8 @@ import { Work } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
+import { OPLOG_PROOF, signedBy } from '../src/main/core/node-key'
+import { MAX_BATCH, OpLog } from '../src/main/core/oplog'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -271,6 +273,131 @@ it('withholds global history when the sharing computer initiates a sync on a rec
 })
 
 describe('shared data between two nodes', () => {
+  it('passes a change over a third computer with its author’s original proof intact', async () => {
+    const relay = await machine(true)
+    const author = await machine(false)
+    const receiver = await machine(false)
+    for (const { ctx } of [relay, author, receiver]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const relayId = relay.ctx.nodes.self().id
+    for (const { ctx } of [author, receiver]) {
+      await linkComputers(ctx.nodes, relay.remote!)
+      await until(() => ctx.nodes.onlineIds().includes(relayId))
+    }
+    const [op] = author.ctx.oplog.write('global', 'note', 'forwarded', { text: 'Written on the original computer' })
+    expect(op?.signature).toEqual(expect.any(String))
+    expect(receiver.ctx.nodes.list().map(node => node.id)).toEqual([relayId])
+    expect(receiver.ctx.oplog.get('global', 'note', 'forwarded')).toBeUndefined()
+    await author.ctx.oplogSync.sync(relayId)
+    expect(relay.ctx.oplog.since('global', {}).find(each => each.id === op!.id)).toEqual(op)
+    await receiver.ctx.oplogSync.sync(relayId)
+    expect(receiver.ctx.oplog.get('global', 'note', 'forwarded')).toEqual({ text: 'Written on the original computer' })
+    expect(receiver.ctx.oplog.since('global', {}).find(each => each.id === op!.id)).toEqual(op)
+  })
+
+  it('reports a linked computer in nodes.self after a legacy change and clears it after a signed change', async () => {
+    const { home, laptop, homeId } = await pair()
+    const { id, name } = laptop.ctx.nodes.self()
+    const api = createApi(home.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const self = api.handlers['nodes.self']!
+    expect(self()).toMatchObject({ unsignedComputers: [] })
+    const legacy = new OpLog(laptop.ctx.db.database, id, laptop.ctx.db.transaction)
+    legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
+    await laptop.ctx.oplogSync.sync(homeId)
+    expect(self()).toMatchObject({ unsignedComputers: [{ id, name }] })
+    laptop.ctx.oplog.write('global', 'note', 'legacy', { text: 'Signed' })
+    await laptop.ctx.oplogSync.sync(homeId)
+    expect(self()).toMatchObject({ unsignedComputers: [] })
+  })
+
+  it('tells the former owner about a transfer made between the pull and push', async () => {
+    const { home, laptop, homeId } = await pair()
+    const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Shared project' })
+    laptop.ctx.projects.adopt(project)
+    const scope = `project:${project.id}`
+    const sync = () => laptop.ctx.oplogSync.sync(homeId, [scope])
+    const item = laptop.ctx.projects.createTask({
+      projectId: project.id, name: 'Transfer', ownerNode: laptop.ctx.nodes.self().id,
+    })
+    await sync()
+    expect(home.ctx.projects.task(item.id)?.ownerCounter).toBe(1)
+
+    laptop.ctx.projects.record(item.id, { result: 'Written while the transfer was unseen' })
+    const loss = vi.fn()
+    laptop.ctx.on('task/ownership-lost', loss)
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    let transferred = false
+    const spy = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((...args) => {
+      if (!transferred && args[1] === 'oplog.apply') {
+        transferred = true
+        home.ctx.projects.reassign(item.id, { ownerNode: homeId, ownerName: home.ctx.nodes.self().name })
+      }
+      return call(...args)
+    })
+    try {
+      await expect(sync()).resolves.toMatchObject([{ scope, pushed: { refused: 1 } }])
+      expect(laptop.ctx.projects.task(item.id)).toMatchObject({ ownerNode: homeId, ownerCounter: 2 })
+      expect(loss).toHaveBeenCalledExactlyOnceWith(project.id, item.id)
+      expect(home.ctx.projects.task(item.id)?.result).toBeUndefined()
+      expect(laptop.ctx.projects.task(item.id)?.result).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('refuses unsigned and wrongly signed pushes naming another computer and accepts its signed change through a relay', async () => {
+    const { home, laptop, homeId } = await pair()
+    const author = await machine(false)
+    vi.spyOn(author.ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    await linkComputers(author.ctx.nodes, home.remote!)
+    await until(() => author.ctx.nodes.onlineIds().includes(homeId))
+    await author.ctx.oplogSync.sync(homeId)
+
+    const scope = 'global'
+    const fields = { text: 'Written by the author' }
+    const [op] = author.ctx.oplog.write(scope, 'note', 'authored', fields)
+    const before = home.ctx.oplog.vector(scope)
+    const unsigned = { ...op, signature: undefined }
+    const claims = signedBy(op!.signature, author.ctx.nodes.key!.jwk, OPLOG_PROOF)!
+    expect(claims).toHaveProperty('digest', expect.any(String))
+    const wronglySigned = { ...op, signature: laptop.ctx.nodes.key!.sign(OPLOG_PROOF, claims, true) }
+    // A caller-supplied sender cannot override the identity of the linked computer.
+    const push = laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [unsigned, wronglySigned], op!.node], BY_ITSELF)
+    await expect(push).resolves.toMatchObject({ report: { applied: 0, refused: 2 }, vector: before })
+    expect(home.ctx.oplog.get(scope, 'note', 'authored')).toBeUndefined()
+
+    const signedPush = laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [op]], BY_ITSELF)
+    await expect(signedPush).resolves.toMatchObject({ report: { applied: 1, refused: 0 } })
+    expect(home.ctx.oplog.get(scope, 'note', 'authored')).toEqual(fields)
+    expect(home.ctx.oplog.since(scope, before)).toEqual([op])
+  })
+
+  it('pushes signed changes past a full page of legacy changes from another computer', async () => {
+    const { home: relay, laptop: legacy, homeId: relayId } = await pair()
+    const receiver = await machine(true)
+    for (const { ctx } of [relay, legacy]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const receiverNode = await linkComputers(relay.ctx.nodes, receiver.remote!)
+    await until(() => relay.ctx.nodes.onlineIds().includes(receiverNode.id))
+
+    const scope = 'global'
+    const old = new OpLog(legacy.ctx.db.database, legacy.ctx.nodes.self().id, legacy.ctx.db.transaction)
+    const fields = Object.fromEntries(Array.from({ length: MAX_BATCH }, (_, i) => [`legacy-${i}`, i]))
+    const ops = old.write(scope, 'note', 'legacy', fields)
+    await expect(legacy.ctx.nodes.call(relayId, 'oplog.apply', [scope, ops], BY_ITSELF))
+      .resolves.toMatchObject({ report: { applied: MAX_BATCH, refused: 0 } })
+    const [signed] = relay.ctx.oplog.write(scope, 'note', 'signed', { text: 'From the relay' })
+    expect(relay.ctx.oplog.since(scope, {})).not.toContainEqual(signed)
+
+    await expect(relay.ctx.oplogSync.sync(receiverNode.id, [scope])).resolves.toMatchObject([
+      { scope, pushed: { applied: expect.any(Number), refused: 0 } },
+    ])
+    expect(receiver.ctx.oplog.since(scope, {}).find(op => op.id === signed!.id)).toEqual(signed)
+    expect(receiver.ctx.oplog.get(scope, 'note', 'legacy')).toBeUndefined()
+  })
+
   it('journals moved operations, warnings and failures, and skips an idle pass', async () => {
     const { laptop, home, homeId } = await pair()
     const sync = () => laptop.ctx.oplogSync.sync(homeId)

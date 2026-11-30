@@ -216,12 +216,16 @@ it('answers linked status from cached projects, folders and review holds', async
   const board = vi.spyOn(ctx.projects, 'board')
   const folder = vi.spyOn(ctx.projects, 'readyFolder')
   const projects = vi.spyOn(ctx.projects, 'list')
+  const readStore = vi.spyOn(ctx.oplog, 'list')
+  const getFromStore = vi.spyOn(ctx.oplog, 'get')
   for (let index = 0; index < 50; index++) {
     expect(status()).toMatchObject({ projects: { [project.id]: { folder: true, held: false } } })
   }
   expect(board).not.toHaveBeenCalled()
   expect(folder).not.toHaveBeenCalled()
   expect(projects).not.toHaveBeenCalled()
+  expect(readStore.mock.calls.filter(([, entity]) => entity === 'task' || entity === 'review' || entity === 'merge-request')).toEqual([])
+  expect(getFromStore.mock.calls.filter(([, entity]) => entity === 'task' || entity === 'review' || entity === 'merge-request')).toEqual([])
 })
 
 it('reports only the CPU measurement and timestamp from the latest load sample', async () => {

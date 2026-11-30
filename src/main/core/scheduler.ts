@@ -25,8 +25,10 @@ import { waitingFor, waitingForTask } from '../../shared/tasks'
 
 export { waitingFor }
 import type {} from './nodes'
-import { isFolderWait } from './projects'
+import { fit, projectScope, TASK } from './board'
+import { isFolderWait, type PassWrite } from './projects'
 import type {} from './work'
+import { listenBoard } from './board-queue'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -55,7 +57,7 @@ export class Scheduler extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'scheduler')
-    ctx.on('tasks/changed', () => this.soon())
+    listenBoard(ctx, 'scheduler', { tasks: true, 'merge-requests': true }, 1_000, async () => { await this.look() })
     ctx.on('projects/changed', () => this.soon())
     ctx.on('bots/changed', () => this.soon())
     ctx.on('runtimes/changed', () => this.soon())
@@ -235,63 +237,76 @@ export class Scheduler extends Service {
     await this.ctx.work.reviewBeforeDispatch().catch(() => undefined)
     const updating = await this.ctx.nodes.updater?.beforeWork()
     if (this.disposed) return []
+    return this.ctx.projects.batchBoardChanges(() => this.dispatchReady(updating))
+  }
+
+  private async dispatchReady(updating: boolean | undefined): Promise<string[]> {
+    const boards = this.ctx.projects.boardSnapshot()
+    const notices = new Map<string, { task: Task; waitNotice: string | null }>()
+    const writes: PassWrite[] = []
+    const taskKey = (task: Task): string => `${task.projectId}/${task.id}`
+    const notice = (task: Task) => {
+      const queued = notices.get(taskKey(task))
+      return queued?.task === task ? queued.waitNotice ?? undefined : task.waitNotice
+    }
+    const wait = (task: Task, waitNotice: string | null) => notices.set(taskKey(task), { task, waitNotice })
     const self = this.ctx.nodes.self().id
     const started: string[] = []
     const capacity = this.ctx.work.builderStatus()
     let free = capacity.limit - capacity.running - capacity.queued
-    const slotAvailable = (task: Task, current = this.ctx.projects.task(task.id), bound = false): boolean => {
-      if (!current || (bound ? !this.ctx.projects.owns(current)
-        : current.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self))) return false
+    const slotAvailable = (task: Task, bound = false): boolean => {
+      if (bound ? !this.ctx.projects.owns(task)
+        : task.ownerNode !== self || (task.pin !== undefined && task.pin.nodeId !== self)) return false
       if (free > 0) return true
       const occupied = capacity.limit - free
       const project = this.ctx.projects.project(task.projectId)
       const notes = project === undefined ? '' : projectBuilders(this.ctx, project).notes
       const waitNotice = `${SLOT_WAIT} (${occupied} of ${capacity.limit} working)` + (notes === '' ? '' : ' ' + notes)
-      if (current.waitNotice !== waitNotice && (bound || current.waitNotice === undefined || current.waitNotice.startsWith(SLOT_WAIT))) {
-        this.ctx.projects.record(task.id, { waitNotice })
+      const shown = notice(task)
+      if (shown !== waitNotice && (bound || shown === undefined || shown.startsWith(SLOT_WAIT))) {
+        wait(task, waitNotice)
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
       return false
     }
     const reserved = new Map<string, Set<string>>()
     const waitingForPrerequisites = new Set<string>()
-    const projects = this.ctx.projects.list()
-    for (const id of this.holding.keys()) if (!projects.some(project => project.id === id && project.autoRun)) this.release(id, [])
-    for (const project of projects) {
+    for (const id of this.holding.keys()) if (!boards.get(id)?.project.autoRun) this.release(id, [])
+    for (const { project, tasks, byId } of boards.values()) {
       if (this.disposed) break
       const bound = this.ctx.projects.boardColumns(project.id) !== undefined
-      let board = this.ctx.projects.board(project.id)
-      let checkedPin = false
-      if (!updating && !bound) for (const task of board) {
+      const returned = new Set<string>()
+      if (!updating && !bound) for (const task of tasks) {
         if (task.ownerNode !== self || task.pin === undefined || task.pin.nodeId === self
           || !['Backlog', 'In progress'].includes(task.status) || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const node = this.ctx.get('roster')?.list().find(each => each.nodeId === task.pin!.nodeId)
         const agent = node?.agents.find(each => each.id === task.pin!.agentId)
         if (agent !== undefined && (cannotRunCommands(agent, project.id) || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels))) continue
-        checkedPin = true
         if (!await this.ctx.projects.computerFolderReady(project.id, task.pin.nodeId)
-          || this.ctx.work.states().some(run => run.taskId === task.id)) continue
+          || this.ctx.work.states().some(run => run.taskId === task.id)
+          || this.ctx.projects.currentBoardTask(project.id, task.id) !== task) continue
         const from = { ownerNode: task.ownerNode, agentId: task.agentId }
         const to = { ownerNode: task.pin.nodeId, ownerName: node?.name ?? task.ownerName ?? null,
           ...(task.pin.agentId === undefined ? {} : { agentId: task.pin.agentId, agentName: node?.agents.find(each => each.id === task.pin!.agentId)?.name ?? task.agentName ?? null }) }
         this.ctx.projects.returnToPin(task.id, to)
+        returned.add(task.id)
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
-      if (checkedPin) board = this.ctx.projects.board(project.id)
+      const board = returned.size === 0 ? tasks : tasks.filter(task => !returned.has(task.id))
       const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
       const waitingHere = board.filter(task => local(task) && (task.status === 'Backlog'
         || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
       if (waitingHere.length > 0 && this.ctx.projects.readyFolder(project.id) === undefined) {
         const waitNotice = this.ctx.projects.folderWait(project.id)
         for (const task of waitingHere) {
-          if (task.waitNotice !== waitNotice) this.ctx.projects.record(task.id, { waitNotice })
+          if (task.waitNotice !== waitNotice) wait(task, waitNotice)
         }
         continue
       }
       for (const task of waitingHere) {
-        if (isFolderWait(task.waitNotice)) this.ctx.projects.record(task.id, { waitNotice: null })
+        if (isFolderWait(task.waitNotice)) wait(task, null)
       }
-      const waiting = waitingFor(board)
+      const waiting = waitingFor(tasks)
       for (const task of board) {
         if (task.status !== 'Backlog' || task.dispatchState !== 'prerequisite_wait' || !this.ctx.projects.owns(task)) continue
         waitingForPrerequisites.add(task.id)
@@ -312,7 +327,7 @@ export class Scheduler extends Service {
           free -= 1
           started.push(task.id)
         } catch {
-          // A seat or assignment may have changed. Keep the wait for the next look.
+          // Silent: A seat or assignment may have changed. Keep the wait for the next look.
         }
       }
       if (!updating && !bound) for (const task of board) {
@@ -331,7 +346,7 @@ export class Scheduler extends Service {
           started.push(task.id)
           free -= 1
         } catch {
-          // Work.start journals refusals. The retry stays queued for the next look.
+          // Silent: Work.start journals refusals and the retry stays queued.
         }
       }
       if (project.autoRun !== true) continue
@@ -340,7 +355,6 @@ export class Scheduler extends Service {
       const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
-      const byId = new Map(board.map(task => [task.id, task]))
       const findParent = (id: string) => byId.get(id)
       for (const task of eligible) {
         const heldBy = (waiting.get(task.id)?.length ?? 0) > 0 ? 'parents' : hold.held ? 'review-limit' : updating ? 'updating' : undefined
@@ -354,10 +368,10 @@ export class Scheduler extends Service {
       }
       if (!updating && free > 0) {
         for (const task of board) {
-          if (local(task) && task.status === 'Backlog' && task.dispatchState !== 'prerequisite_wait' && task.waitNotice !== undefined
-            && this.ctx.work.assignedAccessNotice(task) === undefined
+          if (local(task) && task.status === 'Backlog' && task.dispatchState !== 'prerequisite_wait' && notice(task) !== undefined
+            && this.ctx.work.assignedAccessNotice(task, project) === undefined
             && (hold.held || task.dispatchState !== undefined || (waiting.get(task.id)?.length ?? 0) > 0)) {
-            this.ctx.projects.record(task.id, { waitNotice: null })
+            wait(task, null)
           }
         }
       }
@@ -371,38 +385,36 @@ export class Scheduler extends Service {
       for (const task of ready) {
         if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
         if (bound) {
-          const stage = this.ctx.work.startReadyStage(task.id, () => slotAvailable(task, undefined, true))
+          const stage = this.ctx.work.startReadyStage(task.id, () => slotAvailable(task, true), task, wait)
           if (stage === 'build') free -= 1
           if (stage !== undefined) started.push(task.id)
           continue
         }
         try {
-          const current = this.ctx.projects.task(task.id)
-          if (current?.ownerNode !== self) continue
+          const current = task
           if (current.placement !== undefined && Date.now() < current.placement.at + 45_000) {
             this.wakeAt(current.placement.at + 45_000)
             continue
           }
-          const currentProject = this.ctx.projects.project(project.id)
-          if (currentProject === undefined) continue
-          const accessNotice = this.ctx.work.assignedAccessNotice(current)
+          const currentProject = project
+          const accessNotice = this.ctx.work.assignedAccessNotice(current, project)
           if (accessNotice === undefined && buildAgentExclusion(currentProject, self, current.agentId) !== undefined) continue
           const exclusion = buildNodeExclusion(currentProject, self)
           if (accessNotice === undefined && exclusion !== undefined && neverStarted(current)) {
             const moved = await this.rebalance(current, currentProject, reserved)
-            const waiting = this.ctx.projects.task(current.id)
+            const waiting = this.ctx.projects.currentBoardTask(project.id, current.id)
             const latest = this.ctx.projects.project(project.id)
             if (!moved && waiting?.ownerNode === self && waiting.status === 'Backlog' && waiting.dispatchState === undefined
               && waiting.waitNotice !== exclusion && latest && buildNodeExclusion(latest, self) !== undefined) {
-              this.ctx.projects.record(waiting.id, { waitNotice: exclusion })
+              wait(waiting, exclusion)
             }
             continue
           }
-          const hasSlot = slotAvailable(task, current)
-          const assigned = this.ctx.work.assignedAgent(current)
+          const hasSlot = slotAvailable(task)
+          const assigned = this.ctx.work.assignedAgent(current, project)
           if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', findParent)
           if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
-          const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true) : current
+          const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true, undefined, { task, project }) : current
           const agentId = assigned ?? picked.agentId
           if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
           if (accessNotice !== undefined && picked.agentId === current.agentId) continue
@@ -422,7 +434,7 @@ export class Scheduler extends Service {
               continue
             }
             if (await this.rebalance(task, project, reserved)) {
-              const moved = this.ctx.projects.task(task.id)!
+              const moved = this.ctx.projects.currentBoardTask(project.id, task.id)!
               if (moved.ownerNode === self && slotAvailable(moved)) {
                 free -= 1
                 taken.add(moved.agentId!)
@@ -438,9 +450,10 @@ export class Scheduler extends Service {
             }
             continue
           }
+          if (!slotAvailable(picked)) continue
           const latest = this.ctx.projects.project(project.id)
-          if (latest === undefined || buildAgentExclusion(latest, self, agentId) !== undefined || (neverStarted(current) && buildNodeExclusion(latest, self) !== undefined)) continue
-          if (!slotAvailable(task)) continue
+          if (latest?.autoRun !== true || buildAgentExclusion(latest, self, agentId) !== undefined || (neverStarted(current) && buildNodeExclusion(latest, self) !== undefined)
+            || this.ctx.projects.currentBoardTask(project.id, task.id) !== picked) continue
           free -= 1
           taken.add(agentId)
           // The board that runs on its own: nobody pressed Start.
@@ -448,15 +461,27 @@ export class Scheduler extends Service {
           started.push(task.id)
         } catch (error) {
           // A task that cannot start here waits for the person instead of being tried on every look.
-          if (this.ctx.projects.task(task.id)?.ownerNode === self) {
+          const current = this.ctx.projects.currentBoardTask(project.id, task.id)
+          if (current?.ownerNode === self) {
             const reason = error instanceof Error ? error.message : String(error)
-            this.ctx.projects.record(task.id, isFolderWait(reason)
-              ? { waitNotice: reason } : { dispatchState: 'failed', error: reason })
+            if (isFolderWait(reason)) wait(current, reason)
+            else writes.push({ scope: projectScope(project.id), entity: TASK, id: current.id,
+              fields: { dispatchState: 'failed', error: fit(reason) },
+              current: () => this.ctx.projects.currentBoardTask(project.id, current.id) === current })
           }
         }
       }
-      this.release(project.id, started.slice(before).map(id => board.find(task => task.id === id)?.code ?? id), hold)
+      this.release(project.id, started.slice(before).map(id => byId.get(id)?.code ?? id), hold)
     }
+    const unchanged = new Set<string>()
+    for (const [id, { revision }] of boards) {
+      if (this.ctx.projects.boardRevision(id) === revision) unchanged.add(id)
+    }
+    for (const { task, waitNotice } of notices.values()) writes.push({
+      scope: projectScope(task.projectId), entity: TASK, id: task.id, fields: { waitNotice },
+      current: unchanged.has(task.projectId) ? undefined : () => this.ctx.projects.currentBoardTask(task.projectId, task.id) === task,
+    })
+    this.ctx.projects.writePass(writes)
     for (const id of this.prerequisiteRetries.keys()) if (!waitingForPrerequisites.has(id)) this.prerequisiteRetries.delete(id)
     return started
   }

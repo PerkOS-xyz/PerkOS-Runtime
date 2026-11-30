@@ -1,6 +1,8 @@
 import { projectChatId, sparkyChatProject } from '../../../shared/chats'
-import type { CoordinationMessage, InboxProposal, PerkosApi, Project, ProjectPlan, Task } from '../../../shared/contract'
+import type { CoordinationMessage, HomeSummary, InboxProposal, PerkosApi, Project, ProjectPlan, Task } from '../../../shared/contract'
 import { compareInboxRows, projectConversationInbox, projectInbox, projectInboxProposal, type InboxRow } from '../../../shared/inbox'
+import { needsYou } from '../../../shared/needs-you'
+import type { BoardStore } from '../work/activity-store'
 
 export type InboxReadApi = Pick<PerkosApi, 'nodes' | 'projects' | 'tasks' | 'coordination' | 'plans' | 'chats' | 'inbox' | 'onEvent'>
 
@@ -8,6 +10,7 @@ export interface InboxSnapshot {
   rows: InboxRow[]
   unavailableComputers: string[]
   unavailableNodeIds: string[]
+  homeReview: HomeSummary['review']
   localId?: string
 }
 
@@ -89,7 +92,8 @@ function reconcile(replicas: Replica[], names: ReadonlyMap<string, string>, now:
   })
 }
 
-export async function readInbox(api: InboxReadApi, { signal, now = Date.now() }: { signal?: AbortSignal; now?: number } = {}): Promise<InboxSnapshot> {
+/** Read the non-board sources and keep their projection live against the window's boards. */
+export async function readInbox(api: InboxReadApi, boards: BoardStore, signal?: AbortSignal): Promise<() => InboxSnapshot> {
   const limit = limitReads(signal)
   const failures = new Map<string, Source>()
   const safely = async <T>(source: Source, read: () => Promise<T>): Promise<{ value: T } | undefined> => {
@@ -121,49 +125,67 @@ export async function readInbox(api: InboxReadApi, { signal, now = Date.now() }:
     const proposals = read('inbox.proposals', [], () => api.inbox.proposals())
     const replicas = await Promise.all(((await projects)?.value ?? []).map(async project => {
       const args = [project.id]
-      const [tasks, coordination, plan] = await Promise.all([
-        read('tasks.list', args, () => api.tasks.list(project.id)),
+      const [, coordination, plan] = await Promise.all([
+        // Silent: projection marks a computer unavailable while its board is missing.
+        limit(() => boards.ensure(project.id, source.remote ? source.id : undefined)).catch(() => undefined),
         read('coordination.get', args, () => api.coordination.get(project.id)),
         read('plans.get', args, () => api.plans.get(project.id)),
       ])
-      return { source, project, tasks: tasks?.value, messages: coordination?.value.messages, plan }
+      return { source, project, messages: coordination?.value.messages, plan }
     }))
     return { source, replicas, turns: (await turns)?.value ?? [], proposals: (await proposals)?.value ?? [] }
   }))
   signal?.throwIfAborted()
-  const projects = new Map<string, Replica[]>()
-  const rows = new Map<string, InboxRow>()
-  const add = (row: InboxRow) => rows.set(row.id, row)
-  for (const result of bySource) {
-    if (!result) continue
-    const { source, replicas, turns, proposals } = result
-    const projectsHere = new Map(replicas.map(replica => [replica.project.id, replica.project]))
-    for (const replica of replicas) {
-      const group = projects.get(replica.project.id) ?? []
-      group.push(replica)
-      projects.set(replica.project.id, group)
+  return () => {
+    const now = Date.now()
+    const unavailable = new Map(failures)
+    const projects = new Map<string, Replica[]>()
+    const rows = new Map<string, InboxRow>()
+    const homeReview: HomeSummary['review'] = []
+    const add = (row: InboxRow) => rows.set(row.id, row)
+    for (const result of bySource) {
+      if (!result) continue
+      const { source, replicas, turns, proposals } = result
+      const projectsHere = new Map(replicas.map(replica => [replica.project.id, replica.project]))
+      for (const data of replicas) {
+        const tasks = boards.get(data.project.id, source.remote ? source.id : undefined)?.tasks
+        if (tasks === undefined) unavailable.set(source.id, source)
+        const replica: Replica = { ...data, tasks }
+        const group = projects.get(replica.project.id) ?? []
+        group.push(replica)
+        projects.set(replica.project.id, group)
+        if (!source.remote) {
+          const { project, tasks = [], messages } = replica
+          const byId = new Map(tasks.map(task => [task.id, task]))
+          for (const item of needsYou(project, tasks, messages, { publicReasons: true, includeLargeBlockers: true })) {
+            const agentId = item.taskId === undefined ? undefined : byId.get(item.taskId)?.agentId
+            homeReview.push({ ...item, orgId: project.orgId, ...(agentId === undefined ? {} : { agentId }) })
+          }
+        }
+      }
+      const origin = { sourceNode: source.id, sourceName: source.name }
+      const conversations = turns.map(turn => {
+        const projectId = sparkyChatProject(turn.chatId)
+        const project = projectId !== undefined ? projectsHere.get(projectId) : replicas.find(({ project }) =>
+          turn.chatId === projectChatId(project.id) || turn.chatId === projectChatId(project.id, turn.botId))?.project
+        return { ...origin, chatId: turn.chatId, turn, project }
+      })
+      projectConversationInbox(conversations).forEach(add)
+      for (const summary of proposals) {
+        const project = summary.projectId === undefined ? undefined : projectsHere.get(summary.projectId)
+        const visible: InboxProposal = source.remote ? { ...summary, card: undefined } : summary
+        add(projectInboxProposal(visible, { ...origin, project }))
+      }
     }
-    const origin = { sourceNode: source.id, sourceName: source.name }
-    const conversations = turns.map(turn => {
-      const projectId = sparkyChatProject(turn.chatId)
-      const project = projectId !== undefined ? projectsHere.get(projectId) : replicas.find(({ project }) =>
-        turn.chatId === projectChatId(project.id) || turn.chatId === projectChatId(project.id, turn.botId))?.project
-      return { ...origin, chatId: turn.chatId, turn, project }
-    })
-    projectConversationInbox(conversations).forEach(add)
-    for (const summary of proposals) {
-      const project = summary.projectId === undefined ? undefined : projectsHere.get(summary.projectId)
-      const visible: InboxProposal = source.remote ? { ...summary, card: undefined } : summary
-      add(projectInboxProposal(visible, { ...origin, project }))
+    const names = new Map(sources.map(source => [source.id, source.name]))
+    for (const replicas of projects.values()) reconcile(replicas, names, now).forEach(add)
+    const missing = [...unavailable.values()]
+    return {
+      rows: [...rows.values()].sort(compareInboxRows),
+      homeReview: homeReview.sort((a, b) => a.since - b.since),
+      unavailableComputers: [...new Set(missing.map(source => source.name))].sort(),
+      unavailableNodeIds: missing.map(source => source.id).filter(Boolean).sort(),
+      localId: self?.value.id,
     }
-  }
-  const names = new Map(sources.map(source => [source.id, source.name]))
-  for (const replicas of projects.values()) reconcile(replicas, names, now).forEach(add)
-  const unavailable = [...failures.values()]
-  return {
-    rows: [...rows.values()].sort(compareInboxRows),
-    unavailableComputers: [...new Set(unavailable.map(source => source.name))].sort(),
-    unavailableNodeIds: unavailable.map(source => source.id).filter(Boolean).sort(),
-    localId: self?.value.id,
   }
 }
