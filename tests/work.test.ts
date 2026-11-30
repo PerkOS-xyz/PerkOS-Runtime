@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
+import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
 import { Bots } from '../src/main/core/bots'
@@ -27,7 +28,6 @@ import { cannotRunCommands } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
-import { LEFTOVER_GRACE_MS } from '../src/shared/leftover'
 import { repairStepOf, selfRepairTotals } from '../src/shared/self-repair'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
@@ -3177,7 +3177,7 @@ describe('agents working their tasks', () => {
         })
         return worktree
       })
-      expect(await ctx.work.tidy(Date.now() + LEFTOVER_GRACE_MS)).toBe(items.length)
+      expect(await ctx.work.tidy(Date.now() + DEFAULT_CLEANUP_GRACE_HOURS * 60 * 60_000)).toBe(items.length)
       expect(paths.some(existsSync)).toBe(false)
       for (const item of items) {
         expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
