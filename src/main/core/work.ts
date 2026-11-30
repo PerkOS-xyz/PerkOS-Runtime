@@ -555,6 +555,7 @@ export class Work extends Service {
   private readonly baseProbes = new Map<string, number>()
   private readonly baseCheckStop = new AbortController()
   private disposed = false
+  private refreshKeepAwake?: () => void
   /** One local merge attempt per project, including attempts waiting for the remote lease. */
   private readonly mergeLine = new Map<string, Promise<unknown>>()
   private readonly mergeLineHolder = new Map<string, string | MergeTurnHolder>()
@@ -1150,6 +1151,52 @@ export class Work extends Service {
     return this.busyOutsideMergeAndReview(ignoreQueuedBuilders) || this.mergeOrReviewBusy(gap) || checkLine.running > 0
   }
 
+  keepComputerAwake(blocker: { start(mode: 'prevent-app-suspension'): number; stop(id: number): void }) {
+    const file = join(this.dataDir, 'keep-awake.json')
+    let enabled = true
+    try { enabled = field(readJson(file, {}), 'enabled') !== false } catch { /* Use the default if unreadable. */ }
+    let id: number | undefined
+    const release = () => {
+      if (id === undefined) return
+      blocker.stop(id)
+      id = undefined
+    }
+    const self = this.ctx.nodes.self().id
+    const assigned = (projects: readonly Project[]) => projects
+      .filter(project => project.router?.nodeId === self || project.merger?.nodeId === self)
+      .map(project => project.id)
+    let projects = assigned(this.ctx.projects.list())
+    const refresh = () => {
+      if (!enabled || this.gone()) { release(); return }
+      const busy = this.mergeOrReviewBusy(true) || this.checkingMerges()
+        || [...this.runs.values()].some(run => run.state.state === 'working')
+      if (busy || projects.some(projectId => this.ctx.projects.board(projectId).some(task => task.status !== 'Done' && !wasMerged(task)))) {
+        id ??= blocker.start('prevent-app-suspension')
+      } else release()
+    }
+    const stop = [
+      this.ctx.on('work/finished', refresh),
+      this.ctx.on('tasks/changed', projectId => { if (projects.includes(projectId)) refresh() }),
+      this.ctx.on('projects/changed', list => { projects = assigned(list); refresh() }),
+    ]
+    this.refreshKeepAwake = refresh
+    this.ctx.effect(() => () => {
+      this.refreshKeepAwake = undefined
+      for (const unsubscribe of stop) unsubscribe()
+      release()
+    })
+    refresh()
+    return {
+      get enabled() { return enabled },
+      setEnabled(value: boolean) {
+        writeJson(file, { enabled: value })
+        enabled = value
+        refresh()
+        return enabled
+      },
+    }
+  }
+
   updateBlockers(): string[] {
     const code = (id: string): string => this.ctx.projects.task(id)?.code ?? id
     const named = (kind: string, ids: Iterable<string>): string[] => Array.from(ids, id => kind + ' ' + code(id))
@@ -1288,6 +1335,7 @@ export class Work extends Service {
     const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(remaining)])
     const job: { stop: AbortController; result: PeerCheckResult } = { stop, result: 'running' }
     this.peerMergeJobs.set(key, job)
+    this.refreshKeepAwake?.()
     const run = async () => {
       const origin = await git(project.folder!, ['remote', 'get-url', 'origin'], undefined, signal)
       if (origin.code !== 0 || githubRepo(origin.stdout)?.toLowerCase() !== task.pushRepo!.toLowerCase()) return false
@@ -1465,6 +1513,7 @@ export class Work extends Service {
     const controllers = this.mergeCheckStops.get(task.id) ?? new Set<AbortController>()
     controllers.add(controller)
     this.mergeCheckStops.set(task.id, controllers)
+    this.refreshKeepAwake?.()
     let computer: MergeCheckComputer | undefined
     let budget: MergeTurnBudget | undefined
     const tooHot = () => this.ctx.get('nodeLoad')?.thermalPressure === true
@@ -1473,6 +1522,9 @@ export class Work extends Service {
         this.waitingForMergeTurn.add(controller)
         this.workFinished()
       }
+    }
+    const unpark = () => {
+      if (this.waitingForMergeTurn.delete(controller)) this.refreshKeepAwake?.()
     }
     const clearBaseFailure = () => {
       const current = this.ctx.projects.task(task.id)
@@ -1532,7 +1584,7 @@ export class Work extends Service {
           validateStart()
         }
         const runChecks = (turn?: MergeTurn) => {
-          this.waitingForMergeTurn.delete(controller)
+          unpark()
           const signal = turn?.signal ?? controller.signal
           return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode, signal }, () => run(turn))
         }
@@ -1721,7 +1773,7 @@ export class Work extends Service {
               controller.signal.throwIfAborted()
               turn?.assertHeld()
               if (selected && selected.id !== self.id) {
-                this.waitingForMergeTurn.delete(controller)
+                unpark()
                 ready?.()
                 const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
                 const signal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
@@ -1735,7 +1787,7 @@ export class Work extends Service {
                 if (turn && budget) budget.computer = self.name
               }
               if (!tooHot()) {
-                this.waitingForMergeTurn.delete(controller)
+                unpark()
                 return false
               }
               if (!cooling) {
@@ -1765,6 +1817,7 @@ export class Work extends Service {
       this.waitingForMergeTurn.delete(controller)
       controllers.delete(controller)
       if (controllers.size === 0 && this.mergeCheckStops.get(task.id) === controllers) this.mergeCheckStops.delete(task.id)
+      this.refreshKeepAwake?.()
     })
   }
 
@@ -1789,6 +1842,7 @@ export class Work extends Service {
       return await Promise.race([merge(), waiting])
     } finally {
       this.mergeWaitNotifications.delete(taskId)
+      this.refreshKeepAwake?.()
     }
   }
 
@@ -2865,7 +2919,6 @@ export class Work extends Service {
         && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
         && (!workflow || (fresh.approvalBy === 'person' && this.workflowReviewMatches(task)))) return fresh
     }
-    this.mergeBusy.add(taskId)
     const fields = { ...mergeJournal(task), by }
     const automaticMerge = automatic && (!resumeTurnWait || project.mergeAfterApproval === true)
     const history = this.mergeHistory(task, automaticMerge ? 'automatic' : 'manual', fields)
@@ -2873,8 +2926,10 @@ export class Work extends Service {
     let mergeCheckOutput = request.mergeCheckOutput
     let mergeCheckReuse = ''
     this.ctx.projects.recordMerge(task, { ...request, state: accept ? 'merging' : 'dismissed', mergeCheckReuse: '', ...(resumeTurnWait ? { reason: '', blockedAt: undefined } : {}) }, by)
+    this.mergeBusy.add(taskId)
     try {
       if (!accept) return
+      this.refreshKeepAwake?.()
       if (task.dispatchState !== 'awaiting_merge' || task.pr !== request.pr) throw new Error('The task is no longer waiting for this pull request')
       const folder = project.folder
       if (!folder) throw new Error('Choose a project folder on this computer')
@@ -2999,6 +3054,7 @@ export class Work extends Service {
     if (updater?.applying || !task.pr || task.dispatchState !== 'awaiting_merge' || canRetryOwnerMerge(task)) return
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || this.ownerHandlesMerge(project, task)) return
     this.mergeBusy.add(task.id)
+    this.refreshKeepAwake?.()
     try {
       const pullRequest = ['api', `repos/${task.pushRepo}/pulls/${task.pr!.split('/').pop()}`]
       let pr = JSON.parse(await this.github(pullRequest))
@@ -3227,6 +3283,7 @@ export class Work extends Service {
    */
   private async shipAndMerge(project: Project, task: Task, record: TaskReview, again = false, idle = false): Promise<void> {
     this.merging.add(task.id)
+    this.refreshKeepAwake?.()
     let catchUp: ReturnType<Work['reviewerMergeHistory']> | undefined
     try {
       const shipped = again && task.dispatchState === 'awaiting_merge' && task.pr !== undefined ? this.ctx.projects.task(task.id)! : await this.approve(task.id, true)
@@ -3332,6 +3389,7 @@ export class Work extends Service {
         const last = this.baseProbes.get(probe)
         if (last !== undefined && now - last < BASE_PROBE_MS && !(last < due && now >= due)) continue
         this.baseProbes.set(probe, now)
+        this.refreshKeepAwake?.()
         const base = await fetchMergeBase(folder, repo, this.github, signal).catch(this.caught('work.merge_check', 'work.ts fetchMergeBase', undefined, { taskId: latest.id }))
         if (!base || (base === oldBase && now < due) || !canCheck()) continue
         const currentTask = (task: typeof latest) => {
@@ -3542,6 +3600,7 @@ export class Work extends Service {
       || this.runs.has(taskId) || this.reviewing.has(taskId) || this.merging.has(taskId)) return
     // Held, so that repairReview and a second merge stay out.
     this.merging.add(taskId)
+    this.refreshKeepAwake?.()
     let reviewAgain = false
     try {
       if (task.reviewNotice !== CATCH_UP_NOTICE) this.ctx.projects.record(taskId, { reviewNotice: CATCH_UP_NOTICE })
@@ -4603,6 +4662,7 @@ export class Work extends Service {
             && this.ctx.projects.owns(snapshot) && !this.runs.has(snapshot.id)
             && !this.reviewing.has(snapshot.id) && !this.ctx.nodes.updater?.updating) {
             this.reviewing.add(snapshot.id)
+            this.refreshKeepAwake?.()
             void this.retryBuildSize(project, snapshot).catch(this.caught('work.step', 'work.ts retryBuildSize', undefined, { taskId: snapshot.id }))
               .finally(() => {
                 this.reviewing.delete(snapshot.id)
@@ -4631,6 +4691,7 @@ export class Work extends Service {
         // Still inside its pause since it last found no reviewer.
         if (waiting && (this.reviewerWait.get(task.id)?.until ?? 0) > Date.now()) continue
         this.reviewing.add(task.id)
+        this.refreshKeepAwake?.()
         try { await this.reviewTask(task, project) } finally {
           this.reviewing.delete(task.id)
           this.workFinished()
@@ -5796,6 +5857,7 @@ export class Work extends Service {
     let identity: RuntimeIdentity = { model: '' }
     const start = async (): Promise<void> => {
       run.state.state = 'working'
+      this.refreshKeepAwake?.()
       let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
         buildFolder = await this.prepareBuild(task, run)
@@ -6674,6 +6736,7 @@ export class Work extends Service {
     const fields = { ...taskJournal(task), by }
     const source = reviewSource(task)
     this.freshChecks.set(taskId, controller)
+    this.refreshKeepAwake?.()
     try {
       await checkLine.run({ code: task.code ?? taskId, kind: 'build', signal, log, fields }, async ({ workers }) => {
         const current = () => {
