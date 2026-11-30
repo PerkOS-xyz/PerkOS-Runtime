@@ -99,14 +99,16 @@ function localChat(ctx: Context, chatId: string): boolean {
     && (chatId === projectChatId(id) || chatId.startsWith(projectChatId(id) + '-'))) === true
 }
 
+export function grantedTaskChat(ctx: Context, permission: LinkPermission, chatId: unknown): Task | undefined {
+  if (typeof chatId !== 'string' || !chatId.startsWith('task-') || ctx.get('bots')?.get(chatId)) return
+  const task = ctx.get('projects')?.task(chatId.slice('task-'.length))
+  if (task !== undefined && !localOnly(ctx, task.projectId) && taskInPermission(permission, task)) return task
+}
+
 function turnInPermission(ctx: Context, permission: LinkPermission, { botId, chatId }: Pick<LiveTurnView, 'botId' | 'chatId'>): boolean {
-  if (!includesId(permission.agents, botId) || localChat(ctx, chatId)) return false
-  if (chatId === botId) return true
+  if (!includesId(permission.agents, botId) || chatId === botId || localChat(ctx, chatId)) return false
   const projects = ctx.get('projects')
-  if (chatId.startsWith('task-')) {
-    const task = projects?.task(chatId.slice('task-'.length))
-    return task !== undefined && taskInPermission(permission, task)
-  }
+  if (chatId.startsWith('task-')) return grantedTaskChat(ctx, permission, chatId) !== undefined
   const ids = permission.projects === 'all' ? projects?.list().map(project => project.id) ?? [] : permission.projects
   return ids.some(id => chatId === projectChatId(id) || chatId === projectChatId(id, botId) || chatId === sparkyChatId(id))
 }
@@ -133,13 +135,18 @@ function visibleTasks(permission: LinkPermission, tasks: Task[]): Task[] {
 }
 
 export function fullShare(permission: LinkPermission): boolean {
-  return permission.agents === 'all' && permission.projects === 'all' && permission.may.includes(see)
+  return permission.agents === 'all' && permission.projects === 'all' && LINK_ACTIONS.every(action => permission.may.includes(action))
     && permissionEnd(permission) === undefined
+}
+
+export function guestGrant(ctx: Context, peer: string | undefined): LinkPermission | undefined {
+  const permission = peer === undefined ? undefined : linkGrants.get(ctx.root)?.(peer)
+  return permission !== undefined && !fullShare(permission) ? permission : undefined
 }
 
 export function sharesScope(permission: LinkPermission, scope: unknown): boolean {
   if (!permission.may.includes(see) || permissionEnd(permission) !== undefined || typeof scope !== 'string') return false
-  return scope === 'global' ? fullShare(permission)
+  return scope === 'global' ? permission.agents === 'all' && permission.projects === 'all'
     : scope.startsWith('project:') && includesId(permission.projects, scope.slice('project:'.length))
 }
 
@@ -220,11 +227,13 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
   if (ended !== undefined || !may(action)) return allow(false)
   if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
+  if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
   if (method === 'chats.answer') {
     const turn = ctx.get('live')?.list().find(each => each.approvals.some(item => item.id === args[0] && item.state === 'asking'))
-    if (turn && localChat(ctx, turn.chatId)) return allow(false)
+    if (fullShare(permission)) return allow(turn === undefined || !localChat(ctx, turn.chatId))
+    return allow(turn !== undefined && turn.chatId !== turn.botId && includesId(permission.agents, turn.botId)
+      && grantedTaskChat(ctx, permission, turn.chatId) !== undefined)
   }
-  if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
   if (LINK_LISTS.has(method)) {
     const scope = (result: unknown) => filterLocalResult(ctx, method, result)
     const rule = linkGrantCall(ctx, permission, method, args, allow)
@@ -236,6 +245,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
 function linkGrantCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], allow: (allowed: boolean, filter?: CallRule['filter']) => CallRule): CallRule {
   const [first, second, third] = args
   const allResources = permission.agents === 'all' && permission.projects === 'all'
+  const full = fullShare(permission)
   const may = (each: LinkAction) => permission.may.includes(each)
   if (method === 'inbox.proposals') return allow(true, result => (result as InboxProposal[]).flatMap(
     ({ proposalId, chatId, botId, projectId, at }) => {
@@ -248,10 +258,16 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     },
   ))
   if (method === 'nodes.requestUpdate' || method === 'nodes.requestIdleUpdate') return allow(allResources)
-  if (method === 'chats.history') return allow(typeof first === 'string' && includesId(permission.agents, first)
-    && (allResources || ctx.get('bots')?.get(first) !== undefined),
-  result => (result as ChatMessage[]).filter(message => folderCardInPermission(permission, message)))
-  if (allResources && LINK_ACTIONS.every(may)) return allow(true)
+  if (method === 'chats.history') return allow(full ? typeof first === 'string' : grantedTaskChat(ctx, permission, first) !== undefined,
+    result => (result as ChatMessage[]).filter(message => folderCardInPermission(permission, message)))
+  if (full) return allow(true)
+  if (method === 'chats.live') {
+    return allow(true, result => (result as LiveTurnView[]).filter(turn => turnInPermission(ctx, permission, turn)))
+  }
+  if (method.startsWith('chats.')) {
+    return allow((method === 'chats.send' || method === 'chats.stop' || method === 'chats.clear')
+      && grantedTaskChat(ctx, permission, first) !== undefined)
+  }
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
     const { id, name } = result as { id: string; name: string }
     return { id, name, ...versionForLink(result as ComputerVersion, true) }
@@ -338,16 +354,6 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
   }
   if (method.startsWith('bots.')) {
     return allow(method === 'bots.create' || method === 'bots.copy' ? permission.agents === 'all' : includesId(permission.agents, first))
-  }
-  if (method === 'chats.answer') {
-    const turn = ctx.get('live')?.list().find(each => each.approvals.some(item => item.id === first && item.state === 'asking'))
-    return allow(turn !== undefined && turnInPermission(ctx, permission, turn))
-  }
-  if (method === 'chats.live') {
-    return allow(true, result => (result as LiveTurnView[]).filter(turn => turnInPermission(ctx, permission, turn)))
-  }
-  if (method.startsWith('chats.')) {
-    return allow(typeof first === 'string' && includesId(permission.agents, first) && ctx.get('bots')?.get(first) !== undefined)
   }
   if (method.startsWith('projects.chat.')) return allow(includesId(permission.projects, first)
     && (permission.agents === 'all' || includesId(permission.agents, method === 'projects.chat.send' ? third : second)))

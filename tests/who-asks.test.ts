@@ -13,16 +13,23 @@ import { WebSocket } from 'ws'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NO_CHAINS, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_DECIDES } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Knowledge } from '../src/main/core/knowledge'
+import { LiveTurns } from '../src/main/core/live'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
+import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
+import type { RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Terminals } from '../src/main/core/terminals'
+import { Work } from '../src/main/core/work'
 import { NOT_SAID, RemoteAccess } from '../src/main/remote'
 import { ASKING_NAME, AT_THE_WINDOW, type Asking, askingOf, BY_ITSELF, initiatorText, sayable } from '../src/shared/initiator'
-import { LINK_ACTIONS, type LinkAction } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type LinkAction } from '../src/shared/contract'
+import { projectChatId, sparkyChatId } from '../src/shared/chats'
+import { sparkyOf } from '../src/shared/setup'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
@@ -336,6 +343,146 @@ describe('over the link itself', () => {
     return { socket, ask }
   }
 
+  const guestChat = async (may: LinkAction[] = ['see state', 'talk to agents']) => {
+    const bot = ctx.bots.create({ name: 'Cook', role: '', runtime: 'echo', model: '', instructions: '' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Shared board' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Set the table', prompt: 'Explain rollback.', agentId: bot.id })
+    const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
+    remote.setLinkPermission(laptop.deviceId, { agents: [bot.id], projects: [project.id], may })
+    return { bot, project, task, taskChat: `task-${task.id}`, laptop }
+  }
+
+  it.each(['history', 'send', 'stop', 'clear'])('refuses own-chat %s from a guest and allows it in a granted task', async action => {
+    const { bot, taskChat, laptop } = await guestChat()
+    try {
+      const method = 'chats.' + action
+      const args = action === 'send' ? ['Hello'] : []
+      ctx.chats.recordUserMessage(bot.id, 'Private discussion')
+      ctx.chats.recordUserMessage(taskChat, 'Shared discussion')
+      expect.soft((await laptop.ask(AT_THE_WINDOW, method, bot.id, ...args)).error).toMatch(/^This computer is not allowed/)
+      const allowed = await laptop.ask(AT_THE_WINDOW, method, taskChat, ...args)
+      expect(allowed.error).toBeUndefined()
+      if (action === 'history') expect(allowed.result).toMatchObject([{ content: 'Shared discussion' }])
+      if (action === 'clear') expect(ctx.chats.history(taskChat)).toEqual([])
+      expect(ctx.chats.history(bot.id)).toMatchObject([{ content: 'Private discussion' }])
+      expect((await laptop.ask(AT_THE_WINDOW, method, 'task-missing', ...args)).error).toContain('not allowed')
+    } finally { laptop.socket.close() }
+  })
+
+  it('filters own live turns and still shares them with a full-grant link', async () => {
+    await ctx.plugin(LiveTurns)
+    const { bot, taskChat, laptop } = await guestChat()
+    try {
+      const turns: string[] = []
+      laptop.socket.on('message', raw => {
+        const event = (JSON.parse(String(raw)) as { event?: CoreEvent }).event
+        if (event?.type === 'turn/start') turns.push(event.chatId)
+      })
+      const start = (chatId: string) => ctx.emit('turn/event', { type: 'turn/start', botId: bot.id, chatId, turnId: chatId, source: 'Echo' })
+      start(bot.id)
+      start(taskChat)
+      expect.soft((await laptop.ask(AT_THE_WINDOW, 'chats.live')).result).toMatchObject([{ chatId: taskChat }])
+      expect.soft(turns).toEqual([taskChat])
+
+      remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: ['see state', 'talk to agents'] })
+      turns.length = 0
+      start(bot.id)
+      start(taskChat)
+      expect.soft((await laptop.ask(AT_THE_WINDOW, 'chats.live')).result).toMatchObject([{ chatId: taskChat }])
+      expect.soft(turns).toEqual([taskChat])
+
+      remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+      ctx.chats.recordUserMessage(bot.id, 'Private discussion')
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.history', bot.id)).result).toMatchObject([{ content: 'Private discussion' }])
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.live')).result).toMatchObject([{ chatId: bot.id }, { chatId: taskChat }])
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.send', bot.id, 'Continue here.')).result).toMatchObject({ turnId: expect.any(String) })
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.stop', bot.id)).error).toBeUndefined()
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.clear', bot.id)).error).toBeUndefined()
+    } finally { laptop.socket.close() }
+  })
+
+  it('accepts guest approval answers only for asking turns in granted task chats', async () => {
+    await ctx.plugin(LiveTurns)
+    const { bot, project, taskChat, laptop } = await guestChat(['see state', 'talk to agents', 'approve and merge'])
+    const other = ctx.projects.create({ orgId: project.orgId, name: 'Private board' })
+    const otherTask = ctx.projects.createTask({ projectId: other.id, name: 'Private task', agentId: bot.id })
+    const answer = vi.spyOn(ctx.chats, 'answer')
+    try {
+      for (const chatId of [bot.id, projectChatId(project.id, bot.id), `task-${otherTask.id}`, taskChat]) {
+        const turn = { botId: bot.id, chatId, turnId: chatId }
+        ctx.emit('turn/event', { type: 'turn/start', ...turn, source: 'Echo' })
+        ctx.emit('turn/event', { type: 'turn/approval', ...turn, approval: { id: chatId, state: 'asking', tool: 'read', reason: 'Read a file' } })
+      }
+      for (const id of [bot.id, projectChatId(project.id, bot.id), `task-${otherTask.id}`, 'missing']) {
+        expect.soft((await laptop.ask(AT_THE_WINDOW, 'chats.answer', id, true)).error).toMatch(/^This computer is not allowed/)
+      }
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.answer', taskChat, false)).error).toBeUndefined()
+      expect(answer.mock.calls).toEqual([[taskChat, false]])
+      remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.answer', bot.id, true)).error).toBeUndefined()
+      expect(answer).toHaveBeenLastCalledWith(bot.id, true)
+    } finally { laptop.socket.close() }
+  })
+
+  it.each(['task', 'project', 'Sparky', 'build'] as const)('loads only project notes for a guest-started %s turn', async chat => {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+    await ctx.plugin(ProjectChat)
+    await ctx.plugin(SparkyDesk, { dataDir })
+    const { bot, project, task, taskChat, laptop } = await guestChat(['see state', 'talk to agents', 'assign tasks'])
+    const sparky = sparkyOf(ctx.bots.list())!
+    ctx.bots.update(sparky.id, { runtime: 'echo' })
+    const requests: RuntimeChatRequest[] = []
+    ctx.effect(() => ctx.runtimes.add({
+      id: 'echo',
+      worksInFolders: true,
+      status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat(request) {
+        requests.push(request)
+        yield { type: 'text', delta: 'Done.' }
+      },
+    }))
+    const other = ctx.projects.create({ orgId: project.orgId, name: 'Private board' })
+    for (const [scope, body] of [['global', 'Global rollback instructions.'], [`project:${project.id}`, 'Shared rollback instructions.'], [`project:${other.id}`, 'Other rollback instructions.']] as const) {
+      ctx.knowledge.write(scope, { title: 'Procedure', body })
+    }
+    const search = vi.spyOn(ctx.knowledge, 'search')
+    const prompt = 'Explain rollback.'
+    try {
+      const ask = (method: string, ...args: unknown[]) => laptop.ask(AT_THE_WINDOW, method, ...args)
+      if (chat === 'Sparky') {
+        remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: [project.id], may: ['see state', 'talk to agents'] })
+      }
+      if (chat === 'build') {
+        await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+        ctx.projects.setFolder(project.id, dataDir)
+      }
+      const reply = chat === 'build' ? await ask('tasks.start', task.id)
+        : chat === 'task' ? await ask('chats.send', taskChat, prompt)
+        : chat === 'project' ? await ask('projects.chat.send', project.id, prompt, bot.id)
+          : await ask('projects.sparky.send', project.id, prompt)
+      expect(reply.error).toBeUndefined()
+      if (chat === 'build') {
+        await vi.waitFor(() => expect(ctx.projects.task(task.id)?.status).toBe('Review'))
+      } else {
+        const chatId = chat === 'task' ? taskChat : chat === 'project' ? projectChatId(project.id, bot.id) : sparkyChatId(project.id)
+        await vi.waitFor(() => expect(ctx.chats.history(chatId).at(-1)?.role).toBe('assistant'))
+      }
+      const context = [requests[0]?.bot.instructions, ...requests[0]!.messages.map(message => message.content)].join('\n')
+      expect.soft(context).toContain('Shared rollback instructions.')
+      expect.soft(context).not.toContain('Global rollback instructions.')
+      expect.soft(context).not.toContain('Other rollback instructions.')
+      expect(search.mock.calls).toEqual([[`project:${project.id}`, chat === 'build' ? `${task.name}\n${prompt}` : prompt]])
+      if (chat === 'build') {
+        expect(ctx.projects.task(task.id)?.projectOnlyKnowledge).toBe(true)
+        await vi.waitFor(() => expect(ctx.work.states()).toEqual([]))
+        remote.setLinkPermission(laptop.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+        expect((await ask('tasks.start', task.id)).error).toBeUndefined()
+        await vi.waitFor(() => expect(ctx.projects.task(task.id)?.status).toBe('Review'))
+        expect(requests[1]?.messages[0]?.content).toContain('Global rollback instructions.')
+      }
+    } finally { laptop.socket.close() }
+  })
+
   it('reads decisions only for an authenticated linked desktop window with project access', async () => {
     await ctx.plugin(SparkyDesk, { dataDir })
     const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
@@ -371,10 +518,15 @@ describe('over the link itself', () => {
     const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Shared board' })
     const draft = { name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: '' }
     const bot = ctx.bots.create(draft)
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Approve a tool', agentId: bot.id })
+    const chatId = `task-${task.id}`
+    await ctx.plugin(LiveTurns)
+    ctx.emit('turn/event', { type: 'turn/start', botId: bot.id, chatId, turnId: chatId, source: 'Echo' })
+    ctx.emit('turn/event', { type: 'turn/approval', botId: bot.id, chatId, turnId: chatId, approval: { id: 'approval', tool: 'read', reason: 'Read a file', state: 'asking' } })
     const calls: [LinkAction, string, unknown[]][] = [
       ['see state', 'bots.list', []],
       ['assign tasks', 'tasks.create', [{ projectId: project.id, name: 'Set the table' }]],
-      ['talk to agents', 'chats.clear', [bot.id]],
+      ['talk to agents', 'chats.clear', [chatId]],
       ['approve and merge', 'chats.answer', ['approval', true]],
       ['create and edit agents', 'bots.create', [draft]],
       ['change folders and settings', 'orgs.create', ['Kitchen']],
