@@ -231,7 +231,7 @@ describe('remote access', () => {
   })
 
   it('requires an affected window unless an active link has delegation', async () => {
-    const { peer, call, project } = await reachFixture()
+    const { peer, call, connect, project } = await reachFixture()
     delete remote.confirmReachAtWindow
 
     const args = [project.id, 'full']
@@ -246,6 +246,13 @@ describe('remote access', () => {
     remote.endLinkPermission(peer.deviceId)
     expect(remote.agentReachLinks()).toEqual([])
     expect(() => remote.setLinkReach(peer.deviceId, true)).toThrow('does not have an active link')
+
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    expect(remote.agentReachLinks()).toEqual([{ id: peer.deviceId, name: 'Studio', delegated: false }])
+    const { call: renewed } = await connect(peer.token)
+    expect(await renewed('projects.setAccess', [project.id, 'ask'])).toHaveProperty('result')
+    expect(await renewed('projects.setAccess', args)).toHaveProperty('error', expect.stringContaining('window on the affected computer'))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
   it('checks current instructions after a linked coordinator validates its edit', async () => {

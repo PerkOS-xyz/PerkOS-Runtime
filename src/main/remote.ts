@@ -755,6 +755,7 @@ export class RemoteAccess {
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId && each.nodeId !== undefined)
     if (device === undefined) throw new Error('That computer is no longer linked.')
+    if (device.permission !== undefined && permissionEnd(device.permission) !== undefined) delete device.decideAgentReach
     device.permission = { ...draft, givenAt: Date.now(), givenBy: this.permissionGiver(), completed: 0 }
     writeJson(this.devicesFile, devices)
     return this.permissionsChanged()
