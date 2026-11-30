@@ -5,7 +5,8 @@ import type { JournalEvent } from '../../shared/journal-events'
  * The `repair` service: Sparky moves stuck work on its own.
  *
  * Every minute, the computer that owns a task looks at tasks in Review with
- * a notice. After ten minutes of owner silence, a backup can retry a review.
+ * a notice. A backup can retry after ten minutes of owner silence and thirty
+ * minutes without a lease renewal.
  * The notice's way out comes from the shared
  * table (`review-exits`): review again, ask another reviewer, or send the work
  * back to its builder with the reason. What only the person can do becomes one
@@ -221,9 +222,8 @@ export class Repair extends Service {
     if (index < 0 || offline === undefined) return false
     const online = this.ctx.nodes.reachable()
     if (online.has(owner)) return false
-    const lease = this.ctx.projects.repairLease(task)
     const now = Date.now()
-    if (now - Math.max(offline, lease?.renewedAt ?? 0) < REPAIR_OWNER_AWAY_MS || (lease?.expiresAt ?? 0) > now) return false
+    if (now - offline < REPAIR_OWNER_AWAY_MS || !this.ctx.projects.reviewRepairLeaseExpired(task, now)) return false
     const self = this.ctx.nodes.self().id
     return [...order.slice(index + 1), ...order.slice(0, index)].find(node => node === self || online.has(node)) === self
   }

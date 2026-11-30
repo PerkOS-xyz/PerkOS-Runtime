@@ -24,6 +24,7 @@ import { projectScope, TASK } from '../src/main/core/board'
 import { manualMergeLine, reviewCardLine } from '../src/shared/review'
 import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
 import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, NETWORK_RETRY_LIMIT, NETWORK_RETRY_MS, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
+import { TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { projectChatId } from '../src/shared/chats'
 import { sharedData } from './shared-data'
 
@@ -102,6 +103,7 @@ it.each([
   vi.useFakeTimers({ toFake: ['Date'] })
   backup.projects.adopt(project)
   owner.oplog.apply(scope, backup.oplog.since(scope, owner.oplog.vector(scope)))
+  owner.projects.record(task.id, { status: 'In progress' })
   owner.projects.record(task.id, { status: 'Review', result: 'Shared result', reviewNotice: notice })
   const oldReview = { id: 'old-review', taskId: task.id, projectId: project.id, nodeId: ownerId, nodeName: 'Owner',
     agentId: formerReviewer.id, agentName: formerReviewer.name, round: 1,
@@ -112,7 +114,7 @@ it.each([
   const initial = backup.projects.task(task.id)!
 
   await backup.repair.pass()
-  vi.setSystemTime(Date.now() + STUCK_MS)
+  vi.setSystemTime(Date.now() + TASK_LEASE_TAKEOVER_MS)
   await backup.repair.pass()
   expect(backup.projects.task(task.id)?.ownerNode).toBe(ownerId)
   expect(owner.projects.task(task.id)?.repair).toBeUndefined()
@@ -164,7 +166,8 @@ it('keeps the repair on the reachable owner even when the notice is old enough f
   vi.spyOn(backup.nodes, 'reachable').mockReturnValue(new Set([owner.nodes.self().id]))
   backup.projects.adopt(project)
   owner.oplog.apply(scope, backup.oplog.since(scope, owner.oplog.vector(scope)))
-  stuck(owner, task.id, 'Review was interrupted.', STUCK_MS + 1_000)
+  owner.projects.record(task.id, { status: 'In progress' })
+  stuck(owner, task.id, 'Review was interrupted.', TASK_LEASE_TAKEOVER_MS)
   backup.oplog.apply(scope, owner.oplog.since(scope, backup.oplog.vector(scope)))
   await backup.repair.pass()
   expect(backup.projects.task(task.id)?.repair).toBeUndefined()

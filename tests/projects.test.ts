@@ -13,7 +13,7 @@ import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, TASK_LEASE, type RouterStatus } from '../src/shared/routing'
+import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -83,7 +83,7 @@ it('saves both default takeover orders when creating a project', async () => {
   } finally { await ctx.fiber.dispose() }
 })
 
-it('claims an expired review lease and preserves authenticated review requests across sync', async () => {
+it('claims a review after 30 minutes without renewal and preserves authenticated review requests across sync', async () => {
   const owner = await core(mkdirSync(join(dataDir, 'owner'), { recursive: true })!)
   const backup = await core(mkdirSync(join(dataDir, 'backup'), { recursive: true })!)
   vi.useFakeTimers({ toFake: ['Date'] })
@@ -97,7 +97,10 @@ it('claims an expired review lease and preserves authenticated review requests a
     backup.projects.adopt(project)
     sync(backup, owner)
     const task = owner.projects.createTask({ projectId: project.id, name: 'Keep my history', status: 'In progress', ownerNode: ownerId })
-    owner.projects.renewTaskLease(task)
+    const renewedAt = Date.now()
+    owner.oplog.write(scope, 'task', task.id, {
+      [TASK_LEASE]: { ...taskLease(ownerId, task.ownerCounter!, renewedAt), expiresAt: renewedAt + 5 * 60_000 },
+    })
     owner.projects.record(task.id, { status: 'Review', reviewNotice: 'Review was interrupted.' })
     const original: ReviewRecord = {
       id: 'original-review', projectId: project.id, taskId: task.id, source: 'source', prompt: 'Original review evidence',
@@ -111,7 +114,12 @@ it('claims an expired review lease and preserves authenticated review requests a
     const next = { ...original, id: 'backup-review', prompt: 'Backup review evidence', nodeId: backupId, nodeName: 'Backup' }
     expect(() => backup.projects.createReview(next)).toThrow('Only the task owner')
     expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
-    vi.setSystemTime(Date.now() + 10 * 60_000)
+    vi.setSystemTime(renewedAt + 10 * 60_000)
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
+    expect(backup.projects.task(task.id)).toEqual(snapshot)
+    vi.setSystemTime(renewedAt + TASK_LEASE_TAKEOVER_MS - 1)
+    expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(false)
+    vi.setSystemTime(renewedAt + TASK_LEASE_TAKEOVER_MS)
     expect(backup.projects.claimReviewRepair(snapshot, { reviewNotice: null })).toBe(true)
     expect(backup.oplog.get(scope, 'task', task.id, TASK_LEASE)?.[TASK_LEASE]).toMatchObject({
       ownerNode: backupId, counter: task.ownerCounter! + 1, renewedAt: Date.now(),

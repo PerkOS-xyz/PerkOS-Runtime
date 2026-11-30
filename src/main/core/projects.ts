@@ -34,7 +34,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus, type TaskLease } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -2528,15 +2528,9 @@ export class Projects extends Service {
     return this.task(id, projectId)
   }
 
-  /** A lease from an earlier claim cannot hold up the current owner's repair. */
-  repairLease(expected: Task): Pick<TaskLease, 'renewedAt' | 'expiresAt'> | undefined {
-    const { projectId, id, ownerNode, ownerCounter } = expected
-    const lease = this.ctx.oplog.get(projectScope(projectId), TASK, id, TASK_LEASE)?.[TASK_LEASE]
-    const renewedAt = field(lease, 'renewedAt')
-    const expiresAt = field(lease, 'expiresAt')
-    if (ownerCounter !== undefined && field(lease, 'ownerNode') === ownerNode && field(lease, 'counter') === ownerCounter
-      && typeof renewedAt === 'number' && Number.isFinite(renewedAt)
-      && typeof expiresAt === 'number' && Number.isFinite(expiresAt)) return { renewedAt, expiresAt }
+  reviewRepairLeaseExpired(task: Task, now: number): boolean {
+    // Apply the build takeover rule to the lease carried into Review.
+    return task.status === 'Review' && taskLeaseExpired({ ...task, status: 'In progress' }, this.taskLease(task), now)
   }
 
   /** Transfer the claim, the verified checkout and the review reset together. */
@@ -2548,7 +2542,7 @@ export class Projects extends Service {
     if (!project || project.selfRepair === false || project.review !== 'reviewer' || this.isLocalOnly(projectId)
       || current?.status !== 'Review' || current.ownerNode === undefined || this.owns(current)
       || !project.routingOrder.includes(self.id) || this.ctx.nodes.reachable().has(current.ownerNode)
-      || !isDeepStrictEqual(current, expected) || (this.repairLease(current)?.expiresAt ?? 0) > Date.now()) return false
+      || !isDeepStrictEqual(current, expected) || !this.reviewRepairLeaseExpired(current, Date.now())) return false
     const owner = this.checkTaskWrite(current)
     const records = this.reviewIndex(projectId).records
     const history = Object.fromEntries(this.taskReviews(projectId, id).map(review => [review.id, records.get(review.id)?.owner]))

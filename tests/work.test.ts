@@ -10,7 +10,7 @@ import type { PullRequests } from '../src/main/core/ship'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
-import { TASK_LEASE } from '../src/shared/routing'
+import { TASK_LEASE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -281,9 +281,11 @@ it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a b
     const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Shared review' })
     owner.projects.setFolder(project.id, origin)
     owner.projects.setReview(project.id, 'reviewer')
-    const task = owner.projects.createTask({ projectId: project.id, name: 'Review this', ownerNode: owner.nodes.self().id })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const task = owner.projects.createTask({ projectId: project.id, name: 'Review this', status: 'In progress', ownerNode: owner.nodes.self().id })
     const notice = 'Review was interrupted.'
     owner.projects.record(task.id, { status: 'Review', worktree: '/other/computer', branch: 'task', diffStart: base, reviewTree: tree, reviewNotice: notice })
+    vi.setSystemTime(Date.now() + TASK_LEASE_TAKEOVER_MS)
     const scope = `project:${project.id}`
     backup.projects.adopt(project)
     backup.oplog.apply(scope, owner.oplog.since(scope, backup.oplog.vector(scope)))
@@ -307,6 +309,7 @@ it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a b
   } finally {
     await backup.fiber.dispose()
     await owner.fiber.dispose()
+    vi.useRealTimers()
   }
 })
 
