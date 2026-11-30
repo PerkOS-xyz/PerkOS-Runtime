@@ -5,12 +5,13 @@ export const NOTICE_KINDS = [
   { id: 'questions', label: 'Questions' },
   { id: 'stopped', label: 'Stopped tasks' },
   { id: 'conflicts', label: 'Changes on two computers' },
+  { id: 'disk', label: 'Low disk space' },
 ] as const
 
 export type NoticeKind = (typeof NOTICE_KINDS)[number]['id']
 export type NoticePrefs = Record<NoticeKind, boolean>
 
-export const DEFAULT_NOTICE_PREFS: NoticePrefs = { approvals: true, review: true, questions: true, stopped: true, conflicts: true }
+export const DEFAULT_NOTICE_PREFS: NoticePrefs = { approvals: true, review: true, questions: true, stopped: true, conflicts: true, disk: true }
 
 /** @returns the prefs a stored value says, with every kind not set to false on. */
 export function noticePrefs(value: unknown): NoticePrefs {

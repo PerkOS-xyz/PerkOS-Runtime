@@ -47,7 +47,8 @@ function readNode(nodeId: string, fields: Record<string, unknown>): RosterNode |
     : undefined
   const computer = fields[COMPUTER] as Announcement | undefined
   const version = typeof computer?.version === 'string' ? computer.version : undefined
-  return { nodeId, ...(version === undefined ? {} : { version }), name: fields['name'], agents, reachable, fullAccessProjects, updateDraining: fields['updateDraining'] === true, busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
+  return { nodeId, ...(version === undefined ? {} : { version }), name: fields['name'], agents, reachable, fullAccessProjects, updateDraining: fields['updateDraining'] === true,
+    ...(fields['diskHeld'] === true ? { diskHeld: true } : {}), busy: typeof fields['busy'] === 'number' ? fields['busy'] : 0 }
 }
 
 export class Roster extends Service {
@@ -122,7 +123,8 @@ export class Roster extends Service {
     const bots = this.ctx.bots.list()
     const publish = (agents: RosterNode['agents']): void => {
       const fullAccessProjects = this.ctx.projects.list().filter(project => project.access === 'full').map(project => project.id).sort()
-      const fields = { name: self.name, agents, fullAccessProjects, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length, updateDraining: this.ctx.nodes.self().updateDraining === true }
+      const fields = { name: self.name, agents, fullAccessProjects, reachable: [...this.ctx.nodes.reachable()].sort(), busy: this.ctx.work.states().length,
+        updateDraining: this.ctx.nodes.self().updateDraining === true, diskHeld: this.ctx.work.diskHold !== undefined }
       const serialized = JSON.stringify(fields)
       if (serialized === this.lastPublished) return
       this.ctx.oplog.write('global', NODE, self.id, fields)
@@ -174,7 +176,7 @@ export class Roster extends Service {
       const commandDeniedUntil = Object.fromEntries(Object.entries(agent.commandDeniedUntil).filter(([id]) => projects.includes(id)))
       return { ...agent, commandDeniedUntil }
     }) ?? []
-    return { nodeId: id, name, version, busy: 0, agents: visible }
+    return { nodeId: id, name, version, busy: 0, agents: visible, ...(this.ctx.work.diskHold === undefined ? {} : { diskHeld: true }) }
   }
 
   /** @returns every computer as it last announced itself, this one first. */

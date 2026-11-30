@@ -1,9 +1,9 @@
-import type { ComputerVersion, CoordinationAction, NodeLoadSample, NodeView, Task } from './contract'
+import type { ComputerVersion, CoordinationAction, DiskAlert, NodeDiskReading, NodeLoadSample, NodeView, Task } from './contract'
 import { NODE_LOAD_CPU_UNIT } from './logs'
 
 export interface WatchedComputer extends ComputerVersion { id: string; name: string; behindSince?: number }
 export interface ComputerProblem {
-  kind: 'offline' | 'behind' | 'busy' | 'update-failed' | 'low-disk' | 'app-memory'
+  kind: 'offline' | 'behind' | 'busy' | 'update-failed' | 'app-memory'
   nodeId: string
   cause: string
   text: string
@@ -12,7 +12,36 @@ export interface ComputerProblem {
 export type ComputerBoards = ReadonlyArray<ReadonlyArray<Task>>
 export const COMPUTER_OFFLINE_MS = 10 * 60_000
 const BYTES_PER_GB = 1_000_000_000
-export const UPDATE_DISK_MIN_BYTES = 5 * BYTES_PER_GB
+function diskFreePercent(free: number, total: number | undefined): number | undefined {
+  if (total !== undefined && Number.isFinite(total) && total > 0) return 100 * free / total
+}
+
+export function diskLevel(disk: NodeDiskReading | undefined): DiskAlert['level'] | undefined {
+  if (disk?.diskFreeBytes === undefined || !Number.isFinite(disk.diskFreeBytes) || disk.diskFreeBytes < 0) return undefined
+  const free = disk.diskFreeBytes
+  const percent = diskFreePercent(free, disk.diskTotalBytes) ?? Infinity
+  if (free < 10 * BYTES_PER_GB || percent < 5) return 'critical'
+  if (free < 30 * BYTES_PER_GB || percent < 15) return 'warning'
+}
+
+const gb = (bytes: number): string => (bytes / BYTES_PER_GB).toFixed(1) + ' GB'
+
+export function diskFreeLine(free: number, total: number | undefined): string {
+  const percent = diskFreePercent(free, total)
+  return `${gb(free)} free${percent === undefined ? '' : ` (${percent.toFixed(1)}%)`}`
+}
+
+export function diskAlert(node: { id: string; name: string }, disk: NodeDiskReading): DiskAlert | undefined {
+  const measured = diskLevel(disk)
+  if (measured === undefined || disk.diskFreeBytes === undefined) return undefined
+  // Peers that only report free bytes predate the disk hold.
+  const level = disk.diskTotalBytes === undefined ? 'warning' : measured
+  const usage = disk.diskUsage
+  const app = usage === undefined ? 'App disk usage is unavailable.' :
+    `PerkOS files use ${gb(usage.worktreesBytes + usage.databaseBytes + usage.backupsBytes + usage.temporaryBytes)}: ${gb(usage.worktreesBytes)} in task folders, ${gb(usage.databaseBytes)} in the database, ${gb(usage.backupsBytes)} in database copies, and ${gb(usage.temporaryBytes)} in temporary copies.`
+  const stopped = level === 'critical' ? ' New builds, reviews and merge checks are paused there until space is freed.' : ''
+  return { nodeId: node.id, level, text: `${node.name} is low on disk space with ${diskFreeLine(disk.diskFreeBytes, disk.diskTotalBytes)}.${stopped} ${app} PerkOS can clear published folders of finished or deleted tasks and abandoned merge copies. Free other files on that computer if more space is needed.` }
+}
 const MEMORY_SAMPLE_MAX_GAP_MS = 90_000  // The journal samples every minute.
 const MEMORY_LIMITS_GB = { window: 1.5, main: 2.5 } as const
 const MEMORY_PROCESSES = ['window', 'main'] as const
@@ -102,10 +131,6 @@ export function computerProblems(self: WatchedComputer, nodes: readonly NodeView
     if (node.updateError) {
       const reason = node.updateError.split(/\r?\n/, 1)[0]!
       problems.push({ kind: 'update-failed', nodeId: node.id, cause: 'update-failed', text: `The last update on ${node.name} failed: ${reason}. Open Nodes on that computer and update it there.` })
-    }
-    const free = samples[node.id]?.at(-1)?.diskFreeBytes
-    if (free !== undefined && free < UPDATE_DISK_MIN_BYTES) {
-      problems.push({ kind: 'low-disk', nodeId: node.id, cause: 'low-disk', text: `${node.name} has ${(free / BYTES_PER_GB).toFixed(1)} GB of free disk space. An update needs more free space.` })
     }
   }
   for (const { process, gb, reason } of memory) {
