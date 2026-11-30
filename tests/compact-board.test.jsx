@@ -8,7 +8,7 @@ import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { WorkStore, workStore } from '../src/renderer/src/work/work-store'
 import { compactTaskState } from '../src/renderer/src/work/CompactTask'
 import { MERGE_CARD_CONFLICT, REVIEW_AGAIN } from '../src/shared/review-exits'
-import { ROUTER_STATUS_MAX_AGE_MS } from '../src/shared/routing'
+import { ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION } from '../src/shared/routing'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
 const renderActivity = vi.hoisted(() => vi.fn())
@@ -88,6 +88,19 @@ function routingReport(whyNot, { router = 'local', at = Date.now(), projectId = 
   }
 }
 
+function excludedBuilderReport() {
+  const report = routingReport({ local: 'no free builder' })
+  Object.assign(report.statuses.local, {
+    version: ROUTING_VERSION,
+    builders: [{ id: 'a', name: 'Codex Four' }, { id: 'b', name: 'Claude' }],
+    projects: { p: { builders: [], builderExclusions: {
+      a: { reason: 'Access check failed for editing files.' },
+      b: { reason: 'Permission to run commands was denied.', until: Date.now() + 60_000 },
+    } } },
+  })
+  return report
+}
+
 it.each([
   ['no router', project, undefined, 'No router is set for this project. Choose a builder on this card or set up routing in Project settings → Routing.'],
   ['watch-only routing', { ...routedProject, router: { ...routedProject.router, moves: false } }, undefined,
@@ -99,6 +112,8 @@ it.each([
     'Mac Studio is reserved for merges. Choose a builder on another computer or change “The merging computer builds” in Project settings → Routing.'],
   ['an outdated merge reservation', routedProject, () => routingReport({ local: 'merger never builds' }), unknownBuilder],
   ['no free eligible builder', routedProject, () => routingReport({ local: 'no free slot', away: 'no free builder' }), busyBuilders],
+  ['builders excluded for access', routedProject, excludedBuilderReport,
+    busyBuilders + ' Codex Four: Access check failed for editing files. Claude: Permission to run commands was denied.'],
   ['no eligible builder', routedProject, () => routingReport({ local: 'no builder' }),
     'No builder meets this project’s requirements. Check allowed builders in Project settings → Routing and the project’s access level.'],
   ['unavailable status', routedProject, async () => { throw new Error('Router unavailable') }, unknownBuilder],

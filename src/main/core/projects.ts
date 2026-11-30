@@ -31,7 +31,7 @@ import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
+import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, routerBuilderAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -2357,7 +2357,7 @@ export class Projects extends Service {
       const agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-      const blocked = buildAccessNotice(agent)
+      const blocked = buildAccessNotice(agent, project.id)
       if (blocked !== undefined) throw new Error(blocked)
       const notice = this.localAssigneeAccessNotice(project, agent.runtime)
       if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
@@ -2373,15 +2373,19 @@ export class Projects extends Service {
   private remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
     const fresh = status?.nodeId === ownerNode && status.version === ROUTING_VERSION && Date.now() - status.at <= ROUTER_STATUS_MAX_AGE_MS
     const builder = fresh ? status.builders.find(each => each.id === agentId) : undefined
-    if (builder?.buildAccessNotice !== undefined) return builder.buildAccessNotice
-    if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
-      const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
-      return notice === undefined ? undefined : `${notice} ${RUNTIME_ACCESS_ACTION}`
+    if (builder !== undefined && status !== undefined) {
+      const blocked = routerBuilderAccessNotice(status, project.id, builder)
+      if (blocked !== undefined) return blocked
+      const reported = status.projects[project.id]
+      if (reported?.builderExclusions !== undefined || reported?.builders.includes(agentId)) {
+        const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
+        return notice === undefined ? undefined : `${notice} ${RUNTIME_ACCESS_ACTION}`
+      }
     }
     const peer = this.ctx.get('roster')?.list().find(each => each.nodeId === ownerNode)
     const announced = peer?.agents.find(each => each.id === agentId)
     const known = this.ctx.nodes.knownBots(ownerNode)?.find(each => each.id === agentId)
-    const blocked = buildAccessNotice(announced ?? known)
+    const blocked = buildAccessNotice(announced ?? known, project.id)
     if (blocked !== undefined) return blocked
     const runtime = announced?.runtime ?? known?.runtime
     if (runtime === undefined) return undefined

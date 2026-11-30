@@ -59,7 +59,7 @@ import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './r
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
-import { cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice, cannotRunCommands } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { leftover, wasMerged } from '../../shared/leftover'
@@ -107,6 +107,7 @@ declare module '@deepseek-ai/cordis' {
 
 /** How often streamed work is pushed to the window. */
 const PROGRESS_MS = 400
+export const ACCESS_CHECK_RETRY_MS = 5 * 60_000
 const BUILDER_SPACING_MS = 30_000
 const BUILD_GIT_RETRY_MS = [250, 500]
 const BUILDER_MIN_FREE_MEMORY = 15
@@ -569,6 +570,8 @@ export class Work extends Service {
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
   private readonly accessChecks = new Map<string, { stop: AbortController; project?: Project }>()
+  private readonly lastAccessAttempt = new Map<string, { at: number; projectId?: string }>()
+  private accessRetryTimer?: NodeJS.Timeout
   private readonly reconciling = new Map<string, Promise<PullRequestState>>()
 
   constructor(ctx: Context, config: WorkConfig) {
@@ -578,6 +581,7 @@ export class Work extends Service {
       this.activity.dispose()
       this.sizeRetryStop.abort()
       for (const check of this.accessChecks.values()) check.stop.abort()
+      clearTimeout(this.accessRetryTimer)
       clearTimeout(this.builderTimer)
       for (const edit of this.reviewEdits.values()) clearTimeout(edit.timer)
       this.reviewEdits.clear()
@@ -629,12 +633,16 @@ export class Work extends Service {
           this.checkAgentAccess(agent.id, project)
         }
       }
+      this.scheduleAccessRetry()
     })
     ctx.on('bots/changed', () => {
       for (const [id, check] of this.accessChecks) if (!ctx.bots.get(id)) check.stop.abort()
+      for (const id of this.lastAccessAttempt.keys()) if (!ctx.bots.get(id)) this.lastAccessAttempt.delete(id)
+      this.scheduleAccessRetry()
       reviewersChanged()
       this.next()
     })
+    ctx.on('brakes/changed', () => this.scheduleAccessRetry())
     ctx.on('runtimes/changed', reviewersChanged)
     ctx.on('projects/changed', () => {
       for (const id of this.reviewerWait.keys()) {
@@ -758,6 +766,7 @@ export class Work extends Service {
         return () => { clearTimeout(first); clearInterval(timer) }
       })
     }
+    this.scheduleAccessRetry()
   }
 
   /** Reclaim published worktrees left by finished or deleted tasks on this computer. */
@@ -2164,7 +2173,7 @@ export class Work extends Service {
         const waiting = this.waitForAssignedAccess(task, accessNotice)
         throw new Error(waiting.waitNotice)
       }
-      if (cannotRunCommands(agent)) {
+      if (cannotRunCommands(agent, task.projectId)) {
         this.queueCommandRetry(task, agent, by)
         return
       }
@@ -2244,9 +2253,8 @@ export class Work extends Service {
         && (task.agentId !== seat.agentId || task.ownerNode !== seat.nodeId)) {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
-      const accessBlock = agentAccessBlock(agent.accessCheck)
+      const accessBlock = buildAccessNotice(agent, project.id)
       if (accessBlock) throw new Error(accessBlock)
-      if (cannotRunCommands(agent)) throw new Error(`${agent.name} cannot run commands.`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
       const exclusion = buildAgentExclusion(project, self, agent.id) ?? (neverStarted(task) ? buildNodeExclusion(project, self) : undefined)
       if (exclusion) throw new Error(exclusion)
@@ -3971,7 +3979,7 @@ export class Work extends Service {
       if (freeOnly && commandRetry === undefined) return task
       throw new Error(exclusion)
     }
-    const eligible = (bot: Bot): boolean => !cannotRunCommands(bot)
+    const eligible = (bot: Bot): boolean => !cannotRunCommands(bot, project.id)
       && (commandRetry === undefined || (bot.id !== task.agentId && bot.commandOutcome === 'ran'))
     const retry = commandRetry === undefined ? {} : {
       status: 'Backlog' as const,
@@ -3990,6 +3998,8 @@ export class Work extends Service {
       if (picked === undefined) return noBuilder(task, projectBuilders(this.ctx, project).waitNotice)
       if (freeOnly && !picked.builder.free) {
         if (commandRetry !== undefined) return noBuilder()
+        const { notes } = projectBuilders(this.ctx, project)
+        if (notes !== '') return noBuilder(task, `No eligible builder is free. ${notes}`)
         return task.agentId === undefined ? task : this.ctx.projects.record(taskId, { agentId: null, agentName: null })
       }
       const { builder, rule } = picked
@@ -4197,7 +4207,7 @@ export class Work extends Service {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
         if (chunk.type === 'identity') observe(chunk.identity)
-        if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+        if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', project?.id, agent.runtime)
         if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read') && !namedServers.some(name => chunk.tool.name.startsWith(`mcp__${name}__`))) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
@@ -5434,7 +5444,7 @@ export class Work extends Service {
     }
     if (!workflow || previous.status !== 'Review') this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 300) } })
     const agent = this.ctx.bots.get(task.agentId ?? '')
-    if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
+    if (agent !== undefined && cannotRunCommands(agent, task.projectId)) this.queueCommandRetry(task, agent, from)
     else {
       try { this.start(taskId, from) } catch (error) {
         if (!(error instanceof Error && isFolderWait(error.message))) throw error
@@ -5483,7 +5493,7 @@ export class Work extends Service {
     const bots = this.ctx.bots.list()
     const sparky = sparkyOf(bots)
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
-    const team = bots.filter(bot => !cannotRunCommands(bot) && (bot.orgId === undefined || bot.orgId === project.orgId))
+    const team = bots.filter(bot => !cannotRunCommands(bot, projectId) && (bot.orgId === undefined || bot.orgId === project.orgId))
     const board = this.ctx.projects.board(projectId)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const prompt = [
@@ -5608,7 +5618,7 @@ export class Work extends Service {
           continue
         }
       }
-      if (cannotRunCommands(agent)) {
+      if (cannotRunCommands(agent, task.projectId)) {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -6132,7 +6142,7 @@ export class Work extends Service {
       const bots = await this.ctx.nodes.call(node.id, 'bots.list', [], BY_ITSELF) as Bot[]
       const peer = roster.find(entry => entry.nodeId === node.id)
       const agent = peerAgents(bots, peer, id => orgs.get(id)).filter(agent => !agent.sparky && agent.name !== 'Sparky'
-        && agent.role.trim().toLowerCase() !== 'reviewer' && !cannotRunCommands(agent)
+        && agent.role.trim().toLowerCase() !== 'reviewer' && !cannotRunCommands(agent, project.id)
         && (agent.business === undefined || agent.business === business || agent.business === project.orgId)
         && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)
         && buildAgentExclusion(project, node.id, agent.id) === undefined)
@@ -6165,6 +6175,26 @@ export class Work extends Service {
     return false
   }
 
+  private scheduleAccessRetry(runDue = false): void {
+    clearTimeout(this.accessRetryTimer)
+    if (this.gone() || this.braked()) return
+    const now = Date.now()
+    const projects = this.ctx.projects.list().filter(project => project.folder !== undefined)
+    let next = Infinity
+    for (const agent of this.ctx.bots.list()) {
+      if (this.accessChecks.has(agent.id) || !agent.accessCheck || !agentAccessBlock(agent.accessCheck)) continue
+      const last = this.lastAccessAttempt.get(agent.id)
+      const available = projects.filter(project => agent.orgId === undefined || agent.orgId === project.orgId)
+      const project = available.find(project => project.id === last?.projectId) ?? available[0]
+      if (!project) continue
+      const at = Math.max(agent.accessCheck.at, last?.at ?? 0) + ACCESS_CHECK_RETRY_MS
+      if (runDue && at <= now) this.checkAgentAccess(agent.id, project)
+      else next = Math.min(next, at)
+    }
+    if (next < Infinity) this.accessRetryTimer = setTimeout(() => this.scheduleAccessRetry(true),
+      Math.min(2 ** 31 - 1, Math.max(0, next - now))).unref()
+  }
+
   checkAgentAccess(id: string, project?: Project): void {
     const agent = this.ctx.bots.get(id)
     if (!agent) throw new Error('That agent no longer exists.')
@@ -6177,6 +6207,7 @@ export class Work extends Service {
     previous?.stop.abort()
     const stop = new AbortController()
     this.accessChecks.set(id, { stop, ...(project && { project }) })
+    this.lastAccessAttempt.set(id, { at: Date.now(), ...(project && { projectId: project.id }) })
     void runAgentAccess(project, join(this.dataDir, 'access-checks'), stop.signal, async (prompt, workspace, signal, onTool) => {
       const journal = new RunJournal(this.ctx, 'build', { agentId: id })
       try {
@@ -6187,10 +6218,13 @@ export class Work extends Service {
         journal.finish(signal)
       }
     }).then(result => {
-      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result)
+      if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result, project?.id)
     }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
     }).finally(() => {
-      if (this.accessChecks.get(id)?.stop === stop) this.accessChecks.delete(id)
+      if (this.accessChecks.get(id)?.stop === stop) {
+        this.accessChecks.delete(id)
+        this.scheduleAccessRetry()
+      }
     })
   }
 
@@ -6845,7 +6879,10 @@ export class Work extends Service {
     let afterTool = false
     const command = (outcome: CommandOutcome): void => {
       if (this.gone() || signal.aborted) return
-      if (!accessTool && outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', undefined, agent.runtime)
+      if (!accessTool && outcome === 'ran') {
+        const projectId = subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)?.projectId
+        this.ctx.bots.observeCommand(agent.id, 'ran', projectId, agent.runtime)
+      }
       onCommand?.(outcome)
     }
     const showTool = (tool: ToolView): void => {

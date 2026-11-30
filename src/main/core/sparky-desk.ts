@@ -36,7 +36,7 @@ import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls } from '../merge-stall'
 import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
+import { buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, routerBuilderExclusionLines, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -1615,10 +1615,8 @@ export class SparkyDesk extends Service {
     })
   }
 
-  private builderNotes(project: Project, status: RouterStatus | undefined): string {
-    const skipped = skippedBuilders(project, status).slice(0, 20)
-    const notices = builderAccessFailures(status?.builders ?? [])
-    if (skipped.length > 0) notices.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.')
+  private builderNotes(project: Project, status: RouterStatus | undefined, now: number): string {
+    const notices = status === undefined ? [] : routerBuilderExclusionLines(project, status, now)
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
@@ -1640,7 +1638,7 @@ export class SparkyDesk extends Service {
         used: status.working, allowed: status.limit, queued: status.queued,
       })
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
-      const notes = this.builderNotes(project, status)
+      const notes = this.builderNotes(project, status, now)
       return node.name + ': ' + slots + (builders === undefined
         ? ' (' + (reason === 'no builder' && notes ? 'no fitting builder' : reason) + ').'
         : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + notes
@@ -1651,10 +1649,11 @@ export class SparkyDesk extends Service {
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, status, builders, reason }) => {
+    const now = Date.now()
+    const builders = this.liveBuilders(project, peers, now).slice(0, 20).map(({ node, status, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
       if (reason === BUILD_NODE_EXCLUDED) return label + reason
-      const notes = this.builderNotes(project, status)
+      const notes = this.builderNotes(project, status, now)
       return label + (builders?.slice(0, 20)
         .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
     }).join('\n')

@@ -866,7 +866,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+it('allows builds elsewhere while manual starts in the affected project wait for command access', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -875,12 +875,15 @@ it('keeps the agent out of builds across projects and manual starts until a comm
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
+    commandReports = () => [{ type: 'command', outcome: 'ran' }]
+    ctx.work.start(elsewhere.id)
+    await until(() => ctx.projects.task(elsewhere.id)?.status === 'Review')
+    expect(cannotRunCommands(ctx.bots.get(scout), item.projectId)).toBe(true)
     ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
     expect(ctx.work.states()).toHaveLength(0)
-    commandReports = () => [{ type: 'command', outcome: 'ran' }]
     ctx.chats.send(scout, 'Can you run a command?')
     await until(() => !cannotRunCommands(ctx.bots.get(scout)))
     ctx.work.start(item.id, { kind: 'person' })
@@ -1999,7 +2002,7 @@ describe('automatic agent selection', () => {
       if (scenario === 'no builders' || scenario === 'incompatible builder') {
         const notice = scenario === 'no builders'
           ? 'No agent on this computer can build it: add a builder here or choose another computer.'
-          : 'No builder on this computer supports the project’s access level.'
+          : 'No builder on this computer supports the project’s access level. Builder: Grok works only in projects with Full access. This project uses Ask first.'
         await expect(ctx.work.assignAndStart(item.id)).rejects.toThrow(notice)
         expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', waitNotice: notice })
         expect(ctx.projects.task(item.id)?.agentId).toBeUndefined()

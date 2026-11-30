@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { readAgentAccess, type AgentAccessResult } from '../../shared/agent-access'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
+import { commandDenialExpiresAt } from '../../shared/command-status'
 import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
 import { lastRunModel, readRuntimeIdentity } from '../../shared/model'
 import { copyNames } from '../../shared/sparky-proposal'
@@ -69,7 +70,7 @@ function readBot(value: unknown): Bot | undefined {
   const observedRuntime = readRuntimeIdentity(bot.observedRuntime)
   const denied = bot.commandDeniedUntil
   const commandDeniedUntil = typeof denied === 'object' && denied !== null
-    ? Object.fromEntries(Object.entries(denied).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) : {}
+    ? Object.fromEntries(Object.entries(denied).filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && commandDenialExpiresAt(at) > Date.now())) : {}
   const accessCheck = readAgentAccess(bot.accessCheck)
   const codexAutoEffort = runtime === 'codex' && typeof bot.codexAutoEffort === 'boolean' ? bot.codexAutoEffort : undefined
   return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(codexAutoEffort === undefined ? {} : { codexAutoEffort }), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
@@ -83,6 +84,7 @@ export class Bots extends Service {
 
   private readonly file: string
   private items: Bot[]
+  private denialTimer?: NodeJS.Timeout
 
   constructor(ctx: Context, config: BotsConfig) {
     super(ctx, 'bots')
@@ -90,6 +92,10 @@ export class Bots extends Service {
     const stored = readJson(this.file, null)
     const saved: unknown[] = Array.isArray(stored) ? stored : []
     this.items = saved.map(readBot).filter((bot): bot is Bot => bot !== undefined)
+    ctx.effect(() => {
+      this.scheduleDenialExpiry()
+      return () => clearTimeout(this.denialTimer)
+    })
     if (stored === null) {
       this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now() }]
       this.persist()
@@ -175,13 +181,13 @@ export class Bots extends Service {
     return next
   }
 
-  saveAccessCheck(id: string, result: AgentAccessResult): void {
+  saveAccessCheck(id: string, result: AgentAccessResult, projectId?: string): void {
     const bot = this.get(id)
     if (!bot) return
     bot.accessCheck = result
     if (result.passed.run) {
       bot.commandOutcome = 'ran'
-      delete bot.commandDeniedUntil
+      if (projectId !== undefined) this.clearCommandDenial(bot, projectId)
     }
     this.save()
   }
@@ -190,17 +196,43 @@ export class Bots extends Service {
     const bot = this.get(id)
     if (!bot || (runtime !== undefined && bot.runtime !== runtime)) return
     if (outcome === 'ran') {
-      if (bot.commandOutcome === 'ran' && bot.commandDeniedUntil === undefined) return
+      if (bot.commandOutcome === 'ran' && (projectId === undefined
+        ? bot.commandDeniedUntil === undefined : !Object.hasOwn(bot.commandDeniedUntil ?? {}, projectId))) return
       bot.commandOutcome = 'ran'
-      delete bot.commandDeniedUntil
+      this.clearCommandDenial(bot, projectId)
+    } else if (outcome === 'denied' && projectId !== undefined) {
+      bot.commandDeniedUntil = { ...bot.commandDeniedUntil, [projectId]: Date.now() }
     } else {
       if (outcome === undefined && bot.commandOutcome === undefined) return
-      if (outcome === 'denied' && projectId !== undefined) {
-        bot.commandDeniedUntil = { ...bot.commandDeniedUntil, [projectId]: Date.now() }
-      }
       delete bot.commandOutcome
     }
     this.save()
+  }
+
+  private clearCommandDenial(bot: Bot, projectId?: string): void {
+    if (projectId !== undefined && bot.commandDeniedUntil !== undefined) {
+      const { [projectId]: _denied, ...remaining } = bot.commandDeniedUntil
+      if (Object.keys(remaining).length > 0) {
+        bot.commandDeniedUntil = remaining
+        return
+      }
+    }
+    delete bot.commandDeniedUntil
+  }
+
+  private scheduleDenialExpiry(): void {
+    clearTimeout(this.denialTimer)
+    const until = Math.min(...this.items.flatMap(bot => Object.values(bot.commandDeniedUntil ?? {}).map(commandDenialExpiresAt)))
+    if (!Number.isFinite(until)) return
+    this.denialTimer = setTimeout(() => {
+      const now = Date.now()
+      for (const bot of this.items) {
+        for (const [id, at] of Object.entries(bot.commandDeniedUntil ?? {})) {
+          if (commandDenialExpiresAt(at) <= now) this.clearCommandDenial(bot, id)
+        }
+      }
+      this.save()
+    }, Math.min(2 ** 31 - 1, Math.max(0, until - Date.now()))).unref()
   }
 
   observe(agent: Bot, identity: NonNullable<Bot['observedRuntime']>): void {
@@ -225,6 +257,7 @@ export class Bots extends Service {
 
   private save(): void {
     this.persist()
+    this.scheduleDenialExpiry()
     this.ctx.emit('bots/changed', this.list())
   }
 }

@@ -17,7 +17,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import * as router from '../src/main/plugins/router'
-import { ROUTING_VERSION } from '../src/shared/routing'
+import { buildAvailability, routerBuilderExclusionLines, ROUTING_VERSION } from '../src/shared/routing'
 import { BY_ITSELF } from '../src/shared/initiator'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
@@ -81,6 +81,26 @@ it('reports builder capability failures and only picks builders that can edit an
   ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), folderReady: true, passed })
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([builder.id])
   expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
+})
+
+it('reports a command refusal only inside the affected project’s router status', async () => {
+  await core()
+  const refused = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Refused project' })
+  const other = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Other project' })
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  ctx.bots.observeCommand(builder.id, 'denied', refused.id)
+  const status = ctx.router.status()
+  const availability = (project: typeof refused) => buildAvailability(status.nodeId, {
+    project, statuses: { [status.nodeId]: status }, board: [], now: status.at, promised: {},
+  })
+  expect(status.builders).toEqual([expect.objectContaining({ id: builder.id, free: true })])
+  expect(availability(refused).reason).toBe('no builder')
+  expect(availability(other).builders?.map(bot => bot.id)).toEqual([builder.id])
+  expect(routerBuilderExclusionLines(refused, status)).toEqual(['Builder: Permission to run commands was denied.'])
+  expect(routerBuilderExclusionLines(other, status)).toEqual([])
+  const expiry = status.projects[refused.id]?.builderExclusions?.[builder.id]?.until
+  expect(expiry).toBeDefined()
+  expect(routerBuilderExclusionLines(refused, status, expiry)).toEqual([])
 })
 
 it.each([false, true])('explains an incompatible existing assignment when router moves are %s', async moves => {
@@ -148,8 +168,8 @@ it('reports the builder slots, queue, availability and last finish across busine
     { id: free.id, name: free.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
-    [project.id]: { folder: true, held: false, builders: [first.id, free.id] },
-    [other.id]: { folder: true, held: false, builders: [second.id] },
+    [project.id]: { folder: true, held: false, builders: [first.id, free.id], builderExclusions: {} },
+    [other.id]: { folder: true, held: false, builders: [second.id], builderExclusions: {} },
   })
   expect(status).not.toHaveProperty('load')
   expect(JSON.stringify(status)).not.toContain('Private')
@@ -170,9 +190,9 @@ it('reports the review hold and whether the project folder exists', async () => 
   ctx.projects.setReviewLimit(project.id, 1)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Review me' })
   ctx.projects.record(task.id, { status: 'Review' })
-  expect(ctx.router.status().projects[project.id]).toEqual({ folder: true, held: true, builders: [] })
+  expect(ctx.router.status().projects[project.id]).toMatchObject({ folder: true, held: true, builders: [] })
   rmSync(folder, { recursive: true })
-  expect(ctx.router.status().projects[project.id]).toEqual({ folder: false, held: true, builders: [] })
+  expect(ctx.router.status().projects[project.id]).toMatchObject({ folder: false, held: true, builders: [] })
 })
 
 it('reports only the CPU measurement and timestamp from the latest load sample', async () => {

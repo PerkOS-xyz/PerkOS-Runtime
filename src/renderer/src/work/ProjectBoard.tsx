@@ -1,6 +1,6 @@
 import { ThemeLogo, ThemeNetworkHeader, useActiveTemplate } from '../ThemeBranding'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
-import { buildAgentExclusion, ROUTER_STATUS_MAX_AGE_MS, type RouterOverview } from '../../../shared/routing'
+import { buildAgentExclusion, BUILD_AGENT_EXCLUDED, hasFreshRouterStatus, routerBuilderExclusionLines, ROUTER_STATUS_MAX_AGE_MS, type RouterOverview } from '../../../shared/routing'
 import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pace'
 import { boardStatusLine } from '../../../shared/board-status-line'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
@@ -143,22 +143,29 @@ function builderAssignmentLine(project: Project, overview: RouterOverview | unde
   const report = overview?.projects.find(entry => entry.id === project.id && entry.moves)
   if (overview?.computer?.id !== router.nodeId || report === undefined || !Object.hasOwn(report.whyNot, router.nodeId)) return unknown
   const reasons = Object.entries(report.whyNot)
+  const exclusionLines = reasons.flatMap(([id, reason]) => {
+    const status = overview.statuses[id]
+    return reason === null || !hasFreshRouterStatus(status, id, now)
+      ? [] : routerBuilderExclusionLines(project, status, now)
+  })
+  const withExclusions = (line: string) => [line, ...exclusionLines].join(' ')
   if (reasons.some(([id, reason]) => {
     const status = overview.statuses[id]
     if (status?.nodeId !== id || now - status.at > ROUTER_STATUS_MAX_AGE_MS) return true
     if (reason === 'merger never builds') return id !== project.merger?.nodeId || router.settings?.mergerBuilds !== 'never'
-    return reason !== 'other version' && reason !== 'no builder' && reason !== 'no free builder' && reason !== 'no free slot'
-  })) return unknown
+    return reason !== 'other version' && reason !== 'no builder' && reason !== 'no free builder'
+      && reason !== 'no free slot' && reason !== BUILD_AGENT_EXCLUDED
+  })) return reasons.some(([, reason]) => reason === null) ? unknown : withExclusions(unknown)
 
   const version = reasons.find(([, reason]) => reason === 'other version')
   const merger = reasons.find(([, reason]) => reason === 'merger never builds')
   const lines = []
   if (version !== undefined) lines.push(`${overview.statuses[version[0]]!.name} is running an incompatible version. Update it in Nodes.`)
   if (merger !== undefined) lines.push(`${overview.statuses[merger[0]]!.name} is reserved for merges. Choose a builder on another computer or change “The merging computer builds” in ${routing}.`)
-  if (lines.length > 0) return lines.join(' ')
-  return reasons.every(([, reason]) => reason === 'no builder')
+  if (lines.length > 0) return withExclusions(lines.join(' '))
+  return withExclusions(reasons.every(([, reason]) => reason === 'no builder' || reason === BUILD_AGENT_EXCLUDED)
     ? `No builder meets this project’s requirements. Check allowed builders in ${routing} and the project’s access level.`
-    : 'No eligible builder is free. Wait for a builder to free up or choose one on this card.'
+    : 'No eligible builder is free. Wait for a builder to free up or choose one on this card.')
 }
 
 function useBuilderRouting(projectId: string, routerNode: string | undefined, localNode: string | undefined) {

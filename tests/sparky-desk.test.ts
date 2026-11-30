@@ -2003,6 +2003,7 @@ describe('Sparky proposals', () => {
       ]
       const deniedBuilder = { ...builders[0]!, name: 'Denied Codex', free: false,
         buildAccessNotice: 'Access check failed for running the project check.' }
+      const refusedBuilder = { ...builders[1]!, name: 'Refused Codex', free: true }
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, denied, offline, leftOut])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([...[studio, mini, offline].map(node => ({
@@ -2020,9 +2021,13 @@ describe('Sparky proposals', () => {
           version: nodeId === leftOut.id ? ROUTING_VERSION - 1 : ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
           limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
-          queued: nodeId === full.id ? 1 : 0, builders: nodeId === denied.id ? [deniedBuilder] : advertised,
+          queued: nodeId === full.id ? 1 : 0, builders: nodeId === denied.id ? [deniedBuilder, refusedBuilder] : advertised,
           projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false,
-            builders: nodeId === denied.id ? [] : advertised.map(bot => bot.id) } },
+            builders: nodeId === denied.id ? [] : advertised.map(bot => bot.id),
+            ...(nodeId === denied.id && { builderExclusions: {
+              [deniedBuilder.id]: { reason: deniedBuilder.buildAccessNotice },
+              [refusedBuilder.id]: { reason: 'Permission to run commands was denied.', until: Date.now() + 60_000 },
+            } }) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
@@ -2049,6 +2054,7 @@ describe('Sparky proposals', () => {
       expect(brief).toContain('Computer without live status [no-status]: status not received yet')
       expect(brief?.split('\n').find(line => line.startsWith(noStatus.name))).not.toContain('no builder')
       expect(brief).toContain('Computer with denied access [denied]: no fitting builder Denied Codex: Access check failed for running the project check.')
+      expect(brief).toContain('Refused Codex: Permission to run commands was denied.')
       expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
@@ -2082,6 +2088,7 @@ describe('Sparky proposals', () => {
             expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
             expect(reply.content).toContain('Computer without live status: slots unknown (status not received yet).')
             expect(reply.content).toContain('Computer with denied access: 0 of 8 slots in use (no fitting builder). Denied Codex: Access check failed for running the project check.')
+            expect(reply.content).toContain('Refused Codex: Permission to run commands was denied.')
             expect(reply.content).toContain('Omarchy: offline (slots unknown).')
             expect(reply.content).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
           }

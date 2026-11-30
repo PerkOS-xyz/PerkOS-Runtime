@@ -6,6 +6,11 @@ export const ROUTING_VERSION = 2
 export const ROUTER_STATUS_MAX_AGE_MS = 45_000
 export const OWNER_SILENCE_MS = 5 * 60_000
 
+export interface BuilderExclusion {
+  reason: string
+  until?: number
+}
+
 interface OwnerAnswer {
   name: string
   at: number
@@ -28,7 +33,7 @@ export interface RouterStatus {
   queued: number
   load?: { cpuBusy: number; at: number }
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; builderExclusions?: Record<string, BuilderExclusion> }>
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -189,6 +194,28 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
 export function skippedBuilders(project: RouteInput['project'], status: RouterStatus | undefined): RouterStatus['builders'] {
   return status?.builders.filter(builder => status.projects[project.id]?.builders.includes(builder.id)
     && buildAgentExclusion(project, status.nodeId, builder.id) !== undefined) ?? []
+}
+
+export function routerBuilderAccessNotice(status: RouterStatus, projectId: string, builder: RouterStatus['builders'][number], now = Date.now()): string | undefined {
+  const exclusion = status.projects[projectId]?.builderExclusions?.[builder.id]
+  return builder.buildAccessNotice ?? (exclusion?.until !== undefined && exclusion.until > now ? exclusion.reason : undefined)
+}
+
+export function routerBuilderExclusionLines(project: RouteInput['project'] & Pick<Project, 'router'>, status: RouterStatus, now = Date.now()): string[] {
+  const entry = status.projects?.[project.id]
+  if (entry === undefined) return []
+  const allowed = project.router?.settings?.builders
+  const skipped = skippedBuilders(project, status)
+  const lines = (status.builders ?? []).flatMap(builder => {
+    const exclusion = entry.builderExclusions?.[builder.id]
+    const notice = entry.builderExclusions === undefined ? builder.buildAccessNotice
+      : exclusion !== undefined && (exclusion.until === undefined || exclusion.until > now) ? exclusion.reason : undefined
+    const reason = notice ?? (allowed !== undefined && entry.builders.includes(builder.id)
+      && !allowed.includes(`${status.nodeId}:${builder.id}`) ? 'Left out of allowed builders in Project settings.' : undefined)
+    return reason === undefined ? [] : [`${builder.name}: ${reason}`]
+  })
+  if (skipped.length > 0) lines.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(builder => builder.name).join(', ') + '.')
+  return lines
 }
 
 function eligibleBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {

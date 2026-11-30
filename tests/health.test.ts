@@ -985,7 +985,7 @@ it.each([false, true])("adds a board task with the evidence in the app's own pro
   for (const task of tasks) ctx.log.write('warn', 'review.failed', { projectId: made.id, taskId: task.id, msg: 'Reviewer returned an invalid verdict. The person needs to review this task.' })
   const fix = ctx.projects.board(made.id).find(task => task.name.startsWith('Fix a repeated failure'))
   const waitNotice = incompatibleBuilder
-    ? 'No builder on this computer supports the project’s access level.'
+    ? 'No builder on this computer supports the project’s access level. Grok builder: Grok works only in projects with Full access. This project uses Ask first.'
     : 'No agent on this computer can build it: add a builder here or choose another computer.'
   expect(fix).toMatchObject({ priority: 'High', ownerNode: ctx.nodes.self().id, waitNotice })
   expect(fix?.agentId).toBeUndefined()
