@@ -45,7 +45,7 @@ const none = (): ApplyReport => ({ applied: 0, known: 0, waiting: 0, refused: 0,
 function add(total: ApplyReport, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
   const report = value as Partial<Record<keyof ApplyReport, unknown>>
-  for (const key of Object.keys(total) as Array<keyof ApplyReport>) {
+  for (const key of ['applied', 'known', 'waiting', 'refused', 'conflicts'] as const) {
     const count = report[key]
     if (typeof count === 'number' && Number.isFinite(count)) total[key] += count
   }
@@ -76,13 +76,14 @@ export async function pullOps(
 ): Promise<ApplyReport> {
   const total = none()
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
-    const ops = await call('oplog.since', [scope, vector(), MAX_BATCH])
+    const before = vector()
+    const ops = await call('oplog.since', [scope, before, MAX_BATCH])
     // Finish an in-flight read even after the deadline. Recovery must apply
     // its result before reserving sequence numbers for missing changes.
     if (!Array.isArray(ops)) break
     const taken = apply(ops)
     add(total, taken)
-    if (ops.length < MAX_BATCH || taken.applied === 0) break
+    if (ops.length < MAX_BATCH || !Object.entries(vector()).some(([node, seq]) => seq > (before[node] ?? 0))) break
   }
   return total
 }
@@ -198,7 +199,7 @@ export class OplogSync extends Service {
     const { scope } = report
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    await pullOps(scope, (method, args) => {
+    const pull = () => pullOps(scope, (method, args) => {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
@@ -207,6 +208,7 @@ export class OplogSync extends Service {
       add(report.pulled, taken)
       return taken
     })
+    await pull()
     const canPush = () => {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesLog(grant, scope))
@@ -216,8 +218,11 @@ export class OplogSync extends Service {
     for (let round = 0; round < MAX_ROUNDS; round++) {
       const ops = this.ctx.oplog.sinceForPush(scope, vector)
       if (ops.length === 0 || !canPush()) break
-      const answer = await call('oplog.apply', [scope, ops]) as { report?: unknown; vector?: unknown } | undefined
+      const answer = await call('oplog.apply', [scope, ops]) as { report?: Partial<ApplyReport>; vector?: unknown } | undefined
       add(report.pushed, answer?.report)
+      // Ownership can change between the pull and push. Fetch the claim so the
+      // former owner hears about the loss as part of this sync.
+      if (answer?.report?.staleTaskWrites === true) await pull()
       const next = cleanVector(answer?.vector)
       const moved = Object.entries(next).some(([node, seq]) => seq > (vector[node] ?? 0))
       vector = next

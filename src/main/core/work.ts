@@ -206,6 +206,7 @@ interface Run {
   by?: Initiator
   review?: true
   started?: { name: string; at: number }
+  lostOwnership?: true
   pausedForUpdate?: boolean
   resumedAfterUpdate?: boolean
   manual?: boolean
@@ -511,6 +512,7 @@ const MERGE_COOLING_GRACE_MS = 5 * 60_000
 const MERGE_COOLING_NOTICE = 'Waiting for the project merge turn while a computer cools.'
 const UNTOUCHED_RETRY_SUFFIX = '. Retrying in 10 minutes.'
 const BROKEN_MAIN_NOTICE = 'merge-untouched-tests'
+const TASK_OWNERSHIP_LOST = new Error('This computer lost the task.')
 class UntouchedMergeRetry extends Error {}
 
 function retryUntouchedMerge(error: unknown): string {
@@ -767,6 +769,28 @@ export class Work extends Service {
         timer.unref()
         return () => { clearTimeout(first); clearInterval(timer) }
       })
+    }
+    ctx.on('task/ownership-lost', (_projectId, id) => this.stopLostTask(id))
+  }
+
+  private stopLostTask(id: string): void {
+    this.planning.get(id)?.controller.abort(TASK_OWNERSHIP_LOST)
+    this.freshChecks.get(id)?.abort(TASK_OWNERSHIP_LOST)
+    for (const merge of this.mergeCheckStops.get(id) ?? []) merge.abort(TASK_OWNERSHIP_LOST)
+    const run = this.runs.get(id)
+    if (run) {
+      run.lostOwnership = true
+      run.controller.abort(TASK_OWNERSHIP_LOST)
+    }
+    if (run?.state.state === 'queued') this.removeRun(id)
+    const deferred = this.deferred.delete(id)
+    if (deferred || run?.state.state === 'queued') {
+      this.slotWaits.delete(id)
+      this.readyWaits.delete(id)
+      this.activity.forget(id)
+      this.note()
+      this.push(true)
+      this.next()
     }
   }
 
@@ -1608,6 +1632,7 @@ export class Work extends Service {
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, mergeAttemptId, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: (started, expiresAt) => {
+                if (controller.signal.reason === TASK_OWNERSHIP_LOST) return
                 localHolder = { code: taskCode, startedAt: started }
                 this.mergeLineHolder.set(task.projectId, localHolder)
                 this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, {
@@ -1615,7 +1640,7 @@ export class Work extends Service {
                 })
               },
               released: () => {
-                if (localHolder && !this.gone()
+                if (localHolder && !this.gone() && controller.signal.reason !== TASK_OWNERSHIP_LOST
                   && this.ctx.projects.task(task.id)?.mergeTurn?.startedAt === localHolder.startedAt) {
                   this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, { mergeTurn: null })
                 }
@@ -5975,7 +6000,7 @@ export class Work extends Service {
       let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
         buildFolder = await this.prepareBuild(task, run)
-        if (buildFolder === undefined) return
+        if (buildFolder === undefined || run.lostOwnership) return
         if (run.preflightInBacklog) {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
@@ -6028,7 +6053,7 @@ export class Work extends Service {
       const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
-      if (this.gone()) return
+      if (this.gone() || run.lostOwnership) return
       const ready = picked !== undefined && !('error' in picked) ? picked : undefined
       if (agent && task && attempt && ready?.runtime.id === 'codex' && usesAutomaticCodexEffort(agent)) {
         const levels = modelEffortLevels(ready.status, ready.model)
@@ -6064,6 +6089,11 @@ export class Work extends Service {
       this.removeRun(run.state.taskId)
       this.slotWaits.delete(run.state.taskId)
       if (this.gone()) return
+      if (run.lostOwnership) {
+        this.activity.forget(run.state.taskId)
+        this.next()
+        return
+      }
       if (waiting !== undefined) {
         const current = this.ctx.projects.task(run.state.taskId)
         if (current !== undefined && current.attempt?.runId === attempt?.runId
@@ -6314,7 +6344,7 @@ export class Work extends Service {
       }
     } finally {
       const latest = current()
-      if (signal.aborted && latest && !run.pausedForUpdate) {
+      if (signal.aborted && latest && !run.pausedForUpdate && !run.lostOwnership) {
         this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', waitNotice: null, error: this.braking ?? 'Stopped before it was done.' })
       }
     }
@@ -6731,7 +6761,7 @@ export class Work extends Service {
       if (this.gone()) return
       const stopped = run.controller.signal.aborted
       // The task may have been deleted, or given to another computer, while its agent worked; then there is nothing to record.
-      if (this.disposed) return
+      if (this.disposed || run.lostOwnership) return
       const now = this.ctx.projects.task(taskId)
       if (now === undefined || now.status === 'Done' || !this.ctx.projects.owns(now)) return
       if (!stopped && seatTools?.signal.aborted && now.status === 'In progress' && now.attempt?.runId === attempt.runId) {

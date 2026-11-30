@@ -33,7 +33,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
+import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, staleTaskWrite, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -46,6 +46,7 @@ import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
 import type { ChangedField } from './oplog'
+import { readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed, timedBoardRead } from './perf'
@@ -70,6 +71,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     'projects/folder'(projectId: string): void
+    'task/ownership-lost'(projectId: string, taskId: string): void
   }
   interface Events {
     /** A project was added, edited or deleted. */
@@ -413,6 +415,13 @@ export class Projects extends Service {
     ctx.on('oplog/changed', (scope, incoming) => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
+      const self = ctx.nodes.self().id
+      const lost = new Set(incoming?.filter(change => change.entity === TASK && change.field === TASK_OWNERSHIP
+        && change.previousOwner === self).map(change => change.entityId))
+      for (const taskId of lost) {
+        ctx.get('log')?.write('info', 'task.stopped', { projectId, taskId, msg: 'This computer lost the task.' })
+        ctx.emit('task/ownership-lost', projectId, taskId)
+      }
       const repair = this.boardRepairs.get(projectId)
       if (repair && incoming) {
         repair.push(...incoming)
@@ -2408,6 +2417,9 @@ export class Projects extends Service {
 
   private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {
     const { id } = current
+    const scope = projectScope(current.projectId)
+    const owner = readTaskOwnership(this.ctx.oplog.get(scope, TASK, id, TASK_OWNERSHIP)?.[TASK_OWNERSHIP])
+    if (staleTaskWrite(owner?.counter, current.ownerCounter)) throw new Error('This computer lost the task.')
     const fields: Record<string, unknown> = { ...assignment }
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
@@ -2447,7 +2459,7 @@ export class Projects extends Service {
       if (record.status === 'Done' || record.status === 'Backlog') fields.reviewApproval = null
       else Object.assign(fields, this.resetWorkflowReview())
     }
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, fields)
+    this.ctx.oplog.write(scope, TASK, id, fields)
     this.transition(current, this.task(id)!, by, merge, record.journalDecision)
     return this.task(id) as Task
   }
