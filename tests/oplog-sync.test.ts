@@ -301,13 +301,10 @@ describe('shared data between two nodes', () => {
     const legacy = new OpLog(laptop.ctx.db.database, id, laptop.ctx.db.transaction)
     legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
     await laptop.ctx.oplogSync.sync(homeId)
-    const { handlers, dispose } = createApi(home.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
-    try {
-      expect(await handlers['nodes.self']!()).toMatchObject({ unsignedComputers: [{ id, name }] })
-      laptop.ctx.oplog.write('global', 'note', 'legacy', { text: 'Signed' })
-      await laptop.ctx.oplogSync.sync(homeId)
-      expect(await handlers['nodes.self']!()).not.toHaveProperty('unsignedComputers')
-    } finally { dispose() }
+    expect(home.ctx.oplog.unsignedComputers()).toEqual([{ id, name }])
+    laptop.ctx.oplog.write('global', 'note', 'legacy', { text: 'Signed' })
+    await laptop.ctx.oplogSync.sync(homeId)
+    expect(home.ctx.oplog.unsignedComputers()).toEqual([])
   })
 
   it('journals moved operations, warnings and failures, and skips an idle pass', async () => {
