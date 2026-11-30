@@ -438,7 +438,7 @@ async function main(): Promise<void> {
       submenu: links.length === 0 ? [{ label: 'No active incoming links', enabled: false }] : links.map(link => ({
         label: link.name,
         submenu: [{
-          label: 'May change agent access without asking',
+          label: 'May change agent access and instructions without asking',
           type: 'checkbox',
           checked: link.delegated,
           click: item => {

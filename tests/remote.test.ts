@@ -230,6 +230,24 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
   })
 
+  it('requires an affected window unless an active link has delegation', async () => {
+    const { peer, call, project } = await reachFixture()
+    delete remote.confirmReachAtWindow
+
+    const args = [project.id, 'full']
+    expect(await call('projects.setAccess', args)).toHaveProperty('error', expect.stringContaining('window on the affected computer'))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+    expect(await call('bots.list', [])).toHaveProperty('result')
+
+    remote.setLinkReach(peer.deviceId, true)
+    expect(await call('projects.setAccess', args)).toHaveProperty('result')
+    expect(ctx.projects.project(project.id)?.access).toBe('full')
+
+    remote.endLinkPermission(peer.deviceId)
+    expect(remote.agentReachLinks()).toEqual([])
+    expect(() => remote.setLinkReach(peer.deviceId, true)).toThrow('does not have an active link')
+  })
+
   it('checks current instructions after a linked coordinator validates its edit', async () => {
     const { call, confirm, decisions, bot } = await reachFixture()
     let resolveStatuses!: (statuses: RuntimeStatus[]) => void
@@ -289,8 +307,11 @@ describe('remote access', () => {
     const scope = `project:${project.id}`
     const op = { scope, node: 'studio', entity: 'project', entityId: project.id, field: 'allow', lamport: 100, at: new Date().toISOString() }
     const other = { ...op, id: 'other-author', node: 'laptop', seq: 1, base: null, value: ['npm run lint'] }
+    const malformed = { ...other, id: 'malformed-signature', signature: null }
     const name = { ...op, id: 'project-key', field: 'key', seq: 1, base: null, value: 'CAFE' }
-    expect(await call('oplog.apply', [scope, [other, name]])).toMatchObject({ result: { report: { applied: 1, refusedBy: { unsigned: 1 } } } })
+    expect(await call('oplog.apply', [scope, [other, malformed, name]])).toMatchObject({
+      result: { report: { applied: 1, refusedBy: { unsigned: 1, malformed: 1 } } },
+    })
     expect(confirm).not.toHaveBeenCalled()
 
     const push = { ...op, id: 'allow-test', seq: 2, base: null, value: ['npm test'] }

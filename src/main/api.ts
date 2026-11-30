@@ -132,9 +132,9 @@ export type Handler = (...args: unknown[]) => unknown
 /**
  * Calls that widen what an agent can reach or change who the agents are: how far a chat or a project reaches, the
  * commands a project allows without asking, and the agents themselves. So is the folder an agent works in, which
- * decides what it can write, and what a project's repository keeps and sends to GitHub. A computer makes them, from
- * its own window or from a linked computer; a paired phone or browser never does, since whoever holds it would hold
- * the computer. It still reads the repository: its status, its diff and its pull request.
+ * decides what it can write, and what a project's repository keeps and sends to GitHub. A linked computer needs
+ * the affected window's confirmation for reach changes unless the person delegated that decision to its link.
+ * A paired phone or browser can still read the repository's status, diff and pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'bots.checkAccess', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',

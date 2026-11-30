@@ -762,14 +762,19 @@ export class RemoteAccess {
 
   /** The incoming links whose delegation can be changed from the desktop menu. */
   agentReachLinks(): Array<{ id: string; name: string; delegated: boolean }> {
-    return this.devices().filter(device => device.nodeId !== undefined && device.permission !== undefined && permissionEnd(device.permission) === undefined)
+    return this.devices().filter(device => this.canDelegateReach(device))
       .map(device => ({ id: device.id, name: sayable(device.name) || 'Linked computer', delegated: device.decideAgentReach === true }))
+  }
+
+  private canDelegateReach(device: Device): boolean {
+    return device.nodeId !== undefined && !this.unconfirmed(device)
+      && device.permission !== undefined && permissionEnd(device.permission) === undefined
   }
 
   setLinkReach(deviceId: string, delegated: boolean): void {
     const devices = this.devices()
-    const device = devices.find(each => each.id === deviceId && each.nodeId !== undefined)
-    if (device === undefined) throw new Error('That computer is no longer linked.')
+    const device = devices.find(each => each.id === deviceId)
+    if (device === undefined || !this.canDelegateReach(device)) throw new Error('That computer does not have an active link.')
     if (delegated) device.decideAgentReach = true
     else delete device.decideAgentReach
     writeJson(this.devicesFile, devices)

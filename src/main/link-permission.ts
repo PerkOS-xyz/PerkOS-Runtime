@@ -59,9 +59,10 @@ export function sharedReachChange(ctx: Context, scope: string, ops: readonly unk
   const changes = ops.slice(0, MAX_BATCH).filter(op => {
     if (field(op, 'entity') !== PROJECT || field(op, 'field') !== 'allow' || field(op, 'entityId') !== projectId || field(op, 'scope') !== scope) return false
     const node = field(op, 'node'), seq = field(op, 'seq')
+    const signature = field(op, 'signature')
     // The log refuses unsigned records sent by anyone other than their author.
-    return typeof node === 'string' && (node === sender || field(op, 'signature') !== undefined)
-      && typeof seq === 'number' && seq > (Object.hasOwn(vector, node) ? vector[node]! : 0)
+    return typeof node === 'string' && (signature === undefined ? node === sender : typeof signature === 'string' && signature.length > 0)
+      && typeof seq === 'number' && Number.isSafeInteger(seq) && seq > (Object.hasOwn(vector, node) ? vector[node]! : 0)
   })
   if (changes.length === 0) return undefined
   return {
