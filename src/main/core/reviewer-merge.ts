@@ -117,7 +117,8 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
       const checks = (await readChecks(temporary)).filter(check => labels.includes(check.label))
       if (!labels.length || !labels.every(label => checks.some(check => check.label === label))) return false
       const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge' })
-      const setup = await prepareMergeChecks({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished })
+      const setup = await prepareMergeChecks({ projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd),
+        onFinished: checkJournal(log, fields ?? {}, { kind: 'merge', phase: 'setup' }) })
       if (setup === 'skipped') return false
       const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onFinished })
       signal?.throwIfAborted()
@@ -161,6 +162,7 @@ export async function checkPeerBuildSuite(project: Project, task: Task, input: M
       if (await reviewedTree(worktree) !== tree) return undefined
       const setup = await prepareMergeChecks({
         projectRoot: folder, worktreePath: worktree, signal, allow: cmd => full || isSafeSetup(cmd),
+        onFinished: checkJournal(turn.log, turn.fields ?? {}, { phase: 'setup', tree }),
       })
       if (setup === 'skipped' || await reviewedTree(worktree) !== tree) return undefined
       const [proof] = await runChecks({
@@ -782,7 +784,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const progress = options.mergeTurn?.progress
     progress?.()
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
-    const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError; firstError?: string }>()
+    const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError; firstError?: string; setupError?: string }>()
     const reportChecks = (note: string) => options.reusedChecks?.(
       [options.recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n'),
     )
@@ -876,9 +878,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           const passed = await checkGroup({
             folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
             checkMinutes: project.checkMinutes, turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
-            onFinished: (check, _duration, output, files) => {
+            onFinished: (check, _duration, output, files, _startLoad, _outside, metrics) => {
               if (check.status !== 'failed') return
-              if (check.timedOut || checkStartupError(output)) return
+              if (check.timedOut || metrics?.setupError || checkStartupError(output)) return
               const names = [...(files?.own ?? []), ...(files?.untouched ?? [])]
               const diagnostic = (output ?? '').split('\n').map(errorLine).find(line => line && line.priority > 0
                 && (/\bFAIL\s+\S|\.[a-z0-9]+(?:[:(]\d|\s|$)/i.test(line.line) || names.length))?.line
@@ -1033,7 +1035,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         onFinished: (check, duration, output, files, startLoad, outsideTest, metrics) => {
           progress?.()
           onFinished(check, duration, output, files, startLoad, outsideTest, metrics)
-          if (check.status === 'failed') failures.set(check, { output, files, outsideTest, firstError })
+          if (check.status === 'failed') failures.set(check, { output, files, outsideTest, firstError, setupError: metrics?.setupError })
           firstError = undefined
         },
       })
@@ -1044,6 +1046,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (failed.length === 0) {
         retainWorktree = true
         return undefined
+      }
+      const loadFailure = failed.find(failure => failure.setupError)
+      if (loadFailure) {
+        const diagnostic = String(redact(loadFailure.setupError)).slice(0, 160)
+        return `Merge check setup failed. Could not load ${loadFailure.check.label} in the temporary copy: ${diagnostic}`
       }
       const startupFailures = failed.map(failure => !failure.files && checkStartupError(failure.output))
       const outsideTest = failed[0]?.outsideTest
@@ -1091,7 +1098,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             onFinished: (check, duration, raw, files, startLoad, outside, metrics) => {
               baselineFinished(check, duration, raw, files, startLoad, outside, metrics)
               if (check.status === 'failed') {
-                const startupError = !files && checkStartupError(raw)
+                const startupError = metrics?.setupError ?? (!files && checkStartupError(raw))
                 if (startupError) startupErrors.set(check, startupError)
                 for (const line of (raw ?? '').split('\n')) considerLine(line)
                 if (currentError?.priority) firstError ??= currentError.line
