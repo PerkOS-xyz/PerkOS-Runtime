@@ -34,7 +34,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -358,6 +358,8 @@ type BoardRepair = { entity: string; id: string; fields: Record<string, unknown>
 
 const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
 const THEME_IMAGE_PART_COUNT = 4 // A 128 KiB image needs at most four parts.
+const REPAIR_REVIEW_OWNERS = 'repairReviewOwners'
+type ReviewOwners = { current?: string; former?: unknown }
 
 function themeImageHash(image: ThemeTemplateImage): string {
   return createHash('sha256').update(Buffer.from(image.base64, 'base64')).digest('hex')
@@ -518,13 +520,13 @@ export class Projects extends Service {
     const ownerChanges = new Set<string>()
     for (const change of touched) {
       if (change.entity === 'review') reviewIds.add(change.entityId)
-      if (change.entity === TASK && change.field === 'ownerNode') ownerChanges.add(change.entityId)
+      if (change.entity === TASK && (change.field === 'ownerNode' || change.field === REPAIR_REVIEW_OWNERS)) ownerChanges.add(change.entityId)
     }
-    const owners = new Map<string, string | undefined>()
+    const owners = new Map<string, ReviewOwners>()
     if (ownerChanges.size > 0) {
       for (const [id, record] of records) {
         if (record.taskId === undefined || !ownerChanges.has(record.taskId)) continue
-        if (this.reviewOwner(scope, record.taskId, owners) !== record.owner) reviewIds.add(id)
+        reviewIds.add(id)
       }
     }
     if (reviewIds.size > 0) index.summaries = undefined
@@ -2052,7 +2054,7 @@ export class Projects extends Service {
       const assigned = rows.length === 0 ? [] : this.ctx.oplog.list(scope, TASK, 'ownerNode')
       const byId = new Map(assigned.map(({ id, fields }) => [id, text(fields.ownerNode)]))
       const owners = new Map(rows.flatMap(({ fields }) => typeof fields.taskId === 'string'
-        ? [[fields.taskId, byId.get(fields.taskId)] as const] : []))
+        ? [[fields.taskId, { current: byId.get(fields.taskId) }] as const] : []))
       const records = new Map(rows.map(({ id, fields }) => [id, this.readReview(projectId, id, fields.taskId, owners)]))
       index = { records }
       this.reviewsRead.set(projectId, index)
@@ -2060,17 +2062,26 @@ export class Projects extends Service {
     return index
   }
 
-  private reviewOwner(scope: string, taskId: string, owners: Map<string, string | undefined>): string | undefined {
-    if (!owners.has(taskId)) owners.set(taskId, text(this.ctx.oplog.get(scope, TASK, taskId, 'ownerNode')?.ownerNode))
-    return owners.get(taskId)
-  }
-
-  private readReview(projectId: string, id: string, taskId: unknown, owners: Map<string, string | undefined>): CachedReview {
+  private readReview(projectId: string, id: string, taskId: unknown, owners: Map<string, ReviewOwners>): CachedReview {
     if (typeof taskId !== 'string') return {}
     const scope = projectScope(projectId)
-    const owner = this.reviewOwner(scope, taskId, owners)
+    let writers = owners.get(taskId)
+    if (writers === undefined) {
+      const task = this.ctx.oplog.get(scope, TASK, taskId, 'ownerNode')
+      owners.set(taskId, writers = { current: text(task?.ownerNode) })
+    }
+    let owner = writers.current
+    let request = owner === undefined ? {} : this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
+    // A takeover vouches only for review requests it had already accepted.
+    if (request.taskId !== taskId || typeof request.nodeId !== 'string') {
+      if (writers.former === undefined) {
+        writers.former = this.ctx.oplog.get(scope, TASK, taskId, REPAIR_REVIEW_OWNERS)?.[REPAIR_REVIEW_OWNERS] ?? null
+      }
+      owner = text(field(writers.former, id))
+      if (owner === undefined) return { taskId }
+      request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
+    }
     if (owner === undefined) return { taskId }
-    const request = this.ctx.oplog.authored(scope, 'review', id, owner, 'summary')
     if (request.taskId !== taskId || typeof request.nodeId !== 'string') return { taskId, owner }
     const progress = request.nodeId === owner ? request : this.ctx.oplog.authored(scope, 'review', id, request.nodeId, 'summary')
     const reasons = progress.state === 'sent back' && Array.isArray(progress.reasons)
@@ -2095,7 +2106,7 @@ export class Projects extends Service {
 
   createReview(record: ReviewRecord): void {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
-    const task = this.task(record.taskId)
+    const task = this.task(record.taskId, record.projectId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, reasons: _reasons, read: _read, scopeReason: _scopeReason, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
@@ -2528,6 +2539,31 @@ export class Projects extends Service {
     const counter = owner?.ownerNode === self ? owner.counter : nextOwnerCounter(owner?.counter)
     this.ctx.oplog.write(projectScope(projectId), TASK, id, { ownerNode: self, [TASK_LEASE]: taskLease(self, counter, Date.now()) })
     return this.task(id, projectId)
+  }
+
+  reviewRepairLeaseExpired(task: Task, now: number): boolean {
+    // Apply the build takeover rule to the lease carried into Review.
+    return task.status === 'Review' && taskLeaseExpired({ ...task, status: 'In progress' }, this.taskLease(task), now)
+  }
+
+  /** Transfer the claim, the verified checkout and the review reset together. */
+  claimReviewRepair(expected: Task, record: WorkRecord): boolean {
+    const { projectId, id } = expected
+    const project = this.project(projectId)
+    const current = this.task(id, projectId)
+    const self = this.ctx.nodes.self()
+    if (!project || project.selfRepair === false || project.review !== 'reviewer' || this.isLocalOnly(projectId)
+      || current?.status !== 'Review' || current.ownerNode === undefined || this.owns(current)
+      || !project.routingOrder.includes(self.id) || this.ctx.nodes.reachable().has(current.ownerNode)
+      || !isDeepStrictEqual(current, expected) || !this.reviewRepairLeaseExpired(current, Date.now())) return false
+    const owner = this.checkTaskWrite(current)
+    const records = this.reviewIndex(projectId).records
+    const history = Object.fromEntries(this.taskReviews(projectId, id).map(review => [review.id, records.get(review.id)?.owner]))
+    this.writeWork(current, record, undefined, undefined, {
+      ownerNode: self.id, ownerName: self.name, [TASK_LEASE]: taskLease(self.id, nextOwnerCounter(owner?.counter), Date.now()),
+      [REPAIR_REVIEW_OWNERS]: history,
+    })
+    return true
   }
 
   private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {

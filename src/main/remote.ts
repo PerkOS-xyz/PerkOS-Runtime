@@ -36,6 +36,7 @@ import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
+import { LINK_QUEUE_CHARS, LinkQueue } from './core/link-queue'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
@@ -1602,7 +1603,7 @@ export class RemoteAccess {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
     }
     const chunkEvents = peer !== undefined && eventChunks
-    const events: string[] = []
+    const events = new LinkQueue()
     let frame: { text: string; offset: number } | undefined
     let sending = false
     const sendNextEvent = (): void => {
@@ -1626,18 +1627,32 @@ export class RemoteAccess {
         if (!error) setImmediate(sendNextEvent)
       })
     }
-    const enqueue = (encode: () => string): void => {
+    // A slow client must not hold gigabytes of waiting text: relayed boards are whole boards. Past the cap the
+    // link closes and the client reconnects with its replay cursor or a fresh snapshot.
+    const queueFull = (chars: number): void => {
+      this.ctx.get('log')?.write('warn', 'link.queue_full', { data: {
+        deviceId, peerNodeId: peer, chars, socketBytes: client.bufferedAmount, entries: events.length,
+      } })
+      events.clear()
+      frame = undefined
+      client.terminate()
+    }
+    /** @param key - set for whole snapshots that a newer one replaces, so only the newest copy waits. */
+    const enqueue = (encode: () => string, key?: string): void => {
       if (client.readyState !== client.OPEN) return
       const text = encode()
       if (!chunkEvents || (!sending && text.length <= LINK_EVENT_CHARS && client.bufferedAmount < LINK_EVENT_CHARS)) {
+        if (client.bufferedAmount + text.length > LINK_QUEUE_CHARS) {
+          queueFull(client.bufferedAmount + text.length)
+          return
+        }
         client.send(text)
         return
       }
-      if (events.length >= 2_048) {
-        client.terminate() // Reconnect using the replay cursor or a fresh snapshot.
+      if (!events.push(text, key, client.bufferedAmount)) {
+        queueFull(events.queuedChars + client.bufferedAmount)
         return
       }
-      events.push(text)
       if (sending) return
       sending = true
       setImmediate(sendNextEvent)
@@ -1761,7 +1776,8 @@ export class RemoteAccess {
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
       if (event.type !== 'link/joined' && (peer === undefined || (grant !== undefined && fullShare(grant)))) {
-        enqueue(() => encode(deltas))
+        // A relayed board is always sent whole, so a newer one replaces a waiting older one.
+        enqueue(() => encode(deltas), event.type === 'node/event' ? snapshotKey(event) : undefined)
         return
       }
       if (grant !== undefined && event.type === 'oplog' && event.scope === 'global') sendShare(grant)
@@ -1908,7 +1924,7 @@ export class RemoteAccess {
     })
     client.on('close', code => {
       connection?.abort()
-      events.length = 0
+      events.clear()
       frame = undefined
       clearTimeout(handshakeTimer)
       const remaining = Math.max((this.online.get(deviceId) ?? 1) - 1, 0)
