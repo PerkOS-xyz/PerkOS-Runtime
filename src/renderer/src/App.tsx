@@ -5,13 +5,13 @@ import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision
 import { type InboxReadApi } from './inbox/readInbox'
 import { useInbox } from './inbox/useInbox'
 import { usePullRequestStates } from './inbox/usePullRequestStates'
-import { applyBoardEvent, type BoardSnapshot } from '../../shared/board-events'
+import type { BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { READ_CACHE_MS } from '../../shared/read-cache'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
-import { activityStore } from './work/activity-store'
+import { activityStore, BoardStore } from './work/activity-store'
 import { AllProjectNotifications } from './work/ProjectNotifications'
 import { Toasts } from './Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
@@ -72,14 +72,7 @@ import { sameSnapshot } from './snapshots'
 import { workStore } from './work/work-store'
 import type { RunAssignment } from '../../shared/work-assignments'
 
-function retainTasks(previous: Task[], next: Task[]): Task[] {
-  const byId = new Map(previous.map(task => [task.id, task]))
-  const retained = next.map(task => {
-    const before = byId.get(task.id)
-    return before !== undefined && sameSnapshot(before, task) ? before : task
-  })
-  return retained.length === previous.length && retained.every((task, index) => task === previous[index]) ? previous : retained
-}
+const EMPTY_TASKS: Task[] = []
 
 type View = typeof TABS[number]['id'] | 'chat' | 'project' | 'settings' | 'themes' | 'node-chat' | 'remote-project-chat'
 
@@ -178,7 +171,14 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   const projectsRef = useRef(projects)
   projectsRef.current = projects
   const [projectId, setProjectId] = useState<string | undefined>()
-  const [tasks, setTasks] = useState<Task[]>([])
+  const [boardStore] = useState(() => new BoardStore(async (id, nodeId) => nodeId === undefined
+    ? window.perkos.tasks.snapshot(id)
+    : window.perkos.nodes.call<BoardSnapshot>(nodeId, 'tasks.snapshot', [id])))
+  const subscribeBoard = useCallback((listener: () => void) => projectId === undefined
+    ? () => {} : boardStore.subscribe(projectId, listener), [boardStore, projectId])
+  const readBoard = useCallback(() => projectId === undefined ? EMPTY_TASKS
+    : boardStore.get(projectId)?.tasks ?? EMPTY_TASKS, [boardStore, projectId])
+  const tasks = useSyncExternalStore(subscribeBoard, readBoard)
   // Beside a project's board: the project chat (no agent) or one agent's chat inside the project.
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
@@ -242,20 +242,6 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   selectedRef.current = selectedId
   const projectRef = useRef<string | undefined>(undefined)
   projectRef.current = projectId
-  const boardRef = useRef<BoardSnapshot | undefined>(undefined)
-  const showBoard = (board: BoardSnapshot): void => {
-    if (projectRef.current !== board.projectId) return
-    const previous = boardRef.current?.projectId === board.projectId ? boardRef.current : undefined
-    if (previous?.epoch === board.epoch && previous?.revision !== undefined && (board.revision === undefined || previous.revision >= board.revision)) return
-    boardRef.current = board
-    setTasks(previous => retainTasks(previous, board.tasks))
-  }
-  const loadBoard = (id: string): void => {
-    void window.perkos.tasks.snapshot(id).then(showBoard, () => {
-      // Before revisioned snapshots, the host's regular board call is the full board.
-      void window.perkos.tasks.list(id).then(tasks => showBoard({ type: 'tasks', projectId: id, tasks }), () => undefined)
-    })
-  }
   // The conversation shown beside the board, so its answers land there.
   const projectChatRef = useRef<string | undefined>(undefined)
   projectChatRef.current = projectId === undefined ? undefined : projectChatId(projectId, projectSpeaker)
@@ -283,6 +269,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
 
   useEffect(() => {
     let localProjects: Project[] = []
+    let acceptInitialProjects = true
     let acceptInitialWork = true
     let mounted = true
     let chatsWithEvents: Set<string> | undefined = new Set()
@@ -304,7 +291,11 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
         setOrgs(result.orgs)
         setActiveOrgId(result.activeOrgId)
       }),
-      window.perkos.projects.list().then(list => { localProjects = list; setProjects(list) }),
+      window.perkos.projects.list().then(list => {
+        if (!mounted || !acceptInitialProjects) return
+        localProjects = list
+        setProjects(list)
+      }),
       window.perkos.tasks.work().then(runs => { if (acceptInitialWork) updateWork(runs) }),
       window.perkos.checks.list().then(setChecks),
       // Turns already running (after a reload, or on a device that just connected): draw them as far as they got.
@@ -343,6 +334,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     window.addEventListener('focus', refresh)
     const off = window.perkos.onEvent((event: CoreEvent) => {
       activityStore.handle(event)
+      boardStore.handle(event)
       switch (event.type) {
         case 'link/requests':
           setLinkRequests(event.count)
@@ -378,20 +370,10 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
           if (!localBusiness) setActiveOrgId(event.activeOrgId)
           return
         case 'projects':
+          acceptInitialProjects = false
+          localProjects = event.projects
           setProjects(event.projects)
           return
-        case 'tasks':
-          showBoard(event)
-          return
-        case 'tasks/delta': {
-          if (event.projectId !== projectRef.current) return
-          const previous = boardRef.current
-          if (previous?.projectId === event.projectId && previous.epoch === event.epoch && (previous.revision ?? 0) >= event.revision) return
-          const board = applyBoardEvent(previous, event)
-          if (board === undefined) loadBoard(event.projectId)
-          else showBoard(board)
-          return
-        }
         case 'work':
           acceptInitialWork = false
           updateWork(event.work)
@@ -451,7 +433,21 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
       off()
       window.removeEventListener('focus', refresh)
     }
-  }, [liveStore, startupProjectId, startupHome, localBusiness, openNotice])
+  }, [boardStore, liveStore, startupProjectId, startupHome, localBusiness, openNotice])
+
+  useEffect(() => {
+    boardStore.setLocalProjects(projects.map(project => project.id))
+  }, [boardStore, projects])
+  useEffect(() => {
+    const linked = new Map(nodes.filter(node => node.permissionEnded === undefined)
+      .map(node => [node.id, { online: node.state === 'online', projects: [] as string[] }]))
+    for (const project of allProjects) {
+      for (const chip of project.nodes) {
+        if (chip.nodeId !== undefined) linked.get(chip.nodeId)?.projects.push(project.projectId)
+      }
+    }
+    boardStore.setLinkedProjects(linked)
+  }, [boardStore, allProjects, nodes])
 
   const configured = hasModel(runtimes)
   // What the app read of this computer, for the first run to show under its name.
@@ -483,11 +479,6 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
     // Opening a project from a thread can carry the agent whose chat to open beside the board.
     setProjectSpeaker(pendingSpeakerRef.current)
     pendingSpeakerRef.current = undefined
-    if (boardRef.current?.projectId !== projectId) {
-      boardRef.current = undefined
-      setTasks([])
-    }
-    if (projectId !== undefined) loadBoard(projectId)
   }, [projectId])
 
   // The team history can synthesize merge notices from the board. Ignore unmerged tasks and board order.

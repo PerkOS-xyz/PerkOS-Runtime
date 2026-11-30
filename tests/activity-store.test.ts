@@ -1,0 +1,106 @@
+import { expect, it, vi } from 'vitest'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
+import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
+import type { Task } from '../src/shared/contract'
+
+const task = (projectId: string, id: string, name = id): Task => ({
+  id, projectId, name, code: 'TASK-1', status: 'Backlog', priority: 'Medium',
+  prompt: '', createdAt: 1, updatedAt: 1,
+})
+const snapshot = (projectId: string, revision: number, tasks: Task[], epoch = 'current'): BoardSnapshot => ({
+  type: 'tasks', version: BOARD_VERSION, projectId, revision, tasks, epoch,
+})
+const change = (projectId: string, revision: number, name: string, epoch = 'current'): BoardDelta => ({
+  type: 'tasks/delta', version: BOARD_VERSION, projectId, revision, epoch,
+  added: [], removed: [], changed: [{ id: 'a', fields: { name }, unset: [] }],
+})
+function deferredSnapshot() {
+  let resolve!: (board: BoardSnapshot) => void
+  const promise = new Promise<BoardSnapshot>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+it('loads unopened local and linked boards once and applies 200 changes without another read', async () => {
+  const read = vi.fn(async (id: string, nodeId?: string) =>
+    snapshot(id, 1, [task(id, 'a', nodeId), task(id, 'b')]))
+  const store = new BoardStore(read)
+  const linked = new Map([['peer', { online: true, projects: ['same', 'remote'] }]])
+  store.setLocalProjects(['same', 'local'])
+  store.setLinkedProjects(linked)
+  await vi.waitFor(() => expect(store.get('same')?.revision).toBe(1))
+
+  const other = store.get('local')
+  const remote = store.get('same', 'peer')
+  const unchanged = store.get('same')?.tasks[1]
+  const listener = vi.fn()
+  const otherListener = vi.fn()
+  store.subscribe('same', listener)
+  store.subscribe('same', otherListener, 'peer')
+  for (let revision = 2; revision <= 201; revision++) store.handle(change('same', revision, 'Edit ' + revision))
+  store.setLocalProjects(['local', 'same'])
+  store.setLinkedProjects(linked)
+  expect(store.get('same')?.tasks[0]?.name).toBe('Edit 201')
+  expect(store.get('same')?.tasks[1]).toBe(unchanged)
+  expect(store.get('local')).toBe(other)
+  expect(store.get('same', 'peer')).toBe(remote)
+  expect(store.get('remote', 'peer')?.revision).toBe(1)
+  expect(listener).toHaveBeenCalledTimes(200)
+  expect(otherListener).not.toHaveBeenCalled()
+  expect(read.mock.calls).toEqual([['same', undefined], ['local', undefined], ['same', 'peer'], ['remote', 'peer']])
+})
+
+it('shares one recovery read for a gap, replays a racing delta, and keeps the other boards', async () => {
+  const read = vi.fn(async (id: string, nodeId?: string) => snapshot(id, 1, [task(id, 'a', nodeId)]))
+  const store = new BoardStore(read)
+  store.setLocalProjects(['project', 'other'])
+  store.setLinkedProjects(new Map([['peer', { online: true, projects: ['project'] }]]))
+  await vi.waitFor(() => expect(store.get('project', 'peer')?.revision).toBe(1))
+  const local = store.get('project')
+
+  // A coalesced delta applies when its declared base is the cached revision.
+  store.handle({ type: 'node/event', nodeId: 'peer', event: { ...change('project', 3, 'Coalesced'), baseRevision: 1 } })
+  expect(store.get('project', 'peer')?.tasks[0]?.name).toBe('Coalesced')
+  expect(read).toHaveBeenCalledTimes(3)
+
+  const recovery = deferredSnapshot()
+  read.mockReturnValueOnce(recovery.promise)
+  store.handle({ type: 'node/event', nodeId: 'peer', event: change('project', 5, 'Gap') })
+  store.handle({ type: 'node/event', nodeId: 'peer', event: change('project', 6, 'Raced the read') })
+  expect(read).toHaveBeenCalledTimes(4)
+  expect(read).toHaveBeenLastCalledWith('project', 'peer')
+  recovery.resolve(snapshot('project', 5, [task('project', 'a', 'Recovered')]))
+  await vi.waitFor(() => expect(store.get('project', 'peer')?.revision).toBe(6))
+  store.handle({ type: 'node/event', nodeId: 'peer', event: change('project', 5, 'Duplicate') })
+  expect(store.get('project', 'peer')?.tasks[0]?.name).toBe('Raced the read')
+  expect(store.get('project')).toBe(local)
+  expect(read).toHaveBeenCalledTimes(4)
+})
+
+it('keeps scoped full frames on the delta path and ignores an in-flight reply after sharing changes', async () => {
+  const read = vi.fn(async (id: string, _nodeId?: string) => snapshot(id, 1, [task(id, 'a'), task(id, 'b')]))
+  const store = new BoardStore(read)
+  const linked = (online: boolean) => new Map([['peer', { online, projects: ['project'] }]])
+  store.setLinkedProjects(linked(false))
+  expect(read).not.toHaveBeenCalled()
+  store.setLinkedProjects(linked(true))
+  await vi.waitFor(() => expect(store.get('project', 'peer')?.revision).toBe(1))
+  const stable = store.get('project', 'peer')?.tasks[1]
+  const send = (event: BoardSnapshot | BoardDelta) => store.handle({ type: 'node/event', nodeId: 'peer', event })
+  send(snapshot('project', 4, [task('project', 'a', 'Changed'), task('project', 'b')]))
+  expect(store.get('project', 'peer')?.tasks[0]?.name).toBe('Changed')
+  expect(store.get('project', 'peer')?.tasks[1]).toBe(stable)
+  store.setLinkedProjects(linked(false))
+  store.setLinkedProjects(linked(true))
+  expect(read).toHaveBeenCalledOnce()
+
+  const recovery = deferredSnapshot()
+  read.mockReturnValueOnce(recovery.promise)
+  send(change('project', 8, 'Gap'))
+  store.handle({ type: 'node/reset', nodeId: 'peer', sharingChanged: true })
+  recovery.resolve(snapshot('project', 8, [task('project', 'a', 'Private')]))
+  await recovery.promise
+  expect(store.get('project', 'peer')).toBeUndefined()
+  store.setLinkedProjects(linked(true))
+  await vi.waitFor(() => expect(store.get('project', 'peer')?.revision).toBe(1))
+  expect(read).toHaveBeenCalledTimes(3)
+})
