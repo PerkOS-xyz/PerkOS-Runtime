@@ -29,11 +29,12 @@ export function wasMerged(task: Partial<Pick<Task, 'proof' | 'mergeRequest' | 'r
  * @param task - the task a folder belongs to; undefined when the task was deleted.
  * @param now - the time, in milliseconds.
  * @param folderChangedAt - when the folder last changed, for a deleted task.
+ * @param graceMs - time to keep eligible folders after completion or deletion.
  * @returns what of the task's folder and branch may go now.
  */
-export function leftover(task: Left | undefined, now: number, folderChangedAt = 0): Leftover {
-  if (task === undefined) return now - folderChangedAt >= LEFTOVER_GRACE_MS ? 'folder' : 'keep'
+export function leftover(task: Left | undefined, now: number, folderChangedAt = 0, graceMs = LEFTOVER_GRACE_MS): Leftover {
+  if (task === undefined) return graceMs === 0 || now - folderChangedAt >= graceMs ? 'folder' : 'keep'
   if (task.proof?.some(line => line.label === 'Work kept')) return 'keep'
-  if (task.status !== 'Done' || now - task.updatedAt < LEFTOVER_GRACE_MS) return 'keep'
+  if (task.status !== 'Done' || (graceMs > 0 && now - task.updatedAt < graceMs)) return 'keep'
   return wasMerged(task) ? 'folder and branch' : 'folder'
 }

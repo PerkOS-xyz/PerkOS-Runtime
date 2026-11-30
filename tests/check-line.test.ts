@@ -17,6 +17,23 @@ function lineOf(setting: CheckLine['setting'], cores = 12, load = 0) {
   return line
 }
 
+it('holds queued merge checks for disk space and leaves running work alone', async () => {
+  const line = lineOf(1)
+  const running = latch()
+  const active = line.run({ code: 'active', kind: 'merge' }, () => running.promise)
+  const next = vi.fn(async () => {})
+  const merge = line.run({ code: 'next', kind: 'merge' }, next)
+  line.holdMergesForDisk(true)
+  running.release()
+  await active
+  await line.run({ code: 'existing build', kind: 'build' }, async () => {})
+  expect(next).not.toHaveBeenCalled()
+  expect(line.depth).toBe(1)
+  line.holdMergesForDisk(false)
+  await merge
+  expect(next).toHaveBeenCalledOnce()
+})
+
 it('runs in request order and updates the task blocking each waiting card', async () => {
   const line = lineOf(1), first = latch(), second = latch()
   const order: string[] = [], waiting = vi.fn()

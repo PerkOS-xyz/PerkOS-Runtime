@@ -12,7 +12,7 @@ import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore, BoardStore } from './work/activity-store'
-import { AllProjectNotifications } from './work/ProjectNotifications'
+import { AllProjectNotifications, useDiskAlerts } from './work/ProjectNotifications'
 import { Toasts } from './Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
 import { EmergencyStopBanner, useEmergencyStop } from './nav/EmergencyStop'
@@ -1332,6 +1332,7 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
   onOpenComputers: () => void
 }) {
   const { rows } = useContext(InboxContext)!
+  const diskAlerts = useDiskAlerts()
   const firstProjectByText = new Map<string, string>()
   const computerAlerts = new Set<string>()
   for (const row of rows) {
@@ -1362,7 +1363,8 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
     if (stall !== undefined) alerts.set('merge-stall', stall.text)
     return alerts.size === 0 ? [] : [{ projectId: id, name, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
   })
-  return <AllProjectNotifications groups={groups} computerAlerts={computerAlerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />
+  const alerts = [...diskAlerts, ...Array.from(computerAlerts, text => ({ id: 'notice:' + text, text }))]
+  return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />
 }
 
 function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversation }: {

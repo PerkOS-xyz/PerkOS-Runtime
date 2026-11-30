@@ -171,6 +171,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
+  // Work can begin reconciling queued reviews while the other services load.
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
@@ -202,7 +204,6 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(runtimeSubscriptions, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }) })
   await ctx.plugin(runtimeSession, { devices: () => remote.status().devices })
   await ctx.plugin(Desks, { dataDir: options.dataDir })
-  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   if (options.router !== false) await ctx.plugin(router, { dataDir: options.dataDir })
   await ctx.plugin(Checks)
   await ctx.plugin(Home)
