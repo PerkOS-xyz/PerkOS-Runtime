@@ -3,7 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -214,7 +214,7 @@ export class RouterHand extends Service {
     if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
     if (task.pin !== undefined) return refuse('pinned')
     if (task.placement !== undefined) return refuse('awaiting placement')
-    if (!work.canRebalance(task)) return refuse('started before')
+    if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
     const at = Date.now()
     const route = task.route
     if ((route?.moves ?? 0) >= 2) return refuse('moved twice')

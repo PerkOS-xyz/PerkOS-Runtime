@@ -132,15 +132,22 @@ it('skips computers that are excluded, updating, or not answering', () => {
   ])
 })
 
-it.each([
+it.each<[Partial<RouterStatus>, string]>([
   [{ working: 2, queued: 1 }, 'owner had no free slot (2 of 3 working, 1 queued).'],
   [{ updating: true }, 'owner was updating.'],
   [{ stopped: true }, 'owner was stopped.'],
-] as const)('routes a ready task when its owner cannot start (%j)', (patch, text) => {
+  [{ working: 1, builders: [{ id: 'original', name: 'Original', runtime: 'local', free: false }] }, 'Original on owner was unavailable.'],
+])('routes a ready task when its owner cannot start (%j)', (patch, text) => {
   const to = { nodeId: 'dest', name: 'dest', agentId: 'builder', agentName: 'Builder' }
   expect(routeMoves(input({ statuses: { owner: status('owner', patch), dest: status('dest') } }))).toEqual({
     moves: [{ taskId: 'ready', from: 'owner', to, rule: 'only candidate', text, candidates: [to] }], kept: [],
   })
+})
+
+it('routes an unassigned ready task when its owner has slots but all project builders are busy', () => {
+  const owner = status('owner', { working: 1, builders: [{ id: 'builder', name: 'Builder', runtime: 'local', free: false }] })
+  const plan = input({ board: [task('ready', { agentId: undefined })], statuses: { owner, dest: status('dest') } })
+  expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest' }, text: 'owner had no free builder for the project.' }])
 })
 
 it.each([
@@ -185,6 +192,7 @@ it.each<[Partial<Task>, RouteInput['settings'], string]>([
 it.each<[Partial<Task>, string]>([
   [{ pin: { nodeId: 'owner' } }, 'pinned'],
   [{ branch: 'work' }, 'started before'],
+  [{ attempt: { runNumber: 1, attemptId: 'attempt', runId: 'run', agentId: 'original' } }, 'started before'],
   [{ statusAt: 2 }, 'started before'],
   [{ route: { moves: 2, at: 0, last: [] } }, 'moved twice'],
   [{ route: { moves: 1, at: now - 120_000, last: [] } }, 'moved lately'],
@@ -217,18 +225,18 @@ it.each<[Partial<RouterStatus> | undefined, Partial<RouteInput>, string]>([
   expect(routeMoves(args)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'no computer can take it' }] })
 })
 
-it('uses the original runtime before free slot share and picks a free matching builder', () => {
+it('prefers the most free slots and uses the original runtime when slots are tied', () => {
   const snapshot = input()
-  const freer = status('freer', { builders: [{ id: 'builder', name: 'Remote', runtime: 'remote', free: true }] })
+  const freer = status('freer', { limit: 8, working: 6, builders: [{ id: 'builder', name: 'Remote', runtime: 'remote', free: true }] })
   const dest = status('dest', {
     working: 2,
     builders: [...freer.builders, { id: 'local', name: 'Local', runtime: 'local', free: true }],
     projects: { p: { folder: true, held: false, builders: ['builder', 'local'] } },
   })
   const args = { ...snapshot, statuses: { ...snapshot.statuses, dest, freer } }
-  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'dest', agentId: 'local' }, rule: 'runtime' })
-  const board = [task('ready', { route: { moves: 1, at: 0, runtime: 'remote', last: [] } })]
-  expect(routeMoves({ ...args, board }).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'free slots' })
+  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'free slots' })
+  expect(routeMoves({ ...args, promised: { freer: { slots: 1, agents: [] } } }).moves[0])
+    .toMatchObject({ to: { nodeId: 'dest', agentId: 'local' }, rule: 'runtime' })
 })
 
 it('uses the merger as a fallback by default and excludes it with never', () => {

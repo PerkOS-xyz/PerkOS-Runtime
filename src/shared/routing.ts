@@ -115,6 +115,7 @@ export interface RouterOverview {
     name: string
     moves: boolean
     whyNot: Record<string, DestinationReason | null>
+    waiting?: Array<{ taskId: string; reason: string }>
     skippedBuilders?: Record<string, string[]>
     reviewHold: { held: string[]; open: string[] }
   }>
@@ -291,6 +292,7 @@ export function whyNot(nodeId: string, input: RouteInput): DestinationReason | u
 export function neverStarted(task: Task): boolean {
   return task.firstStartedAt === undefined && (task.statusAt ?? task.createdAt) <= task.createdAt
     && task.startedBy === undefined && task.branch === undefined && task.worktree === undefined
+    && task.attempt === undefined && task.pr === undefined && !task.reviews?.length && !task.reviewRounds
     && task.result === undefined && task.failures === undefined
 }
 
@@ -351,17 +353,17 @@ interface Candidate {
   runtimeMatch: boolean
   merger: boolean
   updatePending: boolean
-  freeShare: number
+  slots: number
   cpuBusy: number | undefined
 }
 
 function compare(left: Candidate, right: Candidate): [number, Rule] {
   const mergerOrder = Number(left.merger) - Number(right.merger)
   if (mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.slots !== right.slots) return [right.slots - left.slots, 'free slots']
   if (left.preference !== right.preference) return [left.preference - right.preference, 'builder role']
   if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
   if (left.updatePending !== right.updatePending) return [Number(left.updatePending) - Number(right.updatePending), 'update pending']
-  if (left.freeShare !== right.freeShare) return [right.freeShare - left.freeShare, 'free slots']
   if (left.cpuBusy !== undefined && right.cpuBusy !== undefined && left.cpuBusy !== right.cpuBusy) {
     return [left.cpuBusy - right.cpuBusy, 'cpu']
   }
@@ -413,10 +415,15 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       const { builders } = buildAvailability(nodeId, current)
       return builders === undefined ? [] : [{ nodeId, builders }]
     })
-    const full = owner !== undefined && owner.working + owner.queued >= owner.limit
+    const reservation = promised[from]
+    const full = owner !== undefined && freeSlots(owner, reservation) <= 0
+    const suggested = owner?.builders.find(builder => builder.id === task.agentId)
+    const busy = suggested !== undefined && (!suggested.free || reservation?.agents.includes(suggested.id))
+    const localBuilders = owner === undefined || suggested !== undefined ? [] : eligibleBuilders(input, owner)
+    const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     const exclusion = buildNodeExclusion(input.project, from)
-    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !freeMerger) {
+    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !busy && !noFreeBuilder && !freeMerger) {
       keep('owner can start it')
       continue
     }
@@ -430,7 +437,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
 
-    const runtime = task.route?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const runtime = task.route?.runtime ?? suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
     const candidates: Candidate[] = eligible.map(({ nodeId, builders }) => {
       const status = input.statuses[nodeId]!
       const builder = pickBuilder(builders, runtime === undefined ? {} : { runtime })!.builder
@@ -440,7 +447,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
         runtimeMatch: runtime !== undefined && builder.runtime === runtime,
         merger: mergerBuilds === 'last' && nodeId === merger,
         updatePending: status.updatePending,
-        freeShare: freeSlots(status, promised[nodeId]) / status.limit,
+        slots: freeSlots(status, promised[nodeId]),
         cpuBusy: status.load !== undefined && input.now - status.load.at < 60_000 ? status.load.cpuBusy : undefined,
       }
     })
@@ -452,7 +459,9 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
-      : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`
+      : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued${reservation ? ', ' + reservation.slots + ' reserved' : ''}).`
+      : busy ? `${suggested.name} on ${owner.name} was unavailable.`
+      : noFreeBuilder ? `${owner.name} had no free builder for the project.`
       : `${owner.name} was reserved for merging while another computer could build.`
     moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to),
       ...(offline === undefined ? {} : { silentOwner: offline }),

@@ -1617,6 +1617,35 @@ describe('Sparky proposals', () => {
     return { id: turnId, decide: async (accept: boolean, via = 'button') => api['projects.sparky.decideProposal']!(projectId, turnId, accept, via) }
   }
 
+  it.each([
+    ['Create a task for the menu.', undefined],
+    ['Create a task for the menu. Do not pin it to Routing builder 2.', undefined],
+    ['Create a task for the menu and assign it to Routing builder 2.', 'agent'],
+    ['Create a task for the menu on Build Mac.', 'computer'],
+    ['Create a task for the menu. Keep it there.', 'agent'],
+  ] as const)('keeps the person’s assignment intent for "%s"', async (request, fixed) => {
+    const ctx = await core(true)
+    try {
+      ctx.nodes.rename('Build Mac')
+      const ownerNode = ctx.nodes.self().id
+      const project = projectWithCheckout(ctx, dataDir, { name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const draft = { name: 'Routing builder', role: 'builder', runtime: 'echo', model: '', instructions: '' }
+      const builder = ctx.bots.create({ ...draft, name: 'Routing builder 2' })
+      if (fixed === 'agent') ctx.bots.create(draft)
+      if (fixed !== undefined) {
+        ctx.projects.createTask({ projectId: project.id, name: 'Other task', status: 'In progress', agentId: builder.id })
+      }
+      const assignment = fixed === 'computer' ? {} : { agent: builder.id }
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', ...assignment }], 'Here is the task.', request)
+      await proposal.decide(true)
+      const created = ctx.projects.board(project.id).find(task => task.name === 'Menu')
+      expect(created).toMatchObject({ ownerNode, status: 'Backlog' })
+      expect(created?.agentId).toBe(fixed === 'computer' ? undefined : builder.id)
+      expect(created?.pin).toEqual(fixed === undefined ? undefined
+        : fixed === 'computer' ? { nodeId: ownerNode } : { nodeId: ownerNode, agentId: builder.id })
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it.each(['New Project', 'Development desk'])('routes and starts the first Sparky PM task after creating through %s', async entry => {
     const ctx = await core(true)
     try {
@@ -2035,7 +2064,7 @@ describe('Sparky proposals', () => {
         expect(project.router).toBeUndefined()
         expect(requests.at(-1)?.bot.instructions).toContain('Router: Nobody')
         expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', available: true, rows: [
-          { details: expect.arrayContaining(['Assignment: Codex ' + (working + 1) + ' on Mac Studio']) },
+          { details: expect.arrayContaining(['Fixed assignment: Mac Studio']) },
         ] })
         expect(ctx.projects.board(project.id)).toHaveLength(0)
       }
@@ -2052,9 +2081,10 @@ describe('Sparky proposals', () => {
       expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
-      expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
-        name: 'Menu', ownerNode: studio.id, agentId: 'codex-' + (working + 1),
-      }))
+      const menu = ctx.projects.board(project.id).find(task => task.name === 'Menu')
+      expect(menu).toMatchObject({ ownerNode: studio.id })
+      expect(menu?.agentId).toBe(chat === 'Home' ? undefined : 'codex-' + (working + 1))
+      expect(menu?.pin).toEqual(chat === 'Home' ? { nodeId: studio.id } : undefined)
       if (chat === 'project') {
         const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
         const charts = await api['projects.sparky.workload']!(project.id) as WorkloadCharts
@@ -2134,6 +2164,47 @@ describe('Sparky proposals', () => {
       expect(lines.filter(line => line.includes(peer.name))).toEqual([expected])
       expect(lines).toContain('Mac Studio: 1 of 1 slots in use (no free slot).')
       expect(lines.includes('Nothing is ready to build.')).toBe(scenario === 'refresh returns a free slot')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('explains ready work waiting with the routing computer’s task and computer reasons', async () => {
+    const ctx = await core(true)
+    try {
+      const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const mini = { ...peer, id: 'mini', name: 'Mac mini' }
+      const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer, mini, studio])
+      ctx.projects.setRouter(project.id, { nodeId: peer.id, name: peer.name, moves: true })
+      ctx.projects.setAutoRun(project.id, true)
+      const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Menu', ownerNode: peer.id, pin: true })
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'router.overview') return {
+          lastLook: { at: Date.now(), durationMs: 10, ready: 1, unanswered: [] },
+          projects: [{ id: project.id, name: project.name, moves: true, reviewHold: { held: [], open: [] },
+            whyNot: { [peer.id]: 'no free slot', [mini.id]: null, [studio.id]: 'on trial' },
+            waiting: [{ taskId: waiting.id, reason: 'pinned' }] }],
+          statuses: {}, decisionsLastHour: 0,
+        }
+        if (method === 'router.status') return {
+          version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
+          stopped: false, updating: false, updatePending: false, takes: true,
+          limit: 1, working: nodeId === peer.id ? 1 : 0, queued: 0,
+          builders: [{ id: 'codex', name: 'Codex', runtime: 'codex', role: 'builder', free: nodeId !== peer.id }],
+          projects: { [project.id]: { folder: true, held: false, builders: ['codex'] } },
+        } satisfies RouterStatus
+        if (method === 'bots.list' || method === 'tasks.work') return []
+        throw new Error('Unavailable in test')
+      })
+      answer = 'The board is waiting.'
+      const { turnId } = ctx.sparkyDesk.send(project.id, 'Why are ready tasks waiting?', false)
+      const reply = () => ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      expect(call).toHaveBeenCalledWith(peer.id, 'router.overview', [], AT_THE_WINDOW)
+      expect(reply()?.content).toContain('Ready tasks are waiting while another computer has free builders.')
+      expect(reply()?.content).toContain(peer.name + ': 1 of 1 slots in use (no free slot).')
+      expect(reply()?.content).toContain('Mac mini: 0 of 1 slots in use; free: Codex.')
+      expect(reply()?.content).toContain('Mac Studio: router reports on trial.')
+      expect(reply()?.content).toContain(waiting.code + ' Menu (pinned)')
     } finally { await ctx.fiber.dispose() }
   })
 
