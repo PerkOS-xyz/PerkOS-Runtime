@@ -1731,7 +1731,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
             <AgentOrb name={bot.name} role={bot.role} {...face} size={120} />
             <h2>Say hello to {bot.name}</h2>
             <p>{working
-              ? `${bot.name} works in ${folderName ?? 'your folder'}: it reads and changes files there and runs commands${access === 'ask' ? ', and asks you before it goes outside the folder' : ''}.`
+              ? `${bot.name} works in ${folderName ?? 'your folder'}: it reads and changes files there and runs commands, and asks you before it goes outside the folder.`
               : runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
           </div>
         )}
