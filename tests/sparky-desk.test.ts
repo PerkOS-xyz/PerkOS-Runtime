@@ -1818,8 +1818,10 @@ describe('Sparky proposals', () => {
       await first.decide(true)
       const second = await offer(ctx, project.id, [latest])
       await second.decide(false)
-      // Leave room for the compact record alongside the current proposal and computer status.
-      contextWindow = 7_200
+      // Leave room for the compact record alongside the current proposal and computer status. The status names this
+      // computer several times, so a long computer name ("zkNexus’s Mac Studio") must still leave room; the old
+      // proposal's full text stays far too big to fit, so it is still shortened.
+      contextWindow = 7_600
       answer = 'I found both proposals.'
       ctx.sparkyDesk.send(project.id, 'Compare my recent proposals.')
       await until(() => requests.length === 3)
