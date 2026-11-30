@@ -15,7 +15,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
-import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
+import { type ApplyReport, type Vector, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
 import { scopeProject } from './board'
 import { journalSync } from './sync-journal'
@@ -47,8 +47,22 @@ function add(total: ApplyReport, value: unknown): void {
   const report = value as Partial<Record<keyof ApplyReport, unknown>>
   for (const key of ['applied', 'known', 'waiting', 'refused', 'conflicts'] as const) {
     const count = report[key]
-    if (typeof count === 'number' && Number.isFinite(count)) total[key] += count
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) total[key] += count
   }
+  let remaining = report.refused
+  if (typeof remaining !== 'number' || !Number.isSafeInteger(remaining) || remaining <= 0) return
+  const counts = total.refusedBy ??= {}
+  if (typeof report.refusedBy === 'object' && report.refusedBy !== null) {
+    const reasons = report.refusedBy as Record<string, unknown>
+    for (const reason of OPLOG_REFUSAL_REASONS) {
+      const count = reasons[reason]
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || count > remaining) continue
+      counts[reason] = (counts[reason] ?? 0) + count
+      remaining -= count
+    }
+  }
+  // Earlier peers send a refusal total without the reasons.
+  if (remaining > 0) counts.unreported = (counts.unreported ?? 0) + remaining
 }
 
 /** The scopes this node keeps a shared log for. */
@@ -163,13 +177,18 @@ export class OplogSync extends Service {
     const before = this.running.get(nodeId) ?? Promise.resolve([])
     // Silent: the earlier sync says its own error; this one only waits for it to end.
     const reports: OplogSyncReport[] = []
-    const run = before.catch(() => []).then(async () => journalSync(this.ctx.get('log'), 'oplog', nodeId, () => reports.reduce((total, { pulled, pushed }) => ({
-      pulled: total.pulled + pulled.applied,
-      pushed: total.pushed + pushed.applied,
-      merged: 0,
-      refused: total.refused + pulled.refused + pushed.refused,
-      conflicts: total.conflicts + pulled.conflicts + pushed.conflicts,
-    }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports, only)))
+    const run = before.catch(() => []).then(async () => journalSync(this.ctx.get('log'), 'oplog', nodeId, () => {
+      const total = none()
+      let pulled = 0, pushed = 0
+      for (const report of reports) {
+        pulled += report.pulled.applied
+        pushed += report.pushed.applied
+        add(total, report.pulled)
+        add(total, report.pushed)
+      }
+      const { known, refused, refusedBy, conflicts } = total
+      return { pulled, pushed, merged: 0, known, refused, ...(refusedBy === undefined ? {} : { refusedBy }), conflicts }
+    }, async () => this.syncNode(nodeId, reports, only)))
     this.running.set(nodeId, run)
     // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {

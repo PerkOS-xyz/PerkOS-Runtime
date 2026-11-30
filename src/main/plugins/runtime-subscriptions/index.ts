@@ -23,7 +23,7 @@ import { COMMAND_SERVER, COMMAND_TOKEN, startSeatCommandServer } from '../tool-p
 import { startGitHubServer, GITHUB_TOKEN_ENV } from './github'
 import { type ApprovalAnswer, type ApprovalRequest, startApprovalsServer } from './approvals'
 import { modelEffort } from '../../../shared/model'
-import { signedOut, LIMIT_REST_MS, usageLimit } from '../../../shared/runtime-exits'
+import { connectionDrop, signedOut, LIMIT_REST_MS, usageLimit } from '../../../shared/runtime-exits'
 import { addSeatMcpArgs, reviewArgs, type Account, allowList, CLAUDE_CODE, type LoginPrompt, matchesAllow, needsUpdate, type ReadState, readLogin, type Vendor, VENDORS } from './vendors'
 
 export const name = 'runtime-subscriptions'
@@ -822,6 +822,8 @@ class SubscriptionRuntime implements BotRuntime {
         }
         throw new Error(`${this.vendor.label} on ${this.here()} is signed out: its sign-in was revoked or expired. Sign in again in Settings, under Models, on that computer.`)
       }
+      // A provider 429 during a background build goes to the builder's retry queue.
+      if (working !== undefined && working.live !== true && request.reviewOnly !== true && connectionDrop(message) === 'rate-limited') throw error
       // The plan's usage limit was reached: the agents rest with the reason in sight, and go on when it is over.
       const limit = usageLimit(message)
       if (limit !== undefined && round === this.switched) {

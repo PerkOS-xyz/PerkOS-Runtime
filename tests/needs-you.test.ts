@@ -2,6 +2,8 @@ import { expect, it } from 'vitest'
 import { needsYou } from '../src/shared/needs-you'
 import { waitingNotice } from '../src/main/notices'
 import type { CoordinationMessage, Task, TaskReview } from '../src/shared/contract'
+import { FOLDER_WAIT_SUFFIX } from '../src/shared/projects-across-nodes'
+import { CHECKS_WITHOUT_CHANGE, FILE_SCOPE_NOTICE, MERGE_CARD_CONFLICT, MERGE_TURN_WAITING, PERSON_SENT_BACK, PERSON_STOPPED } from '../src/shared/review-exits'
 
 const project = { id: 'p' }
 const task = (id: string, patch: Partial<Task> = {}): Task => ({
@@ -124,6 +126,36 @@ it('counts a ready merge only when it still needs a person to accept it', () => 
   })
   expect(needsYou({ ...project, mergeAfterApproval: true }, [ready])).toEqual([])
   expect(needsYou(project, [ready]).map(item => item.reason)).toEqual(['Ready to merge'])
+})
+
+it('counts only the task that can act on a decision and includes the work it holds up', () => {
+  const tasks = [
+    task('ask', { status: 'Backlog' }),
+    task('blocked', { status: 'Backlog', parents: ['ask'], dispatchState: 'held', error: FILE_SCOPE_NOTICE + 'Add tests.' }),
+    task('nested', { status: 'Backlog', parents: ['ask', 'blocked'] }),
+    task('done', { status: 'Done', parents: ['ask'] }),
+    task('scope', { status: 'Backlog', dispatchState: 'held', error: FILE_SCOPE_NOTICE + 'Add tests.' }),
+    task('stopped', { status: 'Backlog', dispatchState: 'held', reviewNotice: PERSON_STOPPED }),
+    task('sent-back', { status: 'Backlog', reviewNotice: PERSON_SENT_BACK }),
+    task('setup', { status: 'Backlog', waitNotice: 'This computer has no checked folder.' + FOLDER_WAIT_SUFFIX }),
+    task('busy', { reviewNotice: PERSON_SENT_BACK, dispatchState: 'working' }),
+    task('in-flight', { reviewNotice: 'Stopped after 3 reviewer rounds.' }),
+    task('queued', { status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (2 of 2 working)' }),
+    task('merge-turn', { dispatchState: 'awaiting_merge', reviewNotice: MERGE_TURN_WAITING }),
+    task('merge-retry', { dispatchState: 'awaiting_merge', mergeRequest: merge('blocked', CHECKS_WITHOUT_CHANGE) }),
+    task('reviewing', { reviewAttempt: 'r', reviews: [review({ state: 'reviewing' })] }),
+    task('rethinking', { reviewNotice: 'Sparky is rethinking this task after two send-backs.' }),
+    task('merge-conflict', {
+      dispatchState: 'awaiting_merge', approvalBy: 'person', mergeRequest: { ...merge('blocked', MERGE_CARD_CONFLICT), head: 'head' },
+      approvedHead: 'head', pr: 'https://github.com/o/r/pull/7', agentId: 'builder', worktree: '/task', pushRepo: 'o/r', branch: 'task',
+    }),
+  ]
+  const messages = ['ask', 'blocked', 'queued', 'busy', 'merge-turn', 'merge-retry', 'reviewing', 'rethinking', 'merge-conflict']
+    .map(id => question(id, { taskId: id }))
+  const items = needsYou(project, tasks, messages, { activeIds: new Set(['in-flight']) })
+  expect(items.map(item => item.taskId)).toEqual(['ask', 'scope', 'stopped', 'sent-back', 'setup'])
+  expect(items[0]).toMatchObject({ questionId: 'ask', waitingTasks: 2, reason: 'Which option? · 2 tasks wait behind it' })
+  expect(needsYou({ ...project, selfRepair: false }, [tasks.at(-1)!]).map(item => item.taskId)).toEqual(['merge-conflict'])
 })
 
 it('leaves out a stale merge card while the owner merges, and lists it again on a fallback notice', () => {

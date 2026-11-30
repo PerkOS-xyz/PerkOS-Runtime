@@ -411,8 +411,8 @@ it('draws where the project stands as cards with their buttons, and the presence
   expect(sections.map(section => report.indexOf(section))).toEqual(sections.map(section => report.indexOf(section)).sort((a, b) => a - b))
   expect(sections.every(section => report.includes(section))).toBe(true)
   expect([...container.querySelectorAll('.sparky-group h3')].map(heading => heading.firstChild.textContent.trim())).toEqual(['Look and approve', 'Conflicts with main', 'Stopped after review rounds', 'Checks failed', 'Review cancelled', 'Waiting on another task'])
-  // The count is the board's own rule: what Sparky repairs by itself, or a plain wait, is not the person's.
-  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 6 need you')
+  // TASK-4's open drop-wait question belongs to the wait on TASK-9. TASK-9 needs the person's review.
+  expect(container.querySelector('.sparky-presence-line').textContent).toBe('Watching 2 computers · 1 task running · 5 need you')
   expect(container.querySelector('.sparky-chip-model').textContent).toBe('Echo · m1')
   expect(container.querySelector('.sparky-chip[data-phase]').textContent).toBe('Listening')
   // Away from the computer's own window there is no Approve, only what that device may do.

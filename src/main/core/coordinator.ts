@@ -1,4 +1,4 @@
-import { taskScope } from './task-scope'
+import { scopeWithAdditions, taskScope, validateScopePaths } from './task-scope'
 import { cannotRunCommands } from '../../shared/command-status'
 import { canAnswer, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { buildAgentExclusion, buildNodeExclusion } from '../../shared/routing'
@@ -28,6 +28,7 @@ import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
 import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
+import { FILE_SCOPE_NOTICE } from '../../shared/review-exits'
 import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { sparkyChatId } from '../../shared/chats'
 import { settledBy } from '../../shared/sparky-notes'
@@ -116,6 +117,13 @@ function readAction(value: unknown): CoordinationAction | undefined {
   if (typeof label !== 'string') return undefined
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
   if (kind === 'review-again') return { kind, label }
+  if (kind === 'add-builder-files') {
+    const files = field(value, 'files')
+    const revision = field(value, 'revision')
+    if (Array.isArray(files) && files.length > 0 && files.every(path => typeof path === 'string') && typeof revision === 'string') {
+      return { kind, label, files, revision }
+    }
+  }
   if (kind === 'keep-latest' && typeof field(value, 'nodeId') === 'string') return { kind, label, nodeId: field(value, 'nodeId') as string }
   if (kind === 'add-reviewer') {
     const nodeId = field(value, 'nodeId')
@@ -650,6 +658,32 @@ export class Coordinator extends Service {
     const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
     const scope = projectScope(projectId)
+    if (message.action.kind === 'add-builder-files') {
+      if (by?.kind !== 'person' && !(by?.kind === 'computer' && by.for?.kind === 'person')) {
+        throw new Error('Only the person can confirm these files.')
+      }
+      const attempt = readTaskAttempt(task.id, fields?.taskAttempt)
+      const { files, revision } = message.action
+      if (task.status !== 'Backlog' || task.dispatchState !== 'held' || !task.error?.startsWith(FILE_SCOPE_NOTICE)
+        || attempt === undefined || task.attempt?.runId !== attempt.runId || this.ctx.projects.planningRevision(task) !== revision) {
+        this.close(projectId, messageId, 'This file request no longer matches the task.', by)
+        return
+      }
+      if (!this.ctx.projects.owns(task)) {
+        if (agentManager === undefined || task.ownerNode === undefined) throw new Error('Open this question on the task’s computer.')
+        return agentManager.forward(task.ownerNode)
+      }
+      const project = this.ctx.projects.project(projectId)
+      const folder = task.worktree
+      if (!project || !folder) throw new Error('The task folder is unavailable.')
+      if (this.ctx.work.states().some(run => run.taskId === task.id)) throw new Error('Wait for the builder to stop before adding the files.')
+      const checked = validateScopePaths(files, folder, project)
+      if ('error' in checked) throw new Error(checked.error)
+      this.ctx.projects.record(task.id, { files: scopeWithAdditions(task, checked.paths, folder, project), scopeRetried: true }, by)
+      this.close(projectId, messageId, 'Added the builder’s files.', by)
+      this.ctx.work.start(task.id, by)
+      return
+    }
     if (message.action.kind === 'drop-wait') {
       const { parentId, blockerId } = message.action
       const parent = this.ctx.projects.task(parentId, projectId)
