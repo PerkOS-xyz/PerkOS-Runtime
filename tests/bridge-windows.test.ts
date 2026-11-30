@@ -8,6 +8,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
+import { forwardEvents } from '../src/main/events'
+import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
 import { buildApi } from '../src/shared/client'
 import { readDesk } from '../src/shared/desks'
@@ -62,6 +64,72 @@ it.each([true, false])('delivers core events with a window registry present: %s'
     expect(second.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, event)
   } else {
     expect(second.event.sender.send).not.toHaveBeenCalled()
+  }
+})
+
+it('gathers local and linked state notices once a second while forwarding board deltas immediately', () => {
+  vi.useFakeTimers()
+  const { ctx, first, second } = setup(true)
+  const device = vi.fn()
+  const stopDevice = forwardEvents(ctx, device)
+  const send = first.event.sender.send
+  try {
+    const oldLead = { holder: 'first', holderName: 'First', until: 100 }
+    const newLead = { holder: 'second', holderName: 'Second', until: 200 }
+    const plan = { id: 'plan', projectId: 'p', state: 'plan_proposed' as const, tasks: [], byName: 'Sparky', createdAt: 1 }
+    ctx.emit('oplog/changed', 'project:p')
+    ctx.emit('coordination/changed', 'p', oldLead, [])
+    ctx.emit('plans/changed', 'p', plan)
+    ctx.emit('nodes/event', 'peer', { type: 'oplog', scope: 'project:p' })
+    vi.advanceTimersByTime(500)
+    ctx.emit('oplog/changed', 'project:p')
+    ctx.emit('oplog/changed', 'project:q')
+    ctx.emit('coordination/changed', 'p', newLead, [])
+    ctx.emit('plans/changed', 'p', undefined)
+    ctx.emit('nodes/event', 'peer', { type: 'oplog', scope: 'project:p' })
+    ctx.emit('nodes/event', 'revoked', { type: 'plan', projectId: 'p', plan })
+    ctx.emit('nodes/reset', 'revoked', true)
+    const delta: BoardDelta = { type: 'tasks/delta', projectId: 'p', version: BOARD_VERSION, revision: 2, added: [], removed: [], changed: [] }
+    ctx.emit('tasks/published', delta, { type: 'tasks', projectId: 'p', tasks: [] })
+    vi.advanceTimersByTime(499)
+    expect(send.mock.calls).toEqual([
+      [EVENT_CHANNEL, { type: 'node/reset', nodeId: 'revoked', sharingChanged: true }],
+      [EVENT_CHANNEL, delta],
+    ])
+    expect(device).toHaveBeenCalledTimes(12)
+    vi.advanceTimersByTime(1)
+    const notices = send.mock.calls.slice(2).map(([, event]) => event)
+    expect(notices).toHaveLength(5)
+    expect(notices).toEqual(expect.arrayContaining([
+      { type: 'oplog', scope: 'project:p' },
+      { type: 'oplog', scope: 'project:q' },
+      { type: 'coordination', projectId: 'p', lead: newLead, messages: [] },
+      { type: 'plan', projectId: 'p' },
+      { type: 'node/event', nodeId: 'peer', event: { type: 'oplog', scope: 'project:p' } },
+    ]))
+    expect(second.event.sender.send.mock.calls).toEqual(send.mock.calls)
+    ctx.emit('oplog/changed', 'project:p')
+    vi.advanceTimersByTime(999)
+    expect(send).toHaveBeenCalledTimes(7)
+    vi.advanceTimersByTime(1)
+    expect(send).toHaveBeenCalledTimes(8)
+  } finally {
+    stopDevice()
+    vi.useRealTimers()
+  }
+})
+
+it('drops undelivered state notices when the bridge disconnects', async () => {
+  vi.useFakeTimers()
+  const { ctx, first } = setup(false)
+  try {
+    ctx.emit('oplog/changed', 'global')
+    await cleanup()
+    cleanup = async () => {}
+    vi.advanceTimersByTime(1_000)
+    expect(first.event.sender.send).not.toHaveBeenCalled()
+  } finally {
+    vi.useRealTimers()
   }
 })
 
