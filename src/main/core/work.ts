@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, scopeExpansion, scopePathList, suggestedScopeFiles, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
 import { readText } from './task-files'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6897,6 +6897,7 @@ export class Work extends Service {
           if (searched?.status !== 'In progress' || searched.agentId !== agent.id || searched.attempt?.runId !== attempt.runId
             || !this.ctx.projects.owns(searched)) return
           let notice: string
+          const dropped = request.dropped?.length ? '\n\nDropped common names ' + request.dropped.join(', ') + '.' : ''
           if ('error' in request || searched.scopeRetried) {
             notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
           } else {
@@ -6913,20 +6914,25 @@ export class Work extends Service {
             const checked = settings && scopeExpansion(added, worktree, current.files ?? [], settings)
             const sameTask = reviewSource(current) === reviewSource(scopeTask) && reviewScopeBasis(current) === reviewScopeBasis(scopeTask)
             if (decision.needed && tree === before && sameTask && !current.scopeRetried && checked && !('error' in checked)) {
-              const existing = current.files?.length ? current.files : suggestedScopeFiles(current.prompt, worktree, settings)
               this.ctx.projects.record(taskId, {
-                files: [...new Set([...existing, ...checked.added])], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
+                files: scopeWithAdditions(current, checked.added, worktree, settings),
+                scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
               })
               run.retryBuild = true
-              this.say(current, `Sparky added ${added.join(', ')} to the allowed files and queued one retry. ${decision.reason}`)
+              this.say(current, `Sparky added ${added.join(', ')} to the allowed files and queued one retry. ${decision.reason}` + dropped)
               return
             }
             const reason = !sameTask || tree !== before ? 'The task or its work changed while Sparky checked the request.'
               : checked && 'error' in checked ? checked.error : decision.reason
             notice = `The builder requested ${scopePathList(added)}. ${reason}`
           }
+          notice += dropped
           const held = this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: FILE_SCOPE_NOTICE + notice, result: answer.trim() })
-          this.ctx.get('coordinator')?.ask(held, FILE_SCOPE_NOTICE.trim(), undefined, notice)
+          const action = 'error' in request && request.builderFiles !== undefined ? {
+            kind: 'add-builder-files' as const, label: "Add only the builder's files", files: request.builderFiles,
+            revision: this.ctx.projects.planningRevision(scopeTask),
+          } : undefined
+          this.ctx.get('coordinator')?.ask(held, FILE_SCOPE_NOTICE.trim(), action, notice)
           this.say(held, notice)
           return
         }
