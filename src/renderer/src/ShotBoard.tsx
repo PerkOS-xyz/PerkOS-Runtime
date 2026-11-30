@@ -6,7 +6,7 @@ import { waitingBuildLine } from '../../shared/build-version'
 import { sparkyStatus, statusText } from '../../shared/sparky-status'
 import { needsYou } from '../../shared/needs-you'
 import { connectionRetryNotice } from '../../shared/runtime-exits'
-import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_CARD_CONFLICT, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
+import { BLOCKED_PROOF_NOTICE, CHECKS_WITHOUT_CHANGE, FILE_SCOPE_NOTICE, MERGE_CARD_CONFLICT, MERGE_TURN_TIMED_OUT } from '../../shared/review-exits'
 import { RailProjects } from './work/RailProjects'
 import { AppShell } from './AppShell'
 import { ProjectChat } from './work/ProjectChat'
@@ -248,6 +248,8 @@ if (questionShot) messages.push({
   action: { kind: 'keep-latest', label: 'Keep this computer on the latest Runtime', nodeId: 'linked-builder' },
 })
 if (notificationsShot) {
+  Object.assign(tasks[4]!, { result: 'Ready for your decision.', dispatchState: undefined })
+  Object.assign(tasks[5]!, { result: 'Ready for your decision.', reviewNotice: undefined })
   Object.assign(messages[0]!, {
     text: 'Stopped after 3 reviewer rounds',
     detail: 'The reviewer asked for a capture of the full project board.',
@@ -266,21 +268,25 @@ if (notificationsShot) {
   })
   messages.push({ ...messages[0]!, id: 'handled', ok: true, answer: 'Sparky retried the release checks.' })
 }
-let attention = needsYou(project, tasks, messages)
 if (idleShot) {
-  tasks[0]!.parents = [tasks[4]!.id]
-  Object.assign(tasks[1]!, { status: 'Backlog', parents: [tasks[4]!.id] })
+  const parent = idleBuildersShot && !blockedWaitsShot ? tasks[2]! : tasks[4]!
+  tasks[0]!.parents = [parent.id]
+  Object.assign(tasks[1]!, { status: 'Backlog', parents: [parent.id] })
   Object.assign(tasks[5]!, { dispatchState: 'awaiting_merge', reviewNotice: undefined })
 }
 if (blockedWaitsShot) {
   Object.assign(tasks[4]!, { code: 'TASK-797', name: 'Update the build scope', status: 'Backlog',
-    dispatchState: 'held', error: 'The builder needs more files.' })
+    dispatchState: 'held', error: FILE_SCOPE_NOTICE + 'The builder needs more files.' })
   Object.assign(tasks[2]!, { status: 'Backlog', parents: [tasks[0]!.id] })
   Object.assign(tasks[5]!, { status: 'Backlog', dispatchState: undefined, parents: [tasks[2]!.id] })
-  attention = needsYou(project, tasks, messages, { includeLargeBlockers: true })
 }
-if (idleBuildersShot) project.merger = { nodeId: 'merge', agentId: agents[0]!.id, name: agents[0]!.name }
-const idle = idleShot ? explainBuilderIdle([{ project, tasks }], [
+if (idleBuildersShot) {
+  project.merger = { nodeId: 'merge', agentId: agents[0]!.id, name: agents[0]!.name }
+  if (!blockedWaitsShot) tasks.push({ ...tasks[0]!, id: 'idle-builder-wait', code: 'TASK-71', name: 'Check the release notes', parents: [],
+    waitNotice: 'Waits: every builder slot is taken (2 of 2 working)' })
+}
+const attention = needsYou(project, tasks, messages)
+const idle = idleShot ? explainBuilderIdle([{ project, tasks, messages }], [
   { id: 'demo', online: true, used: 0, allowed: 3, queued: 0 },
 ], 'demo') : undefined
 if (waitShot) {
