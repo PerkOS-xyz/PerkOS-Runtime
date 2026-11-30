@@ -179,7 +179,7 @@ export const journalEvents = {
   'scheduler.slot_wait': ['limit', 'running', 'queued'],
   'size.declined': [],
   'size.measured': ['chars', 'lines', 'files', 'maxLines', 'maxChars', 'over'],
-  'sync.finished': ['kind', 'peerNodeId', 'pulled', 'pushed', 'merged', 'refused', 'conflicts', 'failed', 'durationMs'],
+  'sync.finished': ['kind', 'peerNodeId', 'pulled', 'pushed', 'merged', 'known', 'refused', 'refusedBy', 'conflicts', 'failed', 'durationMs'],
   'task.approved': [],
   'task.closed_empty': ['reason'],
   'task.code_repeated': ['repeated'],
