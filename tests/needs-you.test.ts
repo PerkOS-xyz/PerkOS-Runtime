@@ -69,17 +69,18 @@ it.each([
     task('first', { status: 'Backlog', parents: [blocker.id] }),
     task('second', { status: 'Backlog', parents: [blocker.id, 'first'] }),
     task('third', { status: 'Backlog', parents: ['second'] }),
+    task('fourth', { status: 'Backlog', parents: ['third'] }),
     task('done', { status: 'Done', parents: [blocker.id] }),
     task('free', { status: 'Backlog', parents: ['done'] }),
   ]
   const board = [older, blocker, ...waits]
   expect(needsYou(project, board, [], { includeHeld: true }).map(item => [item.taskId, item.reason, item.waitingTasks])).toEqual([
-    ['blocker', `${reason} · 3 tasks wait behind it`, 3], ['older', 'Ready for your review', undefined],
+    ['blocker', `${reason} · 4 tasks wait behind it`, 4], ['older', 'Ready for your review', undefined],
   ])
   const input = { projectId: 'p', projectName: 'Project', self: 'local', hub: true, messages: [] }
   expect(waitingNotice({ ...input, tasks: board })).toMatchObject({
     taskIds: ['blocker', 'older'], items: [{ id: 'blocker', kind: noticeKind }, { id: 'older', kind: 'review' }],
-    notice: { body: 'TASK-7 blocker · 3 tasks wait behind it.' },
+    notice: { body: 'TASK-7 blocker · 4 tasks wait behind it.' },
   })
   expect(waitingNotice({ ...input, tasks: [blocker, waits[0]!] }).notice?.body).toBe(`${reason} · 1 task waits behind it`)
 })

@@ -5,6 +5,7 @@ import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/re
 import { APP_OWNS_GIT, beyondAnAgent, stripGitInstructions } from '../../shared/auto-run-check'
 import { cycleTasks, pastCycleLine } from '../../shared/cycles'
 import { type Asking, BY_ITSELF } from '../../shared/initiator'
+import { fileWaits, statedWait, statedWaitReason, waitNote, waitReasons } from '../../shared/file-waits'
 /**
  * The `plans` service: a project's plan as shared data. Sparky drafts it from
  * the project's goal, its board and the agents every computer announces (see
@@ -58,8 +59,10 @@ function readPlanTask(value: unknown): PlanTask | undefined {
   if (id === '' || name === '') return undefined
   const priority = field(value, 'priority')
   const deps = field(value, 'deps')
+  const reasons = waitReasons(field(value, 'waitReasons'), 1200)
   const files = field(value, 'files')
   const optional: Partial<PlanTask> = {}
+  if (Object.keys(reasons).length > 0) optional.waitReasons = reasons
   for (const key of ['ownerNode', 'ownerName', 'agentId', 'agentName'] as const) {
     const each = text(field(value, key), 200)
     if (each !== '') optional[key] = each
@@ -88,7 +91,10 @@ export function cleanPlanTasks(tasks: readonly unknown[]): PlanTask[] {
     const task = readPlanTask(value)
     if (task === undefined || kept.some(each => each.id === task.id) || kept.length >= MOST_TASKS) continue
     const before = new Set(kept.map(each => each.id))
-    kept.push({ ...task, deps: [...new Set(task.deps)].filter(id => before.has(id)) })
+    const deps = [...new Set(task.deps)].filter(id => before.has(id))
+    const reasons = Object.entries(task.waitReasons ?? {}).filter(([id]) => deps.includes(id))
+    const { waitReasons: _reasons, ...rest } = task
+    kept.push({ ...rest, deps, ...(reasons.length > 0 && { waitReasons: Object.fromEntries(reasons) }) })
   }
   return kept
 }
@@ -127,9 +133,10 @@ export function planPrompt(input: { project: Project; business: string; board: A
     APP_OWNS_GIT,
     'The plan holds no task that publishes or releases anything to a server: the person does that after the merge.',
     'List the repository-relative files where each task starts its changes in files (use [] if unknown). The app adds importing files and related tests from the project folder.',
+    'The app orders tasks that share files. In "needs", map an earlier task key to the exact words that say this task needs its result. Quote the person’s request, or the project goal when there is no request. Omit entries for sequence, numbered lists and block order.',
     partSizeLine(project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES, project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF),
     'Reply with JSON only, no other text, in this form:',
-    '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"after":[],"agent":"agent name","computer":"computer name"}]}',
+    '{"tasks":[{"key":"t1","name":"short title","prompt":"what to do and what to hand back","acceptance":"what must be true when it is done","priority":"High","files":["path of each file the task changes"],"needs":{},"agent":"agent name","computer":"computer name"}]}',
   ].filter(part => part !== '').join('\n\n')
 }
 
@@ -140,9 +147,11 @@ export function planPrompt(input: { project: Project; business: string; board: A
  * @param roster - the computers and their agents that may take the tasks.
  * @param selfId - this computer, the one tried first for an agent named without a computer.
  * @param notes - collects explanations for any changes made to the draft.
+ * @param request - the person's wording for dependencies on another task's result.
+ * @param expand - includes related files in each task's scope before comparing them.
  * @returns the plan's tasks.
  */
-export function readDraft(reply: string, roster: readonly RosterNode[], selfId: string, notes: string[] = []): PlanTask[] {
+export function readDraft(reply: string, roster: readonly RosterNode[], selfId: string, notes: string[] = [], request = '', expand = (files: string[]) => files): PlanTask[] {
   const start = reply.indexOf('{')
   const end = reply.lastIndexOf('}')
   let parsed: unknown
@@ -171,7 +180,7 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
       prompt: text(field(item, 'prompt'), 8000),
       acceptance: text(field(item, 'acceptance'), 4000),
       priority: field(item, 'priority'),
-      after: field(item, 'after'),
+      needs: waitReasons(field(item, 'needs')),
       files: field(item, 'files'),
       ...(owner === undefined ? {} : { ownerNode: owner.nodeId, ownerName: owner.name }),
       ...(assigned === undefined ? {} : { agentId: assigned.id, agentName: assigned.name }),
@@ -184,9 +193,23 @@ export function readDraft(reply: string, roster: readonly RosterNode[], selfId: 
     notes.push(`Sparky omitted “${task.name}” because it asked for ${problems.map(problem => problem.what).join(' and ')}.`)
     return []
   })
-  const ids = new Map(doable.map(task => [task.key, task.id]))
-  return cleanPlanTasks(doable.map(({ key: _key, after, ...task }) => ({ ...task, deps: Array.isArray(after) ? after.flatMap(key => (typeof key === 'string' && ids.has(key) ? [ids.get(key) as string] : [])) : [] })))
-    .map(task => ({ ...task, files: task.files?.filter(file => !same(file, 'path of each file the task changes')) }))
+  const keys = new Map<string, string>(doable.map(task => [task.id, task.key]))
+  const needs = new Map<string, Record<string, string>>(doable.map(task => [task.id, task.needs]))
+  const kept: PlanTask[] = []
+  for (const task of cleanPlanTasks(doable)) {
+    const files = expand((task.files ?? []).filter(file => !same(file, 'path of each file the task changes')))
+    const overlaps = new Map(fileWaits(files, kept).map(({ id, file }) => [id, file]))
+    const reasons = kept.flatMap(parent => {
+      const file = overlaps.get(parent.id)
+      const quote = needs.get(task.id)?.[keys.get(parent.id)!]
+      const why = file !== undefined ? 'both change `' + file + '`.'
+        : typeof quote === 'string' && statedWait(quote, request) ? statedWaitReason(quote) : undefined
+      return why === undefined ? [] : [[parent.id, 'Waits for ' + parent.name + ': ' + why] as const]
+    })
+    kept.push({ ...task, files, deps: reasons.map(([id]) => id),
+      ...(reasons.length > 0 && { waitReasons: Object.fromEntries(reasons) }) })
+  }
+  return kept
 }
 
 export class Plans extends Service {
@@ -264,8 +287,7 @@ export class Plans extends Service {
     const board = cycleTasks(project, allTasks).map(task => ({ name: task.name, status: task.status, code: task.code }))
     const reply = await this.ctx.work.consult(planPrompt({ project, business, board, computers, brief, pastFinished: pastCycleLine(project, allTasks) }), options.signal)
     const notes: string[] = []
-    const expand = taskScope(project.folder)
-    const tasks = readDraft(reply, roster, self.id, notes).map(task => ({ ...task, files: expand(task.files ?? []) }))
+    const tasks = readDraft(reply, roster, self.id, notes, brief || project.goal, taskScope(project.folder))
     const id = randomUUID()
     this.ctx.oplog.write(projectScope(projectId), PLAN, id, { state: 'plan_proposed', tasks, ...(notes.length > 0 ? { notes } : {}), byName: self.name, createdAt: Date.now() })
     this.ctx.oplog.write(projectScope(projectId), PROJECT, projectId, { planId: id, phase: 'planning' })
@@ -304,6 +326,7 @@ export class Plans extends Service {
       this.ctx.db.transaction(() => {
         plan.tasks.forEach((task, index) => {
           if (this.ctx.oplog.get(scope, TASK, task.id) !== undefined) return
+          const reasons = Object.values(task.waitReasons ?? {}).join('\n')
           this.ctx.oplog.write(scope, TASK, task.id, {
             cycleId: this.ctx.projects.currentCycleId(projectId),
             name: task.name,
@@ -313,6 +336,7 @@ export class Plans extends Service {
             ...(task.acceptance === '' ? {} : { acceptance: task.acceptance }),
             ...(task.files?.length ? { files: task.files } : {}),
             ...(task.deps.length === 0 ? {} : { parents: task.deps }),
+            ...(reasons === '' ? {} : { notes: [waitNote(task.id, reasons, plan.createdAt + index)] }),
             ...(task.ownerNode === undefined ? {} : { ownerNode: task.ownerNode, ownerName: task.ownerName ?? 'Another computer' }),
             ...(task.agentId === undefined ? {} : { agentId: task.agentId, agentName: task.agentName ?? 'An agent' }),
             // From the plan, not the clock: the same on every computer that approves it.
