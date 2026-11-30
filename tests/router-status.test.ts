@@ -89,9 +89,12 @@ it('reports a command refusal only inside the affected project’s router status
   const other = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Other project' })
   const builder = ctx.bots.create({ ...agent, name: 'Builder' })
   ctx.bots.observeCommand(builder.id, 'denied', refused.id)
+  await expect.poll(() => ctx.router.status().projects).toMatchObject({
+    [refused.id]: { folder: true }, [other.id]: { folder: true },
+  })
   const status = ctx.router.status()
-  const availability = (project: typeof refused) => buildAvailability(status.nodeId, {
-    project, statuses: { [status.nodeId]: status }, board: [], now: status.at, promised: {},
+  const availability = (project: typeof refused, report = status) => buildAvailability(report.nodeId, {
+    project, statuses: { [report.nodeId]: report }, board: [], now: report.at, promised: {},
   })
   expect(status.builders).toEqual([expect.objectContaining({ id: builder.id, free: true })])
   expect(availability(refused).reason).toBe('no builder')
@@ -101,6 +104,12 @@ it('reports a command refusal only inside the affected project’s router status
   const expiry = status.projects[refused.id]?.builderExclusions?.[builder.id]?.until
   expect(expiry).toBeDefined()
   expect(routerBuilderExclusionLines(refused, status, expiry)).toEqual([])
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(expiry!)
+  try {
+    const refreshed = ctx.router.status()
+    expect(availability(refused, refreshed).builders?.map(bot => bot.id)).toEqual([builder.id])
+    expect(routerBuilderExclusionLines(refused, refreshed)).toEqual([])
+  } finally { clock.mockRestore() }
 })
 
 it.each([false, true])('explains an incompatible existing assignment when router moves are %s', async moves => {
@@ -159,6 +168,9 @@ it('reports the builder slots, queue, availability and last finish across busine
   await expect.poll(() => finish, { timeout: 5_000 }).toBeTypeOf('function')
   ctx.work.start(queued.id)
 
+  await expect.poll(() => ctx.router.status().projects).toMatchObject({
+    [project.id]: { folder: true }, [other.id]: { folder: true },
+  })
   const status = ctx.router.status()
   const self = ctx.nodes.self()
   expect(status).toMatchObject({ version: ROUTING_VERSION, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
@@ -182,7 +194,7 @@ it('reports the builder slots, queue, availability and last finish across busine
   expect(idleSince).toBeLessThanOrEqual(Date.now())
 })
 
-it('reports the review hold and whether the project folder exists', async () => {
+it('reports the review hold and whether the project folder exists', { timeout: 10_000 }, async () => {
   await core()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project' })
   const folder = join(dataDir, 'project')
@@ -190,9 +202,26 @@ it('reports the review hold and whether the project folder exists', async () => 
   ctx.projects.setReviewLimit(project.id, 1)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Review me' })
   ctx.projects.record(task.id, { status: 'Review' })
-  expect(ctx.router.status().projects[project.id]).toMatchObject({ folder: true, held: true, builders: [] })
+  await expect.poll(() => ctx.router.status().projects[project.id]).toEqual({ folder: true, held: true, builders: [], builderExclusions: {} })
   rmSync(folder, { recursive: true })
-  expect(ctx.router.status().projects[project.id]).toMatchObject({ folder: false, held: true, builders: [] })
+  await expect.poll(() => ctx.router.status().projects[project.id], { timeout: 7_000 })
+    .toEqual({ folder: false, held: true, builders: [], builderExclusions: {} })
+})
+
+it('answers linked status from cached projects, folders and review holds', async () => {
+  await core()
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Linked project' })
+  const status = createApi(ctx, peer).handlers['router.status']!
+  await expect.poll(() => status()).toMatchObject({ projects: { [project.id]: { folder: true, held: false } } })
+  const board = vi.spyOn(ctx.projects, 'board')
+  const folder = vi.spyOn(ctx.projects, 'readyFolder')
+  const projects = vi.spyOn(ctx.projects, 'list')
+  for (let index = 0; index < 50; index++) {
+    expect(status()).toMatchObject({ projects: { [project.id]: { folder: true, held: false } } })
+  }
+  expect(board).not.toHaveBeenCalled()
+  expect(folder).not.toHaveBeenCalled()
+  expect(projects).not.toHaveBeenCalled()
 })
 
 it('reports only the CPU measurement and timestamp from the latest load sample', async () => {
@@ -202,7 +231,7 @@ it('reports only the CPU measurement and timestamp from the latest load sample',
     at: Date.now(), cpuBusy: 38, loadAverage: [1, 2, 3] as [number, number, number], cores: 4,
     memoryUsedBytes: 1024, memoryFreePercent: 60, work: ctx.work.load(),
   }
-  vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest, series: [latest] })
+  vi.spyOn(ctx.nodeLoad, 'latest', 'get').mockReturnValue(latest)
   expect(ctx.router.status().load).toEqual({ at: latest.at, cpuBusy: 38 })
 })
 

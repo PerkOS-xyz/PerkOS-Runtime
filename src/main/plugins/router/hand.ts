@@ -1,11 +1,11 @@
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, Task } from '../../../shared/contract'
+import type { Bot, Project, Task } from '../../../shared/contract'
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
 import { buildAgentExclusion, buildNodeExclusion, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
-import { waitingFor } from '../../../shared/tasks'
+import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
@@ -23,6 +23,9 @@ interface HandoverTarget {
   agentId?: string
   agentName?: string
 }
+
+const FOLDER_REFRESH_MS = 5_000
+type FolderStatus = { ready: boolean; probe?: AbortController }
 
 interface HandoverWhy {
   rule: string
@@ -43,6 +46,9 @@ export function journalHandover(ctx: Context, taskId: string, task: Task | undef
 
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
+  private readonly projectSettings = new Map<string, Project>()
+  private readonly reviewHolds = new Map<string, { tasks: Task[]; held: boolean }>()
+  private readonly folders = new Map<string, FolderStatus>()
 
   private readonly look: RouterLook
 
@@ -54,6 +60,57 @@ export class RouterHand extends Service {
     this.settingsFile = join(dataDir, 'router-settings.json')
     const saved = readJson(this.settingsFile, {}) as { takes?: boolean } | null
     this.acceptingTasks = saved?.takes !== false
+    for (const project of ctx.projects.list()) {
+      this.projectSettings.set(project.id, project)
+      this.updateReviewHold(project, ctx.projects.board(project.id))
+      this.folders.set(project.id, { ready: ctx.projects.readyFolder(project.id) !== undefined })
+    }
+    ctx.on('tasks/changed', (id, tasks) => {
+      const project = this.projectSettings.get(id)
+      if (project && this.reviewHolds.get(id)?.tasks !== tasks) this.updateReviewHold(project, tasks)
+    }, { prepend: true })
+    ctx.on('projects/changed', projects => {
+      const ids = new Set(projects.map(project => project.id))
+      for (const id of this.projectSettings.keys()) if (!ids.has(id)) {
+        this.projectSettings.delete(id)
+        this.reviewHolds.delete(id)
+        this.folders.get(id)?.probe?.abort()
+        this.folders.delete(id)
+      }
+      for (const project of projects) {
+        const previous = this.projectSettings.get(project.id)
+        this.projectSettings.set(project.id, project)
+        if (previous?.reviewLimit !== project.reviewLimit) {
+          this.updateReviewHold(project, this.reviewHolds.get(project.id)?.tasks ?? [])
+        }
+        if (!previous || previous.folder !== project.folder) {
+          this.folders.get(project.id)?.probe?.abort()
+          this.folders.set(project.id, { ready: false })
+        }
+      }
+    }, { prepend: true })
+    ctx.on('projects/folder', id => {
+      this.folders.get(id)?.probe?.abort()
+      if (!this.projectSettings.has(id)) return
+      const folder = { ready: false }
+      this.folders.set(id, folder)
+      void this.refreshFolder(id, folder)
+    })
+    ctx.effect(() => {
+      let refreshing = false
+      const timer = setInterval(async () => {
+        if (refreshing) return
+        refreshing = true
+        try {
+          for (const [id, folder] of this.folders) await this.refreshFolder(id, folder)
+        } finally { refreshing = false }
+      }, FOLDER_REFRESH_MS).unref()
+      return () => {
+        clearInterval(timer)
+        for (const folder of this.folders.values()) folder.probe?.abort()
+        this.folders.clear()
+      }
+    })
     this.look = startLook(() => this.status())
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
@@ -64,6 +121,22 @@ export class RouterHand extends Service {
       }
       working = current
     })
+  }
+
+  private updateReviewHold(project: Project, tasks: Task[]): void {
+    this.reviewHolds.set(project.id, { tasks, held: reviewHold(project, tasks).held })
+  }
+
+  private async refreshFolder(id: string, folder: FolderStatus): Promise<void> {
+    if (folder.probe !== undefined) return
+    const probe = new AbortController()
+    folder.probe = probe
+    try {
+      folder.ready = await this.ctx.projects.checkRoutingFolder(id, probe.signal)
+    } catch (error) {
+      folder.ready = false
+      if (!probe.signal.aborted) this.ctx.get('log')?.error('router.look', 'hand.ts refreshFolder', error)
+    } finally { folder.probe = undefined }
   }
 
   private builder(bot: Bot): RouterStatus['builders'][number] {
@@ -139,7 +212,7 @@ export class RouterHand extends Service {
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
     if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
-    if ((waitingFor(projects.board(project.id)).get(taskId)?.length ?? 0) > 0) return refuse('waiting for a parent')
+    if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
     if (task.pin !== undefined) return refuse('pinned')
     if (task.placement !== undefined) return refuse('awaiting placement')
     if (!work.canRebalance(task)) return refuse('started before')
@@ -199,8 +272,8 @@ export class RouterHand extends Service {
   status(): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
-    const { limit, running, setting, hold, load, cores } = work.builderStatus()
-    const latest = this.ctx.get('nodeLoad')?.read().latest
+    const { limit, running, queued, setting, hold, load, cores } = work.builderStatus()
+    const latest = this.ctx.get('nodeLoad')?.latest
     const bots = this.ctx.bots.list()
     const byBusiness = new Map(this.ctx.orgs.list().map(org => [org.id, buildersFor(bots, org.id).candidates.map(bot => bot.id)]))
     const builderIds = new Set([...byBusiness.values()].flat())
@@ -219,14 +292,14 @@ export class RouterHand extends Service {
       ...(load === undefined ? {} : { builderLoad: { load, cores } }),
       ...(hold === undefined ? {} : { hold }),
       working: running,
-      queued: work.load().queued,
+      queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
       builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
-      projects: Object.fromEntries(this.ctx.projects.list().map(project => {
+      projects: Object.fromEntries([...this.projectSettings.values()].map(project => {
         const { candidates, exclusions } = projectBuilders(this.ctx, project, true)
         return [project.id, {
-          folder: this.ctx.projects.readyFolder(project.id) !== undefined,
-          held: reviewHold(project, this.ctx.projects.board(project.id)).held,
+          folder: this.folders.get(project.id)?.ready === true,
+          held: this.reviewHolds.get(project.id)?.held === true,
           // The router applies its copy of the shared project exclusions, even to status from older peers.
           builders: candidates.map(bot => bot.id),
           builderExclusions: Object.fromEntries(exclusions),

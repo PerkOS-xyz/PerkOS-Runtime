@@ -21,7 +21,7 @@ import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { buildAgentExclusion, buildNodeExclusion, BUILD_NODE_EXCLUDED, neverStarted } from '../../shared/routing'
-import { waitingFor } from '../../shared/tasks'
+import { waitingFor, waitingForTask } from '../../shared/tasks'
 
 export { waitingFor }
 import type {} from './nodes'
@@ -39,6 +39,7 @@ const SETTLE_MS = 300
 /** A look every so often, besides the changes that start one. */
 const EVERY_MS = 60_000
 const PREREQUISITE_RETRY_MS = 5_000
+const SLOT_WAIT = 'Waits: every builder slot is taken'
 const RANK: Record<TaskPriority, number> = { High: 0, Medium: 1, Low: 2 }
 
 export class Scheduler extends Service {
@@ -206,7 +207,7 @@ export class Scheduler extends Service {
       || (commandRetry
         ? current.status !== task.status || current.dispatchState !== task.dispatchState || current.attempt?.runId !== task.attempt?.runId
         : current.dispatchState !== undefined)
-      || (waitingFor(this.ctx.projects.board(project.id)).get(task.id)?.length ?? 0) > 0
+      || waitingForTask(current, id => this.ctx.projects.task(id, project.id)).length > 0
       || (chosen.computer.id !== self.id && ((!commandRetry && currentProject.router?.moves === true)
         || !this.ctx.nodes.list().some(node => node.id === chosen.computer.id && node.state === 'online')))
       || buildNodeExclusion(currentProject, chosen.computer.id) !== undefined
@@ -243,11 +244,10 @@ export class Scheduler extends Service {
         : current.ownerNode !== self || (current.pin !== undefined && current.pin.nodeId !== self))) return false
       if (free > 0) return true
       const occupied = capacity.limit - free
-      const headline = 'Waits: every builder slot is taken'
       const project = this.ctx.projects.project(task.projectId)
       const notes = project === undefined ? '' : projectBuilders(this.ctx, project).notes
-      const waitNotice = `${headline} (${occupied} of ${capacity.limit} working)` + (notes === '' ? '' : ' ' + notes)
-      if (current.waitNotice !== waitNotice && (bound || current.waitNotice === undefined || current.waitNotice.startsWith(headline))) {
+      const waitNotice = `${SLOT_WAIT} (${occupied} of ${capacity.limit} working)` + (notes === '' ? '' : ' ' + notes)
+      if (current.waitNotice !== waitNotice && (bound || current.waitNotice === undefined || current.waitNotice.startsWith(SLOT_WAIT))) {
         this.ctx.projects.record(task.id, { waitNotice })
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
@@ -260,12 +260,15 @@ export class Scheduler extends Service {
     for (const project of projects) {
       if (this.disposed) break
       const bound = this.ctx.projects.boardColumns(project.id) !== undefined
-      if (!updating && !bound) for (const task of this.ctx.projects.board(project.id)) {
+      let board = this.ctx.projects.board(project.id)
+      let checkedPin = false
+      if (!updating && !bound) for (const task of board) {
         if (task.ownerNode !== self || task.pin === undefined || task.pin.nodeId === self
           || !['Backlog', 'In progress'].includes(task.status) || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const node = this.ctx.get('roster')?.list().find(each => each.nodeId === task.pin!.nodeId)
         const agent = node?.agents.find(each => each.id === task.pin!.agentId)
         if (agent !== undefined && (cannotRunCommands(agent, project.id) || !supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels))) continue
+        checkedPin = true
         if (!await this.ctx.projects.computerFolderReady(project.id, task.pin.nodeId)
           || this.ctx.work.states().some(run => run.taskId === task.id)) continue
         const from = { ownerNode: task.ownerNode, agentId: task.agentId }
@@ -274,7 +277,7 @@ export class Scheduler extends Service {
         this.ctx.projects.returnToPin(task.id, to)
         this.ctx.get('log')?.write('info', 'task.returned_to_pin', { projectId: project.id, taskId: task.id, data: { task: task.id, from, to } })
       }
-      const board = this.ctx.projects.board(project.id)
+      if (checkedPin) board = this.ctx.projects.board(project.id)
       const local = (task: Task) => bound ? this.ctx.projects.owns(task) : task.ownerNode === self
       const waitingHere = board.filter(task => local(task) && (task.status === 'Backlog'
         || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
@@ -337,9 +340,11 @@ export class Scheduler extends Service {
       const eligible = board.filter(task => local(task) && task.status === 'Backlog' && task.dispatchState === undefined)
       const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
+      const byId = new Map(board.map(task => [task.id, task]))
+      const findParent = (id: string) => byId.get(id)
       for (const task of eligible) {
         const heldBy = (waiting.get(task.id)?.length ?? 0) > 0 ? 'parents' : hold.held ? 'review-limit' : updating ? 'updating' : undefined
-        this.ctx.work.noteReady(task, heldBy, board)
+        this.ctx.work.noteReady(task, heldBy, findParent)
       }
       if (hold.held && !this.holding.has(project.id)) {
         this.holding.set(project.id, { at: Date.now(), log: this.ctx.get('log') })
@@ -395,7 +400,7 @@ export class Scheduler extends Service {
           }
           const hasSlot = slotAvailable(task, current)
           const assigned = this.ctx.work.assignedAgent(current)
-          if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', board)
+          if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', findParent)
           if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
           const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true) : current
           const agentId = assigned ?? picked.agentId
@@ -405,8 +410,17 @@ export class Scheduler extends Service {
           const agent = this.ctx.bots.get(agentId ?? '')
           if (cannotRunCommands(agent, project.id)) continue
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
-            this.ctx.work.noteReady(task, 'no-free-agent', board)
-            if (agentId === undefined) continue
+            this.ctx.work.noteReady(task, 'no-free-agent', findParent)
+            if (agentId === undefined) {
+              if (hasSlot && picked.waitNotice?.startsWith(SLOT_WAIT)) {
+                const latest = this.ctx.projects.task(task.id)
+                if (latest?.ownerNode === self && latest.status === 'Backlog' && latest.dispatchState === undefined
+                  && latest.agentId === undefined && latest.waitNotice === picked.waitNotice) {
+                  this.ctx.projects.record(task.id, { waitNotice: null })
+                }
+              }
+              continue
+            }
             if (await this.rebalance(task, project, reserved)) {
               const moved = this.ctx.projects.task(task.id)!
               if (moved.ownerNode === self && slotAvailable(moved)) {

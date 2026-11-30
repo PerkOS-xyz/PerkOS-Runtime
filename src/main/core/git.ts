@@ -714,10 +714,9 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
 /** Identify the configured repository without contacting its origin or running repository programs. */
 export function folderRepository(folder: string): { origin: string; common: string } | undefined {
   try {
-    const top = realpathSync(folder)
-    if (!statSync(top).isDirectory() || topOf(top) !== top || tieOf(top) === 'elsewhere') return
-    const layout = gitLayout(top)
-    if (layout === undefined) return
+    const checkout = repositoryRoot(folder)
+    if (checkout === undefined) return
+    const { top, common } = checkout
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
     const read = (...args: string[]) => execFileSync(gitBinary(), args, {
       cwd: top, env, encoding: 'utf8', timeout: 2_000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
@@ -725,10 +724,39 @@ export function folderRepository(folder: string): { origin: string; common: stri
     if (realpathSync(read('rev-parse', '--show-toplevel')) !== top) return
     const url = read('config', '--local', '--includes', '--get', 'remote.origin.url')
     if (!url) return
-    const address = originAddress(url, top)
-    if (address === undefined) return
-    const origin = address.repo === undefined ? address.url : 'github.com/' + address.repo.toLowerCase()
-    return { origin: createHash('sha256').update(origin).digest('hex'), common: layout.common }
+    const origin = originFingerprint(url, top)
+    if (origin !== undefined) return { origin, common }
+  } catch { // Silent: inaccessible folders and unreadable Git metadata are treated as unready.
+    return undefined
+  }
+}
+
+function repositoryRoot(folder: string): { top: string; common: string } | undefined {
+  const top = realpathSync(folder)
+  if (!statSync(top).isDirectory() || topOf(top) !== top || tieOf(top) === 'elsewhere') return
+  const layout = gitLayout(top)
+  if (layout !== undefined) return { top, common: layout.common }
+}
+
+function originFingerprint(url: string, top: string): string | undefined {
+  const address = originAddress(url, top)
+  if (address === undefined) return
+  const origin = address.repo === undefined ? address.url : 'github.com/' + address.repo.toLowerCase()
+  return createHash('sha256').update(origin).digest('hex')
+}
+
+/** Verify an origin in the background for status reporting. */
+export async function checkFolderOrigin(folder: string, signal: AbortSignal): Promise<string | undefined> {
+  try {
+    const checkout = repositoryRoot(folder)
+    if (checkout === undefined || signal.aborted) return
+    const { top } = checkout
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+    const read = (args: string[]) => run(gitBinary(), args, top, 2_000, env, signal, 64 * 1024)
+    const root = await read(['rev-parse', '--show-toplevel'])
+    if (root.code !== 0 || realpathSync(root.stdout.trim()) !== top) return
+    const url = await read(['config', '--local', '--includes', '--get', 'remote.origin.url'])
+    if (url.code === 0 && url.stdout.trim()) return originFingerprint(url.stdout.trim(), top)
   } catch { // Silent: inaccessible folders and unreadable Git metadata are treated as unready.
     return undefined
   }
@@ -1235,6 +1263,7 @@ function readPullRequest(output: string): GitPullRequest | undefined {
       ? {
           number: value['number'], url: value['url'], state: String(value['state'] ?? 'OPEN'), title: String(value['title'] ?? ''),
           mergedAt: typeof value['mergedAt'] === 'string' ? value['mergedAt'] : null,
+          baseRefName: typeof value['baseRefName'] === 'string' ? value['baseRefName'] : undefined,
           headRefOid: typeof value['headRefOid'] === 'string' ? value['headRefOid'] : undefined,
           mergedBy: typeof mergedBy?.login === 'string' ? mergedBy.login : null,
         }
@@ -1261,7 +1290,7 @@ export async function gitPullRequest(folder: string): Promise<GitPullRequest | u
  */
 export async function gitPullRequestAt(folder: string, ref: string): Promise<GitPullRequest | undefined> {
   ensureFolder(folder)
-  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], folder, NETWORK_MS)
+  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid,baseRefName'], folder, NETWORK_MS)
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
@@ -1985,55 +2014,142 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
  * Take a clean task worktree away. The branch stays unless asked: it may hold work not pushed yet.
  * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
  */
-export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
-  const { repoPath, worktreePath, branch, deleteBranch = false } = options
+export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean; beforeRemove?: () => Promise<boolean> }): Promise<boolean> {
+  const { repoPath, worktreePath, branch, deleteBranch = false, beforeRemove } = options
   ensureFolder(repoPath)
-  await serialized(repoPath, async () => {
-    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+  return serialized(repoPath, async () => {
+    if (beforeRemove && !await beforeRemove()) return false
+    const removed = await git(repoPath, ['worktree', 'remove', '--', worktreePath])
+    if (beforeRemove) {
+      if (removed.code !== 0) throw failure(removed, 'Git could not remove the worktree.')
+      return true
+    }
     // A folder already gone is fine; prune below clears git's record of it.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
     await git(repoPath, ['worktree', 'prune'])
     if (deleteBranch && branch !== undefined && branch !== '') {
-      const deleted = await git(repoPath, ['branch', '-D', branch])
+      const deleted = await git(repoPath, ['branch', '-D', '--', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
+    return true
   })
 }
 
-/** Remove a clean task checkout whose exact commit has reached GitHub. */
+async function containsCleanupCommit(repoPath: string, head: string, ref: string): Promise<boolean> {
+  return (await gitFresh(repoPath, ['merge-base', '--is-ancestor', head, ref])).code === 0
+}
+
+async function cleanupCommitInMain(repoPath: string, head: string, mergedHead?: string): Promise<boolean> {
+  if (head === mergedHead || await containsCleanupCommit(repoPath, head, 'refs/heads/main')) return true
+  const main = 'refs/remotes/origin/main'
+  const fetched = await git(repoPath, ['fetch', '--no-tags', 'origin', `+refs/heads/main:${main}`], NETWORK_MS)
+  return fetched.code === 0 && await containsCleanupCommit(repoPath, head, main)
+}
+
+async function cleanupChanges(worktreePath: string): Promise<string | undefined> {
+  const [status, ignored, index] = await Promise.all([
+    gitFresh(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+    gitFresh(worktreePath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']),
+    gitFresh(worktreePath, ['ls-files', '-v', '-z']),
+  ])
+  if (status.code !== 0 || ignored.code !== 0 || index.code !== 0) return 'Git could not verify that the folder is clean.'
+  if (status.stdout !== '') return 'The folder has unsaved changes.'
+  // Skip-worktree and assume-unchanged can both hide edits from Git status.
+  if (index.stdout.split('\0').some(path => /^[Sa-z] /.test(path))) return 'Git is set to skip checking some tracked files.'
+  if (ignored.stdout.split('\0').some(path => path && path !== '.perkos/' && !/(^|\/)node_modules\/$/.test(path))) {
+    return 'The folder has ignored files outside PerkOS data and installed dependencies.'
+  }
+}
+
+/** Remove a clean task checkout once its commits are saved in main or on its push remote. */
 export async function removePublishedWorktree(options: {
   repoPath: string
   worktreePath: string
   mergedHead?: string
   pushRepo?: string
+  expectedBranch?: string
   current: () => boolean
-}): Promise<{ bytes: number | null; branch: string } | undefined> {
-  const { repoPath, worktreePath, mergedHead, pushRepo, current } = options
-  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
-  const [branch, head, status] = await Promise.all([
+  kept: (reason: string) => void
+}): Promise<{ bytes: number } | undefined> {
+  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept } = options
+  const keep = (reason: string): undefined => {
+    kept(reason)
+    return undefined
+  }
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return keep('The task folder is missing or redirected.')
+  const project = gitLayout(topOf(repoPath))
+  const checkout = realpathSync(worktreePath)
+  const belongsToProject = (): boolean => {
+    const layout = gitLayout(checkout)
+    return !!project && !!layout && layout.common === project.common
+      && dirname(layout.gitDir) === join(project.common, 'worktrees') && tieOf(checkout) === 'own'
+  }
+  if (!belongsToProject()) return keep('The folder is not a registered worktree of the project repository.')
+  const [branch, head, changes] = await Promise.all([
     gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
     gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
-    git(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+    cleanupChanges(worktreePath),
   ])
   const ref = branch.stdout.trim()
   const oid = head.stdout.trim()
-  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
-  if (oid !== mergedHead) {
-    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
-    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+  if (!current()) return
+  if (changes !== undefined) return keep(changes)
+  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid)
+    || (expectedBranch !== undefined && ref !== `refs/heads/${expectedBranch}`)) {
+    return keep('Git could not verify the task branch and its commit.')
   }
-  // Silent: Size is only for the removal log.
-  const bytes = await folderBytes(worktreePath).catch(() => null)
+  const inMain = await cleanupCommitInMain(repoPath, oid, mergedHead)
+  if (!inMain) {
+    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, pushRepo === undefined ? undefined : { pushRepo })
+    const [remoteHead, remoteRef] = remote.stdout.trim().split('\t')
+    if (remote.code !== 0 || remoteRef !== ref || !remoteHead || !/^[a-f0-9]{40,64}$/.test(remoteHead)
+      || (oid !== remoteHead && !await containsCleanupCommit(repoPath, oid, remoteHead))) {
+      if (current()) kept('The local commits could not be verified in main or on the remote branch.')
+      return
+    }
+  }
+  const bytes = await folderBytes(worktreePath)
+  const removed = await worktreeRemove({
+    repoPath, worktreePath,
+    beforeRemove: async () => {
+      if (!current() || !lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()
+        || realpathSync(worktreePath) !== checkout || !belongsToProject()) return false
+      const [latest, latestBranch, changes] = await Promise.all([
+        gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+        gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+        cleanupChanges(worktreePath),
+      ])
+      if (!current()) return false
+      if (changes !== undefined) {
+        kept(changes)
+        return false
+      }
+      if (latest.code === 0 && latest.stdout.trim() === oid && latestBranch.code === 0 && latestBranch.stdout.trim() === ref) return true
+      kept('The checkout changed during cleanup.')
+      return false
+    },
+  })
+  if (removed) return { bytes }
+}
+
+/** Delete only the verified tip of a merged task branch, provided no checkout is using it. */
+export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
+  const ref = `refs/heads/${branch}`
+  if (branch === 'main' || branch === await baseBranch(repoPath) || (await git(repoPath, ['check-ref-format', ref])).code !== 0) return 'in use'
   return serialized(repoPath, async () => {
-    const [latest, latestBranch] = await Promise.all([
-      gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
-      gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
-    ])
-    if (latest.code !== 0 || latest.stdout.trim() !== oid || latestBranch.code !== 0 || latestBranch.stdout.trim() !== ref || !current()) return
-    // Git also checks tracked and untracked files at removal time.
-    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
-    if (removed.code !== 0) return
-    return { bytes, branch: ref.slice('refs/heads/'.length) }
+    if (!current()) return
+    const tip = await gitFresh(repoPath, ['show-ref', '--hash', '--verify', ref])
+    if (tip.code !== 0) return (await gitFresh(repoPath, ['show-ref', '--verify', '--quiet', ref])).code === 1 ? 'missing' : undefined
+    const oid = tip.stdout.trim()
+    if (!/^[a-f0-9]{40,64}$/.test(oid) || !await cleanupCommitInMain(repoPath, oid, mergedHead)) return 'unmerged'
+    const checkouts = await gitFresh(repoPath, ['worktree', 'list', '--porcelain', '-z'])
+    if (checkouts.code !== 0 || checkouts.stdout.split('\0').includes(`branch ${ref}`)) return 'in use'
+    if (!current()) return
+    const removed = await git(repoPath, ['update-ref', '--no-deref', '-d', ref, oid])
+    if (removed.code !== 0) throw failure(removed, 'Git could not delete the verified task branch.')
+    // Branch setup stores the initial comparison points here. The task has saved them by now.
+    await git(repoPath, ['config', '--local', '--remove-section', `branch.${branch}`])
+    return 'removed'
   })
 }
 

@@ -639,7 +639,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
-  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
+  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()), includeLargeBlockers: true })
   if (mergeStall !== undefined) {
     attention.push({ name: 'Merge turn stalled', projectId: project.id, reason: mergeStall.text, since: mergeStall.since, action: 'open' })
     attention.sort((a, b) => a.since - b.since)

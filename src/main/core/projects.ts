@@ -1,6 +1,7 @@
 import { taskScope } from './task-scope'
 import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { readThemeTemplate } from '../../shared/theme-template-file'
+import { waitNote } from '../../shared/file-waits'
 import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
@@ -30,6 +31,7 @@ import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { neverStarted, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, routerBuilderAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -42,11 +44,11 @@ import { BUILD_MOVE, fit, PROJECT, projectScope, readMergeTurnOverruns, readSave
 import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
-import type {} from './oplog'
+import type { ChangedField } from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
 import { timed } from './perf'
-import { folderRepository, gitFresh, notItsOwn, originAddress } from './git'
+import { checkFolderOrigin, folderRepository, gitFresh, notItsOwn, originAddress } from './git'
 import { ProjectFolderJobs } from './project-folder-jobs'
 import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../../shared/setup'
 import { localRuntimeAccess, projectBuilders } from './runtime'
@@ -319,6 +321,7 @@ interface ReviewIndex {
 }
 
 type ReviewerVerdicts = ReadonlyMap<string, { invalid: number; lastValid: number; reviewer: TaskReview }>
+type BoardRepair = { entity: string; id: string; fields: Record<string, unknown> }
 
 const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
 const THEME_IMAGE_PART_COUNT = 4 // A 128 KiB image needs at most four parts.
@@ -344,6 +347,7 @@ export class Projects extends Service {
   private readonly boardEpoch = randomUUID()
   private readonly published = new Map<string, BoardSnapshot>()
   private readonly boards = new Map<string, { generation: number; tasks: Task[] }>()
+  private readonly boardRepairs = new Map<string, ChangedField[]>()
 
   constructor(ctx: Context, config: ProjectsConfig) {
     super(ctx, 'projects')
@@ -374,6 +378,12 @@ export class Projects extends Service {
         this.reviewsRead.delete(projectId)
         return
       }
+      const board = this.boards.get(projectId)
+      const generation = this.ctx.oplog.scopeGeneration?.(scope)
+      if (board && generation === board.generation + 1 && !touched.some(({ entity }) =>
+        entity === TASK || entity === PROJECT || entity === 'review' || entity === 'merge-request')) {
+        board.generation = generation
+      }
       const index = this.reviewsRead.get(projectId)
       if (index === undefined) return
       const { records } = index
@@ -397,10 +407,24 @@ export class Projects extends Service {
       }
     }, { prepend: true })
     // Internal consumers see transitions immediately. Clients receive the settled board once per interval.
-    ctx.on('oplog/changed', (scope, touched) => {
+    ctx.on('oplog/changed', (scope, incoming) => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
-      this.ensureCodes(projectId)
+      const repair = this.boardRepairs.get(projectId)
+      if (repair && incoming) {
+        repair.push(...incoming)
+        return
+      }
+      let touched = incoming
+      if (incoming === undefined || incoming.some(({ entity, field }) => entity === 'cycle' || entity === PROJECT
+        || (entity === TASK && ['name', 'createdAt', 'allocation', 'code', 'cycleId', 'status'].includes(field)))) {
+        // Publish one settled board after the incoming changes and their local repairs.
+        const repaired: ChangedField[] = []
+        this.boardRepairs.set(projectId, repaired)
+        try { this.ensureCodes(projectId) }
+        finally { this.boardRepairs.delete(projectId) }
+        if (incoming && repaired.length > 0) touched = [...incoming, ...repaired]
+      }
       this.scheduleBoard(projectId)
       if (!this.journalPending.has(projectId)) {
         this.journalPending.set(projectId, new Set())
@@ -408,9 +432,10 @@ export class Projects extends Service {
           const changed = this.journalPending.get(projectId)
           if (!changed) return
           this.journalPending.delete(projectId)
-          this.recordPersonWait(projectId)
-          if (changed.size && this.ctx.get('log')) {
-            for (const task of this.board(projectId)) {
+          if (this.ctx.get('log')) {
+            const tasks = this.board(projectId)
+            this.recordPersonWait(projectId, undefined, tasks)
+            if (changed.size > 0) for (const task of tasks) {
               if (task.status === 'Done' && changed.has(task.id)) this.taskJournal.done(task)
             }
           }
@@ -420,8 +445,10 @@ export class Projects extends Service {
         if (field.entity === TASK && field.field === 'status') this.journalPending.get(projectId)?.add(field.entityId)
       }
       ctx.emit('tasks/changed', projectId, this.board(projectId))
+      if (touched && this.settings.has(projectId) && !touched.some(({ entity }) =>
+        entity === PROJECT || entity === 'cycle' || entity === TAKEOVER_COMPUTER || entity === 'theme-image')) return
       const project = this.project(projectId)
-      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId), project?.plainFolderHost, project?.routingOrder, project?.mergingOrder, project?.takeoverComputerNames])
+      const settings = JSON.stringify([this.autoRun(projectId), this.allowed(projectId), this.review(projectId), this.merger(projectId), this.router(projectId), this.mergePolicy(projectId), project?.key, this.cycles(projectId), this.selfRepair(projectId), this.reviewLimit(projectId), this.reviewRoundLimit(projectId), this.desk(projectId), project?.rebalanceWaiting, project?.learnAlone, project?.fixStoppedTasks, project?.excludedBuildNodes, project?.excludedBuildAgents, project?.excludedReviewAgents, project?.theme, project?.repository, this.folderOrigin(projectId), project?.plainFolderHost, project?.routingOrder, project?.mergingOrder, project?.takeoverComputerNames, project?.cleanupFinishedTasks, project?.cleanupGraceHours])
       if ((this.settings.get(projectId) ?? JSON.stringify([false, [], 'person'])) !== settings) {
         this.settings.set(projectId, settings)
         ctx.emit('projects/changed', this.list())
@@ -532,6 +559,9 @@ export class Projects extends Service {
     const excludedAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedBuildAgents']
     const excludedBuildAgents = Array.isArray(excludedAgents) ? excludedAgents.filter((id): id is string => typeof id === 'string') : []
     const excludedReviewAgents = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['excludedReviewAgents']
+    const cleanup = this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)
+    project.cleanupFinishedTasks = cleanup?.cleanupFinishedTasks !== false
+    project.cleanupGraceHours = isCleanupGraceHours(cleanup?.cleanupGraceHours) ? cleanup.cleanupGraceHours : DEFAULT_CLEANUP_GRACE_HOURS
     return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['rebalanceWaiting'] !== false, fixStoppedTasks: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['fixStoppedTasks'] === true, learnAlone: this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['learnAlone'] !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(this.ctx.oplog.get(projectScope(project.id), PROJECT, project.id)?.['key']) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
   }
 
@@ -670,7 +700,7 @@ export class Projects extends Service {
 
   isLocalOnly(id: string): boolean {
     return this.items.some(project => project.id === id && project.localWorkflow === true)
-      || this.ctx.oplog.get(projectScope(id), PROJECT, id)?.boardColumnsEnabled === true
+      || this.ctx.oplog.get(projectScope(id), PROJECT, id, 'boardColumnsEnabled')?.boardColumnsEnabled === true
   }
 
   /** Activated workflows read their columns from the saved descriptor. */
@@ -895,7 +925,10 @@ export class Projects extends Service {
   }
 
   mergeRequest(projectId: string, taskId: string): Task['mergeRequest'] {
-    const value = this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId)
+    return this.readMergeRequest(projectId, this.ctx.oplog.get(projectScope(projectId), 'merge-request', taskId))
+  }
+
+  private readMergeRequest(projectId: string, value: Record<string, unknown> | undefined): Task['mergeRequest'] {
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
     const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
     if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
@@ -1242,13 +1275,21 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
     const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
     const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
+    if (patch.cleanupFinishedTasks !== undefined) {
+      if (typeof patch.cleanupFinishedTasks !== 'boolean') throw new Error('Choose whether to clean up finished tasks.')
+      shared.cleanupFinishedTasks = patch.cleanupFinishedTasks
+    }
+    if (patch.cleanupGraceHours !== undefined) {
+      if (!isCleanupGraceHours(patch.cleanupGraceHours)) throw new Error('Enter a whole number of hours, 0 or more.')
+      shared.cleanupGraceHours = patch.cleanupGraceHours
+    }
     for (const field of takeoverOrders) {
       if (patch[field] === undefined) continue
       const order = readTakeoverOrder(patch[field])
@@ -1329,6 +1370,14 @@ export class Projects extends Service {
     }
     const repository = folderRepository(path)
     if (repository?.origin === origin) return { path, common: repository.common }
+  }
+
+  async checkRoutingFolder(id: string, signal: AbortSignal): Promise<boolean> {
+    const path = this.items.find(project => project.id === id)?.folder
+    if (path === undefined) return false
+    const origin = this.folderOrigin(id)
+    if (origin === undefined) return this.readyFolder(id) !== undefined
+    return await checkFolderOrigin(path, signal) === origin
   }
 
   folderWait(id: string, nodeId = this.ctx.nodes.self().id): string {
@@ -1471,11 +1520,17 @@ export class Projects extends Service {
   private readBoard(projectId: string, scope: string): Task[] {
     const changedAt = this.ctx.oplog.changedAt(scope, TASK)
     const creators = this.ctx.oplog.creators(scope, TASK)
-    const conflicts = this.ctx.oplog.conflicts(scope, TASK)
+    const conflicts = new Map<string, ReturnType<Context['oplog']['conflicts']>>()
+    for (const conflict of this.ctx.oplog.conflicts(scope, TASK)) {
+      const entries = conflicts.get(conflict.entityId)
+      if (entries) entries.push(conflict)
+      else conflicts.set(conflict.entityId, [conflict])
+    }
+    const mergeRequests = new Map(this.ctx.oplog.list(scope, 'merge-request').map(({ id, fields }) => [id, fields]))
     let noticeDates: Map<string, string> | undefined
     return this.ctx.oplog.list(scope, TASK)
       .flatMap(each => {
-        const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts)
+        const task = readTask(projectId, each.id, each.fields, changedAt.get(each.id), conflicts.get(each.id))
         if (task === undefined) return []
         this.showOwnerMergeTurn(task)
         if (task.reviewNotice && (UNTOUCHED_FAILURES.test(task.reviewNotice) || MERGE_CHECK_TIMEOUT.test(task.reviewNotice))) {
@@ -1484,7 +1539,7 @@ export class Projects extends Service {
           if (Number.isFinite(at)) task.reviewNoticeAt = at
         }
         const createdOn = creators.get(each.id)
-        return [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, task.id) }]
+        return [{ ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.readMergeRequest(projectId, mergeRequests.get(task.id)), reviews: this.taskReviews(projectId, task.id) }]
       })
       .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1))
   }
@@ -1497,27 +1552,38 @@ export class Projects extends Service {
     return this.cycles(projectId).findLast(cycle => cycle.closedAt === undefined)?.id ?? cycleId(projectId, 1)
   }
 
-  private ensureCycles({ id: projectId, createdAt, adopted }: SavedProject): void {
+  private cycleRepairs({ id: projectId, createdAt, adopted }: SavedProject, rows: ReturnType<Context['oplog']['list']>): BoardRepair[] {
     const scope = projectScope(projectId)
+    const repairs: BoardRepair[] = []
+    const cycles = this.cycles(projectId)
     // Capacity reports can arrive before board sync. Only the creator has the original start date.
     const first = cycleId(projectId, 1)
     if (!adopted && !this.ctx.oplog.get(scope, 'cycle', first)) {
-      this.ctx.oplog.write(scope, 'cycle', first, { number: 1, startedAt: createdAt })
+      repairs.push({ entity: 'cycle', id: first, fields: { number: 1, startedAt: createdAt } })
+      cycles.unshift({ id: first, number: 1, startedAt: createdAt })
     }
     // A close marker also repairs a partially received close on another computer.
-    for (const cycle of this.cycles(projectId)) {
-      if (cycle.closedAt !== undefined && !this.ctx.oplog.get(scope, 'cycle', cycleId(projectId, cycle.number + 1))) {
-        this.ctx.oplog.write(scope, 'cycle', cycleId(projectId, cycle.number + 1), { number: cycle.number + 1, startedAt: cycle.closedAt })
+    const ids = new Set(cycles.map(cycle => cycle.id))
+    for (const cycle of [...cycles]) {
+      const number = cycle.number + 1
+      const id = cycleId(projectId, number)
+      if (cycle.closedAt !== undefined && !ids.has(id)) {
+        repairs.push({ entity: 'cycle', id, fields: { number, startedAt: cycle.closedAt } })
+        cycles.push({ id, number, startedAt: cycle.closedAt })
+        ids.add(id)
       }
     }
-    const current = this.currentCycleId(projectId)
-    if (this.ctx.oplog.get(scope, PROJECT, projectId)?.currentCycleId !== current) this.ctx.oplog.write(scope, PROJECT, projectId, { currentCycleId: current })
-    const closed = new Set(this.cycles(projectId).filter(c => c.closedAt !== undefined).map(c => c.id))
-    for (const row of this.ctx.oplog.list(scope, TASK)) {
+    const current = cycles.sort((a, b) => a.number - b.number).findLast(cycle => cycle.closedAt === undefined)?.id ?? first
+    if (this.ctx.oplog.get(scope, PROJECT, projectId)?.currentCycleId !== current) {
+      repairs.push({ entity: PROJECT, id: projectId, fields: { currentCycleId: current } })
+    }
+    const closed = new Set(cycles.filter(c => c.closedAt !== undefined).map(c => c.id))
+    for (const row of rows) {
       const assigned = typeof row.fields.cycleId === 'string' ? row.fields.cycleId : first
       const target = closed.has(assigned) && row.fields.status !== 'Done' ? current : assigned
-      if (row.fields.cycleId !== target) this.ctx.oplog.write(scope, TASK, row.id, { cycleId: target })
+      if (row.fields.cycleId !== target) repairs.push({ entity: TASK, id: row.id, fields: { cycleId: target } })
     }
+    return repairs
   }
 
   closeCycle(projectId: string, selected: string): Project {
@@ -1591,18 +1657,15 @@ export class Projects extends Service {
     try {
       const scope = projectScope(projectId)
       const saved = this.ctx.oplog.get(scope, PROJECT, projectId)
-      let key = this.project(projectId)!.key ?? 'TASK'
-      if (saved?.['taskCodePrefixMigrated'] !== true) {
-        if (saved?.['key'] === undefined || key === legacyProjectKey(this.project(projectId)!.name)) key = 'TASK'
-        this.ctx.oplog.write(scope, PROJECT, projectId, { key, taskCodePrefixMigrated: true })
-      }
-      this.ensureCycles(project)
       const rows = this.ctx.oplog.list(scope, TASK)
-      this.ctx.db.transaction(() => {
-        for (const change of codeAssignments(rows, key)) {
-          this.ctx.oplog.write(scope, TASK, change.id, change.fields)
-        }
-      })
+      const repairs: BoardRepair[] = []
+      let key = text(saved?.key) ?? projectKey(project.name)
+      if (saved?.['taskCodePrefixMigrated'] !== true) {
+        if (saved?.['key'] === undefined || key === legacyProjectKey(project.name)) key = 'TASK'
+        repairs.push({ entity: PROJECT, id: projectId, fields: { key, taskCodePrefixMigrated: true } })
+      }
+      repairs.push(...this.cycleRepairs(project, rows), ...codeAssignments(rows, key).map(change => ({ entity: TASK, ...change })))
+      if (repairs.length > 0) this.ctx.oplog.writeBatch(scope, repairs)
     } finally {
       this.coding = false
     }
@@ -1645,6 +1708,7 @@ export class Projects extends Service {
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan({ ...draft, parents }),
+      ...(draft.waitNote ? { notes: [waitNote(id, draft.waitNote, now)] } : {}),
       ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
@@ -1945,7 +2009,7 @@ export class Projects extends Service {
     const scope = projectScope(projectId)
     const fields = found?.fields ?? this.ctx.oplog.get(scope, TASK, id)
     if (fields === undefined) return undefined
-    const task = readTask(projectId, id, fields, this.ctx.oplog.changedAt(scope, TASK).get(id), this.ctx.oplog.conflicts(scope, TASK))
+    const task = readTask(projectId, id, fields, this.ctx.oplog.changedAtOf(scope, TASK, id), this.ctx.oplog.conflicts(scope, TASK))
     if (task) this.showOwnerMergeTurn(task)
     return task === undefined ? undefined : { ...task, mergeRequest: this.mergeRequest(projectId, task.id), reviews: this.taskReviews(projectId, id) }
   }
@@ -2439,10 +2503,10 @@ export class Projects extends Service {
     this.taskJournal.worked(taskId, durationMs)
   }
 
-  recordPersonWait(projectId: string, change?: Parameters<TaskJournal['people']>[3]): void {
+  recordPersonWait(projectId: string, change?: Parameters<TaskJournal['people']>[3], tasks?: Task[]): void {
     if (!this.ctx.get('log')) return
     const project = this.project(projectId)
-    if (project) this.taskJournal.people(project, this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
+    if (project) this.taskJournal.people(project, tasks ?? this.board(projectId), this.ctx.get('coordinator')?.messages?.(projectId), change)
   }
 
   private transition(before: Task, after: Task, by?: Initiator, merge?: { via: MergePath; at?: number }, explicitDecision?: Decision): void {
