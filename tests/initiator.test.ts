@@ -216,9 +216,11 @@ it('says who stopped a task, and names Sparky and the reviewer when they act on 
   await inReview(task)
   ctx.work.sendBack(task.id, 'Add the prices.', 'reviewer')
   await inReview(task)
-  expect(await decisions(task)).toEqual([expect.objectContaining({
-    by: 'reviewer', data: { decision: 'sent-back', waitedMs: expect.any(Number), by: 'reviewer' },
-  })])
+  expect(await decisions(task)).toEqual([
+    expect.objectContaining({ by: 'reviewer', data: { decision: 'sent-back', waitedMs: expect.any(Number), by: 'reviewer' } }),
+    // Restarting without a named initiator closes the wait from the person's stop.
+    expect.objectContaining({ by: null, data: { decision: 'dismissed', waitedMs: expect.any(Number), by: null } }),
+  ])
   expect((await steps(task)).slice(4)).toEqual([
     'task.started null',
     `task.finished agent:${cook.id}`,
