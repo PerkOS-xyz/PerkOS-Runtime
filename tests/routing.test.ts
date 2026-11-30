@@ -425,6 +425,21 @@ it('keeps an owner at capacity 10 against capacity 12 and moves at capacity 15',
     .toMatchObject([{ to: { nodeId: 'mini' }, rule: 'capacity' }])
 })
 
+it('compares capacity when the owner has a free replacement for an incompatible builder', () => {
+  const grok = { id: 'original', name: 'Grok', runtime: 'grok', free: false }
+  const local = { id: 'local', name: 'Local', runtime: 'local', free: true }
+  const owner = status('owner', {
+    limit: 1, builderLoad: { cores: 10, load: 0 }, builders: [grok, local],
+    projects: { p: { folder: true, held: false, builders: [grok.id, local.id] } },
+  })
+  const plan = input({ statuses: { owner, mini: { ...mini, targetLimit: 1 }, studio } })
+  expect(routeMoves({ ...plan, statuses: { ...plan.statuses, studio: undefined } }).kept)
+    .toEqual([{ taskId: 'ready', reason: 'owner can start it' }])
+  expect(routeMoves(plan).moves).toMatchObject([
+    { taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity', text: 'studio had more builder capacity than owner.' },
+  ])
+})
+
 it.each<[string, Partial<RouterStatus>]>([
   ['load hold', { hold: { kind: 'load', cores: 14, load: 30 } }],
   ['pressure hold', { hold: { kind: 'pressure' } }],
