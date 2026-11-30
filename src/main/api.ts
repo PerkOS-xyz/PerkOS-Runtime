@@ -1732,6 +1732,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
       body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
     }),
+    'knowledge.accept': (scopeId, noteId, revision) => {
+      if (!host.local || host.peer !== undefined) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.knowledge.accept(text(scopeId, 'scope'), text(noteId, 'note'), text(revision, 'revision'))
+    },
     'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope')),
     'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
     'knowledge.open': async scopeId => {
@@ -1764,13 +1768,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'knowledge.sync.apply': (scopeId, changes) => {
       linkedOnly()
+      const peer = host.peer
+      if (peer === undefined) throw new Error('Only a linked computer can send synced notes.')
+      const name = ctx.nodes.list().find(node => node.id === peer)?.name
       ctx.knowledge.syncApply(text(scopeId, 'scope'), (Array.isArray(changes) ? changes : []).flatMap(change => {
         const id = field(change, 'id')
         if (typeof id !== 'string') return []
         const path = field(change, 'path')
         const content = field(change, 'content')
         return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}), ...(field(change, 'deleted') === true ? { deleted: true } : {}) }]
-      }))
+      }), { id: peer, ...(name === undefined ? {} : { name }) })
     },
     'knowledge.sync.now': async () => {
       linkedOnly()
@@ -1933,9 +1940,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': nodeId => {
+    'nodes.unlink': async (nodeId, removeNotes) => {
       linksHere()
-      return ctx.nodes.unlink(text(nodeId, 'computer'))
+      const id = text(nodeId, 'computer')
+      await ctx.nodes.unlink(id)
+      if (removeNotes === true && !ctx.nodes.hasOutgoingLink(id)) ctx.knowledge.removeFrom(id)
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === 'projects.adopt' && Array.isArray(args)) {

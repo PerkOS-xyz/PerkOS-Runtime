@@ -882,6 +882,12 @@ export interface KnowledgeNoteView {
   updatedAt: number
   /** Where it came from: `person`, `task:<id>`, `agent:<id>`… */
   source?: string
+  /** Local review of a synced note. Older sync records may lack the computer's identity. */
+  review?: {
+    computer?: { id: string; name?: string }
+    /** The version the person must review before accepting it. */
+    pendingRevision?: string
+  }
   excerpt: string
   links?: { scopeId: string; id: string }[]
   backlinks?: { scopeId: string; id: string }[]
@@ -2397,7 +2403,7 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string): Promise<void>
+    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */
@@ -2423,6 +2429,8 @@ export interface PerkosApi {
     /** The scope's overview: its `_index.md` text. */
     overview(scopeId: string): Promise<string>
     write(scopeId: string, draft: KnowledgeDraft): Promise<KnowledgeNoteView>
+    /** Accept the version of a synced note shown in this computer's window. */
+    accept(scopeId: string, noteId: string, revision: string): Promise<KnowledgeNote>
     /** The whole scope as one Markdown document, to give to an agent anywhere. */
     export(scopeId: string): Promise<string>
     /** Move a note to the folder's trash. */
