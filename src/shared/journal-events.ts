@@ -187,6 +187,8 @@ export const journalEvents = {
   'task.finished': runtimeFields,
   'task.merge_finished': ['kind', 'files'],
   'task.merge_main_unavailable': [],
+  'task.folder_elsewhere': [],
+  'task.kept_interrupted_work': [],
   'task.merged_main': ['kind', 'reason', 'files', 'kept'],
   'task.moved': ['id', 'from', 'to', 'state'],
   'task.move_wait': ['reason'],

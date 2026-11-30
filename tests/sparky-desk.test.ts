@@ -3876,7 +3876,7 @@ describe('Sparky proposals', () => {
         ],
       }])
       const [action] = checkActions(full, [], assignments(ctx, full), [{ kind: 'create', name: 'Menu', agent: 'full-only' }])
-      expect(action?.call).toEqual(['tasks.create', { projectId: full.id, name: 'Menu', ownerNode: peer.id, agentId: 'fits' }])
+      expect(action?.call).toEqual(['tasks.create', { projectId: full.id, name: 'Menu', ownerNode: peer.id, agentId: 'fits', pin: false }])
       expect(action?.assignmentReason).toContain('Sparky chose Fits both.')
     } finally { await ctx.fiber.dispose() }
   })

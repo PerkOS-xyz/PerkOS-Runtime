@@ -297,7 +297,8 @@ console.log(JSON.stringify(value));
   if (scenario === 'automatic retries twice') {
     let checks = 0
     Object.assign(ctx.work, { github: async (args: string[]) => {
-      if (args[1] === 'repos/a/b/git/ref/heads/main' && checks++ < 2) return JSON.stringify({ object: { sha: 'moved' } })
+      // Main moves twice while this task holds the merge turn; the read before taking the turn sees it unchanged.
+      if (args[1] === 'repos/a/b/git/ref/heads/main' && ctx!.projects.task(task.id)?.mergeTurn !== undefined && checks++ < 2) return JSON.stringify({ object: { sha: 'moved' } })
       return hostGithub(args)
     } })
   }

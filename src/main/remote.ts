@@ -142,6 +142,8 @@ interface Device {
   buildTasks?: boolean
   /** For a device that coordinates: the person let it link computers and choose the router. Off unless they turned it on. */
   linkRouter?: boolean
+  /** For a coordinating device: the person let it update linked computers. */
+  updateComputers?: boolean
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   proofRequired?: true
@@ -509,6 +511,7 @@ export class RemoteAccess {
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.buildTasks === true ? { buildTasks: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.linkRouter === true ? { linkRouter: true } : {}),
+          ...(paired?.scope === 'coordinate' && paired.updateComputers === true ? { updateComputers: true } : {}),
         } : { peer: nodeId, ...(paired?.account === undefined ? {} : { sameAccount: true }) }),
         pickFolder: async () => {
           throw new Error('Choose a folder on the computer itself.')
@@ -784,6 +787,7 @@ export class RemoteAccess {
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.removeProjects === true ? { removeProjects: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.buildTasks === true ? { buildTasks: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.linkRouter === true ? { linkRouter: true } : {}),
+        ...(device.nodeId === undefined && device.scope === 'coordinate' && device.updateComputers === true ? { updateComputers: true } : {}),
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
@@ -1052,7 +1056,7 @@ export class RemoteAccess {
     writeJson(this.devicesFile, this.devices().map(each => {
       if (each.id !== deviceId) return each
       if (scope === 'coordinate') return { ...each, scope }
-      const { manageAgents: _manageAgents, removeProjects: _removeProjects, buildTasks: _buildTasks, linkRouter: _linkRouter, ...rest } = each
+      const { manageAgents: _manageAgents, removeProjects: _removeProjects, buildTasks: _buildTasks, linkRouter: _linkRouter, updateComputers: _updateComputers, ...rest } = each
       return { ...rest, scope }
     }))
     return this.restart(deviceId)
@@ -1120,6 +1124,20 @@ export class RemoteAccess {
       if (each.id !== deviceId) return each
       const { linkRouter: _linkRouter, ...rest } = each
       return on ? { ...rest, linkRouter: true } : rest
+    }))
+    return this.restart(deviceId)
+  }
+
+  /** Change whether a coordinating device may update linked computers. */
+  setUpdateComputers(deviceId: string, on: boolean): RemoteStatus {
+    const device = this.devices().find(each => each.id === deviceId)
+    if (device === undefined) throw new Error('That device is no longer paired.')
+    if (device.nodeId !== undefined) throw new Error('A linked computer is not limited this way.')
+    if (on && device.scope !== 'coordinate') throw new Error('Only a device that coordinates can be let update computers.')
+    writeJson(this.devicesFile, this.devices().map(each => {
+      if (each.id !== deviceId) return each
+      const { updateComputers: _updateComputers, ...rest } = each
+      return on ? { ...rest, updateComputers: true } : rest
     }))
     return this.restart(deviceId)
   }
@@ -2022,7 +2040,7 @@ export class RemoteAccess {
     const self = own?.self()
     const grant = node?.permission
     const identity = self === undefined || grant === undefined || fullShare(grant)
-      ? self : { id: self.id, name: self.name, ...versionForLink(self) }
+      ? self : { id: self.id, name: self.name, ...versionForLink(self, grant.may.includes('see state') && permissionEnd(grant) === undefined) }
     return { token, deviceId: device.id, permission: device.permission, ...(identity === undefined ? {} : { node: identity }),
       ...(node === undefined || own?.key === undefined ? {} : { key: own.key.jwk }) }
   }

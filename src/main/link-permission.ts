@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
@@ -23,7 +24,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
     projects.git.openPullRequest projects.setAccess projects.setAllowed projects.closeCycle projects.closeCurrentCycle
     projects.setRebalanceWaiting projects.setAutoRun projects.setReviewLimit projects.setReviewRoundLimit
     projects.setSelfRepair projects.setLearnAlone projects.changeSetting checks.setSlots profile.update connections.connect
-    connections.disconnect knowledge.write knowledge.remove knowledge.open nodes.setBuilderLimit nodes.requestUpdate brakes.stop brakes.resume`],
+    connections.disconnect knowledge.write knowledge.remove knowledge.open nodes.setBuilderLimit nodes.requestUpdate nodes.requestIdleUpdate brakes.stop brakes.resume`],
 ]
 const byMethod = new Map(groups.flatMap(([action, names]) => names.split(/\s+/).map(name => [name, action] as const)))
 const approvalSettings = new Set(['projects.setReview', 'projects.setMergePolicy', 'projects.setMergeAfterApproval', 'projects.setMerger'])
@@ -158,8 +159,11 @@ export function sharesLog(permission: LinkPermission, scope: unknown): boolean {
   return permission.agents === 'all' && sharesScope(permission, scope)
 }
 
-export function versionForLink(computer: { version?: string; versionCommit?: string; updateRequestsSupported?: true }) {
-  return { version: computer.version, versionCommit: computer.versionCommit, updateRequestsSupported: computer.updateRequestsSupported }
+export function versionForLink(computer: ComputerVersion, includeUpdates: boolean): ComputerVersion {
+  const { version, versionCommit, updateRequestsSupported, updatesSupported, keepLatest, latestBuild, updateTarget,
+    updatingTo, updateWaitReason, updateError, updateBlocked } = computer
+  return { version, versionCommit, updateRequestsSupported,
+    ...(includeUpdates ? { updatesSupported, keepLatest, latestBuild, updateTarget, updatingTo, updateWaitReason, updateError, updateBlocked } : {}) }
 }
 
 function folderCardInPermission(permission: LinkPermission, message: ChatMessage): boolean {
@@ -178,8 +182,9 @@ export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreE
   if (event.type === 'turn/done' && !folderCardInPermission(permission, event.message)) return undefined
   if (fullShare(permission)) return event
   if (event.type === 'computer-name') return event
-  if (event.type === 'computer') return { ...event, computer: versionForLink(event.computer) }
-  if (!permission.may.includes(see) || permissionEnd(permission) !== undefined) return undefined
+  const canSee = permission.may.includes(see) && permissionEnd(permission) === undefined
+  if (event.type === 'computer') return { ...event, computer: versionForLink(event.computer, canSee) }
+  if (!canSee) return undefined
   if ('botId' in event && 'chatId' in event) return turnInPermission(ctx, permission, event) ? event : undefined
   switch (event.type) {
     case 'bots': return { ...event, bots: visibleBots(permission, event.bots) }
@@ -242,14 +247,14 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
       }] : []
     },
   ))
-  if (method === 'nodes.requestUpdate') return allow(allResources)
+  if (method === 'nodes.requestUpdate' || method === 'nodes.requestIdleUpdate') return allow(allResources)
   if (method === 'chats.history') return allow(typeof first === 'string' && includesId(permission.agents, first)
     && (allResources || ctx.get('bots')?.get(first) !== undefined),
   result => (result as ChatMessage[]).filter(message => folderCardInPermission(permission, message)))
   if (allResources && LINK_ACTIONS.every(may)) return allow(true)
   if (method === 'nodes.self' && !allResources) return allow(true, result => {
     const { id, name } = result as { id: string; name: string }
-    return { id, name, ...versionForLink(result as Parameters<typeof versionForLink>[0]) }
+    return { id, name, ...versionForLink(result as ComputerVersion, true) }
   })
   if (method === 'knowledge.sync.hello') return allow(true, allResources ? undefined : result => ({ id: field(result, 'id'), links: [] }))
   if (method.startsWith('knowledge.sync.') && syncReads.has(method)) return allow(sharesScope(permission, first))

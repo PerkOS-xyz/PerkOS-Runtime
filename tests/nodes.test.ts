@@ -662,6 +662,9 @@ describe('linked computers', () => {
     expect(() => peer.handlers['nodes.updateAll']!()).toThrow()
     expect(() => phone.handlers['nodes.requestUpdate']!()).toThrow()
     expect(() => peer.handlers['nodes.requestUpdate']!()).toThrow()
+    expect(() => phone.handlers['nodes.requestIdleUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.requestIdleUpdate']!()).toThrow()
+    expect(() => peer.handlers['nodes.updateComputer']!('other')).toThrow()
   })
 
   it('shares the running version and clears update status after a failure or restart', async () => {

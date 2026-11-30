@@ -328,6 +328,33 @@ it('acknowledges a busy update and relaunches only after the current runs finish
   expect(f.updater.status.keepLatest).toBe(false)
 })
 
+it('installs an idle-only update immediately even with automatic updates off', async () => {
+  const f = await setup(false, undefined, { settleMs: 600_000 })
+  f.updater.setEnabled(false)
+  expect(await f.updater.requestIdleUpdate()).toEqual({ answer: 'updating' })
+  await f.updater.check()
+  expect(f.relaunch).toHaveBeenCalledOnce()
+  expect(f.updater.status.keepLatest).toBe(false)
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+})
+
+it('abandons an idle-only update when work starts during the build', async () => {
+  const f = await setup(false)
+  f.updater.setEnabled(false)
+  const run = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'npm' && args[0] === 'run') f.busy()
+    return run(cwd, command, args)
+  })
+  expect(await f.updater.requestIdleUpdate()).toEqual({ answer: 'updating' })
+  await f.updater.check()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  f.idle()
+  await f.updater.workFinished()
+  expect(f.updater.updating).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+})
+
 it('relaunches when the last blocking check finishes without a periodic look', async () => {
   const line = new CheckLine()
   let finish!: () => void
@@ -421,7 +448,7 @@ describe('idle source updates', () => {
   it('publishes the fetched build with automatic updates turned off', async () => {
     const f = await policySetup('old', false, undefined, undefined, { enabled: false })
     await f.updater.check()
-    expect(f.published).toHaveBeenLastCalledWith(expect.objectContaining({ latestBuild: 1234, keepLatest: false }))
+    expect(f.published).toHaveBeenLastCalledWith(expect.objectContaining({ latestBuild: 1234, keepLatest: false, updateTarget: 'target-' }))
     expect(f.run).toHaveBeenCalledWith(expect.any(String), 'git', ['rev-list', '--first-parent', '--count', 'target-commit'])
     expect(f.relaunch).not.toHaveBeenCalled()
   })
