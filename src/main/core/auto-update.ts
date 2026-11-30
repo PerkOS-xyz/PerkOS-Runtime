@@ -10,9 +10,12 @@ import { redact } from './log'
 import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
-import type { ComputerVersion, Project, UpdateAnswer } from '../../shared/contract'
+import type { ComputerVersion, IdleUpdateAnswer, Project, UpdateAnswer } from '../../shared/contract'
 
 type UpdateDecision = Exclude<UpdateAnswer, 'unsupported' | 'no-answer'>
+type UpdateRequest =
+  | { idleOnly?: false; answer: (decision: UpdateDecision) => void }
+  | { idleOnly: true; answer: (decision: IdleUpdateAnswer) => void }
 
 export function updateEnabled(saved: boolean | undefined, nodeId: string, projects: readonly Pick<Project, 'merger'>[]): boolean {
   return saved ?? projects.some(project => project.merger?.nodeId === nodeId)
@@ -136,7 +139,10 @@ export class AutoUpdate {
       const saved = readJson(this.resultFile, undefined) as Partial<UpdateResult> | undefined
       if (typeof saved?.target === 'string') {
         if (saved.outcome === 'succeeded') this.setResult({ outcome: 'succeeded', target: saved.target })
-        else if (saved.outcome === 'failed' && typeof saved.error === 'string') this.setResult({ outcome: 'failed', target: saved.target, error: saved.error })
+        else if (saved.outcome === 'failed' && typeof saved.error === 'string') {
+          this.setResult({ outcome: 'failed', target: saved.target, error: saved.error })
+          if (saved.target) this.status.updateTarget = saved.target.slice(0, 7)
+        }
       }
     } catch (error) { options.log?.('update.step_failed', { step: 'read last update result', reason: updateOutputTail(String(error)) }) }
   }
@@ -221,8 +227,8 @@ export class AutoUpdate {
       delete this.status.updatePlannedAt
     } else {
       const now = Date.now()
-      this.status.updatePendingSince = this.pendingSince
-      if (this.batchMs > 0 && !this.manual && this.drainingAt === undefined) {
+      if (this.pendingSince) this.status.updatePendingSince = this.pendingSince
+      if (this.batchMs > 0 && !this.installing && !this.manual && this.drainingAt === undefined) {
         this.status.updatePlannedAt = Math.max(this.pendingSince + this.batchMs, this.retryAt)
       } else delete this.status.updatePlannedAt
       const due = this.installing || this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
@@ -316,7 +322,32 @@ export class AutoUpdate {
     while (this.checking && !this.applying) await this.checking
     if (this.applying) return 'updating'
     return new Promise(resolve => {
-      void this.check(true, true, true, resolve).then(() => resolve('unavailable'), () => resolve('unavailable'))
+      void this.check(true, true, true, { answer: resolve }).then(() => resolve('unavailable'), () => resolve('unavailable'))
+    })
+  }
+
+  private idleUpdateBlocker(): string | undefined {
+    const checkingMerges = this.options.checkingMerges?.()
+    if (checkingMerges || this.options.busy()) {
+      const runs = [...new Set(this.options.blockingRuns?.() ?? [])]
+      return runs.length ? `Waiting for ${runs.join(', ')}.`
+        : checkingMerges ? 'Waiting for a merge check.' : 'Waiting for current work to finish.'
+    }
+    if (this.options.sparkyInUse?.()) return 'Waiting for Sparky’s chat.'
+    return undefined
+  }
+
+  async requestIdleUpdate(): Promise<IdleUpdateAnswer> {
+    for (;;) {
+      if (this.applying) return { answer: 'updating' }
+      const reason = this.idleUpdateBlocker()
+      if (reason !== undefined) return { answer: 'busy', reason }
+      if (this.checking === undefined) break
+      await this.checking
+    }
+    return new Promise(resolve => {
+      const unavailable = () => resolve({ answer: 'unavailable' })
+      void this.check(true, true, true, { idleOnly: true, answer: resolve }).then(unavailable, unavailable)
     })
   }
 
@@ -370,27 +401,30 @@ export class AutoUpdate {
     return this.holdingStarts
   }
 
-  async check(dispatch = false, forceFetch = false, requested = false, answer?: (decision: UpdateDecision) => void): Promise<void> {
+  async check(dispatch = false, forceFetch = false, requested = false, request?: UpdateRequest): Promise<void> {
     if (!requested && !this.updating && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
-    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested, answer)).finally(() => {
+    this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested, request)).finally(() => {
       this.checking = undefined
       if (this.syncWaitStatus()) this.options.changed()
     })
     return this.checking
   }
 
-  private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, answer?: (decision: UpdateDecision) => void): Promise<void> {
+  private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, request?: UpdateRequest): Promise<void> {
     if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
+    const answer = request?.idleOnly === true ? undefined : request?.answer
+    const idleAnswer = request?.idleOnly === true ? request.answer : undefined
+    const wantsUpdate = () => idleAnswer !== undefined || this.wantsUpdate
     const now = Date.now()
     const batchedDrain = this.batchMs > 0 && !this.manual
     const drainLimit = this.options.drainMs ?? (batchedDrain ? batchDrainMs : drainMs)
-    if (answer === undefined && (batchedDrain || !this.takingGap) && this.drainingAt !== undefined && now - this.drainingAt >= drainLimit && this.options.busy()) {
+    if (request === undefined && (batchedDrain || !this.takingGap) && this.drainingAt !== undefined && now - this.drainingAt >= drainLimit && this.options.busy()) {
       this.deferUpdate()
       return
     }
-    this.holdForGap()
-    if (this.batchMs === 0 && answer === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
+    if (idleAnswer === undefined) this.holdForGap()
+    if (this.batchMs === 0 && request === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
       this.status.updateDraining = true
       this.forcedAt = this.lastTurnAt = now
       this.options.turnTaken?.(now)
@@ -399,12 +433,12 @@ export class AutoUpdate {
       this.options.drainForUpdate?.(false)
       this.publishStatus()
     }
-    if (this.forcedAt !== undefined && now - this.forcedAt >= forcedGraceMs) {
+    if (idleAnswer === undefined && this.forcedAt !== undefined && now - this.forcedAt >= forcedGraceMs) {
       const codes = this.options.drainForUpdate?.(true) ?? []
       for (const code of codes) this.pausedCodes.add(code)
     }
-    // A scheduled drain installs the target it reserved. Fetch again after releasing it.
-    const fetchDue = !(batchedDrain && this.drainingAt !== undefined) && (forceFetch || Date.now() - this.lastFetch >= 60_000)
+    // A scheduled drain keeps its reserved target. An idle-only request checks upstream again.
+    const fetchDue = idleAnswer !== undefined || (!(batchedDrain && this.drainingAt !== undefined) && (forceFetch || Date.now() - this.lastFetch >= 60_000))
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
     if (!fetchDue && !this.status.updatingTo) return
     if (!fetchDue && this.target) {
@@ -424,7 +458,7 @@ export class AutoUpdate {
     let rollback: (() => Promise<void>) | undefined
     if (answer !== undefined) this.oneShot = true
     try {
-      const blocked = !this.wantsUpdate ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      const blocked = !wantsUpdate() ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
       if (blocked) {
         this.status.updateBlocked = blocked
         if (!this.blockedLogged.has(blocked)) {
@@ -441,22 +475,33 @@ export class AutoUpdate {
         const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
         if (!branch) throw new Error('Could not read origin default branch')
         this.fetchedTarget = await git('rev-parse', `refs/remotes/origin/${branch}`)
-        if (await git('rev-parse', '--is-shallow-repository') === 'false') {
-          const build = parseBuildNumber(await git('rev-list', '--first-parent', '--count', this.fetchedTarget))
-          if (build !== undefined) this.status.latestBuild = build
-        }
+        this.status.latestBuild = await git('rev-parse', '--is-shallow-repository') === 'false'
+          ? parseBuildNumber(await git('rev-list', '--first-parent', '--count', this.fetchedTarget)) : undefined
       }
-      if (!this.wantsUpdate) return
+      if (!wantsUpdate() && !fetchDue) return
       target = this.fetchedTarget
       const before = await git('rev-parse', 'HEAD')
+      if (target === before) delete this.status.updateTarget
+      else this.status.updateTarget = target.slice(0, 7)
+      if (idleAnswer !== undefined) {
+        const reason = this.idleUpdateBlocker()
+        if (reason !== undefined) { idleAnswer({ answer: 'busy', reason }); return }
+      }
+      if (!wantsUpdate()) return
       this.logCheck(target === before ? {} : { target })
-      if (this.target !== target) this.manual = false
-      if (this.failed && this.failed.target === target && Date.now() - this.failed.at < 30 * 60_000) return
+      if (idleAnswer === undefined && this.target !== target) this.manual = false
+      if (idleAnswer === undefined && this.failed?.target === target && Date.now() - this.failed.at < retryMs) return
       if (target === before) {
         this.clearTarget()
         this.retryAt = 0
         this.manual = false
         answer?.('up-to-date')
+        idleAnswer?.({ answer: 'up-to-date' })
+        if (idleAnswer !== undefined) {
+          delete this.status.updatingTo
+          delete this.status.updatePending
+          this.releaseDrain()
+        }
         return
       }
       if (this.lastStartedTarget !== target) {
@@ -465,59 +510,66 @@ export class AutoUpdate {
       }
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
-      if (!this.wantsUpdate) return
-      if (this.target !== target) {
-        const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
-        if (!this.target) {
-          this.pendingSince = now
-          const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
-          if (!this.wantsUpdate) return
-          const oldest = Number(commits.split('\n')[0]) * 1000
-          this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
-        }
-        this.target = target
-        // Keep following main after the reset window closes without moving the settle deadline.
-        if (!keepDeadline && now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
-        if (!this.pendingLogged.has(target)) {
-          this.pendingLogged.add(target)
-          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
-        }
-      }
-      this.status.updatingTo = target.slice(0, 7)
-      if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
-      this.holdForGap()
-      const due = this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
-      waiting = true
-      if (due && this.waitForSparky()) {
-        this.status.updatePending = true
-        answer?.('after-runs')
-        return
-      }
-      if (this.drainingAt === undefined && due
-        && (this.manual || (this.batchMs === 0 && now >= this.retryAt) || !this.options.busy())) {
-        this.drainingAt = now
+      if (!wantsUpdate()) return
+      if (idleAnswer !== undefined) {
+        const reason = this.idleUpdateBlocker()
+        if (reason !== undefined) { idleAnswer({ answer: 'busy', reason }); return }
+        this.status.updatingTo = target.slice(0, 7)
         delete this.status.updatePending
-        this.publishStatus()
-      }
-      if (this.drainingAt !== undefined && !this.drainLogged) {
-        this.drainLogged = true
-        this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
-      }
-      this.status.updatePending = this.drainingAt === undefined ? true : undefined
-      const busy = this.options.busy()
-      if (busy && !this.holdingStarts && !this.startsAllowedLogged) {
-        this.startsAllowedLogged = true
-        this.options.log?.('update.starts_allowed', { target, freeBuilders: this.options.freeBuilders?.() ?? 0 })
-      }
-      if (busy && !this.waitSince.has(target)) {
-        this.waitSince.set(target, now)
-        this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
-        try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
-        catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
-      }
-      if (this.drainingAt === undefined || busy) {
-        answer?.('after-runs')
-        return
+      } else {
+        if (this.target !== target) {
+          const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
+          if (!this.target) {
+            this.pendingSince = now
+            const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
+            if (!this.wantsUpdate) return
+            const oldest = Number(commits.split('\n')[0]) * 1000
+            this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
+          }
+          this.target = target
+          // Keep following main after the reset window closes without moving the settle deadline.
+          if (!keepDeadline && now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
+          if (!this.pendingLogged.has(target)) {
+            this.pendingLogged.add(target)
+            this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
+          }
+        }
+        this.status.updatingTo = target.slice(0, 7)
+        if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
+        this.holdForGap()
+        const due = this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
+        waiting = true
+        if (due && this.waitForSparky()) {
+          this.status.updatePending = true
+          answer?.('after-runs')
+          return
+        }
+        if (this.drainingAt === undefined && due
+          && (this.manual || (this.batchMs === 0 && now >= this.retryAt) || !this.options.busy())) {
+          this.drainingAt = now
+          delete this.status.updatePending
+          this.publishStatus()
+        }
+        if (this.drainingAt !== undefined && !this.drainLogged) {
+          this.drainLogged = true
+          this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
+        }
+        this.status.updatePending = this.drainingAt === undefined ? true : undefined
+        const busy = this.options.busy()
+        if (busy && !this.holdingStarts && !this.startsAllowedLogged) {
+          this.startsAllowedLogged = true
+          this.options.log?.('update.starts_allowed', { target, freeBuilders: this.options.freeBuilders?.() ?? 0 })
+        }
+        if (busy && !this.waitSince.has(target)) {
+          this.waitSince.set(target, now)
+          this.options.log?.('update.waiting', { target, blockingRuns: [...new Set(this.options.blockingRuns?.() ?? [])], since: now })
+          try { this.options.saveWaitingSince?.(Object.fromEntries(this.waitSince)) }
+          catch (error) { this.options.log?.('update.step_failed', { step: 'save wait timing', reason: String(error) }) }
+        }
+        if (this.drainingAt === undefined || busy) {
+          answer?.('after-runs')
+          return
+        }
       }
       waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
       if (this.forcedAt !== undefined) {
@@ -527,6 +579,7 @@ export class AutoUpdate {
       this.installing = true
       this.publishStatus()
       answer?.('updating')
+      idleAnswer?.({ answer: 'updating' })
       stage = 'prepare build'
       temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
       const checkout = join(temporary, 'checkout')
@@ -556,7 +609,7 @@ export class AutoUpdate {
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
       stage = 'activate checkout'
       if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before
-        || this.options.busy() || this.waitForSparky()) return
+        || (idleAnswer === undefined ? this.options.busy() || this.waitForSparky() : this.idleUpdateBlocker() !== undefined)) return
       stage = 'back up database'
       const database = this.options.backupDatabase?.(before)
       stage = 'activate checkout'
@@ -595,7 +648,7 @@ export class AutoUpdate {
       const reason = updateOutputTail(String(error))
       if (stage === 'fetch') this.logCheck({ reason: reason.replace(/\s+/g, ' ').trim().slice(0, 240) })
       else this.options.log?.('update.step_failed', { step: stage, reason })
-      if (stage === 'fetch' && !this.wantsUpdate) return
+      if (stage === 'fetch' && !wantsUpdate()) return
       this.recordFailure(target, stage, error)
     } finally {
       if (temporary) {
@@ -603,7 +656,7 @@ export class AutoUpdate {
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
         if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
-      if (!ready && !waiting) {
+      if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
         this.oneShot = false
         this.sparkyRestartAccepted = false
         delete this.status.updatingTo
@@ -616,8 +669,12 @@ export class AutoUpdate {
     }
     if (ready) {
       try {
+        if (idleAnswer !== undefined) {
+          const reason = this.idleUpdateBlocker()
+          if (reason !== undefined) throw new Error(reason)
+        }
         // Activation and watchdog startup yield to new typing and chat requests.
-        while (this.waitForSparky() || this.options.busy()) {
+        while (idleAnswer === undefined && (this.waitForSparky() || this.options.busy())) {
           if (this.syncWaitStatus()) this.options.changed()
           await new Promise<void>(resolve => setTimeout(resolve, 1_000))
         }

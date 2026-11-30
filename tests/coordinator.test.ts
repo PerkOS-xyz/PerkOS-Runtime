@@ -11,7 +11,7 @@ import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS } from '../src/shared/contract'
-import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -34,6 +34,7 @@ import { settledBy } from '../src/shared/sparky-notes'
 import { reviewPrompt, workContext } from '../src/main/core/work'
 import { Work } from '../src/main/core/work'
 import { RemoteAccess } from '../src/main/remote'
+import { AutoUpdate } from '../src/main/core/auto-update'
 import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
 
@@ -78,6 +79,92 @@ it('carries a window request to the named computer', async () => {
 })
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('lists update switches, targets, wait reasons and failure output through a restricted link', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const address = 'http://127.0.0.1:' + studio.port
+  const invite = studio.remote!.invite(address, { agents: [], projects: [], may: ['see state'] })
+  const target = { version: '0.0.1004', latestBuild: 1029, updateTarget: '0123456' }
+  studio.ctx.nodes.version = { ...target, keepLatest: false }
+  const computer = await approvePending(laptop.ctx.nodes, studio.remote!, await laptop.ctx.nodes.link(invite.text, ''))
+  const { handlers } = createApi(laptop.ctx, { ...apiHost, local: false, scope: 'coordinate' })
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const list = () => callTool(client, 'list_agents', {})
+  const expectComputer = (fields: object) => vi.waitFor(async () => expect(await list()).toMatchObject({
+    computers: expect.arrayContaining([expect.objectContaining({ id: computer.id, ...fields })]),
+  }), { timeout: 3000 })
+  await expectComputer({ version: 'v0.0.1004', keepLatest: false, updateTarget: '0123456', updateBuild: 1029, updateReason: 'switch off' })
+
+  studio.ctx.nodes.version = { ...target, keepLatest: true, updateError: 'Update failed at npm ci\nlast install line' }
+  studio.ctx.nodes.publishVersion()
+  await expectComputer({ keepLatest: true, updateReason: 'last install failed', updateError: 'Update failed at npm ci\nlast install line' })
+  for (const [updateWaitReason, updateReason] of [['settling', 'waiting for its turn'], ['merge check', 'busy']] as const) {
+    studio.ctx.nodes.version = { ...target, keepLatest: true, updateWaitReason }
+    studio.ctx.nodes.publishVersion()
+    await expectComputer({ updateReason, updateWaitReason })
+  }
+})
+
+it('checks device permission and refuses a linked update when work starts during fetch', async () => {
+  const laptop = await machine(true)
+  const tokenFile = join(folders.at(-1)!, 'coordinator.json')
+  const studio = await machine(true)
+  const dataDir = folders.at(-1)!
+  const computer = (await linkComputers(laptop.ctx.nodes, studio.remote!)).id
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'), { timeout: 3000 })
+  const relaunch = vi.fn()
+  let head = '1234567'
+  let workStartsDuringFetch = false
+  let busy = false
+  const target = '2345678'
+  const run = vi.fn(async (_cwd: string, _command: string, args: string[]) => {
+    if (args[0] === 'fetch' && workStartsDuringFetch) busy = true
+    if (args[0] === 'branch') return 'main'
+    if (args[0] === 'ls-remote') return 'ref: refs/heads/main\tHEAD'
+    if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? head : args[1] === '--is-shallow-repository' ? 'true' : target
+    return ''
+  })
+  const updater = studio.ctx.nodes.updater = new AutoUpdate({
+    port: studio.port, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: head, enabled: false,
+    busy: () => busy, blockingRuns: () => ['review TASK-10'], relaunch, changed: vi.fn(), run,
+  })
+  const client = new CoordinatorClient(laptop.port, tokenFile)
+  const update = () => callTool(client, 'computer_update', { computer })
+  try {
+    await client.pair(laptop.remote!.pairAgent('coordinate').code, 'Update coordinator')
+    const device = laptop.remote!.status().devices.find(each => each.name === 'Update coordinator')!
+    const window = createApi(laptop.ctx, { ...apiHost, local: true, remote: laptop.remote }).handlers
+    await expect(update()).rejects.toThrow('May update computers')
+    await expect(client.call('remote.setUpdateComputers', [device.id, true])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(run).not.toHaveBeenCalled()
+
+    const settings = window['remote.setUpdateComputers']!(device.id, true)
+    expect(settings).toMatchObject({ devices: expect.arrayContaining([expect.objectContaining({ id: device.id, updateComputers: true })]) })
+    const reconnect = () => vi.waitFor(() => expect(laptop.remote!.status().devices.find(each => each.id === device.id)?.online).toBe(false))
+    await reconnect()
+    workStartsDuringFetch = true
+    await expect(update()).resolves.toEqual({ answer: 'busy', reason: 'Waiting for review TASK-10.' })
+    expect(run).toHaveBeenCalledWith(dataDir, 'git', ['fetch', 'origin'])
+    run.mockClear()
+    await expect(update()).resolves.toEqual({ answer: 'busy', reason: 'Waiting for review TASK-10.' })
+    expect(run).not.toHaveBeenCalled()
+    workStartsDuringFetch = busy = false
+    await updater.workFinished()
+    expect(updater.updating).toBe(false)
+    expect(run).not.toHaveBeenCalled()
+    expect(relaunch).not.toHaveBeenCalled()
+
+    head = target
+    await expect(update()).resolves.toEqual({ answer: 'up-to-date' })
+    window['remote.setScope']!(device.id, 'view')
+    window['remote.setScope']!(device.id, 'coordinate')
+    await reconnect()
+    await expect(update()).rejects.toThrow('May update computers')
+  } finally {
+    client.close()
+  }
+})
 
 it.each(['0.1.1233', '0.2.1234'])('reports an overview for coordinator build %s', async version => {
   const { ctx } = await machine()

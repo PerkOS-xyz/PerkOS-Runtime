@@ -53,6 +53,7 @@ export const tools = [
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('learning', 'Compare completed tasks and send-backs in the seven days before and after each project rule or lesson.', { project: string }, ['project']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
+  tool('computer_update', 'Ask one linked computer to install its pending update now. Use the computer ID from list_agents. Requires May update computers for this device in Settings, Devices. A busy computer reports what it is waiting for without scheduling a restart.', { computer: string }, ['computer']),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.' + outsideWaitsDescription, { project: string, ...taskFields }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.' + outsideWaitsDescription, { project: string, task: string, ...taskFields }, ['project', 'task']),
   ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
@@ -92,6 +93,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (s('computer') === s('other')) throw new Error('Choose two different computers.')
     return client.call('nodes.linkOwned', [s('computer'), s('other')])
   }
+  if (name === 'computer_update') return client.call('nodes.updateComputer', [s('computer')])
   if (name === 'routine_list') return client.call('routines.list', [input.project])
   if (name === 'routine_remove') return client.call('routines.remove', [input.project, input.routine])
   if (name === 'routine_save') {
@@ -196,7 +198,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return 'Project deleted.'
   }
   if (name === 'list_agents') {
-    type Computer = { id: string; name: string } & ComputerVersion
+    type Computer = { id: string; name: string; state?: 'online' | 'offline' } & ComputerVersion
     const self = await client.call<Computer>('nodes.self')
     const remote = input.computer && input.computer !== self.id
     const agents = await client.call<Bot[]>(remote ? 'nodes.call' : 'bots.list', remote ? [input.computer, 'bots.list', []] : [])
@@ -205,7 +207,21 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return {
       computer: input.computer ?? self.id,
       agents: agents.map(a => ({ id: a.id, name: a.name })),
-      computers: computers.map(n => ({ id: n.id, name: n.name, version: formatBuildVersion(n.version), buildStatus: buildStatus(n.version, latest) })),
+      computers: computers.map(n => {
+        const updateTarget = n.updatingTo ?? n.updateTarget
+        const wait = n.updateWaitReason
+        const updateReason = wait === 'installing' ? wait
+          : n.keepLatest === false ? 'switch off'
+          : n.updateBlocked ?? (n.updateError ? 'last install failed'
+            : wait === 'current work' || wait === 'merge check' || wait === 'merge gap' ? 'busy'
+            : wait === 'settling' || wait === 'retry' ? 'waiting for its turn' : wait)
+        return {
+          id: n.id, name: n.name, state: n.state, version: formatBuildVersion(n.version), buildStatus: buildStatus(n.version, latest),
+          keepLatest: n.keepLatest ?? null, updateTarget: updateTarget ?? null, updateBuild: updateTarget !== undefined
+            && (n.updateTarget === undefined || n.updateTarget === updateTarget) ? n.latestBuild : undefined,
+          updateReason: updateReason ?? null, updateWaitReason: wait, updateError: n.updateError,
+        }
+      }),
     }
   }
   if (name === 'list_runtimes' || name === 'agent_create' || name === 'agent_update') {

@@ -1600,6 +1600,8 @@ export interface DeviceView {
   buildTasks?: boolean
   /** For a device that coordinates: the person let it link computers and choose the router. */
   linkRouter?: boolean
+  /** For a device that coordinates: the person let it request updates on linked computers. */
+  updateComputers?: boolean
   pairedAt: number
   lastSeenAt?: number
   /** Connected right now. */
@@ -1639,6 +1641,10 @@ export interface CheckSlots {
 
 export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
 
+export type IdleUpdateAnswer =
+  | { answer: Exclude<UpdateAnswer, 'after-runs'> }
+  | { answer: 'busy'; reason: string }
+
 export interface ComputerUpdateAnswer {
   id: string
   name: string
@@ -1657,6 +1663,8 @@ export interface ComputerVersion {
   version?: string
   /** First-parent build count last fetched from the upstream default branch. */
   latestBuild?: number
+  /** Pending upstream commit, including when automatic updates are off. */
+  updateTarget?: string
   updatesSupported?: boolean
   updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
@@ -2329,6 +2337,7 @@ export interface PerkosApi {
     setBuildTasks(deviceId: string, on: boolean): Promise<RemoteStatus>
     /** Let a device that coordinates link computers and choose the router, or stop it. Only this computer's own window can. */
     setLinkRouter(deviceId: string, on: boolean): Promise<RemoteStatus>
+    setUpdateComputers(deviceId: string, on: boolean): Promise<RemoteStatus>
     setLinkPermission(deviceId: string, permission: LinkPermissionDraft): Promise<RemoteStatus>
     endLinkPermission(deviceId: string): Promise<RemoteStatus>
     /** What the device asking may do here; undefined for this computer's own window and for a linked computer. */
@@ -2342,6 +2351,7 @@ export interface PerkosApi {
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
     updateAll(): Promise<ComputerUpdateAnswer[]>
+    updateComputer(nodeId: string): Promise<IdleUpdateAnswer>
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>

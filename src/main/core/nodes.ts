@@ -19,7 +19,7 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -283,6 +283,24 @@ export class Nodes extends Service {
   async requestUpdate(): Promise<UpdateAnswer> {
     if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
     return this.updater.requestUpdate()
+  }
+
+  async requestIdleUpdate(): Promise<IdleUpdateAnswer> {
+    if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return { answer: 'unavailable' }
+    return this.updater.requestIdleUpdate()
+  }
+
+  async requestPeerIdleUpdate(id: string, asking: Asking): Promise<IdleUpdateAnswer> {
+    this.find(id)
+    const link = this.links.get(id)
+    if (!link?.open) return { answer: 'no-answer' }
+    try {
+      return await link.call<IdleUpdateAnswer>('nodes.requestIdleUpdate', [], asking)
+    } catch (error) {
+      if (reasonOf(error) === 'Unknown call nodes.requestIdleUpdate.') return { answer: 'unsupported' }
+      if (!link.open) return { answer: 'no-answer' }
+      throw error
+    }
   }
 
   async updateAll(): Promise<ComputerUpdateAnswer[]> {
@@ -1563,7 +1581,7 @@ export class Nodes extends Service {
     // Editing support belongs to this connection. A reconnect may be to an older version.
     const { builderLimitEditable: _live, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
-      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }),
+      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }, true),
     } : node))
     if (changed) {
       this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
