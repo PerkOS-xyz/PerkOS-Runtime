@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, CoreEvent, RuntimeStatus, Task, ToolView } from '../../shared/contract'
 import { builtInStatusReply, waitingForSparky, type SparkyFailure, type SparkyModelChoice, type SparkyCheckpoint } from '../../shared/sparky-recovery'
 import { splitProposal } from '../../shared/sparky-proposal-text'
 import { answers } from '../../shared/setup'
@@ -48,9 +48,10 @@ export type ReadOnlyFollowUp = (instructions: string, data: string) => Promise<s
 
 /** A conversation and who answers in it. */
 export interface ChatThread {
-  /** Where it is kept: the agent's id for its own chat, or an id from `projectChatId`. */
+  /** Where it is kept: the agent's id, a project conversation id, or a task conversation id. */
   id: string
   projectId?: string
+  projectOnlyKnowledge?: boolean
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
@@ -134,6 +135,7 @@ export function transcript(messages: readonly ChatMessage[], nameOf: (botId: str
 /** How many earlier messages a turn sends to the runtime. */
 const HISTORY_WINDOW = 40
 const SPARKY_TIMEOUT_MS = 120_000
+const TASK_CHAT_CLEARED = new Error('Task conversation cleared.')
 
 /** Runtimes on this computer that can stand in for each other. */
 const LOCAL_RUNTIMES = ['builtin', 'ollama']
@@ -356,12 +358,13 @@ export class Chats extends Service {
   }
 
   /** @param chatId - conversation to delete. */
-  clear(chatId: string): void {
-    this.stop(chatId)
+  clear(chatId: string, { forgetSession = true } = {}): void {
+    if (forgetSession) this.stop(chatId)
+    else this.running.get(chatId)?.abort(TASK_CHAT_CLEARED)
     rmSync(this.fileOf(chatId), { force: true })
     this.ctx.emit('chats/changed')
     this.invalidateGitHub(chatId)
-    void this.ctx.get('engine')?.forget(chatId)
+    if (forgetSession) void this.ctx.get('engine')?.forget(chatId)
   }
 
   /** Invalidate delayed startup writes as well as the saved pin. */
@@ -417,6 +420,19 @@ export class Chats extends Service {
           ? [extra, own].filter(Boolean).join('\n\n')
           : { ...extra, text: [extra.text, own].filter(Boolean).join('\n\n') }
       },
+    }, text, messageId)
+  }
+
+  /** A task conversation uses the task's assigned agent without opening its build session. */
+  sendTask(task: Task, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
+    if (task.agentId === undefined) throw new Error('Give the task to an agent first.')
+    return this.converse({
+      id: `task-${task.id}`, projectId: task.projectId, botId: task.agentId,
+      readOnly: true, projectOnlyKnowledge: true,
+      brief: () => [
+        `Task: ${task.name}`, task.prompt, task.acceptance,
+        this.ctx.get('knowledge')?.relevant(text, task.projectId, undefined, true),
+      ].filter(Boolean).join('\n\n'),
     }, text, messageId)
   }
 
@@ -544,6 +560,7 @@ export class Chats extends Service {
   /** @returns the answer, empty when there was none. */
   private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint, internalInput?: string): Promise<string> {
     const { id: chatId } = thread
+    const knowledgeProject = thread.projectOnlyKnowledge ? thread.projectId : undefined
     const shared = thread.shared === true
     const emit = (event: CoreEvent): void => {
       if (!this.disposed && thread.internal === undefined) this.ctx.emit('turn/event', event)
@@ -604,7 +621,7 @@ export class Chats extends Service {
     }
     if (folder !== undefined && engine !== undefined && engine.serves(runtime)) {
       const brief = await thread.brief?.(botId, runtime.id, controller.signal) ?? ''
-      return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields, journalRun })
+      return this.runOnEngine(engine, { chatId, bot, turnId, folder, access, model, source, runtime, brief, controller, emit, journalFields, journalRun, knowledgeProject })
     }
     // A runtime with its own coding agent (Claude Code, Codex) works in the folder itself; a chat turn is live, so it can ask the person.
     const allow = this.folder(chatId) === undefined ? thread.allow?.() : undefined
@@ -683,7 +700,7 @@ export class Chats extends Service {
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
-      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
+      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, knowledgeProject)
       const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const speaker = instructions === bot.instructions ? bot : { ...bot, instructions }
       const messages = messagesOf(fitted.slice(offset))
@@ -693,7 +710,8 @@ export class Chats extends Service {
       const asked = new Set<string>()
       try {
         for await (const chunk of chunks) {
-          if (controller.signal.aborted && (thread.sparky !== undefined || thread.internal !== undefined)) break
+          if (controller.signal.aborted && (thread.sparky !== undefined || thread.internal !== undefined
+            || controller.signal.reason === TASK_CHAT_CLEARED)) break
           if (thread.internal !== undefined && (chunk.type === 'tool' || chunk.type === 'approval' || chunk.type === 'command')) {
             throw new Error('An internal chat returned a tool event.')
           }
@@ -748,6 +766,10 @@ export class Chats extends Service {
     } finally { journalRun.finish(controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
+    if (controller.signal.reason === TASK_CHAT_CLEARED) {
+      emit({ type: 'turn/error', botId, chatId, turnId, error: 'Stopped.' })
+      return ''
+    }
     if (thread.internal !== undefined) return failure === undefined && !controller.signal.aborted ? answer.trim() : ''
     if (thread.sparky !== undefined) {
       if (controller.signal.aborted) {
@@ -809,6 +831,7 @@ export class Chats extends Service {
     emit: (event: CoreEvent) => void
     journalFields: { agentId: string; runId: string; projectId?: string }
     journalRun: RunJournal
+    knowledgeProject?: string
   }): Promise<string> {
     const { chatId, bot, turnId, emit, journalFields, journalRun } = turn
     const botId = bot.id
@@ -847,7 +870,7 @@ export class Chats extends Service {
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
-      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields)
+      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, turn.knowledgeProject)
       persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const result = await engine.turn({
         chatId,
