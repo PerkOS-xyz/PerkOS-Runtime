@@ -315,6 +315,11 @@ describe('remote access', () => {
     expect(confirm).not.toHaveBeenCalled()
 
     const push = { ...op, id: 'allow-test', seq: 2, base: null, value: ['npm test'] }
+    const activation = { ...op, id: 'enable-custom-board', field: 'boardColumnsEnabled', seq: 3, base: null, value: true }
+    expect(await call('oplog.apply', [scope, [push, activation]])).toHaveProperty('error', 'Custom board workflows cannot be activated through shared data.')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(ctx.oplog.vector(scope)['studio']).toBe(1)
+
     const pushed = call('oplog.apply', [scope, [push]])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
@@ -326,6 +331,8 @@ describe('remote access', () => {
     expect(await call('oplog.apply', [scope, [push]])).toMatchObject({ result: { report: { known: 1 } } })
     remote.setLinkReach(peer.deviceId, true)
     const next = { ...op, id: 'allow-lint', seq: 3, lamport: 101, base: push.id, value: ['npm run lint'] }
+    expect(await call('oplog.apply', [scope, [next, { ...activation, seq: 4 }]])).toHaveProperty('error', 'Custom board workflows cannot be activated through shared data.')
+    expect(ctx.oplog.vector(scope)['studio']).toBe(2)
     expect(await call('oplog.apply', [scope, [next]])).toMatchObject({ result: { report: { applied: 1 } } })
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint'])
     expect(confirm).toHaveBeenCalledTimes(1)
