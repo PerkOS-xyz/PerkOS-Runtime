@@ -98,6 +98,7 @@ it('loads the notification settings, updates the count, and reloads saved change
   await settings('general')
   const card = container.querySelector('[aria-labelledby="notifications-title"]')
   const count = card.querySelector('[aria-live]')
+  expect(control('Low disk space').textContent).toBe('On')
   expect(count.textContent).toBe(`${NOTICE_KINDS.length - 1} of ${NOTICE_KINDS.length} on`)
   expect(card.querySelectorAll('[role="switch"]')).toHaveLength(NOTICE_KINDS.length + 1)
   for (const { id, label } of NOTICE_KINDS) {

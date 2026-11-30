@@ -108,6 +108,27 @@ it('shows the app’s disk share and the reason work is paused, even without pro
   expect((await ctx.health.report()).computers[0]).not.toHaveProperty('disk')
 })
 
+it('reports disk pressure from a linked computer and clears it after space returns or the link is removed', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const peer: NodeView = { id: 'mini', name: 'Mac mini', url: '', state: 'online', linkedAt: 0, queued: [] }
+  const links = vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  let free = 22e9
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => ({ series: [{ diskFreeBytes: free, diskTotalBytes: 500e9 }] }))
+
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([{ nodeId: peer.id, level: 'critical', text: expect.stringContaining('22.0 GB free (4.4%)') }])
+  free = 100e9
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([])
+
+  free = 22e9
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toHaveLength(1)
+  links.mockReturnValue([])
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([])
+})
+
 it('reads local main-thread warnings from the journal for Health', async () => {
   const { ctx } = await machine()
   const data = { op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14 }
