@@ -78,6 +78,8 @@ it('reads a linked computer\'s projects again when it comes online', async () =>
   // It was off when the window read it, or its projects were made since: they are read once it is back.
   act(() => listener({ type: 'node/event', nodeId: 'mini', event: { type: 'activity/link', online: true } }))
   await settleOverview()
+  expect(asked()).toBe(before)
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(asked()).toBe(before + 1)
   // A computer that links into this one, and is not linked from here, cannot be asked: it is not.
   act(() => listener({ type: 'node/event', nodeId: 'laptop', event: { type: 'activity/link', online: true } }))
@@ -97,6 +99,7 @@ it('reads only when local and linked assignments change and skips equal overview
   await mount(renders)
   const local = window.perkos.projects.overview
   const remote = window.perkos.nodes.call
+  const peerOverviewReads = () => remote.mock.calls.filter(([, method]) => method === 'projects.overview')
   const run = { projectId: 'project', taskId: 'task', agentId: 'agent', state: 'working', text: '' }
   const sendWork = async (work, assignmentsChanged, legacy = false) => {
     await act(async () => {
@@ -104,7 +107,7 @@ it('reads only when local and linked assignments change and skips equal overview
       listener({ type: 'node/event', nodeId: 'mini', event: legacy
         ? { type: 'work', work }
         : { type: 'work', work, assignmentsChanged } })
-      await vi.advanceTimersByTimeAsync(400)
+      await vi.advanceTimersByTimeAsync(10_000)
     })
   }
 
@@ -113,29 +116,29 @@ it('reads only when local and linked assignments change and skips equal overview
   renders.mockClear()
   await sendWork([run], false)
   expect(local).not.toHaveBeenCalled()
-  expect(remote).not.toHaveBeenCalled()
+  expect(peerOverviewReads()).toHaveLength(0)
 
   await act(async () => {
     listener({ type: 'work', work: [run], assignmentsChanged: true })
-    await vi.advanceTimersByTimeAsync(400)
+    await vi.advanceTimersByTimeAsync(10_000)
   })
   expect(local).toHaveBeenCalledTimes(1)
-  expect(remote).toHaveBeenCalledExactlyOnceWith('mini', 'projects.overview')
+  expect(peerOverviewReads()).toEqual([['mini', 'projects.overview']])
   expect(renders).not.toHaveBeenCalled()
 
   await sendWork([{ ...run, text: 'Working on it' }], false, true)
   expect(local).toHaveBeenCalledTimes(1)
-  expect(remote).toHaveBeenCalledTimes(1)
+  expect(peerOverviewReads()).toHaveLength(1)
   expect(renders).not.toHaveBeenCalled()
 
   await sendWork([{ ...run, taskId: 'next' }], undefined, true)
   expect(local).toHaveBeenCalledTimes(2)
-  expect(remote).toHaveBeenCalledTimes(2)
+  expect(peerOverviewReads()).toHaveLength(2)
   expect(renders).not.toHaveBeenCalled()
 
   await sendWork([], undefined, true)
   expect(local).toHaveBeenCalledTimes(3)
-  expect(remote).toHaveBeenCalledTimes(3)
+  expect(peerOverviewReads()).toHaveLength(3)
   expect(renders).not.toHaveBeenCalled()
 })
 
@@ -148,7 +151,7 @@ it('ignores an overview reply when a newer read has already completed', async ()
   call.mockResolvedValueOnce(overview('Latest overview'))
   const refresh = () => act(async () => {
     listener({ type: 'node/event', nodeId: 'mini', event: { type: 'work', work: [], assignmentsChanged: true } })
-    await vi.advanceTimersByTimeAsync(400)
+    await vi.advanceTimersByTimeAsync(10_000)
   })
   await refresh()
   await refresh()

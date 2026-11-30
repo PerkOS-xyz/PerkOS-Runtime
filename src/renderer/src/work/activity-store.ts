@@ -10,6 +10,7 @@ type ProjectSource = { online: boolean; projects: string[] }
 
 const boardKey = (projectId: string, nodeId?: string): string => JSON.stringify([nodeId, projectId])
 const boardSource = (online: boolean): BoardSource => ({ online, listed: new Set(), boards: new Map() })
+export const BOARD_POLL_MS = 10_000
 
 function retainTasks(previous: Task[], next: Task[]): Task[] {
   const byId = new Map(previous.map(task => [task.id, task]))
@@ -53,6 +54,7 @@ function advanceBoard(board: BoardSnapshot, event: BoardEvent): BoardSnapshot | 
 /** One store per window. Revisions are independent for each computer's copy of a project. */
 export class BoardStore {
   private readonly snapshots = new KeyedStore<BoardSnapshot>()
+  private readonly taskIndexes = new WeakMap<Task[], Map<string, Task>>()
   private readonly sources = new Map<string | undefined, BoardSource>()
   private readonly listeners = new Set<(projectId: string, nodeId?: string) => void>()
 
@@ -64,6 +66,27 @@ export class BoardStore {
 
   subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
     return this.snapshots.subscribe(boardKey(projectId, nodeId), listener)
+  }
+
+  getTask(projectId: string, taskId: string, nodeId?: string): Task | undefined {
+    const tasks = this.get(projectId, nodeId)?.tasks
+    if (tasks === undefined) return undefined
+    let index = this.taskIndexes.get(tasks)
+    if (index === undefined) {
+      index = new Map(tasks.map(task => [task.id, task]))
+      this.taskIndexes.set(tasks, index)
+    }
+    return index.get(taskId)
+  }
+
+  subscribeTask(projectId: string, taskId: string, listener: () => void, nodeId?: string): () => void {
+    let previous = this.getTask(projectId, taskId, nodeId)
+    return this.subscribe(projectId, () => {
+      const task = this.getTask(projectId, taskId, nodeId)
+      if (task === previous) return
+      previous = task
+      listener()
+    }, nodeId)
   }
 
   subscribeBoards(listener: (projectId: string, nodeId?: string) => void): () => void {

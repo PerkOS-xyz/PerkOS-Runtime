@@ -237,11 +237,13 @@ afterEach(async () => {
   root = undefined
   localStorage.clear()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
   delete HTMLDialogElement.prototype.showModal
   delete HTMLDialogElement.prototype.close
 })
 
 it('keeps the status line above the board as builders go from busy to idle and filters cards', async () => {
+  vi.useFakeTimers()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const waitingGroups = [
     { kind: 'merge', count: 1, taskIds: ['merge'] },
@@ -269,6 +271,7 @@ it('keeps the status line above the board as builders go from busy to idle and f
   expect(line.nextElementSibling).toBe(host.querySelector('.board-columns'))
   busy = false
   await render(tasks)
+  await act(async () => vi.advanceTimersByTimeAsync(15_000))
   expect(host.querySelector('.board-builder-idle')).toBe(line)
   expect(line.textContent).toBe('Nothing is ready to build. 1 waits for its merge, 1 waits for TASK-42.')
   expect(line.title).toBe(line.textContent)

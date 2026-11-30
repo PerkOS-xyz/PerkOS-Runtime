@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { CoreEvent, NodeView } from '../../../shared/contract'
 import type { BoardSnapshot } from '../../../shared/board-events'
-import { BoardStore } from '../work/activity-store'
+import { BOARD_POLL_MS, BoardStore } from '../work/activity-store'
+import { sameSnapshot } from '../snapshots'
 import { readInbox, type InboxReadApi, type InboxSnapshot } from './readInbox'
 
 const REFRESH_EVENTS = new Set<CoreEvent['type']>([
@@ -12,20 +13,61 @@ const REFRESH_EVENTS = new Set<CoreEvent['type']>([
 const EMPTY: InboxSnapshot = { rows: [], unavailableComputers: [], unavailableNodeIds: [], homeReview: [] }
 const REFRESH_DELAY_MS = 100
 
+function affectsInbox(event: CoreEvent): boolean {
+  // Board writes arrive separately, as do changes to plans and coordination.
+  return REFRESH_EVENTS.has(event.type) && (event.type !== 'oplog' || !event.scope?.startsWith('project:'))
+}
+
 function nodeScopes(nodes: NodeView[]): string {
   return JSON.stringify(nodes.map(node => [node.id, node.name, node.state, node.linkedAt, node.permissionEnded]).sort())
 }
 
-export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardStore) {
+function createInboxSource() {
+  let snapshot = { ...EMPTY, loading: true }
+  const listeners = new Set<() => void>()
+  return {
+    get: () => snapshot,
+    set(next: typeof snapshot) {
+      if (sameSnapshot(snapshot, next)) return
+      snapshot = next
+      for (const listener of listeners) listener()
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+}
+
+export function useInboxSelection<T>(source: ReturnType<typeof createInboxSource>, select: (snapshot: ReturnType<typeof source.get>) => T): T {
+  const read = useMemo(() => {
+    let previous: ReturnType<typeof source.get> | undefined
+    let selection: T
+    return () => {
+      const next = source.get()
+      if (previous !== next) {
+        const selected = select(next)
+        if (previous === undefined || !sameSnapshot(selection, selected)) selection = selected
+        previous = next
+      }
+      return selection
+    }
+  }, [source, select])
+  return useSyncExternalStore(source.subscribe, read)
+}
+
+export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: BoardStore) {
   const boards = useMemo(() => boardStore ?? new BoardStore(async (id, nodeId) => nodeId === undefined
     ? api.tasks.snapshot(id) : api.nodes.call<BoardSnapshot>(nodeId, 'tasks.snapshot', [id])), [api, boardStore])
-  const [snapshot, setSnapshot] = useState({ ...EMPTY, loading: true })
+  const source = useMemo(createInboxSource, [api, boards])
+  const setSnapshot = source.set
   const requestRefresh = useRef<() => Promise<void>>(async () => {})
   const refresh = useCallback(() => requestRefresh.current(), [])
 
   useEffect(() => {
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
+    let proposalTimer: ReturnType<typeof setTimeout> | undefined
     let active: AbortController | undefined
     let queued = false
     let scopes: string | undefined
@@ -40,6 +82,8 @@ export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardSt
     const start = () => {
       timer = undefined
       if (disposed || active || !queued) return
+      clearTimeout(proposalTimer)
+      proposalTimer = undefined
       queued = false
       const controller = new AbortController()
       active = controller
@@ -76,13 +120,22 @@ export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardSt
       schedule()
     })
 
-    const offBoards = boards.subscribeBoards(() => {
-      if (project !== undefined) setSnapshot({ ...project(), loading: false })
+    const offBoards = boards.subscribeBoards((id, nodeId) => {
+      if (project === undefined) return
+      const next = project()
+      setSnapshot({ ...next, loading: false })
+      // A proposal can expire when its target changes, without a new chat event.
+      if (next.rows.some(row => row.kind === 'proposal' && row.sourceNode === (nodeId ?? next.localId)
+        && (row.project === undefined || row.project.id === id))) {
+        proposalTimer ??= setTimeout(() => {
+          proposalTimer = undefined
+          schedule()
+        }, BOARD_POLL_MS)
+      }
     })
     const off = api.onEvent(event => {
       if (boardStore === undefined) {
         boards.handle(event)
-        if (event.type === 'tasks' || event.type === 'tasks/delta') schedule()
       }
       if (event.type === 'nodes') {
         const next = nodeScopes(event.nodes)
@@ -92,8 +145,8 @@ export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardSt
         schedule(true)
       } else if (event.type === 'node/event') {
         if (event.event.type === 'link/share' || event.event.type === 'activity/link') schedule(true)
-        else if (REFRESH_EVENTS.has(event.event.type)) schedule()
-      } else if (REFRESH_EVENTS.has(event.type)) schedule()
+        else if (affectsInbox(event.event)) schedule()
+      } else if (affectsInbox(event)) schedule()
     })
     const focus = () => schedule()
     window.addEventListener('focus', focus)
@@ -103,6 +156,7 @@ export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardSt
       disposed = true
       queued = false
       clearTimeout(timer)
+      clearTimeout(proposalTimer)
       active?.abort()
       off()
       offBoards()
@@ -110,7 +164,12 @@ export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardSt
       requestRefresh.current = async () => {}
       finish()
     }
-  }, [api, boards, boardStore])
+  }, [api, boards, boardStore, setSnapshot])
 
-  return { ...snapshot, refresh }
+  return useMemo(() => ({ ...source, refresh }), [source, refresh])
+}
+
+export function useInbox(api: InboxReadApi = window.perkos, boardStore?: BoardStore) {
+  const source = useInboxSource(api, boardStore)
+  return { ...useSyncExternalStore(source.subscribe, source.get), refresh: source.refresh }
 }

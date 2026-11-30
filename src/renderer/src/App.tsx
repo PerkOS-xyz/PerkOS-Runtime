@@ -3,15 +3,14 @@ import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
 import { type InboxReadApi } from './inbox/readInbox'
-import { useInbox } from './inbox/useInbox'
+import { useInboxSelection, useInboxSource } from './inbox/useInbox'
 import { usePullRequestStates } from './inbox/usePullRequestStates'
 import type { BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
-import { READ_CACHE_MS } from '../../shared/read-cache'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
 import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
-import { activityStore, BoardStore } from './work/activity-store'
+import { activityStore, BOARD_POLL_MS, BoardStore } from './work/activity-store'
 import { AllProjectNotifications } from './work/ProjectNotifications'
 import { Toasts } from './Toasts'
 import { readBoardOnScreen, subscribeBoardOnScreen } from './work/board-on-screen'
@@ -179,11 +178,6 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   useEffect(() => {
     if (projectId !== undefined) void boardStore.ensure(projectId)
   }, [boardStore, projectId])
-  const subscribeBoard = useCallback((listener: () => void) => projectId === undefined
-    ? () => {} : boardStore.subscribe(projectId, listener), [boardStore, projectId])
-  const readBoard = useCallback(() => projectId === undefined ? EMPTY_TASKS
-    : boardStore.get(projectId)?.tasks ?? EMPTY_TASKS, [boardStore, projectId])
-  const tasks = useSyncExternalStore(subscribeBoard, readBoard)
   // Beside a project's board: the project chat (no agent) or one agent's chat inside the project.
   const [projectSpeaker, setProjectSpeaker] = useState<string | undefined>()
   const [projectHistory, setProjectHistory] = useState<ChatMessage[]>([])
@@ -487,9 +481,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   }, [projectId])
 
   // The team history can synthesize merge notices from the board. Ignore unmerged tasks and board order.
-  const mergeHistoryVersion = useMemo(() => projectSpeaker === undefined ? tasks.flatMap(task =>
-    task.mergeRequest?.mergedAt === undefined ? [] : [`${task.id}:${task.mergeRequest.mergedAt}`]
-  ).sort().join(',') : '', [tasks, projectSpeaker])
+  const mergeHistoryVersion = useBoardView(boardStore, projectSpeaker === undefined ? projectId : undefined, mergedTasksVersion)
   useEffect(() => {
     setProjectHistory([])
   }, [projectId, projectSpeaker])
@@ -576,30 +568,23 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
     if (screen !== 'app') return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
-    let followUp: ReturnType<typeof setTimeout> | undefined
-    let generation = 0
+    let lastRead = -Infinity
     const read = async (): Promise<void> => {
-      const next = await window.perkos.home.summary()
-      if (alive) setSummary(next)
+      timer = undefined
+      const started = lastRead = Date.now()
+      try {
+        const next = await window.perkos.home.summary()
+        if (alive && lastRead === started) setSummary(current => sameSnapshot(current, next) ? current : next)
+      } catch { /* Keep the last summary when a read fails. */ }
     }
-    const load = (): void => {
-      if (timer !== undefined) clearTimeout(timer)
-      if (followUp !== undefined) clearTimeout(followUp)
-      const current = ++generation
-      timer = setTimeout(() => void read().then(() => {
-        if (!alive || current !== generation) return
-        // The first read may have shared a summary computed before the event.
-        followUp = setTimeout(() => void read(), READ_CACHE_MS)
-      }), 300)
-    }
-    load()
+    const load = (): void => { timer ??= setTimeout(() => void read(), Math.max(300, lastRead + BOARD_POLL_MS - Date.now())) }
+    void read()
     const off = window.perkos.onEvent(event => {
       if (event.type === 'bots' || event.type === 'orgs' || event.type === 'projects' || event.type === 'tasks' || event.type === 'tasks/delta' || event.type === 'coordination' || event.type === 'turn/done' || event.type === 'runtimes') load()
     })
     return () => {
       alive = false
       if (timer !== undefined) clearTimeout(timer)
-      if (followUp !== undefined) clearTimeout(followUp)
       off()
     }
   }, [screen])
@@ -925,8 +910,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
       nodeCount={nodes.length} onlineNodeCount={nodes.filter(item => item.state === 'online').length}
       projectsWaiting={allProjects.filter(item => item.waiting).length}
       projects={(
-        <RailProjects
-          tasks={tasks} work={work} crews={crews}
+        <LiveRailProjects
+          boards={boardStore} localProjectId={projectId} work={work} crews={crews}
           projects={allProjects}
           orgs={orgs}
           openProjectId={inProject ? project.id : view === 'remote-project-chat' ? remoteChat?.projectId : undefined}
@@ -1166,7 +1151,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
         )
         : view === 'project' && project !== undefined
         ? (
-          <ProjectBoard
+          <LiveProjectBoard
             key={project.id}
             project={project}
             {...(openRequest?.projectId === project.id ? { open: openRequest } : {})}
@@ -1174,7 +1159,6 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             {...(settingFocus?.projectId === project.id ? { focusSetting: settingFocus.field } : {})}
             onFocused={() => setSettingFocus(undefined)}
             leaveSettings={leaveProjectSettings}
-            tasks={tasks}
             boards={boardStore}
             mergeStall={mergeStalls[project.id]}
             notificationsHost={notificationsHost}
@@ -1203,7 +1187,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
                   modelProblem={modelProblem}
                   updateNotice={<SparkyUpdate computer={computer} />}
                   sparkyRecovery={sparkyRecovery(sparkyChatId(project.id))}
-                  tasks={tasks}
+                  boards={boardStore}
                   mergeStall={mergeStalls[project.id]}
                   computers={crews.filter(crew => !crew.offline).length}
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
@@ -1218,7 +1202,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
                 project={project}
                 sparky={sparky}
                 team={projectTeam}
-                tasks={tasks}
+                boards={boardStore}
                 work={work.filter(run => run.projectId === project.id)}
                 speaker={projectSpeaker}
                 answering={answering}
@@ -1299,7 +1283,17 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   )
 }
 
-const InboxContext = createContext<ReturnType<typeof useInbox> | undefined>(undefined)
+const InboxContext = createContext<ReturnType<typeof useInboxSource> | undefined>(undefined)
+type InboxState = ReturnType<ReturnType<typeof useInboxSource>['get']>
+const selectInboxRows = (inbox: InboxState) => inbox.rows
+const selectInboxCount = (inbox: InboxState) => inbox.rows.length
+const selectInboxHome = (inbox: InboxState) => ({
+  loading: inbox.loading,
+  incomplete: inbox.unavailableComputers.length > 0,
+  review: inbox.homeReview,
+  approvals: inboxApprovalCount(inbox.rows, new Map()),
+  manual: [...new Set(inbox.rows.flatMap(row => row.kind === 'task' ? row.manualMergePr ?? [] : []))].sort(),
+})
 
 function createAppInboxApi(): InboxReadApi {
   const api = window.perkos
@@ -1315,14 +1309,14 @@ function createAppInboxApi(): InboxReadApi {
 }
 
 function AppInbox({ inboxApi, boards, children }: { inboxApi: InboxReadApi; boards: BoardStore; children: ReactNode }) {
-  const inbox = useInbox(inboxApi, boards)
+  const inbox = useInboxSource(inboxApi, boards)
   return <InboxContext.Provider value={inbox}>{children}</InboxContext.Provider>
 }
 
 function InboxShell(shell: ComponentProps<typeof AppShell>) {
   // Subscribe here so Inbox refreshes don't rerender the active board.
-  const inbox = useContext(InboxContext)!
-  return <AppShell {...shell} inboxCount={inbox.rows.length} />
+  const source = useContext(InboxContext)!
+  return <AppShell {...shell} inboxCount={useInboxSelection(source, selectInboxCount)} />
 }
 
 function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }: {
@@ -1331,7 +1325,7 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
   onOpen: (projectId: string) => void
   onOpenComputers: () => void
 }) {
-  const { rows } = useContext(InboxContext)!
+  const rows = useInboxSelection(useContext(InboxContext)!, selectInboxRows)
   const firstProjectByText = new Map<string, string>()
   const computerAlerts = new Set<string>()
   for (const row of rows) {
@@ -1373,7 +1367,8 @@ function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversati
   onOpenTask: (projectId: string, taskIds: string[]) => void
   onOpenConversation: (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean) => void
 }) {
-  const inbox = useContext(InboxContext)!
+  const source = useContext(InboxContext)!
+  const inbox = useSyncExternalStore(source.subscribe, source.get)
   const onDevice = useOnDevice()
   const [taskDetails, setTaskDetails] = useState<ComponentProps<typeof InboxTaskDetails>['target']>()
   if (taskDetails !== undefined) {
@@ -1383,7 +1378,7 @@ function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversati
   return <InboxView
     snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
     checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
-    onAction={createInboxActionHandler({ api: window.perkos, boards, refresh: inbox.refresh, atWindow: () => !onDevice })}
+    onAction={createInboxActionHandler({ api: window.perkos, boards, refresh: source.refresh, atWindow: () => !onDevice })}
     onNavigate={(item, destination) => {
       const row = inbox.rows.find(row => row.id === item.id)
       if (row === undefined) return
@@ -1396,7 +1391,7 @@ function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversati
         void window.perkos.openExternal(destination)
       }
     }}
-    onRetry={inbox.refresh}
+    onRetry={source.refresh}
   />
 }
 
@@ -1555,44 +1550,71 @@ function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNaviga
 function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus'>) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
-  const inbox = useContext(InboxContext)!
+  const inbox = useInboxSelection(useContext(InboxContext)!, selectInboxHome)
   const onDevice = useOnDevice()
-  const manual = inbox.rows.filter(row => row.kind === 'task').flatMap(row => row.manualMergePr ?? [])
-  const urlsKey = [...new Set(manual)].sort().join('\n')
+  const urlsKey = inbox.manual.join('\n')
   const checkPullRequest = onDevice ? undefined : window.perkos.inbox?.pullRequestState
   const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
-  const checking = inbox.loading || (checkPullRequest !== undefined && manual.some(pr => !pullStates.has(pr)))
-  const approvalCount = checking ? undefined : inboxApprovalCount(inbox.rows, pullStates)
-  const incomplete = inbox.unavailableComputers.length > 0 || manual.some(pr => !['OPEN', 'CLOSED', 'MERGED'].includes(pullStates.get(pr) ?? ''))
+  const checking = inbox.loading || (checkPullRequest !== undefined && inbox.manual.some(pr => !pullStates.has(pr)))
+  const approvalCount = checking ? undefined : inbox.approvals + inbox.manual.filter(pr => pullStates.get(pr) === 'OPEN').length
+  const incomplete = inbox.incomplete || inbox.manual.some(pr => !['OPEN', 'CLOSED', 'MERGED'].includes(pullStates.get(pr) ?? ''))
   const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
   const summary = useMemo(() => props.summary && ({
     ...props.summary,
-    review: [...inbox.homeReview.flatMap(item => {
+    review: [...inbox.review.flatMap(item => {
       const repository = props.summary?.projects.find(project => project.projectId === item.projectId)?.home?.repository
       if (repository && item.action === 'open-pull-request') return []
       if (repository) return [item]
       const reason = item.action === 'open-pull-request' || /merge|pull request/i.test(item.reason) ? 'Needs a decision' : item.reason
       return [{ ...item, action: 'open' as const, reason }]
     }), ...props.summary.review],
-  }), [inbox.homeReview, props.summary])
+  }), [inbox.review, props.summary])
   return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus} live={live} completed={completed} />
 }
 
-function LiveProjectChat({ onVisible, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'live' | 'completed'> & {
+function useBoardView<T>(boards: BoardStore, projectId: string | undefined, select: (tasks: Task[]) => T): T {
+  const subscribe = useCallback((listener: () => void) => projectId === undefined
+    ? () => {} : boards.subscribe(projectId, listener), [boards, projectId])
+  const read = useCallback(() => select((projectId === undefined ? undefined : boards.get(projectId)?.tasks) ?? EMPTY_TASKS),
+    [boards, projectId, select])
+  return useSyncExternalStore(subscribe, read)
+}
+
+const boardTasks = (tasks: Task[]) => tasks
+const mergedTasksVersion = (tasks: Task[]) => tasks.flatMap(task =>
+  task.mergeRequest?.mergedAt === undefined ? [] : [`${task.id}:${task.mergeRequest.mergedAt}`]
+).sort().join(',')
+
+function LiveProjectBoard({ boards, ...props }: Omit<ComponentProps<typeof ProjectBoard>, 'tasks' | 'boards'> & { boards: BoardStore }) {
+  const tasks = useBoardView(boards, props.project.id, boardTasks)
+  return <ProjectBoard {...props} boards={boards} tasks={tasks} />
+}
+
+function LiveRailProjects({ boards, localProjectId, ...props }: Omit<ComponentProps<typeof RailProjects>, 'tasks'> & {
+  boards: BoardStore; localProjectId?: string
+}) {
+  const tasks = useBoardView(boards, localProjectId, boardTasks)
+  return <RailProjects {...props} tasks={tasks} />
+}
+
+function LiveProjectChat({ onVisible, boards, ...props }: Omit<ComponentProps<typeof ProjectChat>, 'tasks' | 'live' | 'completed'> & {
+  boards: BoardStore
   onVisible: (projectId: string) => () => void
 }) {
   useLayoutEffect(() => onVisible(props.project.id), [onVisible, props.project.id])
   const chatId = projectChatId(props.project.id, props.speaker)
   const live = useLiveTurn(chatId)
   const completed = useCompletedTurn(chatId)
-  return <ProjectChat {...props} live={live} completed={completed} />
+  const tasks = useBoardView(boards, props.project.id, boardTasks)
+  return <ProjectChat {...props} tasks={tasks} live={live} completed={completed} />
 }
 
-function LiveSparkyPanel(props: Omit<ComponentProps<typeof SparkyPanel>, 'live' | 'completed'>) {
+function LiveSparkyPanel({ boards, ...props }: Omit<ComponentProps<typeof SparkyPanel>, 'tasks' | 'live' | 'completed'> & { boards: BoardStore }) {
   const chatId = sparkyChatId(props.project.id)
   const live = useLiveTurn(chatId)
   const completed = useCompletedTurn(chatId)
-  return <SparkyPanel {...props} live={live} completed={completed} />
+  const tasks = useBoardView(boards, props.project.id, boardTasks)
+  return <SparkyPanel {...props} tasks={tasks} live={live} completed={completed} />
 }
 
 function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared, onNotice, onSent }: {

@@ -72,18 +72,40 @@ it('coalesces updates and clears a decision settled in another window', async ()
   expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
 })
 
-it('publishes a slow initial read while routine board events queue a follow-up', async () => {
+it('publishes a slow initial read and leaves board notices on the store path', async () => {
   let release
   api.inbox.proposals.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
   await mount()
   expect(snapshot.loading).toBe(true)
   await act(async () => {
     emit({ type: 'tasks/delta' })
-    emit({ type: 'oplog' })
+    emit({ type: 'oplog', scope: 'project:p' })
     release([])
   })
   expect(snapshot.loading).toBe(false)
   expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
   await advance()
-  expect(api.inbox.proposals).toHaveBeenCalledTimes(2)
+  expect(api.inbox.proposals).toHaveBeenCalledTimes(1)
+})
+
+it('rechecks a pending proposal after its board changes without reloading the board', async () => {
+  const projectId = 'p'
+  api.projects.list = async () => [{ id: projectId, orgId: 'org', name: 'Project' }]
+  api.tasks = {
+    snapshot: vi.fn(async () => ({ type: 'tasks', projectId, revision: 1, tasks: [] })),
+  }
+  api.coordination = { get: async () => ({ messages: [] }) }
+  api.plans = { get: async () => undefined }
+  api.inbox.proposals.mockResolvedValueOnce([{ ...proposal, projectId }])
+  await mount()
+  expect(snapshot.rows.some(row => row.sourceNode === 'here')).toBe(true)
+  await act(async () => emit({ type: 'tasks/delta', version: 1, projectId, revision: 2,
+    added: [{ id: 'new', projectId, name: 'A task', status: 'Backlog', createdAt: 1, updatedAt: 1 }],
+    removed: [], changed: [],
+  }))
+  await act(async () => vi.advanceTimersByTimeAsync(9_999))
+  expect(api.inbox.proposals).toHaveBeenCalledOnce()
+  await act(async () => vi.advanceTimersByTimeAsync(101))
+  expect(snapshot.rows.some(row => row.sourceNode === 'here')).toBe(false)
+  expect(api.tasks.snapshot).toHaveBeenCalledOnce()
 })
