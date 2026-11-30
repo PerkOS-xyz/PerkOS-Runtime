@@ -1,7 +1,7 @@
 import { taskScope } from './task-scope'
 import { cannotRunCommands } from '../../shared/command-status'
 import { canAnswer, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
-import { buildAgentExclusion } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion } from '../../shared/routing'
 import { partSizeLine } from '../../shared/size-limits'
 import { DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF } from '../../shared/review'
 import { readTaskAttempt, taskJournal } from './attempt-journal'
@@ -372,9 +372,11 @@ export class Coordinator extends Service {
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const self = this.ctx.nodes.self().id
     const online = new Set([self, ...this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id)])
+    // Only agents the project lets build: a task given to an excluded agent or computer would wait there for good.
     const roster = this.ctx.roster.list().map(node => ({
       ...node,
-      agents: node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent) && (agent.business === undefined || same(agent.business, business))
+      agents: buildNodeExclusion(project, node.nodeId) !== undefined ? [] : node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent)
+        && buildAgentExclusion(project, node.nodeId, agent.id) === undefined && (agent.business === undefined || same(agent.business, business))
         && supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)),
     }))
     return { roster, computers: roster.map(node => ({ name: node.name, ...(node.version === undefined ? {} : { version: node.version }), online: online.has(node.nodeId), busy: node.busy, agents: node.agents })) }

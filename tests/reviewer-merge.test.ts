@@ -144,6 +144,23 @@ it.each(['already equal', 'catches up while waiting', 'gets the same tree while 
   expect(merged).toBe(false)
 })
 
+it('takes the turn when the pull request shows an older base but main did not move', async () => {
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const take = vi.fn()
+  const runAttempt: NonNullable<Parameters<typeof mergeReviewedTask>[8]>['runAttempt'] = async (run, _validate, _waiting, _fullTime, beforeTake) => {
+    // GitHub keeps the base it computed before later merges; main itself is where the checks left it.
+    response = (route, value) => /\/pulls\/\d+$/.test(route) ? { ...value, base: { ...value.base, sha: '0'.repeat(40) } } : value
+    await beforeTake?.(new AbortController().signal)
+    take()
+    return run()
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: () => {}, runAttempt,
+  })).toMatch(/^Merged by PerkOS Runtime/)
+  expect(take).toHaveBeenCalledOnce()
+  expect(merged).toBe(true)
+})
+
 it('journals the turn taken by the local merge queue', async () => {
   const journal = vi.fn()
   const acquired = vi.fn()

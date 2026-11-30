@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { missingAllowedFile, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, missingAllowedFiles, taskScope } from './task-scope'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
@@ -348,7 +348,7 @@ export function workContext(input: { project: Project; business: string; task: T
     text: [
       'The board’s allowed files and their tests define the file scope. Use the list below even if the task description names fewer files.',
       JSON.stringify(task.files),
-      'If the only blocker is one additional file needed for this task and you have made no edits, reply with just {"action":"missing_allowed_file","file":"relative/path"} so the app can handle it.',
+      'If the only blocker is files outside this list that the task needs and you have made no edits, reply with just {"action":"missing_allowed_file","files":["relative/path", …]} naming every file you need (at most ' + MOST_SCOPE_FILES + '), so the app can add them and start you again. Ask for them all at once: the app adds files only once per task.',
     ].join('\n'),
   })
   return notes.concat({
@@ -5988,9 +5988,12 @@ export class Work extends Service {
       if (changedWait !== undefined) return wait(changedWait)
       const readyCheckout = this.ctx.projects.readyFolder(projectId)
       if (readyCheckout?.path !== folder || readyCheckout.common !== projectCheckout.common) return wait(this.ctx.projects.folderWait(projectId))
+      // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
+      const foreign = latest.worktree !== undefined && latest.worktree !== join(this.dataDir, 'worktrees', projectId, id) && !existsSync(latest.worktree)
+      if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
       const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
-        repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8),
-        name: latest.name, branch: latest.branch, savedPath: latest.worktree, savedStart: latest.diffStart, startAt: base,
+        repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
+        ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base,
       })
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
@@ -6032,8 +6035,17 @@ export class Work extends Service {
           }
           if (!current() || signal.aborted) return
           if (commitSecretLocations === undefined) {
-            const result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
+            let result = merged.code === 0 ? { kind: 'current' as const } : await gitMergeBase(worktree, true, base.commit, retained)
             if (!current() || signal.aborted) return
+            if (result.kind === 'dirty' && retained) {
+              // A run that was stopped, moved or cut short leaves its edits behind: keep them on the task branch,
+              // where the builder goes on from them and the review sees them. The commit secret check still applies.
+              await gitRecordTaskWork(worktree, branch, 'Keep the work of an interrupted run')
+              if (!current() || signal.aborted) return
+              this.ctx.get('log')?.write('info', 'task.kept_interrupted_work', { ...taskJournal(task), msg: 'Kept the edits of an interrupted run on the task branch.' })
+              result = await gitMergeBase(worktree, true, base.commit, retained)
+              if (!current() || signal.aborted) return
+            }
             if (result.kind === 'dirty') return refuse('The task folder still has uncommitted work. Commit it on the task branch.')
             if (result.kind === 'conflicts' && !result.kept) return refuse('Could not merge main into the task branch. Check Git in the task folder.')
             this.ctx.get('log')?.write('info', 'task.merged_main', { ...taskJournal(task), msg: mergeBaseMessage(result), data: result })
@@ -6369,18 +6381,19 @@ export class Work extends Service {
       if (worktree !== undefined && before !== undefined && before === tree && scopeTask?.files?.length
         && scopeTask.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
-        const file = missingAllowedFile(answer.trim(), worktree, scopeTask.files)
-        if (file !== undefined) {
+        const added = missingAllowedFiles(answer.trim(), worktree, scopeTask.files)
+        if (added !== undefined) {
+          const file = added.join(', ')
           if (scopeTask.scopeRetried) {
             const notice = `The builder still needs ${file} after the automatic file-scope retry.`
             this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: notice, result: answer.trim() })
             this.say(scopeTask, notice)
           } else {
             this.ctx.projects.record(taskId, {
-              files: [...scopeTask.files, file], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
+              files: [...scopeTask.files, ...added], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
             })
             run.retryBuild = true
-            this.say(scopeTask, `The builder needed ${file}. The app added it to the allowed files and queued one retry.`)
+            this.say(scopeTask, `The builder needed ${file}. The app added ${added.length === 1 ? 'it' : 'them'} to the allowed files and queued one retry.`)
           }
           return
         }

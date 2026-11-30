@@ -2,7 +2,7 @@ import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
-import type { CoreEvent, DeviceScope, RemoteStatus } from '../../../shared/contract'
+import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
 import { InviteComputer } from './InviteComputer'
 import { usePairingQr } from './usePairingQr'
@@ -61,7 +61,16 @@ export function DevicesSection() {
       </section>
     )
   }
-  const devices = status.devices.filter(device => !('invitedAgent' in device && device.invitedAgent === true && window.runtimeAgentConnection?.list))
+  const listedAsAgent = (device: DeviceView): boolean =>
+    'invitedAgent' in device && device.invitedAgent === true && window.runtimeAgentConnection?.list !== undefined
+  const devices = status.devices.filter(device => device.scope === 'coordinate' || !listedAsAgent(device))
+  const updatePermission = (device: DeviceView) => (
+    <div title="This device can ask a linked computer to install an update when it is idle.">
+      <span>May update computers</span>
+      <SettingSwitch label="May update computers" checked={device.updateComputers === true}
+        onChange={on => run(() => window.perkos.remote.setUpdateComputers(device.id, on))} />
+    </div>
+  )
   const left = pairing === undefined ? 0 : Math.max(0, Math.ceil((pairing.expiresAt - now) / 1000))
   return (
     <section className="settings-section devices" aria-labelledby="devices-title">
@@ -118,7 +127,12 @@ export function DevicesSection() {
 
       {devices.length > 0 && (
         <ul className="devices-list" aria-label="Linked computers and paired devices">
-          {devices.map(device => (
+          {devices.map(device => listedAsAgent(device) ? (
+            <li key={device.id}>
+              <div><b>{device.name}</b></div>
+              <div className="devices-agents">{updatePermission(device)}</div>
+            </li>
+          ) : (
             <li key={device.id}>
               <span className="devices-dot" data-online={device.online} aria-label={device.online ? 'Connected' : 'Not connected'} />
               <div>
@@ -158,6 +172,7 @@ export function DevicesSection() {
                     <SettingSwitch label="May delete projects" checked={device.removeProjects === true}
                       onChange={on => run(() => window.perkos.remote.setRemoveProjects(device.id, on))} />
                   </div>
+                  {updatePermission(device)}
                   <div>
                     <span>May work on tasks</span>
                     <SettingSwitch label="May work on tasks" checked={device.buildTasks === true}

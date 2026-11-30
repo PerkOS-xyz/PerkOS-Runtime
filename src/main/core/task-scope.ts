@@ -108,19 +108,19 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
   }
 }
 
-/**
- * Only a standalone scope stop can request another file for the same task. A builder often says what it
- * looked at first, so the notice also counts when it stands alone on the answer's last line.
- */
-export function missingAllowedFile(answer: string, folder: string, files: readonly string[]): string | undefined {
-  let reply: unknown
-  try { reply = JSON.parse(answer) } catch {
-    try { reply = JSON.parse(answer.trim().split('\n').at(-1)!) } catch { return }
+/** The most files one scope stop may add by itself; a longer list goes to the person. */
+export const MOST_SCOPE_FILES = 6
+
+function readScopeStop(answer: string): unknown {
+  try { return JSON.parse(answer) } catch {
+    // A builder often says what it looked at first: the notice also counts when it stands alone on the last line.
+    try { return JSON.parse(answer.trim().split('\n').at(-1)!) } catch { return undefined }
   }
-  if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
-    || !('action' in reply) || reply.action !== 'missing_allowed_file' || !('file' in reply)
-    || typeof reply.file !== 'string' || !safePath(reply.file) || files.includes(reply.file)) return
-  const path = reply.file
+}
+
+/** A path inside the folder that is a file, or a new file in a folder that exists, never through a link. */
+function scopePath(folder: string, path: unknown): string | undefined {
+  if (typeof path !== 'string' || !safePath(path)) return
   const root = resolve(folder)
   let current = resolve(root, path)
   let leaf = true
@@ -137,4 +137,27 @@ export function missingAllowedFile(answer: string, folder: string, files: readon
     leaf = false
   }
   return path
+}
+
+/**
+ * Only a standalone scope stop can request more files for the same task: `{"action":"missing_allowed_file","file":…}`
+ * or `{"action":"missing_allowed_file","files":[…]}` with up to MOST_SCOPE_FILES paths.
+ * @returns the paths to add, or undefined when the answer is not a valid scope stop.
+ */
+export function missingAllowedFiles(answer: string, folder: string, files: readonly string[]): string[] | undefined {
+  const reply = readScopeStop(answer)
+  if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
+    || !('action' in reply) || reply.action !== 'missing_allowed_file') return
+  const asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
+  if (!Array.isArray(asked) || asked.length === 0 || asked.length > MOST_SCOPE_FILES) return
+  const paths = asked.map(path => scopePath(folder, path))
+  if (paths.some(path => path === undefined)) return
+  const added = [...new Set(paths as string[])].filter(path => !files.includes(path))
+  return added.length === 0 ? undefined : added
+}
+
+/** One missing file, for callers that ask for a single path. */
+export function missingAllowedFile(answer: string, folder: string, files: readonly string[]): string | undefined {
+  const added = missingAllowedFiles(answer, folder, files)
+  return added?.length === 1 ? added[0] : undefined
 }

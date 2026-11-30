@@ -37,6 +37,7 @@ import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
@@ -99,6 +100,8 @@ export interface ApiHost {
   buildTasks?: boolean
   /** With `scope` coordinate: the person let this device link computers and choose the router (Settings, Devices). */
   linkRouter?: boolean
+  /** With `scope` coordinate: the person let this device update linked computers. */
+  updateComputers?: boolean
   /** With `peer`: this linked computer was let in by the account, so the same person owns it. */
   sameAccount?: boolean
   workProjectId?: string
@@ -171,6 +174,7 @@ export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'da
 /** What a coordinator not let manage agents is told when it asks to create or edit one. */
 export const COORDINATOR_NO_ROUTER = 'This coordinator may not choose another computer as router. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
 export const COORDINATOR_NO_LINK = 'This coordinator may not link computers. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
+const COORDINATOR_NO_UPDATE = 'To let this coordinator update linked computers, turn on May update computers under Devices in Settings.'
 export const ROUTER_FROM_OWN_COMPUTER = 'Only a linked computer of the same person, allowed to change folders and settings, can ask this computer to route a project.'
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
@@ -460,6 +464,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const computerForCaller = <T extends { updateError?: string }>(computer: T): T => coordinate && typeof computer.updateError === 'string'
+    ? { ...computer, updateError: updateOutputTail(computer.updateError) } : computer
   const taskWithWarning = (task: Task): Task & { warning?: string } => {
     if (!coordinate) return task
     const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
@@ -1756,6 +1762,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       }
       return ctx.nodes.requestUpdate()
     },
+    'nodes.updateComputer': nodeId => {
+      if (!paired || !coordinate || host.updateComputers !== true) throw new Error(COORDINATOR_NO_UPDATE)
+      return ctx.nodes.requestPeerIdleUpdate(text(nodeId, 'computer'), through())
+    },
+    'nodes.requestIdleUpdate': () => {
+      if (!coordinate || behind?.for.kind !== 'coordinator') throw new Error(COORDINATOR_NO_UPDATE)
+      return ctx.nodes.requestIdleUpdate()
+    },
     'nodes.updateEvenWhenBusy': enabled => {
       if (!host.local || typeof enabled !== 'boolean') throw new Error('Change this setting on this computer.')
       return ctx.nodes.updateEvenWhenBusy(enabled)
@@ -1778,7 +1792,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
     },
-    'nodes.self': () => ctx.nodes.self(),
+    'nodes.self': () => computerForCaller(ctx.nodes.self()),
     'nodes.rename': name => {
       // The window names its own computer. A paired phone, a linked computer and an agent do not.
       if (!host.local || typeof name !== 'string') throw new Error('Name this computer in PerkOS Runtime on the computer itself.')
@@ -1789,7 +1803,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (host.peer === undefined || typeof name !== 'string') throw new Error('Only a linked computer says what it is called.')
       ctx.emit('nodes/named', host.peer, name)
     },
-    'nodes.list': () => ctx.nodes.list(),
+    'nodes.list': () => {
+      const computers = ctx.nodes.list()
+      return coordinate ? computers.map(computerForCaller) : computers
+    },
     'nodes.load': since => ctx.get('nodeLoad')?.read(typeof since === 'number' ? since : undefined) ?? { latest: null, series: [] },
     'router.overview': () => {
       const overview = ctx.get('router')?.overview()
@@ -1999,6 +2016,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       // Only the person at this computer's window lets a device link computers and choose the router: never a device, not even for itself.
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).setLinkRouter(text(deviceId, 'device'), on === true)
+    },
+    'remote.setUpdateComputers': (deviceId, on) => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).setUpdateComputers(text(deviceId, 'device'), on === true)
     },
     'remote.setLinkPermission': (id, permission) => remoteOf(host).setLinkPermission(text(id, 'device'), permission),
     'remote.endLinkPermission': id => remoteOf(host).endLinkPermission(text(id, 'device')),

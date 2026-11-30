@@ -1080,19 +1080,22 @@ it('widens an unchanged scope stop once and reports any further blocker', async 
     const prompts: string[] = []
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      yield JSON.stringify({ action: 'missing_allowed_file', file: prompts.length === 1 ? 'caller.ts' : 'other.ts' })
+      yield prompts.length === 1
+        ? 'I traced the change first.\n' + JSON.stringify({ action: 'missing_allowed_file', files: ['caller.ts', 'helper.ts'] })
+        : JSON.stringify({ action: 'missing_allowed_file', file: 'other.ts' })
     }
 
     ctx.work.start(item.id)
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
     expect(prompts).toHaveLength(2)
     expect(prompts[0]).toContain('["shared.ts"]')
-    expect(prompts[1]).toContain('["shared.ts","caller.ts"]')
+    expect(prompts[0]).toContain('"files":["relative/path"')
+    expect(prompts[1]).toContain('["shared.ts","caller.ts","helper.ts"]')
     expect(ctx.projects.task(item.id)).toMatchObject({
-      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts'],
+      status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts', 'helper.ts'],
       error: expect.stringContaining('still needs other.ts'),
     })
-    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('added it to the allowed files'))
+    expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('caller.ts, helper.ts. The app added them to the allowed files'))
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -3101,6 +3104,25 @@ describe('agents working their tasks', () => {
         index: git(worktreePath, 'ls-files', '--stage'),
         content: readFileSync(join(worktreePath, shared)),
       }
+      if (scenario === 'advanced main') {
+        // A stopped run's edits are kept on the task branch, then main comes in and the builder goes on.
+        const opened = vi.fn()
+        reply = async function* (request) {
+          opened()
+          writeFileSync(join(request.workspace!.folder, shared), 'task and main\n')
+          yield 'Resolved the conflict.'
+        }
+        ctx.work.start(id)
+        await until(() => ctx.work.states().length === 0)
+        const kept = git(worktreePath, 'log', '--format=%H', '--grep=Keep the work of an interrupted run')
+        expect(kept).toMatch(/^[0-9a-f]{40}$/)
+        expect(git(worktreePath, 'rev-parse', kept + '^')).toBe(before.head)
+        expect(git(worktreePath, 'show', kept + ':' + shared)).toBe('unstaged')
+        expect(git(worktreePath, 'ls-tree', '--name-only', kept)).toContain('untracked')
+        expect(opened).toHaveBeenCalled()
+        expect(ctx.projects.task(id)?.error ?? '').not.toContain(reason)
+        return
+      }
       if (scenario === 'app main merge') {
         let prompt: string | undefined
         reply = async function* (request) {
@@ -3129,6 +3151,35 @@ describe('agents working their tasks', () => {
         expect(readFileSync(join(worktreePath, shared))).toEqual(before.content)
         expect(readFileSync(untracked)).toEqual(Buffer.from([0, 255, 10]))
       }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('starts a fresh folder when the task moved here from another computer', async () => {
+    const repo = join(dataDir, 'repo')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '-b', 'main', repo)
+    git(repo, 'config', 'user.name', 'Test')
+    git(repo, 'config', 'user.email', 'test@example.com')
+    writeFileSync(join(repo, 'shared.txt'), 'original\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-qm', 'Initial')
+    const ctx = await core()
+    try {
+      const item = setup(ctx, false).task('Moved here')
+      const { id, projectId } = item
+      ctx.projects.setFolder(projectId, testCheckout(dataDir, repo))
+      // The folder and start the other computer saved: neither exists here.
+      const elsewhere = join(dataDir, 'another-computer', 'worktrees', projectId, id)
+      ctx.projects.record(id, { branch: 'perkos/moved-here-' + id.slice(0, 8), worktree: elsewhere, diffStart: 'f'.repeat(40) })
+      const opened = vi.fn()
+      reply = async function* () { opened(); yield 'Done here.' }
+      ctx.work.start(id)
+      await until(() => ctx.work.states().length === 0)
+      expect(opened).toHaveBeenCalled()
+      expect(ctx.projects.task(id)?.error ?? '').not.toContain('outside this task')
+      expect(ctx.projects.task(id)?.worktree).toBe(join(dataDir, 'worktrees', projectId, id))
     } finally {
       await ctx.fiber.dispose()
     }
