@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import ts from 'typescript'
 import type { Project, Task } from '../../shared/contract'
 import { git } from './git'
@@ -14,13 +15,16 @@ const excludedPaths = /(?:^|\/)(?:docs|scripts|__snapshots__)(?:\/|$)|\.snap\./i
 const sharedTypes = /(?:^|\/)contract\.[cm]?[jt]sx?$|\.d\.[cm]?ts$/i
 type ScopeTask = Pick<Task, 'name' | 'prompt' | 'acceptance' | 'files'>
 
-function taskNames(task: ScopeTask): string[] {
+function taskNames(task: ScopeTask, seeds: string[]): string[] {
+  const files = new Set([...(task.files ?? []), ...seeds].flatMap(path => [path, basename(path)]))
+  const isFile = (token: string): boolean => files.has(token) || scopeSource.test(token)
   const names = new Set<string>()
   for (const field of [task.name, task.prompt, task.acceptance]) {
     if (!field) continue
     const text = field.replace(/^\s*(?:\*\*)?Files:(?:\*\*)?[ \t].*$/gim, '')
     for (const [token] of text.matchAll(/[\w$./:@-]+/g)) {
       const name = token.replace(/\.+$/, '')
+      if (isFile(name)) continue
       if (eventName.test(name)) names.add(name)
       if (qualifiedName.test(name)) {
         const member = name.split('.').at(-1)!
@@ -28,7 +32,9 @@ function taskNames(task: ScopeTask): string[] {
       }
     }
     for (const match of text.matchAll(/[\x60"']([\w$.]+)[\x60"']|(?<![\w$])([a-zA-Z_$][\w$]*)\(|\b(?:interface|type|class|enum) ([A-Z][\w$]*)\b/g)) {
-      const name = (match[1] ?? match[2] ?? match[3]!).split('.').at(-1)!
+      const token = match[1] ?? match[2] ?? match[3]!
+      if (isFile(token)) continue
+      const name = token.split('.').at(-1)!
       if (identifier.test(name)) names.add(name)
     }
   }
@@ -146,7 +152,7 @@ async function findMatches(folder: string, main: string, names: string[], signal
 }
 
 async function migrationMatches(folder: string, main: string, task: ScopeTask, seeds: string[], signal: AbortSignal) {
-  const found = await findMatches(folder, main, taskNames(task), signal)
+  const found = await findMatches(folder, main, taskNames(task, seeds), signal)
   if (found === undefined) return
   const { matches } = found
   const linked = new Map<string, Match>()

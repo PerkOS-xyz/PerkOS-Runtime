@@ -108,12 +108,13 @@ it('does not seed names or related tests from a shared contract', async () => {
     'src/shared/contract.ts': 'export interface Task {}\n',
     'src/consumer.ts': "import type { Task } from './shared/contract'\nexport const task: Task = {}\n",
     'src/dynamic.ts': "const load = () => import('shared/contract')\n",
+    'src/parser.ts': "import ts from 'typescript'\nts.createSourceFile()\n",
     'tests/contract.test.ts': "import '../src/shared/contract'\n",
     'tests/unused.test.ts': "import type { Task } from '../src/shared/contract'\n",
   })
   const signal = new AbortController().signal
   const files = notice('src/shared/contract.ts')
-  const task = { name: 'Update task fields', prompt: '' }
+  const task = { name: 'Update task fields', prompt: 'Update the types in `contract.ts`.' }
   expect(await searchBuilderScope(files, task, folder, main, project, signal))
     .toEqual({ added: ['src/shared/contract.ts'] })
   expect(await searchBuilderScope(files, { ...task, prompt: 'Change interface Task.' }, folder, main, project, signal))
