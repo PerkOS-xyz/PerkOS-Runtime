@@ -8,6 +8,7 @@ export type BoardRow = { id: string; fields: BoardFields }
 export type BoardEntry = BoardRow & { task?: Task }
 export type TaskFilter = { status?: TaskStatus; owner?: string; agent?: string }
 type BoardRead = { entries: BoardEntry[]; merges: Map<string, BoardFields> }
+export type BoardView = { tasks: Task[]; byId: ReadonlyMap<string, Task> }
 
 function oldestFirst(a: Task, b: Task): number {
   return a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)
@@ -23,6 +24,7 @@ export class BoardHub {
     agent: new Map<string, Set<Task>>(),
   }
   private sorted?: Task[]
+  private view?: BoardView
   private checkedAt = -Infinity
   private currentRevision = 0
 
@@ -74,7 +76,14 @@ export class BoardHub {
     if (before) this.index(before, false)
     if (after) this.index(after, true)
     this.sorted = undefined
+    this.view = undefined
     return true
+  }
+
+  snapshot(): BoardView {
+    if (this.view) return this.view
+    const tasks = this.tasks()
+    return this.view = { tasks, byId: new Map(tasks.map(task => [task.id, task])) }
   }
 
   tasks({ status, owner, agent }: TaskFilter = {}): Task[] {
@@ -97,6 +106,7 @@ export class BoardHub {
     this.merges.clear()
     for (const index of Object.values(this.indexes)) index.clear()
     this.sorted = undefined
+    this.view = undefined
     this.advance()
   }
 

@@ -2,6 +2,7 @@
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { useCrossProjectViews } from '../src/renderer/src/work/useCrossProjectViews'
 
 const local = { nodeId: undefined, orgId: 'local-business' }
@@ -46,6 +47,8 @@ beforeEach(() => {
       return () => listeners.delete(listener)
     }),
   }
+  input.boards = new BoardStore(async (id, nodeId) => nodeId === undefined
+    ? api.tasks.snapshot(id) : api.nodes.call(nodeId, 'tasks.snapshot', [id]))
   vi.stubGlobal('perkos', api)
 })
 
@@ -66,39 +69,40 @@ async function render(update = {}) {
   await act(async () => { root.render(<Harness input={input} />) })
 }
 
-const send = event => act(async () => { for (const listener of listeners) listener(event) })
+const send = event => act(async () => {
+  input.boards.handle(event)
+  for (const listener of listeners) listener(event)
+})
 const tick = ms => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 const refresh = () => act(async () => { current.refresh() })
 const snapshotProject = id => current.snapshot.projects.find(row => row.project.projectId === id)
 const computer = id => current.snapshot.computers.find(row => row.id === id)
 
-it('reads one local source and tries remote-only members in ID order, using legacy boards', async () => {
+it('reuses a loaded local board and tries remote-only members in ID order', async () => {
   const remote = api.nodes.call.getMockImplementation()
   api.nodes.call.mockImplementation((id, method, projectId) => {
     if (id === 'alpha' && method.startsWith('tasks.') && method !== 'tasks.work') return fail()
-    if (method === 'tasks.snapshot') return fail()
-    if (method === 'tasks.list') return Promise.resolve([card('legacy card')])
     return remote(id, method, projectId)
   })
-  api.tasks.snapshot.mockImplementation(fail)
-  api.tasks.list.mockResolvedValue([card('local legacy')])
+  await input.boards.ensure('shared')
   await render({
     projects: [project('shared', alpha, local), project('remote', beta, alpha)],
     nodes: [node('beta'), node('alpha')],
     orgs: [{ id: beta.orgId, name: 'Beta business' }],
   })
   expect(snapshotProject('shared')).toMatchObject({
-    sourceComputerId: 'here', board: { tasks: [card('local legacy')] }, decisions: decisions('local decision').items,
+    sourceComputerId: 'here', board: { tasks: [card('local card')] }, decisions: decisions('local decision').items,
   })
   expect(snapshotProject('remote')).toMatchObject({
     sourceComputerId: 'beta', businessName: 'Beta business',
-    board: { tasks: [card('legacy card')] }, decisions: decisions('beta decision').items,
+    board: { tasks: [card('beta card')] }, decisions: decisions('beta decision').items,
   })
   expect(api.nodes.call.mock.calls.filter(call => call[2])).toEqual([
-    ['alpha', 'tasks.snapshot', ['remote']], ['alpha', 'tasks.list', ['remote']],
-    ['beta', 'tasks.snapshot', ['remote']], ['beta', 'tasks.list', ['remote']],
+    ['alpha', 'tasks.snapshot', ['remote']], ['beta', 'tasks.snapshot', ['remote']],
     ['beta', 'projects.sparky.decisions', ['remote']],
   ])
+  expect(api.tasks.snapshot).toHaveBeenCalledOnce()
+  expect(api.tasks.list).not.toHaveBeenCalled()
   expect(computer('here').work).toBe(input.work)
   expect(computer('alpha').work).toEqual([run])
   expect(current.errors).toEqual([])
@@ -109,7 +113,6 @@ it('keeps failures independent and recovers through manual and scheduled refresh
   api.nodes.call.mockImplementation((id, method, projectId) =>
     method === 'projects.sparky.decisions' ? fail() : remote(id, method, projectId))
   api.tasks.snapshot.mockRejectedValueOnce(new Error('board failed'))
-  api.tasks.list.mockRejectedValueOnce(new Error('legacy failed'))
   await render({ projects: [project('local', local), project('remote', alpha)], nodes: [node('alpha')] })
   expect(snapshotProject('local').board).toBeUndefined()
   expect(snapshotProject('local').decisions).toEqual(decisions('local decision').items)
@@ -134,12 +137,12 @@ it('keeps failures independent and recovers through manual and scheduled refresh
   expect(computer('alpha').agents).toEqual(roster.bots)
   api.nodes.call.mockImplementation(remote)
   await tick(20_000)
-  expect(api.tasks.snapshot).toHaveBeenCalledTimes(3)
+  expect(api.tasks.snapshot).toHaveBeenCalledTimes(2)
   expect(computer('alpha').work).toEqual([run])
   expect(current.errors).toEqual([])
 })
 
-it('uses a local board event immediately and rejects a superseded snapshot', async () => {
+it('replays a racing board event and applies changes without reading again', async () => {
   const pending = deferred()
   api.tasks.snapshot.mockReturnValueOnce(pending.promise)
   await render({ projects: [project('local', local)] })
@@ -149,6 +152,11 @@ it('uses a local board event immediately and rejects a superseded snapshot', asy
   await act(async () => { pending.resolve(board('local', 'old snapshot', 2)) })
   expect(snapshotProject('local').board.tasks).toEqual([card('delta card')])
   expect(api.tasks.snapshot).toHaveBeenCalledTimes(1)
+  await send({ type: 'tasks/delta', projectId: 'local', version: 1, epoch: 'epoch', revision: 5,
+    added: [], removed: [], changed: [{ id: 'delta card', fields: { name: 'updated card' }, unset: [] }] })
+  expect(snapshotProject('local').board.tasks[0].name).toBe('updated card')
+  expect(api.tasks.snapshot).toHaveBeenCalledOnce()
+  expect(api.tasks.list).not.toHaveBeenCalled()
 })
 
 it('retains offline rosters and stale cards, rejects late work and decisions, and clears sharing data', async () => {
@@ -213,7 +221,7 @@ it('bounds the queue, rejects results from an old source or visit, and stops all
 it('clears an online peer on sharing reset and only accepts post-reset reads', async () => {
   await render({ projects: [project('remote', alpha)], nodes: [node('alpha')] })
   const previous = {
-    'tasks.snapshot': deferred(), 'projects.sparky.decisions': deferred(), 'tasks.work': deferred(),
+    'projects.sparky.decisions': deferred(), 'tasks.work': deferred(),
   }
   const next = {
     'tasks.snapshot': deferred(), 'projects.sparky.decisions': deferred(), 'tasks.work': deferred(),
@@ -225,7 +233,6 @@ it('clears an online peer on sharing reset and only accepts post-reset reads', a
   expect(snapshotProject('remote')).toMatchObject({ board: undefined, decisions: undefined })
   expect(computer('alpha')).toMatchObject({ agents: undefined, work: undefined })
   await act(async () => {
-    previous['tasks.snapshot'].resolve(board('remote', 'old cards', 100))
     previous['projects.sparky.decisions'].resolve(decisions('old decision'))
     previous['tasks.work'].resolve([run])
   })

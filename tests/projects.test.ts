@@ -13,7 +13,7 @@ import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { PLAIN_FOLDER_ELSEWHERE } from '../src/shared/routing'
+import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -37,6 +37,40 @@ async function core(folder = dataDir): Promise<Context> {
 }
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+
+it('keeps a pass snapshot stable and publishes its writes together', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'First' })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Second' })
+    const capture = ctx.projects.boardSnapshot().get(project.id)!
+    const notice = vi.fn()
+    ctx.on('board/changed', notice)
+    let resume!: () => void
+    const gate = new Promise<void>(resolve => { resume = resolve })
+    const pass = ctx.projects.batchBoardChanges(async () => {
+      ctx.projects.record(first.id, { waitNotice: 'Waiting' })
+      await gate
+      ctx.projects.record(first.id, { reviewNotice: 'Review' })
+    })
+    try {
+      expect(ctx.projects.currentBoardTask(project.id, first.id)?.waitNotice).toBe('Waiting')
+      expect(capture.byId.get(first.id)?.waitNotice).toBeUndefined()
+      expect(notice).not.toHaveBeenCalled()
+      ctx.projects.record(second.id, { waitNotice: 'Another wait' })
+      expect(notice).toHaveBeenCalledOnce()
+    } finally {
+      resume()
+      await pass
+    }
+    expect(notice).toHaveBeenCalledTimes(2)
+    expect(notice.mock.calls[1]?.[0].changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: first.id, fields: expect.arrayContaining(['waitNotice']) }),
+      expect.objectContaining({ id: first.id, fields: expect.arrayContaining(['reviewNotice']) }),
+    ]))
+  } finally { await ctx.fiber.dispose() }
+})
 
 it('saves both default takeover orders when creating a project', async () => {
   const ctx = await core()
@@ -478,6 +512,89 @@ it('stages evidence writes and requires workflow actions once explicitly activat
 })
 
 const agent = { role: 'researcher', runtime: 'free', model: '', instructions: '' }
+
+describe('changing only the task agent', () => {
+  const peer = { id: 'omarchy', name: 'Omarchy', url: 'https://omarchy.test', state: 'online' as const, linkedAt: 0, queued: [] }
+
+  it.each([
+    ['router status', 'Backlog'],
+    ['cached agents', 'Backlog'],
+    ['router status', 'In progress'],
+  ] as const)('keeps the linked computer using %s when the task is in %s', async (source, taskStatus) => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      const remoteAgent = { ...agent, role: 'builder', id: 'codex-2', name: 'Codex 2' }
+      const status: RouterStatus = {
+        version: ROUTING_VERSION, at: Date.now(), nodeId: peer.id, name: peer.name, stopped: false,
+        updating: false, updatePending: false, takes: true, limit: 2, working: 0, queued: 0,
+        builders: [{ ...remoteAgent, free: true }], projects: { [project.id]: { folder: true, held: false, builders: [remoteAgent.id] } },
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_id, method) => {
+        if (method === 'projects.folderReady') return true
+        if (source === 'router status') return status
+        throw new Error('The router is off on this computer.')
+      })
+      if (source === 'cached agents') {
+        vi.spyOn(ctx.nodes, 'knownBots').mockReturnValue([{ ...remoteAgent, avatar: 1, createdAt: 0 }])
+        vi.spyOn(ctx.nodes, 'names').mockReturnValue({ node: peer.name, agent: remoteAgent.name })
+      }
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', status: taskStatus, ownerNode: peer.id, agentId: 'codex-3' })
+      const api = createApi(ctx, { ...desktop, local: false, scope: 'coordinate' }).handlers
+
+      await expect(api['tasks.update']!(task.code, { agentId: remoteAgent.id }, project.id)).resolves.toMatchObject({
+        status: taskStatus, ownerNode: peer.id, ownerName: peer.name, agentId: remoteAgent.id, agentName: remoteAgent.name,
+      })
+      expect(call).toHaveBeenCalledWith(peer.id, 'projects.folderReady', expect.any(Array), expect.anything())
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('asks for the computer of an agent it cannot find', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', ownerNode: peer.id, agentId: 'codex-3' })
+      const api = createApi(ctx, { ...desktop, local: false, scope: 'coordinate' }).handlers
+      const message = "That agent is not on this computer or on the task's computer. Name its computer."
+
+      expect(() => ctx.projects.updateTask(task.id, { agentId: 'unknown' })).toThrow(message)
+      await expect(api['tasks.update']!(task.code, { agentId: 'unknown' }, project.id)).rejects.toThrow(message)
+      expect(ctx.projects.task(task.id)).toEqual(task)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps the local computer when changing to another local agent', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      ctx.projects.setFolder(project.id, dataDir)
+      const first = ctx.bots.create({ ...agent, name: 'First' })
+      const next = ctx.bots.create({ ...agent, name: 'Next' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', agentId: first.id })
+      const api = createApi(ctx, { ...desktop, local: false, scope: 'coordinate' }).handlers
+
+      await expect(api['tasks.update']!(task.code, { agentId: next.id }, project.id)).resolves.toMatchObject({
+        ownerNode: ctx.nodes.self().id, agentId: next.id, agentName: next.name,
+      })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps a started task on its computer when given a local agent', async () => {
+    const ctx = await core()
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+      const local = ctx.bots.create({ ...agent, name: 'Local builder' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Change', status: 'In progress', ownerNode: peer.id, agentId: 'codex-3' })
+
+      expect(() => ctx.projects.updateTask(task.id, { agentId: local.id })).toThrow('already started and cannot be moved')
+      expect(ctx.projects.task(task.id)).toEqual(task)
+    } finally { await ctx.fiber.dispose() }
+  })
+})
 
 it('names the computer on merge waits saved by older versions', async () => {
   const ctx = await core()

@@ -1,3 +1,4 @@
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 import { expect, it, vi } from 'vitest'
 import type { Project, Task } from '../src/shared/contract'
 import { acceptSelectedMerges, readyMerges, type MergeOutcome } from '../src/renderer/src/work/bulk-merges'
@@ -10,18 +11,25 @@ function task(id = 't', patch: Partial<Task> = {}): Task {
     mergeRequest: { id: `r-${id}`, head: 'abc', pr, summary: 'Reviewed change', state: 'ready', reason: '' }, ...patch } as Task
 }
 function setup(tasks: Task[]) {
+  const snapshot = () => ({ type: 'tasks' as const, projectId: 'p', tasks: structuredClone(tasks) })
+  const read = vi.fn(async () => snapshot())
+  const boards = new BoardStore(read)
+  const publish = () => boards.handle(snapshot())
+  const controller = new AbortController()
   const api = {
     projects: { list: vi.fn(async () => [project]) },
     tasks: { list: vi.fn(async () => tasks), mergeDecision: vi.fn(async (id: string) => {
       const current = tasks.find(task => task.id === id)!
       current.mergeRequest = { ...current.mergeRequest!, state: 'merged' }
       current.status = 'Done'
+      publish()
     }) },
   }
   const outcomes: MergeOutcome[] = []
-  const run = (targets = readyMerges(project, tasks), active = () => true) =>
-    acceptSelectedMerges(api as unknown as Parameters<typeof acceptSelectedMerges>[0], 'p', targets, active, outcome => outcomes.push(outcome))
-  return { api, outcomes, run }
+  const run = (targets = readyMerges(project, tasks)) =>
+    acceptSelectedMerges(api as unknown as Parameters<typeof acceptSelectedMerges>[0], boards, 'p', targets, controller.signal,
+      outcome => outcomes.push(outcome))
+  return { api, outcomes, run, publish, read, controller }
 }
 
 it('offers only current reviewed ready heads, excluding manual, active, foreign and invalid requests', () => {
@@ -39,11 +47,13 @@ it('offers only current reviewed ready heads, excluding manual, active, foreign 
 it('submits only explicitly selected requests once, using the existing desktop merge handler', async () => {
   const tasks = [task('1'), task('2'), task('3')]
   const targets = readyMerges(project, tasks)
-  const { api, outcomes, run } = setup(tasks)
+  const { api, outcomes, run, read } = setup(tasks)
   await run([targets[0]!, targets[2]!, targets[0]!])
   expect(api.tasks.mergeDecision.mock.calls).toEqual([['1', 'r-1', true], ['3', 'r-3', true]])
   expect(tasks[1]!.status).toBe('Review')
   expect(outcomes.map(outcome => outcome.state)).toEqual(['merged', 'merged'])
+  expect(api.tasks.list).not.toHaveBeenCalled()
+  expect(read).toHaveBeenCalledOnce()
 })
 
 it('rejects stale heads, requests and merger settings before issuing any decision', async () => {
@@ -70,7 +80,12 @@ it('reports partial failures individually and does not treat an unchanged reques
     if (id === '2') return
     await normal(id)
   })
-  await run()
+  vi.useFakeTimers()
+  try {
+    const running = run()
+    await vi.runAllTimersAsync()
+    await running
+  } finally { vi.useRealTimers() }
   expect(outcomes.map(outcome => outcome.state)).toEqual(['failed', 'failed', 'merged'])
   expect(outcomes[0]!.message).toBe('Sharing was revoked')
   expect(tasks[0]!.status).toBe('Review')
@@ -78,11 +93,14 @@ it('reports partial failures individually and does not treat an unchanged reques
 
 it('stops remaining decisions after cancellation and revalidates between requests', async () => {
   const tasks = [task('1'), task('2')]
-  let active = true
-  const { api, outcomes, run } = setup(tasks)
+  const { api, outcomes, run, controller } = setup(tasks)
   const normal = api.tasks.mergeDecision.getMockImplementation()!
-  api.tasks.mergeDecision.mockImplementation(async id => { await normal(id); active = false })
-  await run(undefined, () => active)
+  api.tasks.mergeDecision.mockImplementation(id => {
+    const decision = normal(id)
+    controller.abort()
+    return decision
+  })
+  await run()
   expect(api.tasks.mergeDecision).toHaveBeenCalledTimes(1)
   expect(outcomes).toHaveLength(1)
   expect(tasks[1]!.status).toBe('Review')
@@ -90,19 +108,20 @@ it('stops remaining decisions after cancellation and revalidates between request
 
 it('does not issue a decision when the dialog closes during its state read', async () => {
   const tasks = [task()]
-  const { api, run } = setup(tasks)
-  let active = true
-  api.tasks.list.mockImplementation(async () => { active = false; return tasks })
-  await run(undefined, () => active)
+  const { api, run, read, controller } = setup(tasks)
+  const snapshot = read.getMockImplementation()!
+  read.mockImplementation(() => { controller.abort(); return snapshot() })
+  await run()
   expect(api.tasks.mergeDecision).not.toHaveBeenCalled()
 })
 
 it('acknowledges recorded requests without waiting for long-running remote merges or their late timeouts', async () => {
   const tasks = [task('1'), task('2')]
-  const { api, outcomes, run } = setup(tasks)
+  const { api, outcomes, run, publish } = setup(tasks)
   const rejectLater: Array<(error: Error) => void> = []
   api.tasks.mergeDecision.mockImplementation(id => {
     tasks.find(task => task.id === id)!.mergeRequest!.state = 'merging'
+    publish()
     return new Promise<void>((_resolve, reject) => rejectLater.push(reject))
   })
   await run()
@@ -122,7 +141,7 @@ it('reports a transport timeout with no recorded acknowledgment as unconfirmed a
   expect(outcomes[0]).toMatchObject({ state: 'unconfirmed', message: expect.stringContaining('remaining decisions were not sent') })
 })
 
-it('bounds acknowledgment polling and never retries an ambiguous request', async () => {
+it('bounds the acknowledgment wait and never retries an ambiguous request', async () => {
   vi.useFakeTimers()
   try {
     const { api, outcomes, run } = setup([task('1'), task('2')])
@@ -132,6 +151,6 @@ it('bounds acknowledgment polling and never retries an ambiguous request', async
     await running
     expect(api.tasks.mergeDecision).toHaveBeenCalledTimes(1)
     expect(outcomes[0]).toMatchObject({ state: 'unconfirmed', message: expect.stringContaining('Still waiting for acknowledgment') })
-    expect(api.tasks.list.mock.calls.length).toBeLessThanOrEqual(22)
+    expect(api.tasks.list).not.toHaveBeenCalled()
   } finally { vi.useRealTimers() }
 })

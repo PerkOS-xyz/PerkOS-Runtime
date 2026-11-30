@@ -7,7 +7,7 @@ import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
-import { listenBoard } from '../../core/board-queue'
+import type { BoardPass } from '../../core/projects'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
@@ -48,7 +48,7 @@ export function journalHandover(ctx: Context, taskId: string, task: Task | undef
 export class RouterHand extends Service {
   private readonly lastEnded = new Map<string, number>()
   private readonly projectSettings = new Map<string, Project>()
-  private readonly reviewHolds = new Map<string, { tasks: Task[]; held: boolean }>()
+  private readonly reviewHolds = new Map<string, { project: Project; tasks: Task[]; held: boolean }>()
   private readonly folders = new Map<string, FolderStatus>()
 
   private readonly look: RouterLook
@@ -56,24 +56,15 @@ export class RouterHand extends Service {
   private readonly settingsFile: string
   private acceptingTasks: boolean
 
-  constructor(ctx: Context, dataDir: string, startLook: (status: () => RouterStatus) => RouterLook) {
+  constructor(ctx: Context, dataDir: string, startLook: (status: (snapshot?: BoardPass) => RouterStatus) => RouterLook) {
     super(ctx, 'router')
     this.settingsFile = join(dataDir, 'router-settings.json')
     const saved = readJson(this.settingsFile, {}) as { takes?: boolean } | null
     this.acceptingTasks = saved?.takes !== false
-    for (const project of ctx.projects.list()) {
+    for (const { project } of ctx.projects.boardSnapshot().values()) {
       this.projectSettings.set(project.id, project)
-      this.updateReviewHold(project, ctx.projects.board(project.id))
       this.folders.set(project.id, { ready: ctx.projects.readyFolder(project.id) !== undefined })
     }
-    listenBoard(ctx, 'router-hand', { tasks: ['status', 'dispatchState', 'reviewNotice'] }, 3_000, batch => {
-      for (const { projectId } of batch) {
-        const project = this.projectSettings.get(projectId)
-        if (project === undefined) continue
-        const tasks = ctx.projects.board(projectId)
-        if (this.reviewHolds.get(projectId)?.tasks !== tasks) this.updateReviewHold(project, tasks)
-      }
-    })
     ctx.on('projects/changed', projects => {
       const ids = new Set(projects.map(project => project.id))
       for (const id of this.projectSettings.keys()) if (!ids.has(id)) {
@@ -85,9 +76,6 @@ export class RouterHand extends Service {
       for (const project of projects) {
         const previous = this.projectSettings.get(project.id)
         this.projectSettings.set(project.id, project)
-        if (previous?.reviewLimit !== project.reviewLimit) {
-          this.updateReviewHold(project, this.reviewHolds.get(project.id)?.tasks ?? [])
-        }
         if (!previous || previous.folder !== project.folder) {
           this.folders.get(project.id)?.probe?.abort()
           this.folders.set(project.id, { ready: false })
@@ -116,7 +104,7 @@ export class RouterHand extends Service {
         this.folders.clear()
       }
     })
-    this.look = startLook(() => this.status())
+    this.look = startLook(snapshot => this.status(snapshot))
     let working = new Map(ctx.work.states().filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
     ctx.on('work/changed', work => {
       const current = new Map(work.filter(run => run.state === 'working').map(run => [run.taskId, run.agentId]))
@@ -128,8 +116,12 @@ export class RouterHand extends Service {
     })
   }
 
-  private updateReviewHold(project: Project, tasks: Task[]): void {
-    this.reviewHolds.set(project.id, { tasks, held: reviewHold(project, tasks).held })
+  private isHeld(project: Project, tasks: Task[]): boolean {
+    const cached = this.reviewHolds.get(project.id)
+    if (cached?.tasks === tasks && cached.project.reviewLimit === project.reviewLimit) return cached.held
+    const held = reviewHold(project, tasks).held
+    this.reviewHolds.set(project.id, { project, tasks, held })
+    return held
   }
 
   private async refreshFolder(id: string, folder: FolderStatus): Promise<void> {
@@ -158,7 +150,8 @@ export class RouterHand extends Service {
 
   pick(task: Task, eligible?: (bot: Bot) => boolean) {
     const project = this.ctx.projects.project(task.projectId)
-    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id || !this.ctx.projects.readyFolder(project.id)) return undefined
+    if (project === undefined || task.ownerNode !== this.ctx.nodes.self().id || !this.ctx.projects.readyFolder(project.id)
+      || this.ctx.work.githubAccessBlocked(project.id)) return undefined
     const { candidates } = projectBuilders(this.ctx, project)
     return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
@@ -209,6 +202,7 @@ export class RouterHand extends Service {
     if (why.expectedAgentId !== undefined && (task.agentId ?? null) !== why.expectedAgentId) return refuse('agent changed')
     const folderRestriction = plainFolderReason(project?.plainFolderHost, to.ownerNode)
     if (folderRestriction !== undefined) return refuse(folderRestriction)
+    if (project !== undefined && to.ownerNode === self.id && work.githubAccessBlocked(project.id)) return refuse('GitHub access is blocked')
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
     const agentExclusion = project && ((expired ? undefined : buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId))
@@ -288,7 +282,7 @@ export class RouterHand extends Service {
     return takes
   }
 
-  status(): RouterStatus {
+  status(snapshot = this.ctx.projects.boardSnapshot()): RouterStatus {
     const { nodes, brakes, work } = this.ctx
     const self = nodes.self()
     const { limit, running, queued, setting, hold, load, cores } = work.builderStatus()
@@ -314,9 +308,10 @@ export class RouterHand extends Service {
       queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
       builders: bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot)),
-      projects: Object.fromEntries([...this.projectSettings.values()].map(project => [project.id, {
+      projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => [project.id, {
         folder: this.folders.get(project.id)?.ready === true,
-        held: this.reviewHolds.get(project.id)?.held === true,
+        held: this.isHeld(project, tasks),
+        ...(work.githubAccessBlocked(project.id) ? { githubAccessBlocked: true as const } : {}),
         // The router applies its copy of the shared project exclusions, even to status from older peers.
         builders: projectBuilders(this.ctx, project, true).candidates.map(bot => bot.id),
       }])),
