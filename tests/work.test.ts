@@ -2850,6 +2850,46 @@ describe('agents working their tasks', () => {
     } finally { ctx.nodes.updater = undefined; await ctx.fiber.dispose() }
   })
 
+  it.each([
+    { label: 'merged', state: 'closed', merged: true },
+    { label: 'closed', state: 'closed', merged: false },
+    { label: 'open', state: 'open', merged: false },
+  ])('checks a remote earlier approval whose PR is $label before taking the merge turn', async ({ state, merged }) => {
+    const pr = 'https://github.com/test/repo/pull/1'
+    const github = vi.fn(async () => JSON.stringify({ state, merged }))
+    const ctx = await core(undefined, github)
+    try {
+      const { scout, task } = setup(ctx, false)
+      const earlier = task('Earlier approval')
+      const later = task('Later approval')
+      ctx.projects.setMerger(earlier.projectId, { nodeId: 'merger', agentId: scout, name: 'Merger' })
+      ctx.projects.reassign(earlier.id, { ownerNode: 'another-computer', ownerName: 'Laptop' })
+      ctx.oplog.write(`project:${earlier.projectId}`, 'task', earlier.id, {
+        status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedAt: 1, pr,
+      })
+      const approved = ctx.projects.record(later.id, {
+        status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedAt: 2,
+      })
+      const merge = vi.fn(async () => {})
+      const stopped = new Error('Stop after observing the wait')
+      const waiting = vi.fn(() => {
+        ctx.work['mergeCheckStops'].get(later.id)?.forEach(controller => controller.abort(stopped))
+      })
+      const attempt = ctx.work['inMergeLine'](approved, options => options.runAttempt!(merge, () => {}, waiting))
+      if (state === 'open') {
+        await expect(attempt).rejects.toBe(stopped)
+        expect(waiting).toHaveBeenCalledWith(expect.stringContaining(`held by ${earlier.code ?? earlier.id}`))
+        expect(merge).not.toHaveBeenCalled()
+      } else {
+        await expect(attempt).resolves.toBeUndefined()
+        expect(waiting).not.toHaveBeenCalled()
+        expect(merge).toHaveBeenCalledOnce()
+      }
+      expect(github.mock.calls).toEqual([[['api', 'repos/test/repo/pulls/1']]])
+      expect(ctx.projects.task(earlier.id)?.dispatchState).toBe('awaiting_merge')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('defers a remote reviewer merge to its reachable owner until it reports a fallback', async () => {
     const github = vi.fn(async () => { throw new Error('GitHub unavailable') })
     const ctx = await core(undefined, github)
