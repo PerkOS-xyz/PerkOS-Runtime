@@ -41,6 +41,8 @@ const teams = {
 let root, container, call
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  // In Node mode, native localStorage can shadow jsdom's storage.
+  vi.stubGlobal('localStorage', globalThis.jsdom.window.localStorage)
   // These tests cover the list; the map has its own file.
   localStorage.setItem('perkos.nodes.mode', 'list')
   container = document.body.appendChild(document.createElement('div'))
@@ -60,7 +62,15 @@ beforeEach(() => {
     onEvent: () => () => {},
   }
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.perkos })
+afterEach(() => {
+  if (root) act(() => root.unmount())
+  container?.remove()
+  root = undefined
+  container = undefined
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  delete window.perkos
+})
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
