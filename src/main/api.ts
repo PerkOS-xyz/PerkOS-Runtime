@@ -64,6 +64,17 @@ import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
+import { isLinkedRequestId } from '../shared/linked-timeout'
+
+/** Only the linked transport can attach an authenticated delivery ID to a send-back. */
+export const LINKED_SEND_BACK = Symbol('linked send-back')
+type SendBackDelivery = { requestId: string; noteId: string }
+
+function sendBackRequestId(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (!isLinkedRequestId(value)) throw new Error('Use the request ID returned by the queued send-back.')
+  return value
+}
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -527,13 +538,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
    * the linked computer that owns it, once that computer has the project's
    * board as this one has it. A call from a linked computer is never sent on.
    */
-  const onOwner = async (id: unknown, method: string, args: unknown[], here: (taskId: string) => unknown): Promise<unknown> => {
+  const onOwner = async (id: unknown, method: string, args: unknown[], here: (taskId: string) => unknown, requestId?: string): Promise<unknown> => {
     const taskId = text(id, 'task')
     const task = ctx.projects.task(taskId)
     if (task === undefined || task.ownerNode === undefined || ctx.projects.owns(task)) return here(taskId)
     const node = ctx.nodes.list().find(each => each.id === task.ownerNode)
     const name = node?.name ?? task.ownerName ?? 'Another computer'
     if (node === undefined || host.peer !== undefined) throw new Error(`${name} does this task. Do it from ${name}, or from the computer linked to it.`)
+    if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
     if (node.state !== 'online') throw new Error(`${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
@@ -769,30 +781,40 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
     return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
   }
-  const sendBack = (id: unknown, note: unknown, from: Initiator) => {
+  const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery) => {
     const taskId = text(id, 'task')
-    const feedback = text(note, 'note')
+    const feedback = text(note, 'note').trim()
+    if (feedback === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+    const task = ctx.projects.task(taskId)
+    if (requestId !== undefined) {
+      const replay = ctx.nodes.replaySendBack(requestId, taskId, feedback, through())
+      if (replay !== undefined) return replay
+      if (task !== undefined && ctx.projects.owns(task)) throw new Error('This request ID does not belong to a linked send-back.')
+    }
     const cancelReview = (task: Task | undefined) => {
       if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
         ctx.projects.decide(task.id, {}, from)
       }
     }
-    const task = ctx.projects.task(taskId)
-    if (task && !ctx.projects.owns(task)) cancelReview(task)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (!ctx.projects.owns(task)) cancelReview(task)
     return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
+      const applied = () => delivery !== undefined && ctx.projects.task(taskId)?.notes?.some(note => note.id === delivery.noteId)
+      if (applied()) return
       const editing = ctx.work.finishTaskEditing(taskId)
       if (editing) await editing
       cancelReview(ctx.projects.task(taskId))
       try {
         // Use fresh review rounds, as when the person sends a task back.
-        ctx.work.sendBack(taskId, feedback, 'person', from)
+        ctx.work.sendBack(taskId, feedback, 'person', from, undefined, delivery)
       } catch (error) {
+        if (applied()) return
         const current = ctx.projects.task(taskId)
         if (!(error instanceof Error && error.message.startsWith('Waits for ') && current?.status === 'Backlog'
           && current.feedback === feedback.trim().slice(0, 4000)
           && waitingFor(ctx.projects.board(current.projectId)).get(taskId)?.length)) throw error
       }
-    })
+    }, requestId)
   }
   const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? {
     by, invoke: invokeProposal,
@@ -1367,7 +1389,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
-    'tasks.sendBack': (id, note) => sendBack(id, note, by),
+    'tasks.sendBack': (id, note, request) => sendBack(id, note, by,
+      host.peer === undefined ? sendBackRequestId(request) : undefined,
+      host.peer !== undefined && typeof request === 'object' && request !== null
+        ? (request as { [LINKED_SEND_BACK]?: SendBackDelivery })[LINKED_SEND_BACK] : undefined),
     // Folder work is approved on the computer that did it.
     'tasks.mergeDecision': (id, requestId, accept) => {
       // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.
@@ -1968,6 +1993,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         })()
       }
       const sent = Array.isArray(args) ? args : []
+      if (method === 'tasks.sendBack') {
+        const taskId = text(sent[0], 'task')
+        const note = text(sent[1], 'note').trim()
+        if (note === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+        return ctx.nodes.call(computer, method, [taskId, note], through(), { requestId: sendBackRequestId(sent[2]) })
+      }
       const call = () => ctx.nodes.call(computer, text(method, 'call'), sent, through())
       const sync = ctx.get('oplogSync')
       // Share the project's established repository identity before the linked computer selects a checkout.

@@ -80,6 +80,86 @@ it('carries a window request to the named computer', async () => {
 
 const apiHost = { pickFolder: async () => undefined, openExternal: async () => undefined }
 
+it('queues a send-back for an away owner, reuses its request ID and reports a real refusal', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  await studio.ctx.plugin(Log, { dataDir: folders.at(-1)! })
+  studio.ctx.nodes.rename('Mac Studio')
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Queued changes' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const { handlers, dispose } = createApi(laptop.ctx, { ...apiHost, local: false, scope: 'coordinate', device: 'Helper' })
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  const input = { project: project.id, task: task.code, note: 'Fix the labels.' }
+  const send = (request_id?: string, note = input.note) => callTool(client, 'task_send_back', {
+    ...input, note, ...(request_id === undefined ? {} : { request_id }),
+  })
+  try {
+    await studio.remote!.stop()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline'))
+    const queued = await send() as { request_id: string }
+    expect(queued).toEqual({ status: 'queued', request_id: expect.any(String), message: 'Queued for Mac Studio, will be applied when it answers.' })
+    await expect(send()).resolves.toEqual(queued)
+    await expect(send(queued.request_id)).resolves.toEqual(queued)
+    await expect(send(queued.request_id, 'Different input.')).rejects.toThrow('This request ID already belongs to another send-back.')
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id }])
+    expect(start).not.toHaveBeenCalled()
+
+    await studio.remote!.start()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+    await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual([input.note])
+    expect((await studio.ctx.log.query({ eventPrefix: 'task.sent_back', taskId: task.id })).entries).toEqual([
+      expect.objectContaining({ ts: expect.any(String), data: { note: input.note, requestId: queued.request_id } }),
+    ])
+
+    vi.spyOn(studio.ctx.work, 'finishTaskEditing').mockRejectedValueOnce(new Error('Finish editing first.'))
+    await expect(send(undefined, 'A different change.')).rejects.toThrow('Finish editing first.')
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id, error: 'Finish editing first.' }])
+    expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual([input.note])
+    await studio.remote!.stop()
+    await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
+  } finally { dispose() }
+}, 15_000)
+
+it('reports a busy send-back as queued and survives a disconnect before its reply', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Busy owner' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  let edited!: () => void
+  const editing = new Promise<void>(resolve => { edited = resolve })
+  const finish = vi.spyOn(studio.ctx.work, 'finishTaskEditing').mockReturnValueOnce(editing)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  try {
+    const submit = api.handlers['tasks.sendBack']!(task.id, 'Fix the labels.')
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledWith(task.id))
+    expect(await submit).toMatchObject({ status: 'queued', id: expect.any(String) })
+    await studio.remote!.stop()
+    edited()
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.sendBackNotes).toEqual(['Fix the labels.']))
+    expect(laptop.ctx.nodes.list()[0]?.taskChanges).toHaveLength(1)
+
+    await studio.remote!.start()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(finish).toHaveBeenCalledTimes(1)
+  } finally {
+    edited()
+    api.dispose()
+  }
+}, 15_000)
+
 it('lists update switches, targets, wait reasons and failure output through a restricted link', async () => {
   const laptop = await machine()
   const studio = await machine(true)
