@@ -403,6 +403,12 @@ export class OpLog {
     return new Map(rows.map(row => [row.id, row.node]))
   }
 
+  creatorOf(scope: string, entity: string, entityId: string): string | undefined {
+    const row = this.database.prepare("SELECT node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = 'createdAt'")
+      .get(scope, entity, entityId) as { node: string } | undefined
+    return row?.node
+  }
+
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
   changedAt(scope: string, entity: string, field?: string, entityId?: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
@@ -613,9 +619,9 @@ export class OpLog {
   }
 
   /** @returns the open conflicts in a scope, the newest first. */
-  conflicts(scope: string, entity?: string): ConflictView[] {
-    const rows = this.database.prepare(`SELECT * FROM conflicts WHERE scope = ? AND closed_at IS NULL${entity === undefined ? '' : ' AND entity = ?'} ORDER BY at DESC`)
-      .all(scope, ...(entity === undefined ? [] : [entity])) as unknown as ConflictRow[]
+  conflicts(scope: string, entity?: string, entityId?: string): ConflictView[] {
+    const rows = this.database.prepare(`SELECT * FROM conflicts WHERE scope = ? AND closed_at IS NULL${entity === undefined ? '' : ' AND entity = ?'}${entityId === undefined ? '' : ' AND entity_id = ?'} ORDER BY at DESC`)
+      .all(scope, ...(entity === undefined ? [] : [entity]), ...(entityId === undefined ? [] : [entityId])) as unknown as ConflictRow[]
     return rows.map(row => ({
       id: row.id, scope: row.scope, entity: row.entity, entityId: row.entity_id, field: row.field, at: row.at,
       kept: { op: row.kept_op, value: JSON.parse(row.kept_value) as unknown },
@@ -646,6 +652,7 @@ export class Oplog extends Service {
   private readonly scopeChanges = new Map<string, number>()
   /** Board timestamps are kept by entity so a field write refreshes only its own row. */
   private readonly changedTimes = new Map<string, Map<string, ChangedTimes>>()
+  private pendingWrites?: Map<string, ChangedField[]>
   private readonly kept = new Map<string, Map<string, unknown>>()
 
   constructor(ctx: Context) {
@@ -705,6 +712,28 @@ export class Oplog extends Service {
     return kept.get(key) as T
   }
 
+  /** Collect related writes and notify readers once the transaction commits. */
+  transaction<T>(run: () => T): T {
+    const outer = this.pendingWrites
+    const pending = new Map<string, ChangedField[]>()
+    this.pendingWrites = pending
+    let result: T
+    try { result = this.ctx.db.transaction(run) }
+    finally { this.pendingWrites = outer }
+    for (const [scope, touched] of pending) this.notifyWrites(scope, touched)
+    return result
+  }
+
+  private notifyWrites(scope: string, touched: ChangedField[]): void {
+    if (!this.pendingWrites) {
+      this.changed(scope, touched)
+      return
+    }
+    const changes = this.pendingWrites.get(scope)
+    if (changes) changes.push(...touched)
+    else this.pendingWrites.set(scope, touched)
+  }
+
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
     const write = () => this.log.write(scope, entity, entityId, fields)
@@ -714,7 +743,7 @@ export class Oplog extends Service {
     const ops = projectId && boardEntity
       ? timed(entity === 'task' ? 'task.write' : 'board.write', write, { projectId, taskCode, thresholdMs: 100 })
       : write()
-    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
+    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
     return ops
   }
 
@@ -722,7 +751,7 @@ export class Oplog extends Service {
   writeBatch(scope: string, records: readonly { entity: string; id: string; fields: Record<string, unknown> }[]): void {
     const ops = this.ctx.db.transaction(() =>
       records.flatMap(({ entity, id, fields }) => this.log.write(scope, entity, id, fields)))
-    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
+    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
   }
 
   has(scope: string, entity: string, entityId: string): boolean {
@@ -790,14 +819,18 @@ export class Oplog extends Service {
     return this.log.reserveLost(ops, recovery)
   }
 
-  conflicts(scope: string, entity?: string): ConflictView[] {
+  conflicts(scope: string, entity?: string, fresh = false): ConflictView[] {
+    if (fresh) return this.log.conflicts(scope, entity)
     return [...this.keep(scope, `conflicts\0${entity ?? ''}`, () => this.log.conflicts(scope, entity))]
+  }
+
+  conflictsOf(scope: string, entity: string, entityId: string): ConflictView[] {
+    return this.log.conflicts(scope, entity, entityId)
   }
 
   /** Open project settings conflicts in the same format as task conflicts. */
   projectConflicts(projectId: string): TaskConflict[] {
-    return this.conflicts(`project:${projectId}`, 'project')
-      .filter(each => each.entityId === projectId)
+    return this.conflictsOf(`project:${projectId}`, 'project', projectId)
       .map(({ id, field, kept, other }) => ({ id, field, kept: kept.value, other: other.value }))
   }
 
@@ -806,18 +839,23 @@ export class Oplog extends Service {
   }
 
   creators(scope: string, entity: string): Map<string, string> {
-    return new Map(this.keep(scope, `creators\0${scope}\0${entity}`, () => this.log.creators(scope, entity)))
+    return this.log.creators(scope, entity)
   }
 
-  changedAt(scope: string, entity: string, field?: string): Map<string, string> {
-    return new Map(this.changeDates(scope, entity, field))
+  creatorOf(scope: string, entity: string, entityId: string): string | undefined {
+    return this.log.creatorOf(scope, entity, entityId)
   }
 
-  changedAtOf(scope: string, entity: string, entityId: string): string | undefined {
-    return this.changeDates(scope, entity).get(entityId)
+  changedAt(scope: string, entity: string, field?: string, fresh = false): Map<string, string> {
+    return new Map(this.changeDates(scope, entity, field, fresh))
   }
 
-  private changeDates(scope: string, entity: string, field?: string): ReadonlyMap<string, string> {
+  changedAtOf(scope: string, entity: string, entityId: string, field?: string): string | undefined {
+    const cached = this.changedTimes.get(scope)?.get(JSON.stringify([entity, field]))
+    return cached ? cached.dates.get(entityId) : this.log.changedAt(scope, entity, field, entityId).get(entityId)
+  }
+
+  private changeDates(scope: string, entity: string, field?: string, fresh = false): ReadonlyMap<string, string> {
     let cached = this.changedTimes.get(scope)
     if (cached === undefined) {
       cached = new Map()
@@ -825,7 +863,7 @@ export class Oplog extends Service {
     }
     const key = JSON.stringify([entity, field])
     let times = cached.get(key)
-    if (times === undefined) {
+    if (times === undefined || fresh) {
       times = { entity, field, dates: this.log.changedAt(scope, entity, field) }
       cached.set(key, times)
     }
@@ -841,7 +879,7 @@ export class Oplog extends Service {
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
     const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.changed(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
+    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node }) => ({ entity, entityId, field, node })))
     return ops
   }
 }

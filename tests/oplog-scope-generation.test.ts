@@ -43,7 +43,7 @@ function otherComputer(node = 'node-z'): OpLog {
 }
 
 describe('scope generations and board review caches', () => {
-  it('rebuilds an 850-task board once when applying 300 changes with missing task codes and cycles', async () => {
+  it('patches an 850-task board when applying 300 changes with missing task codes and cycles', async () => {
     const ctx = await core()
     try {
       const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Synced board' })
@@ -66,7 +66,7 @@ describe('scope generations and board review caches', () => {
       const board = ctx.projects.board(project.id)
       expect(board).toHaveLength(850)
       expect(board.at(-1)).toMatchObject({ id: 'remote-99', code: 'TASK-850', cycleId })
-      expect(rebuilt).toHaveBeenCalledExactlyOnceWith(scope, 'task')
+      expect(rebuilt).not.toHaveBeenCalled()
       expect(changed).toHaveBeenCalledExactlyOnceWith(project.id, board)
     } finally { await ctx.fiber.dispose() }
   })

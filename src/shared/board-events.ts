@@ -16,6 +16,8 @@ export interface BoardDelta {
   projectId: string
   version: typeof BOARD_VERSION
   revision: number
+  /** The preceding published revision when several changes were coalesced. */
+  baseRevision?: number
   epoch?: string
   added: Task[]
   removed: string[]
@@ -25,7 +27,8 @@ export interface BoardDelta {
 /** Apply a delta to its preceding snapshot. Full boards also work with older senders. */
 export function applyBoardEvent(before: BoardSnapshot | undefined, event: BoardSnapshot | BoardDelta): BoardSnapshot | undefined {
   if (event.type === 'tasks') return event
-  if (event.version !== BOARD_VERSION || before?.projectId !== event.projectId || before.epoch !== event.epoch || before.revision !== event.revision - 1) return undefined
+  const base = event.baseRevision ?? event.revision - 1
+  if (event.version !== BOARD_VERSION || before?.projectId !== event.projectId || before.epoch !== event.epoch || before.revision !== base || event.revision <= base) return undefined
   const tasks = new Map(before.tasks.map(task => [task.id, task]))
   for (const id of event.removed) tasks.delete(id)
   for (const task of event.added) tasks.set(task.id, task)
