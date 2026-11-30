@@ -799,7 +799,8 @@ export class Work extends Service {
           // Silent: If the PR lookup fails, cleanup still requires the commit on the remote branch.
           const pr = task?.pr && wasMerged(task) ? await this.pullRequests.view(repoPath, task.pr).catch(() => undefined) : undefined
           const [, legacy, legacyAlias] = taskWorktreePaths(this.dataDir, project.id, taskId)
-          const checkout = path === legacy && task?.worktree === legacyAlias ? legacyAlias : path
+          // Legacy folders used the configured data path, including when the task record is gone.
+          const checkout = path === legacy && task?.worktree !== legacy ? legacyAlias : path
           if (await this.tidyWorktree(repoPath, checkout, project.id, taskId, current, pr?.state === 'MERGED' ? pr.headRefOid : undefined, now)) removed += 1
         } catch (error) {
           this.ctx.get('log')?.write('warn', 'task.tidy_failed', { projectId: project.id, taskId, taskCode: task?.code, data: error })

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -2932,32 +2932,39 @@ describe('agents working their tasks', () => {
     // Real git work, slower when the whole suite runs at once.
   }, 60_000)
 
-  it('cleans up finished task worktrees in both locations', async () => {
+  it.each(['direct', 'symlinked'])('cleans up finished task worktrees in both locations with a %s data path', async dataPath => {
     const repo = testCheckout(dataDir)
     const headRefOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
     const pr = { state: 'MERGED' as const, number: 1, url: 'https://github.com/test/repo/pull/1', title: 'Task', headRefOid }
-    const ctx = await core({ view: async () => pr } as unknown as PullRequests)
+    const appData = dataPath === 'direct' ? dataDir : join(temp, 'data-alias')
+    if (dataPath === 'symlinked') symlinkSync(dataDir, appData, 'junction')
+    const ctx = await core({ view: async () => pr } as unknown as PullRequests, undefined, undefined, true, appData)
     try {
       const { task } = setup(ctx, false)
       const legacy = task('Legacy')
+      const noSavedPath = task('No saved path')
       const fresh = task('Fresh')
+      const items = [legacy, noSavedPath, fresh]
       ctx.projects.setFolder(legacy.projectId, repo)
-      for (const item of [legacy, fresh]) {
-        const worktree = join(item === legacy ? join(dataDir, 'worktrees') : join(temp, 'data-worktrees'), item.projectId, item.id)
-        const branch = item.name.toLowerCase()
+      const paths = items.map(item => {
+        const worktree = join(item === fresh ? join(temp, 'data-worktrees') : join(appData, 'worktrees'), item.projectId, item.id)
+        const branch = item.name.toLowerCase().replaceAll(' ', '-')
         mkdirSync(dirname(worktree), { recursive: true })
         execFileSync('git', ['worktree', 'add', '-qb', branch, worktree], { cwd: repo })
         ctx.projects.record(item.id, {
-          worktree, branch, pr: pr.url, status: 'Done', proof: [{ status: 'passed', label: 'Merged', at: Date.now() }],
+          worktree: item === noSavedPath ? null : worktree,
+          branch, pr: pr.url, status: 'Done', proof: [{ status: 'passed', label: 'Merged', at: Date.now() }],
         })
-      }
-      const paths = [legacy, fresh].map(item => ctx.projects.task(item.id)!.worktree!)
-      expect(await ctx.work.tidy(Date.now() + LEFTOVER_GRACE_MS)).toBe(2)
+        return worktree
+      })
+      expect(await ctx.work.tidy(Date.now() + LEFTOVER_GRACE_MS)).toBe(items.length)
       expect(paths.some(existsSync)).toBe(false)
-      for (const item of [legacy, fresh]) {
+      for (const item of items) {
         expect(ctx.projects.task(item.id)?.worktree).toBeUndefined()
         expect(ctx.projects.task(item.id)?.branch).toBeUndefined()
       }
+      const { entries } = await ctx.log.query({ eventPrefix: 'task.tidied' })
+      expect(entries.map(entry => entry.data)).toEqual(expect.arrayContaining(paths.map(path => ({ path, bytes: expect.any(Number) }))))
     } finally {
       await ctx.fiber.dispose()
     }
