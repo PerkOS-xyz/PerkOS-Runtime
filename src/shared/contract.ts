@@ -268,7 +268,7 @@ export interface Project {
 export type TaskReview = Omit<ReviewRecord, 'prompt' | 'diff' | 'promptTrims' | 'alternate'>
 
 /** The decisions a reviewer may hand to the person. */
-export type ReviewDecision = 'money' | 'security' | 'direction' | 'data'
+export type ReviewDecision = 'money' | 'security' | 'direction' | 'data' | 'scope'
 
 export interface TaskAttempt {
   attemptId: string
@@ -315,6 +315,11 @@ export interface ReviewRecord {
   look?: string
   /** On `asked the person`: the kind of decision only a person can make. Absent on records written under the old rules. */
   decision?: ReviewDecision
+  /** The owner's file scope and the additional paths this review was asked to consider. */
+  scopeBasis?: string
+  scopeFiles?: string[]
+  /** The reviewer's explanation of why all the additional paths are needed. */
+  scopeReason?: string
   /** Queue, start and completion times in milliseconds since the epoch. */
   createdAt: number
   startedAt?: number
