@@ -5,7 +5,7 @@ import type { Project } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
 import { protectedPath } from './task-files'
 
-const source = /\.[cm]?[jt]sx?$/i
+export const scopeSource = /\.[cm]?[jt]sx?$/i
 const test = /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|\.(?:test|spec)\.[^.]+$/i
 const ignored = new Set(['.agents', '.aws', '.codex', 'node_modules', 'vendor', 'dist', 'out', 'coverage'])
 
@@ -15,11 +15,11 @@ function safePath(path: string): boolean {
 }
 
 function stem(path: string): string {
-  return basename(path).replace(source, '').replace(/\.(?:test|spec)$/, '')
+  return basename(path).replace(scopeSource, '').replace(/\.(?:test|spec)$/, '')
 }
 
-/** Build a file-scope expander for one draft or split. Model paths seed the scan. */
-export function taskScope(folder: string | undefined): (files: string[]) => string[] {
+/** Build a file-scope expander with a shared scan for callers and related tests. */
+export function taskScope(folder: string | undefined, { testsOnly = false } = {}): (files: string[]) => string[] {
   const imports = new Map<string, Set<string>>()
   const exports = new Map<string, Set<string>>()
   const tests = new Set<string>()
@@ -32,6 +32,7 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
     })
     function walk(directory: string, inherited: ReturnType<typeof resolver>): void {
       let entries
+      // Silent: an unreadable directory contributes no import or test paths.
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       const config = entries.find(entry => entry.isFile() && entry.name === 'tsconfig.json')
       const parsedConfig = config && ts.getParsedCommandLineOfConfigFile(join(directory, config.name), {}, {
@@ -46,9 +47,10 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
           if (!entry.name.startsWith('.')) walk(full, { options, cache })
           continue
         }
-        if (!entry.isFile() || !source.test(path)) continue
+        if (!entry.isFile() || !scopeSource.test(path)) continue
         if (test.test(path)) tests.add(path)
         let code: string
+        // Silent: an unreadable source file contributes no import links.
         try { code = readFileSync(full, 'utf8') } catch { continue }
         const parsed = ts.createSourceFile(full, code, ts.ScriptTarget.Latest, true)
         function add(specifier: ts.Node | undefined, graph: Map<string, Set<string>>): void {
@@ -78,19 +80,21 @@ export function taskScope(folder: string | undefined): (files: string[]) => stri
   }
 
   return files => {
-    if (!folder || !files.some(path => safePath(path) && source.test(path))) return files
+    if (!folder || !files.some(path => safePath(path) && scopeSource.test(path))) return files
     if (!indexed) {
       index(resolve(folder))
       indexed = true
     }
     const scope = new Set(files)
-    const modules = new Set(files)
-    for (const path of modules) {
-      for (const barrel of exports.get(path) ?? []) {
-        modules.add(barrel)
-        scope.add(barrel)
+    if (!testsOnly) {
+      const modules = new Set(files)
+      for (const path of modules) {
+        for (const barrel of exports.get(path) ?? []) {
+          modules.add(barrel)
+          scope.add(barrel)
+        }
+        for (const importer of imports.get(path) ?? []) scope.add(importer)
       }
-      for (const importer of imports.get(path) ?? []) scope.add(importer)
     }
     const names = new Set([...scope].map(stem))
     const tested = new Set(scope)
@@ -124,7 +128,7 @@ function readScopeStop(answer: string): unknown {
 }
 
 /** An existing or new file path inside the folder, with no symbolic links. */
-function scopePath(folder: string, path: unknown): string | undefined {
+export function scopePath(folder: string, path: unknown): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
   let current = resolve(folder)
   const parts = path.split('/')
@@ -151,12 +155,17 @@ export function scopeExpansion(
   if (asked.length > MOST_SCOPE_FILES) {
     return { error: `Adding more than ${MOST_SCOPE_FILES} files needs your decision. Requested paths are ${scopePathList(asked)}.` }
   }
+  const checked = validateScopePaths(asked, folder, project)
+  return 'error' in checked ? checked : { added: checked.paths.filter(path => !files.includes(path)) }
+}
+
+export function validateScopePaths(asked: readonly unknown[], folder: string, project?: Project): { paths: string[] } | { error: string } {
   const invalid = asked.filter(path => scopePath(folder, path) === undefined
     || (project !== undefined && typeof path === 'string' && sensitiveMergePath(project, path)))
   if (invalid.length > 0) {
     return { error: `The request includes an invalid file path or a protected path (${scopePathList(invalid)}). Requested paths are ${scopePathList(asked)}.` }
   }
-  return { added: [...new Set(asked as string[])].filter(path => !files.includes(path)) }
+  return { paths: [...new Set(asked as string[])] }
 }
 
 function prosePaths(text: string): string[] {
@@ -204,7 +213,7 @@ function proseScopePaths(answer: string): string[] | undefined {
 }
 
 /** Read a structured scope stop or an explicit request for files in the builder's answer. */
-export function readMissingFileRequest(answer: string, folder: string, files: readonly string[], project?: Project): ReturnType<typeof scopeExpansion> | undefined {
+export function readMissingFilePaths(answer: string): unknown[] | undefined {
   const reply = readScopeStop(answer)
   let asked: unknown
   if (reply === undefined) {
@@ -214,7 +223,12 @@ export function readMissingFileRequest(answer: string, folder: string, files: re
       || !('action' in reply) || reply.action !== 'missing_allowed_file') return
     asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
   }
-  if (!Array.isArray(asked) || asked.length === 0) return
+  return Array.isArray(asked) && asked.length > 0 ? asked : undefined
+}
+
+export function readMissingFileRequest(answer: string, folder: string, files: readonly string[], project?: Project): ReturnType<typeof scopeExpansion> | undefined {
+  const asked = readMissingFilePaths(answer)
+  if (asked === undefined) return
   const request = scopeExpansion(asked, folder, files, project)
   return 'error' in request || request.added.length > 0 ? request : undefined
 }

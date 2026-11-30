@@ -1,6 +1,7 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, readMissingFileRequest, scopeExpansion, scopePathList, suggestedScopeFiles, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, scopeExpansion, scopePathList, suggestedScopeFiles, taskScope } from './task-scope'
+import { searchBuilderScope } from './scope-search'
 import { readText } from './task-files'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -56,7 +57,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -224,7 +225,7 @@ interface Run {
 type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
-type BuildFolder = { path: string; worktree?: string; commitSecretLocations?: string }
+type BuildFolder = { path: string; worktree?: string; mainCommit?: string; commitSecretLocations?: string }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
 
@@ -6408,14 +6409,19 @@ export class Work extends Service {
       // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
       const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id).includes(latest.worktree) && !existsSync(latest.worktree)
       if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
+      const recovering = latest.worktree === undefined && latest.route?.last.at(-1)?.rule === EXPIRED_TASK_LEASE_RULE
       const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
         repoPath: folder, dataDir: this.dataDir, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
         ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base,
+        ...(recovering ? { recover: signal } : {}),
       })
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
         ? await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined, diffStart: startCommit }, worktree)
         : undefined
+      if (!current() || signal.aborted) return
+      // Keep the recovered checkout for retries once it is safe to merge main into it.
+      if (recovering && comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       const open = await gitTaskMergePending(worktree, base)
       const unmerged = await git(worktree, ['diff', '--name-only', '--diff-filter=U', '-z'], undefined, signal)
       if (!current() || signal.aborted) return
@@ -6478,9 +6484,9 @@ export class Work extends Service {
       if (ready.prompt !== task.prompt) return wait('Waits for the updated prerequisites to be checked.')
       const newWait = this.dependencyNotice(ready)
       if (newWait !== undefined) return wait(newWait)
-      if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
+      if (!recovering && comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       if (commitSecretLocations !== undefined) this.say(ready, `Possible secret at ${commitSecretLocations}. The builder can fix the flagged lines in the task folder.`)
-      return { path: folder, worktree, commitSecretLocations }
+      return { path: folder, worktree, mainCommit: base?.commit, commitSecretLocations }
     }
     // The destination gets its own tries. A second handoff could send it back to the first computer.
     const movedAfterGitFailure = run.moved && task.error !== undefined
@@ -6619,7 +6625,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -6821,10 +6827,15 @@ export class Work extends Service {
       if (proposal === undefined && worktree !== undefined && before !== undefined && before === tree
         && scopeTask?.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
-        const request = readMissingFileRequest(answer, worktree, scopeTask.files ?? [], project)
+        const request = await searchBuilderScope(answer, scopeTask, worktree, mainCommit, project, run.controller.signal)
         if (request !== undefined) {
+          if (this.gone()) return
+          run.controller.signal.throwIfAborted()
+          const searched = this.ctx.projects.task(taskId)
+          if (searched?.status !== 'In progress' || searched.agentId !== agent.id || searched.attempt?.runId !== attempt.runId
+            || !this.ctx.projects.owns(searched)) return
           let notice: string
-          if ('error' in request || scopeTask.scopeRetried) {
+          if ('error' in request || searched.scopeRetried) {
             notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
           } else {
             const { added } = request

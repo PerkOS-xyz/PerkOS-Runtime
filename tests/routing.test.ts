@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { Task } from '../src/shared/contract'
-import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, taskLease, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
+import { canMoveBeforeBuild, nextOwnerCounter, OWNER_SILENCE_MS, pickBuilder, placeNew, ROUTING_VERSION, routeMoves, staleTaskWrite, TASK_LEASE_TAKEOVER_MS, taskLease, taskLeaseExpired, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 
 it('renews the lease time without advancing the ownership counter', () => {
   const initial = taskLease('owner', 3, 10_000)
@@ -9,6 +9,23 @@ it('renews the lease time without advancing the ownership counter', () => {
   expect(initial).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 10_000, expiresAt: 130_000 })
   expect(renewed).toEqual({ ownerNode: 'owner', counter: 3, renewedAt: 70_000, expiresAt: 190_000 })
   expect(staleTaskWrite(nextOwnerCounter(initial.counter), renewed.counter)).toBe(true)
+})
+
+it('allows takeover thirty minutes after renewal for the current owner of an in-progress task', () => {
+  const task = { status: 'In progress', ownerNode: 'owner', ownerCounter: 3 } as const
+  const start = 10_000
+  const initial = taskLease('owner', 3, start)
+  const deadline = start + TASK_LEASE_TAKEOVER_MS
+  expect(TASK_LEASE_TAKEOVER_MS).toBe(30 * 60_000)
+  expect(taskLeaseExpired(task, initial, initial.expiresAt)).toBe(false)
+  expect(taskLeaseExpired(task, initial, deadline - 1)).toBe(false)
+  expect(taskLeaseExpired(task, initial, deadline)).toBe(true)
+  expect(taskLeaseExpired(task, taskLease('owner', 3, start + 60_000), deadline)).toBe(false)
+  expect(taskLeaseExpired(task, undefined, deadline)).toBe(false)
+  expect(taskLeaseExpired(task, { ...initial, renewedAt: NaN }, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, ownerCounter: 4 }, initial, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, ownerNode: 'other' }, initial, deadline)).toBe(false)
+  expect(taskLeaseExpired({ ...task, status: 'Backlog' }, initial, deadline)).toBe(false)
 })
 
 it('raises the owner counter on transfer and refuses writes under the former counter', () => {

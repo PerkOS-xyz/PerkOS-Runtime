@@ -1505,6 +1505,58 @@ it.each([
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each([5, 8])('offers all %i migration files after the builder names two', async count => {
+  const repo = testCheckout(dataDir)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
+  const files = Array.from({ length: count }, (_, index) => 'listener-' + index + '.ts')
+  for (const file of files) writeFileSync(join(repo, file), "bus.on('tasks/changed', refresh)\n")
+  git('add', '.')
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Listeners')
+  const ctx = await core()
+  try {
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+    const { task } = setup(ctx, false)
+    const item = task('Replace the event', 'Replace the tasks/changed event.')
+    ctx.projects.setFolder(item.projectId, repo)
+    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":true,"reason":"The event is used in each file."}')
+    const prompts: string[] = []
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)!.content)
+      yield prompts.length === 1
+        ? JSON.stringify({ action: 'missing_allowed_file', files: files.slice(0, 2) })
+        : 'Finished.'
+    }
+
+    ctx.work.start(item.id)
+    const needsPerson = count > 6
+    await until(() => ctx.work.states().length === 0 && (needsPerson
+      ? ctx.projects.task(item.id)?.dispatchState === 'held'
+      : ctx.projects.task(item.id)?.status === 'Review'))
+    const current = ctx.projects.task(item.id)!
+    const questions = ctx.coordinator.messages(item.projectId).filter(message => message.kind === 'question')
+    if (needsPerson) {
+      expect(judge).not.toHaveBeenCalled()
+      expect(prompts).toHaveLength(1)
+      expect(current.files).toEqual(['shared.ts'])
+      expect(current.scopeRetried).toBeUndefined()
+      const paths = files.map(path => JSON.stringify(path)).join(', ')
+      expect(current.error).toContain(paths)
+      expect(questions).toEqual([expect.objectContaining({
+        taskId: item.id, to: 'person', detail: expect.stringContaining(paths),
+      })])
+    } else {
+      expect(judge).toHaveBeenCalledOnce()
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...files]))
+      expect(current.files).toEqual(['shared.ts', ...files])
+      expect(current.scopeRetried).toBe(true)
+      expect(questions).toEqual([])
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each([
   { paths: 'src/caller.ts and ../outside.ts', error: 'invalid file path' },
   { paths: 'src/caller.ts and .env.local', error: 'protected path' },

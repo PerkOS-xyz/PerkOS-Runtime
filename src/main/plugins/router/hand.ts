@@ -3,7 +3,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -36,6 +36,7 @@ interface HandoverWhy {
 }
 
 type HandoverResult = { moved: true } | { moved: false; reason: string }
+type ReclaimOwner = { nodeId: string; name: string; at: number } | { nodeId: string; counter: number }
 
 export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
   ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
@@ -172,7 +173,11 @@ export class RouterHand extends Service {
     return this.moveTask(taskId, to, why, owner)
   }
 
-  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, silent?: { nodeId: string; name: string; at: number }): HandoverResult {
+  reclaimStarted(taskId: string, to: HandoverTarget, why: HandoverWhy, owner: { nodeId: string; counter: number }): HandoverResult {
+    return this.moveTask(taskId, to, why, owner)
+  }
+
+  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, reclaim?: ReclaimOwner): HandoverResult {
     const { brakes, bots, nodes, projects, work } = this.ctx
     const self = nodes.self()
     const task = projects.task(taskId)
@@ -184,15 +189,21 @@ export class RouterHand extends Service {
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
     const ownerless = task.ownerNode === undefined
-    if (silent === undefined) {
+    const expired = reclaim !== undefined && 'counter' in reclaim
+    if (reclaim === undefined) {
       if (!ownerless && task.ownerNode !== self.id) return refuse('not the owner')
     } else {
       if (project?.router?.nodeId !== self.id || project.router.moves !== true) return refuse('router moves are off here')
-      if (task.ownerNode !== silent.nodeId || silent.nodeId === self.id) return refuse('owner changed')
+      if (task.ownerNode !== reclaim.nodeId || reclaim.nodeId === self.id) return refuse('owner changed')
       if (why.rule === 'placed') return refuse('placement needs its owner')
-      const link = nodes.list().find(node => node.id === silent.nodeId)
-      if (link === undefined || Date.now() - Math.max(silent.at, link.lastSeenAt ?? -Infinity) < OWNER_SILENCE_MS) {
-        return refuse('owner has not been silent for five minutes')
+      if (expired) {
+        if (task.ownerCounter !== reclaim.counter) return refuse('owner changed')
+        if (!taskLeaseExpired(task, projects.taskLease(task), Date.now())) return refuse('task lease is no longer expired')
+      } else {
+        const link = nodes.list().find(node => node.id === reclaim.nodeId)
+        if (link === undefined || Date.now() - Math.max(reclaim.at, link.lastSeenAt ?? -Infinity) < OWNER_SILENCE_MS) {
+          return refuse('owner has not been silent for five minutes')
+        }
       }
     }
     if (why.deadline !== undefined && Date.now() >= why.deadline) return refuse('handover expired')
@@ -202,7 +213,7 @@ export class RouterHand extends Service {
     if (project !== undefined && to.ownerNode === self.id && work.githubAccessBlocked(project.id)) return refuse('GitHub access is blocked')
     const exclusion = project && buildNodeExclusion(project, to.ownerNode)
     if (exclusion !== undefined) return refuse(exclusion)
-    const agentExclusion = project && (buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId)
+    const agentExclusion = project && ((expired ? undefined : buildAgentExclusion(project, task.ownerNode ?? self.id, task.agentId))
       ?? buildAgentExclusion(project, to.ownerNode, to.agentId))
     if (agentExclusion !== undefined) return refuse(agentExclusion)
     if (why.rule === 'placed') {
@@ -217,17 +228,19 @@ export class RouterHand extends Service {
     }
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
-    if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
-    if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
-    if (task.pin !== undefined) return refuse('pinned')
-    if (task.placement !== undefined) return refuse('awaiting placement')
-    if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
     const at = Date.now()
     const route = task.route
-    if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
-    if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    if (!expired) {
+      if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+      if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
+      if (task.pin !== undefined) return refuse('pinned')
+      if (task.placement !== undefined) return refuse('awaiting placement')
+      if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
+      if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
+      if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
+    }
     if (to.ownerNode === task.ownerNode) return refuse('same computer')
-    const roster = to.agentId !== undefined || silent !== undefined ? this.ctx.get('roster')?.list() : undefined
+    const roster = to.agentId !== undefined || reclaim !== undefined ? this.ctx.get('roster')?.list() : undefined
     if (to.agentId !== undefined) {
       const node = roster?.find(node => node.nodeId === to.ownerNode)
       const agent = node?.agents.find(each => each.id === to.agentId)
@@ -242,12 +255,13 @@ export class RouterHand extends Service {
       }
     }
 
-    const sourceAgent = silent === undefined ? bots.get(task.agentId ?? '')
-      : roster?.find(node => node.nodeId === silent.nodeId)?.agents.find(agent => agent.id === task.agentId)
+    const sourceAgent = reclaim === undefined ? bots.get(task.agentId ?? '')
+      : roster?.find(node => node.nodeId === reclaim.nodeId)?.agents.find(agent => agent.id === task.agentId)
     const runtime = route === undefined ? sourceAgent?.runtime : route.runtime
     const agentName = to.agentId === undefined ? undefined : to.agentName
     const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
-    const fromName = silent?.name ?? (ownerless ? 'no computer' : self.name)
+    const fromName = reclaim === undefined ? (ownerless ? 'no computer' : self.name)
+      : expired ? task.ownerName ?? reclaim.nodeId : reclaim.name
     const move = {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
@@ -256,6 +270,7 @@ export class RouterHand extends Service {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
       rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${fromName} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
+      ...(expired ? { recoverStarted: true } : {}),
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
