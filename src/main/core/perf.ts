@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process'
 import { errorMonitor } from 'node:events'
+import { getCallSites } from 'node:util'
 import type { LogFields } from '../../shared/logs'
 import { MAIN_THREAD_BUSY, type MainThreadWarning } from '../../shared/main-thread'
 import type { Log } from './log'
@@ -15,6 +16,7 @@ export class PerfJournal {
   private readonly samples = new Map<string, Samples>()
   private readonly traffic = new Map<string, { count: number; bytes: number }>()
   private readonly busy = new Map<string, BusyRun>()
+  private readonly boardCallers = new Map<string, number>()
   private lastFlush = performance.now()
 
   constructor(private readonly log: Pick<Log, 'write'>) {}
@@ -39,6 +41,10 @@ export class PerfJournal {
     totals.count += 1
     totals.bytes += bytes
     this.traffic.set(event.type, totals)
+  }
+
+  boardRead(caller: string): void {
+    this.boardCallers.set(caller, (this.boardCallers.get(caller) ?? 0) + 1)
   }
 
   start(op: string, fields: Fields = {}): (outcome?: Outcome, synchronous?: boolean) => void {
@@ -91,6 +97,11 @@ export class PerfJournal {
     const elapsedMs = now - this.lastFlush
     this.lastFlush = now
     this.warnAboutBusyOperations(elapsedMs)
+    if (this.boardCallers.size > 0) {
+      const callers = [...this.boardCallers].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10)
+      this.boardCallers.clear()
+      this.log.write('info', 'board.read.callers', { data: { callers: callers.map(([caller, count]) => ({ caller, count })) } })
+    }
     if (this.samples.size === 0 && this.traffic.size === 0) return
     const data: Record<string, Record<string, number | undefined>> = Object.fromEntries([...this.samples].map(([op, { durations, failures, timeouts, mainThreadMs }]) => {
       durations.sort((a, b) => a - b)
@@ -136,6 +147,17 @@ export function countWindowEvent(event: { type: string }): void {
 }
 
 const ignore = (): void => {}
+
+export function timedBoardRead<T>(projectId: string, read: () => T): T {
+  const journal = journals.at(-1)
+  if (journal === undefined) return read()
+  const site = getCallSites(3)[2]
+  const file = site?.scriptName.split('/').pop()
+  const caller = site === undefined ? 'unknown' : `${site.functionName || '<anonymous>'} ${file}:${site.lineNumber}:${site.columnNumber}`
+  journal.boardRead(caller)
+  return timed('board.read', read, { projectId, thresholdMs: 200 })
+}
+
 function start(op: string, fields?: Fields): (outcome?: Outcome, synchronous?: boolean) => void {
   return journals.at(-1)?.start(op, fields) ?? ignore
 }

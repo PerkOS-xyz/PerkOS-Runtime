@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type { ChildProcess } from 'node:child_process'
 import { afterEach, expect, it, vi } from 'vitest'
-import { cliProcessCounts, journalPerformance, launchCli, MINUTE_MS, timed } from '../src/main/core/perf'
+import { cliProcessCounts, journalPerformance, launchCli, MINUTE_MS, PerfJournal, timed, timedBoardRead } from '../src/main/core/perf'
 import { MAIN_THREAD_BUSY } from '../src/shared/main-thread'
 
 afterEach(() => vi.useRealTimers())
@@ -95,6 +95,39 @@ it('counts launches by runtime and command and keeps only live CLI processes in 
     vi.advanceTimersByTime(MINUTE_MS)
     expect(write).toHaveBeenCalledWith('info', 'perf.counters', { data: {
       'cli.codex.login.status': expect.objectContaining({ count: 1, failures: 0 }),
+    } })
+  } finally { stop() }
+})
+
+it('reports the ten busiest board callers once per minute and counts rebuilds separately', () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+  const write = vi.fn()
+  const stop = journalPerformance({ write })
+  const read = () => timedBoardRead('project', () => 'board')
+  function dashboard() { return read() }
+  try {
+    timed('board.rebuild', () => 'store')
+    expect(dashboard()).toBe('board')
+    expect(dashboard()).toBe('board')
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write).toHaveBeenCalledWith('info', 'board.read.callers', { data: { callers: [
+      { caller: expect.stringMatching(/dashboard.*perf\.test\.ts/), count: 2 },
+    ] } })
+    expect(write).toHaveBeenCalledWith('info', 'perf.counters', { data: {
+      'board.read': expect.objectContaining({ count: 2 }),
+      'board.rebuild': expect.objectContaining({ count: 1 }),
+    } })
+    write.mockClear()
+    vi.advanceTimersByTime(MINUTE_MS)
+    expect(write).not.toHaveBeenCalled()
+
+    const journal = new PerfJournal({ write })
+    for (let i = 1; i <= 12; i++) {
+      for (let read = 0; read < i; read++) journal.boardRead(`caller ${i}`)
+    }
+    journal.flush()
+    expect(write).toHaveBeenCalledExactlyOnceWith('info', 'board.read.callers', { data: { callers:
+      Array.from({ length: 10 }, (_, i) => ({ caller: `caller ${12 - i}`, count: 12 - i })),
     } })
   } finally { stop() }
 })
