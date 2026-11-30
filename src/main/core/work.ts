@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, missingAllowedFiles, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, readMissingFileRequest, suggestedScopeFiles, taskScope } from './task-scope'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
@@ -353,7 +353,11 @@ export function workContext(input: { project: Project; business: string; task: T
   })
   return notes.concat({
     name: 'Task scope', priority: 1, required: true,
-    text: 'Keep the change to what the task asks for, editing only the named files and their tests when the task names files, or choosing the smallest set of files that completes the task when it names none. If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+    text: [
+      'Keep the change to what the task asks for.',
+      ...(task.files?.length ? [] : ['The board has no file scope. Treat any "Files:" line in the task description as guidance and proceed with the smallest set of files and tests needed to complete the task.']),
+      'If the change grows beyond what the task asks for, stop and report what is missing in your result.',
+    ].join(' '),
   }, input.plainFolder || buildLimits(project).lines === 0 ? [] : [
     {
       name: 'Change size limits', priority: 1, required: true,
@@ -6381,22 +6385,23 @@ export class Work extends Service {
       const proposal = readRethink(answer)
       const tree = worktree === undefined ? undefined : await reviewedTree(worktree)
       const scopeTask = this.ctx.projects.task(taskId)
-      if (worktree !== undefined && before !== undefined && before === tree && scopeTask?.files?.length
-        && scopeTask.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
+      if (proposal === undefined && worktree !== undefined && before !== undefined && before === tree
+        && scopeTask?.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
-        const added = missingAllowedFiles(answer.trim(), worktree, scopeTask.files)
-        if (added !== undefined) {
-          const file = added.join(', ')
-          if (scopeTask.scopeRetried) {
-            const notice = `The builder still needs ${file} after the automatic file-scope retry.`
+        const request = readMissingFileRequest(answer, worktree, scopeTask.files ?? [])
+        if (request !== undefined) {
+          if ('error' in request || scopeTask.scopeRetried) {
+            const notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
             this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: notice, result: answer.trim() })
             this.say(scopeTask, notice)
           } else {
+            const { added } = request
+            const existing = scopeTask.files?.length ? scopeTask.files : suggestedScopeFiles(scopeTask.prompt, worktree)
             this.ctx.projects.record(taskId, {
-              files: [...scopeTask.files, ...added], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
+              files: [...new Set([...existing, ...added])], scopeRetried: true, dispatchState: 'queued', error: null, failures: null,
             })
             run.retryBuild = true
-            this.say(scopeTask, `The builder needed ${file}. The app added ${added.length === 1 ? 'it' : 'them'} to the allowed files and queued one retry.`)
+            this.say(scopeTask, `The builder needed ${added.join(', ')}. The app added ${added.length === 1 ? 'it' : 'them'} to the allowed files and queued one retry.`)
           }
           return
         }
