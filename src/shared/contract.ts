@@ -1680,6 +1680,13 @@ export interface ComputerVersion {
   updateError?: string
 }
 
+export interface QueuedLinkedCall {
+  status: 'queued'
+  id: string
+  computer: string
+  message: string
+}
+
 export interface NodeView extends ComputerVersion {
   encrypted?: boolean
   id: string
@@ -1698,6 +1705,8 @@ export interface NodeView extends ComputerVersion {
   builderLimitEditable?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
+  /** Send-backs waiting for this computer, or refused by it. */
+  taskChanges?: Array<{ taskId: string; error?: string }>
 }
 
 /** Whether other devices can reach this computer, and how. */
@@ -2217,7 +2226,7 @@ export interface PerkosApi {
     runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
-    sendBack(id: string, note: string): Promise<void>
+    sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */

@@ -15,11 +15,12 @@
 import type { BoardSnapshot } from '../../shared/board-events'
 import { runUpdateCommand, type AutoUpdate } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -32,7 +33,9 @@ import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRO
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
-import { NodeLink, type LinkOptions } from './node-link'
+import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
+import { linkedQueued } from '../../shared/linked-timeout'
+import { projectScope } from './board'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -79,6 +82,21 @@ const CACHED_MESSAGES = 200
 const BUSY_RETRY_MS = 15_000
 /** How long after an answer ends there the next waiting message goes. */
 const AFTER_TURN_MS = 250
+/** Give a live send-back a short chance to report its actual outcome. */
+const TASK_CALL_REPLY_MS = 1_000
+const TASK_CALL_RETRY_MS = 2_000
+
+interface PendingSendBack {
+  id: string
+  taskId: string
+  note: string
+  asking: Asking
+  projectId?: string
+  grant?: string
+  error?: string
+}
+
+const sendBackPayload = (taskId: string, note: string, asking: Asking): string => tokenHash(JSON.stringify([taskId, note, asking]))
 /**
  * Events that belong to the other computer's own window, never forwarded from it. A computer on an older version
  * still sends what its terminals print: it stops here.
@@ -366,6 +384,9 @@ export class Nodes extends Service {
   private readonly shares = new Map<string, LinkShare>()
   private readonly sharingRevisions = new Map<string, number>()
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
+  private readonly sendingTaskCalls = new Set<string>()
+  private readonly taskCallRetries = new Map<string, NodeJS.Timeout>()
+  private readonly taskCallWaiters = new Map<string, (error?: string) => void>()
   /** Links made by the account that are paused: the account's list could not be read for too long. */
   private readonly paused = new Set<string>()
   private ownedTimer?: NodeJS.Timeout
@@ -444,6 +465,8 @@ export class Nodes extends Service {
         this.links.clear()
         for (const timer of this.busyRetry.values()) clearTimeout(timer)
         this.busyRetry.clear()
+        for (const timer of this.taskCallRetries.values()) clearTimeout(timer)
+        this.taskCallRetries.clear()
       }
     })
   }
@@ -532,6 +555,15 @@ export class Nodes extends Service {
     this.changed()
   }
 
+  private taskCalls(nodeId: string): PendingSendBack[] {
+    return readJson(join(this.folder(nodeId), 'task-calls.json'), []) as PendingSendBack[]
+  }
+
+  private writeTaskCalls(nodeId: string, items: PendingSendBack[]): void {
+    writeJson(join(this.folder(nodeId), 'task-calls.json'), items)
+    this.changed()
+  }
+
   private cache(nodeId: string): Cache {
     const value = readJson(join(this.folder(nodeId), 'cache.json'), {}) as Partial<Cache>
     return { projects: value.projects ?? [], bots: value.bots ?? [], runtimes: value.runtimes ?? [], histories: value.histories ?? {}, folders: value.folders ?? {} }
@@ -558,6 +590,7 @@ export class Nodes extends Service {
       const problem = this.problems.get(node.id)
       const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
       const { fingerprint: _advertised, ...computer } = node.computer ?? {}
+      const taskChanges = this.taskCalls(node.id).map(({ taskId, error }) => ({ taskId, error }))
       return {
         ...computer,
         ...(node.key === undefined ? {} : { fingerprint: nodeFingerprint(node.key) }),
@@ -573,6 +606,7 @@ export class Nodes extends Service {
         ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
+        ...(taskChanges.length === 0 ? {} : { taskChanges }),
       }
     })
   }
@@ -1169,6 +1203,9 @@ export class Nodes extends Service {
   }
 
   private removeLink(nodeId: string): void {
+    for (const item of this.taskCalls(nodeId)) {
+      if (item.error === undefined) this.finishTaskCall(nodeId, item, 'The link to that computer was closed.')
+    }
     this.links.get(nodeId)?.stop()
     this.links.delete(nodeId)
     this.problems.delete(nodeId)
@@ -1179,6 +1216,8 @@ export class Nodes extends Service {
     this.builderWaits.delete(nodeId)
     clearTimeout(this.busyRetry.get(nodeId))
     this.busyRetry.delete(nodeId)
+    clearTimeout(this.taskCallRetries.get(nodeId))
+    this.taskCallRetries.delete(nodeId)
     this.again.delete(nodeId)
     this.save(this.linked().filter(each => each.id !== nodeId))
     rmSync(this.folder(nodeId), { recursive: true, force: true })
@@ -1196,8 +1235,131 @@ export class Nodes extends Service {
    * call under what they could do at it.
    * @returns what it returned.
    */
-  async call(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
+  async call(nodeId: string, method: string, args: unknown[], asking: Asking, delivery?: { requestId?: string; projectId?: string }): Promise<unknown> {
+    if (method === 'tasks.sendBack' && typeof args[0] === 'string' && typeof args[1] === 'string') {
+      return this.sendBack(nodeId, args[0], args[1], asking, delivery)
+    }
     return timed('nodes.call', async () => this.callPeer(nodeId, method, args, asking))
+  }
+
+  private taskCallReceipt(id: string): string {
+    return join(this.dir, 'task-call-receipts', `${id}.json`)
+  }
+
+  /** Reuse the original destination and outcome even if the task has since moved. */
+  replaySendBack(id: string, taskId: string, note: string, asking: Asking): Promise<void | QueuedLinkedCall> | undefined {
+    const payload = sendBackPayload(taskId, note, asking)
+    const receipt = readJson(this.taskCallReceipt(id), undefined) as { payload: string; error?: string } | undefined
+    if (receipt !== undefined) {
+      if (receipt.payload !== payload) throw new Error('This request ID already belongs to another send-back.')
+      return receipt.error === undefined ? Promise.resolve() : Promise.reject(new Error(receipt.error))
+    }
+    for (const node of this.linked()) {
+      const item = this.taskCalls(node.id).find(each => each.id === id)
+      if (item === undefined) continue
+      if (sendBackPayload(item.taskId, item.note, item.asking) !== payload) throw new Error('This request ID already belongs to another send-back.')
+      return Promise.resolve(this.queuedCall(node, id))
+    }
+  }
+
+  private queuedCall(node: Linked, id: string): QueuedLinkedCall {
+    return { status: 'queued', id, computer: node.name, message: linkedQueued(node.name) }
+  }
+
+  /** Keep a send-back before syncing or sending it, so a lost connection can only delay its delivery. */
+  private async sendBack(nodeId: string, taskId: string, note: string, asking: Asking,
+    { requestId, projectId }: { requestId?: string; projectId?: string } = {}): Promise<void | QueuedLinkedCall> {
+    const node = this.find(nodeId)
+    if (requestId !== undefined) {
+      const replay = this.replaySendBack(requestId, taskId, note, asking)
+      if (replay !== undefined) return replay
+    }
+    const items = this.taskCalls(nodeId)
+    const previous = requestId === undefined ? items.find(item => item.error === undefined && item.grant === node.grant
+      && item.taskId === taskId && item.note === note && JSON.stringify(item.asking) === JSON.stringify(asking)) : undefined
+    if (previous !== undefined) return this.queuedCall(node, previous.id)
+    if (node.permissionEnded != null) throw new Error(`The link’s permission from ${node.name} ended.`)
+    const link = this.links.get(nodeId)
+    if (link === undefined && !this.paused.has(nodeId) && this.problems.has(nodeId)) throw new Error(this.problems.get(nodeId))
+    if (link?.supportsQueuedCalls === false && requestId === undefined) {
+      await this.syncSendBack(node, projectId)
+      await link.call('tasks.sendBack', [taskId, note], asking)
+      return
+    }
+    const id = requestId ?? randomUUID()
+    const queued = this.queuedCall(node, id)
+    const item: PendingSendBack = { id, taskId, note, asking, grant: node.grant, projectId }
+    this.writeTaskCalls(nodeId, [...items.filter(each => each.taskId !== taskId || each.error === undefined), item])
+    if (link?.supportsQueuedCalls !== true || this.sendingTaskCalls.has(nodeId)) {
+      this.deliverTaskCalls(nodeId)
+      return queued
+    }
+    const key = `${nodeId}/${id}`
+    const timer = new AbortController()
+    const outcome = new Promise<void>((resolve, reject) => {
+      this.taskCallWaiters.set(key, error => error === undefined ? resolve() : reject(new Error(error)))
+    })
+    try {
+      this.deliverTaskCalls(nodeId)
+      return await Promise.race([outcome, delay(TASK_CALL_REPLY_MS, queued, { signal: timer.signal, ref: false })])
+    } finally {
+      timer.abort()
+      this.taskCallWaiters.delete(key)
+    }
+  }
+
+  private async syncSendBack(node: Linked, projectId?: string): Promise<void> {
+    const sync = this.ctx.get('oplogSync')
+    if (projectId !== undefined && sync !== undefined && (await sync.sync(node.id, [projectScope(projectId)])).length === 0) {
+      throw new Error(`${node.name} does not work on this project yet. Add the project there first.`)
+    }
+  }
+
+  private finishTaskCall(nodeId: string, item: PendingSendBack, error?: string): void {
+    const items = this.taskCalls(nodeId)
+    writeJson(this.taskCallReceipt(item.id), { payload: sendBackPayload(item.taskId, item.note, item.asking), error })
+    this.writeTaskCalls(nodeId, items.flatMap(each => each.id !== item.id ? [each] : error === undefined ? [] : [{ ...each, error }]))
+    this.taskCallWaiters.get(`${nodeId}/${item.id}`)?.(error)
+    if (error !== undefined) this.ctx.get('log')?.write('warn', 'link.refused', {
+      taskId: item.taskId, projectId: item.projectId, data: { nodeId, requestId: item.id, error },
+    })
+  }
+
+  private deliverTaskCalls(nodeId: string): void {
+    const link = this.links.get(nodeId)
+    if (link?.open !== true || link.supportsQueuedCalls === undefined || this.sendingTaskCalls.has(nodeId) || this.taskCallRetries.has(nodeId)) return
+    this.sendingTaskCalls.add(nodeId)
+    void this.flushTaskCalls(nodeId, link).finally(() => {
+      this.sendingTaskCalls.delete(nodeId)
+      if (!this.links.get(nodeId)?.open || !this.taskCalls(nodeId).some(item => item.error === undefined)) return
+      this.taskCallRetries.set(nodeId, setTimeout(() => {
+        this.taskCallRetries.delete(nodeId)
+        this.deliverTaskCalls(nodeId)
+      }, TASK_CALL_RETRY_MS).unref())
+    }).catch(error => this.ctx.get('log')?.error('link.outbox', 'nodes.ts send-back queue', error))
+  }
+
+  private async flushTaskCalls(nodeId: string, link: NodeLink): Promise<void> {
+    for (const item of this.taskCalls(nodeId)) {
+      if (!link.open || this.links.get(nodeId) !== link) return
+      if (item.error !== undefined) continue
+      const node = this.find(nodeId)
+      let error: string | undefined
+      let sending = false
+      try {
+        if (node.grant !== item.grant) throw new Error('This computer was linked again. Send the change on the new link.')
+        if (link.supportsQueuedCalls !== true) throw new Error(`Update ${node.name} before sending a queued change.`)
+        await this.syncSendBack(node, item.projectId)
+        if (!link.open || this.links.get(nodeId) !== link || link.supportsQueuedCalls !== true) return
+        sending = true
+        await link.call('tasks.sendBack', [item.taskId, item.note], item.asking, item.id)
+      } catch (failure) {
+        if (failure instanceof LinkUnavailable || (!sending && !link.open)) return
+        error = reasonOf(failure)
+      }
+      if (this.links.get(nodeId) !== link) return
+      this.finishTaskCall(nodeId, item, error)
+    }
   }
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
@@ -1453,7 +1615,10 @@ export class Nodes extends Service {
     let journal: PeerLinkJournal | undefined
     const grant = grantId(tokenHash(token))
     const link: NodeLink = new NodeLink(url, token, {
-      connected: handshake => journal?.connect(handshake),
+      connected: handshake => {
+        journal?.connect(handshake)
+        this.deliverTaskCalls(nodeId)
+      },
       disconnected: reason => journal?.disconnect(reason),
       state: (open, encrypted) => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
@@ -1514,6 +1679,9 @@ export class Nodes extends Service {
         this.links.delete(nodeId)
         const node = this.linked().find(each => each.id === nodeId)
         const name = node?.name ?? 'That computer'
+        for (const item of this.taskCalls(nodeId)) {
+          if (item.error === undefined) this.finishTaskCall(nodeId, item, `${name} no longer knows this computer.`)
+        }
         if (this.receiveShare(nodeId, { agents: [], projects: [], syncWrites: false,
           roster: { nodeId, name, version: node?.computer?.version, agents: [], busy: 0 } })) this.ctx.emit('nodes/reset', nodeId, true)
         this.problems.set(nodeId, `${name} no longer knows this computer. Link it again with a new code.`)

@@ -28,6 +28,34 @@ const project = { id: 'p', name: 'Board', goal: '', review: 'agent' }
 const task = { id: 't', projectId: 'p', code: 'TASK-42', name: 'A full task title', prompt: '', status: 'Backlog', priority: 'High', createdAt: 0, updatedAt: 0 }
 const crews = [{ nodeId: 'local', short: 'Mac Studio', local: true, agents: [{ id: 'a', name: 'Codex Four' }] }]
 
+it('shows a queued linked change on the full and compact card until the owner answers', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const listeners = new Set()
+  const studio = { id: 'studio', name: 'Mac Studio', taskChanges: [{ taskId: task.id }] }
+  window.perkos = {
+    nodes: { list: async () => [studio] },
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[task]} crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+  const line = 'Queued for Mac Studio, will be applied when it answers.'
+  expect(host.querySelector('.board-card').textContent).toContain(line)
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  const card = () => host.querySelector('.board-compact-task')
+  expect(card().textContent).toContain(line)
+  const answer = async taskChanges => act(async () => {
+    for (const listener of listeners) listener({ type: 'nodes', nodes: [{ ...studio, taskChanges }] })
+  })
+  await answer([])
+  expect(card().textContent).not.toContain(line)
+  await answer([{ taskId: task.id, error: 'Finish editing first.' }])
+  expect(card().querySelector('[role="alert"]').textContent).toBe('Send-back refused by Mac Studio. Finish editing first.')
+})
+
 it('offers bulk merge review in the actual Review column without approving on open', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const mergeDecision = vi.fn()

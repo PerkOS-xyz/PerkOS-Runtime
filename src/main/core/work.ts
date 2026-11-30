@@ -5400,7 +5400,8 @@ export class Work extends Service {
    * @param from - who set it going, for the journal, when it is more exact than `by`: a paired device, a linked computer.
    * @param conflictFiles - files left for the builder by repair of a person-approved merge card.
    */
-  sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: Initiator = { kind: by }, conflictFiles?: string[]): void {
+  sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: Initiator = { kind: by }, conflictFiles?: string[],
+    delivery?: { requestId: string; noteId: string }): void {
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before sending this task back.')
     const trimmed = note.trim()
@@ -5422,7 +5423,7 @@ export class Work extends Service {
     }
     const legacyNote = previous && legacyPersonSendBack(previous)
     const sendBackNote = by === 'person' ? {
-      id: randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
+      id: delivery?.noteId ?? randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
       at: Date.now(), state: 'recorded' as const, kind: 'send-back' as const,
     } : undefined
     const patch: WorkRecord = { journalDecision: 'sent-back', mergeAgain: null, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null,
@@ -5438,7 +5439,10 @@ export class Work extends Service {
     if (previous?.mergeRequest && previous.mergeRequest.state !== 'merged') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', taskId, { id: null })
     }
-    if (!workflow || previous.status !== 'Review') this.ctx.get('log')?.write('info', 'task.sent_back', { taskId, taskCode: task.code, projectId: task.projectId, by: from, data: { note: trimmed.slice(0, 300) } })
+    if (!workflow || previous.status !== 'Review') this.ctx.get('log')?.write('info', 'task.sent_back', {
+      taskId, taskCode: task.code, projectId: task.projectId, by: from,
+      data: { note: trimmed.slice(0, 300), ...(delivery === undefined ? {} : { requestId: delivery.requestId }) },
+    })
     const agent = this.ctx.bots.get(task.agentId ?? '')
     if (agent !== undefined && cannotRunCommands(agent)) this.queueCommandRetry(task, agent, from)
     else {
