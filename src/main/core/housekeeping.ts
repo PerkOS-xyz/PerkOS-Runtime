@@ -31,7 +31,7 @@ export interface HousekeepingOptions {
   /** Ids of proof images that only tasks Done for more than 30 days use. */
   expiredProofImages: (now: number) => string[]
   /** The existing pass that removes folders of finished tasks. */
-  tidy?: (now: number) => Promise<number>
+  tidy?: (now: number, dryRun?: boolean) => Promise<number>
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
   now?: () => number
   temporaryFolder?: string
@@ -96,7 +96,7 @@ export class Housekeeping {
     }
     if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun)
-    if (!dryRun && this.options.tidy && current()) result.tasks = await this.options.tidy(now)
+    if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
     writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
     const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',

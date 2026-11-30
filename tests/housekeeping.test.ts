@@ -72,7 +72,8 @@ describe('housekeeping', () => {
     expect(log).toHaveBeenCalledWith('housekeeping.reported', expect.any(String), expect.objectContaining({ dryRun: true }))
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
     expect(branches()).toContain('perkos/merged')
-    expect(tidy).not.toHaveBeenCalled()
+    expect(tidy).toHaveBeenCalledWith(expect.any(Number), true)
+    expect(first!.tasks).toBe(1)
     expect(await housekeeping.run()).toBeUndefined()
 
     state.now += DAY + 1
@@ -138,8 +139,9 @@ describe('housekeeping with the real task folder pass', () => {
     ctx.projects.removeTask(clean.id)
     ctx.projects.removeTask(dirty.id)
     const state = { now: Date.now() + 30 * DAY }
-    const { housekeeping } = make({ tidy: now => ctx.work.tidy(now), repos: () => [], expiredProofImages: () => [] }, state)
-    await housekeeping.run()
+    const { housekeeping } = make({ tidy: (now, dryRun) => ctx.work.tidy(now, dryRun), repos: () => [], expiredProofImages: () => [] }, state)
+    const first = await housekeeping.run()
+    expect(first).toMatchObject({ dryRun: true, tasks: 1 })
     expect(existsSync(clean.worktree!)).toBe(true)
     state.now += 2 * DAY
     const second = await housekeeping.run()

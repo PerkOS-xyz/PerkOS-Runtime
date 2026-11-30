@@ -144,7 +144,7 @@ async function main(): Promise<void> {
       }
       return [...expired].filter(id => !live.has(id))
     },
-    tidy: now => ctx.work.tidy(now),
+    tidy: (now, dryRun) => ctx.work.tidy(now, dryRun),
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
   })
   ctx.effect(() => housekeeping.start())
