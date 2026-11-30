@@ -656,6 +656,7 @@ export class AutoUpdate {
         const checkout = join(temporary, 'checkout')
         // A failed update should release its files even if unregistering the checkout hangs.
         if (!ready) await removeRunTemp(temporary)
+        // Silent: Daily housekeeping can prune the registration once the checkout is gone.
         await git('worktree', 'remove', '--force', checkout).catch(() => undefined)
         if (ready) await removeRunTemp(checkout)
       }

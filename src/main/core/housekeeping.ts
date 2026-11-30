@@ -178,6 +178,7 @@ export class Housekeeping {
             }
             if (!eligible()) continue
             // GitHub may have squash-merged a task whose checkout is not an ancestor of main.
+            // Silent: If the lookup fails, cleanup still requires Git to verify the checkout is merged into main.
             const pr = task?.pr && wasMerged(task) ? await githubPullRequests.view(repo, task.pr).catch(() => undefined) : undefined
             const removed = await removePublishedWorktree({
               repoPath: repo, worktreePath: path, mainOnly: true, dryRun, current: eligible,
