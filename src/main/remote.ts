@@ -21,7 +21,7 @@ import { type WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
-import { type Asking, askingOf } from '../shared/initiator'
+import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
@@ -37,7 +37,7 @@ import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents } from './events'
-import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, taskInPermission, versionForLink } from './link-permission'
+import { confirmPulledReach, endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, sharesLog, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 
 declare module '@deepseek-ai/cordis' {
@@ -131,6 +131,8 @@ interface Device {
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
   permission?: LinkPermission
+  /** The affected computer's person delegated decisions about agent reach to this link. */
+  decideAgentReach?: true
   introduced?: true
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
@@ -234,6 +236,11 @@ export interface RemoteOptions {
   recentEvents?: number
 }
 
+export interface LinkReachRequest {
+  computer: string
+  change: LinkReachChange
+}
+
 /**
  * What a linked computer is told when what it says of who is behind a call cannot be read. It is shown at that
  * computer, so it names neither as "this" or "that" one: the two run versions that do not read each other.
@@ -317,9 +324,14 @@ export class RemoteAccess {
   private updatingAgentProjects = false
   /** Stops listening to the account, for the computers let in by it. */
   private readonly stopAccount: Array<() => void>
+  confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean>
+  private readonly reachRequests = new Map<string, Promise<void>>()
+  private reachQueue = Promise.resolve()
+  private readonly reachLifetime = new AbortController()
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
+    confirmPulledReach.set(ctx.root, (nodeId, scope, change) => this.confirmPullReach(nodeId, scope, change))
     ownedListeners.set(ctx.root, {
       peers: () => this.ownedComputers(),
       has: id => this.devices().some(device => device.nodeId === id),
@@ -520,7 +532,12 @@ export class RemoteAccess {
           throw new Error('Open links on this device.')
         },
       }
-      const own = createApi(this.ctx, host)
+      const makeApi = (apiHost: ApiHost) => createApi(this.ctx, apiHost, nodeId === undefined ? undefined
+        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, () => {
+          const { error } = this.authorizeLink(deviceId, nodeId, method, args)
+          if (error !== undefined) throw new Error(error)
+        }))
+      const own = makeApi(host)
       // For a linked computer: the handlers of each someone it has said is behind a call, made once for each.
       const said = new Map<string, ReturnType<typeof createApi>>()
       session = {
@@ -543,7 +560,7 @@ export class RemoteAccess {
               said.get(oldest)?.dispose()
               said.delete(oldest)
             }
-            api = createApi(this.ctx, { ...host, asking })
+            api = makeApi({ ...host, asking })
             said.set(key, api)
           }
           return api.handlers
@@ -716,6 +733,63 @@ export class RemoteAccess {
     device.permission = { ...draft, givenAt: Date.now(), givenBy: this.permissionGiver(), completed: 0 }
     writeJson(this.devicesFile, devices)
     return this.permissionsChanged()
+  }
+
+  /** The incoming links whose delegation can be changed from the desktop menu. */
+  agentReachLinks(): Array<{ id: string; name: string; delegated: boolean }> {
+    return this.devices().filter(device => device.nodeId !== undefined && device.permission !== undefined && permissionEnd(device.permission) === undefined)
+      .map(device => ({ id: device.id, name: sayable(device.name) || 'Linked computer', delegated: device.decideAgentReach === true }))
+  }
+
+  setLinkReach(deviceId: string, delegated: boolean): void {
+    const devices = this.devices()
+    const device = devices.find(each => each.id === deviceId && each.nodeId !== undefined)
+    if (device === undefined) throw new Error('That computer is no longer linked.')
+    if (delegated) device.decideAgentReach = true
+    else delete device.decideAgentReach
+    writeJson(this.devicesFile, devices)
+    this.changed()
+  }
+
+  private confirmPullReach(nodeId: string, scope: string, change: LinkReachChange): Promise<void> | void {
+    const deviceId = this.devices().find(each => each.nodeId === nodeId)?.id
+    return this.requestLinkReach(nodeId, deviceId, change, () => {
+      const grant = this.grantTo(nodeId)
+      if ((grant !== undefined && !sharesLog(grant, scope)) || !this.ctx.get('nodes')?.list().some(node => node.id === nodeId)) {
+        throw new Error('That link can no longer sync this project.')
+      }
+    })
+  }
+
+  private requestLinkReach(nodeId: string, deviceId: string | undefined, change: LinkReachChange, check: () => void): Promise<void> | void {
+    const currentDevice = () => {
+      const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
+      if (deviceId !== undefined && (device === undefined || this.unconfirmed(device))) throw new Error('That computer is no longer linked.')
+      check()
+      return device
+    }
+    const device = currentDevice()
+    if (device?.decideAgentReach === true) return
+    const confirm = this.confirmReachAtWindow
+    if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
+    const id = randomUUID()
+    const key = change.syncKey === undefined ? id : JSON.stringify([nodeId, deviceId, change.syncKey])
+    const existing = this.reachRequests.get(key)
+    if (existing !== undefined) return existing.then(() => { currentDevice() })
+    if (this.reachRequests.size >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
+    const computer = sayable(device?.name ?? this.ctx.get('nodes')?.list().find(node => node.id === nodeId)?.name ?? '') || 'A linked computer'
+    const signal = AbortSignal.any([this.reachLifetime.signal, AbortSignal.timeout(50_000)])
+    const answer = this.reachQueue.then(async () => {
+      if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
+      currentDevice()
+      const approved = await confirm({ computer, change }, signal)
+      if (signal.aborted || !approved) throw new Error('The affected computer did not approve the change.')
+      currentDevice()
+    }).finally(() => this.reachRequests.delete(key))
+    this.reachRequests.set(key, answer)
+    // Silent: a declined or expired request releases the window for the next one.
+    this.reachQueue = answer.catch(() => undefined)
+    return answer
   }
 
   endLinkPermission(deviceId: string): RemoteStatus {
@@ -1260,6 +1334,8 @@ export class RemoteAccess {
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
     ownedListeners.delete(this.ctx.root)
+    confirmPulledReach.delete(this.ctx.root)
+    this.reachLifetime.abort()
     clearTimeout(this.permissionTimer)
     this.stopEvents()
     this.stopAgentProjects()

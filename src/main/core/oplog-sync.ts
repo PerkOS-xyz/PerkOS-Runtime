@@ -12,13 +12,15 @@
  * one node is sent on to the others in the next sync.
  */
 import { BY_ITSELF } from '../../shared/initiator'
+import { createHash } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
-import { linkGrants, readsScope, sharesLog } from '../link-permission'
-import { scopeProject } from './board'
+import { confirmPulledReach, linkGrants, readsScope, REACH_NEEDS_WINDOW, sharesLog, type LinkReachChange } from '../link-permission'
+import { PROJECT, scopeProject } from './board'
 import { journalSync } from './sync-journal'
+import { field } from './json'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -66,12 +68,32 @@ export function sharedOps(ops: readonly unknown[]): readonly unknown[] {
   return ops
 }
 
+/** Identify new allow-list operations in the batch the log can accept. */
+export function sharedReachChange(ctx: Context, scope: string, ops: readonly unknown[]): LinkReachChange | undefined {
+  const projectId = scopeProject(scope)
+  if (projectId === undefined) return undefined
+  const vector = ctx.oplog.vector(scope)
+  const changes = ops.slice(0, MAX_BATCH).filter(op => {
+    if (field(op, 'entity') !== PROJECT || field(op, 'field') !== 'allow' || field(op, 'entityId') !== projectId || field(op, 'scope') !== scope) return false
+    const node = field(op, 'node'), seq = field(op, 'seq')
+    return typeof node === 'string' && typeof seq === 'number' && seq > (Object.hasOwn(vector, node) ? vector[node]! : 0)
+  })
+  if (changes.length === 0) return undefined
+  const commandLists = changes.map(op => JSON.stringify(field(op, 'value')) ?? '[]')
+  const digest = createHash('sha256').update(JSON.stringify([scope, changes.map(op => JSON.stringify(op)).sort()])).digest('hex')
+  return {
+    summary: `Change the allowed commands for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)} through sync?`,
+    detail: commandLists.join('\n'),
+    syncKey: digest,
+  }
+}
+
 /** Pull from the receiver's actual vector, including its own missing records during recovery. */
 export async function pullOps(
   scope: string,
   call: (method: string, args: unknown[]) => Promise<unknown>,
   vector: () => Vector,
-  apply: (ops: readonly unknown[]) => ApplyReport,
+  apply: (ops: readonly unknown[]) => ApplyReport | Promise<ApplyReport>,
   signal?: AbortSignal,
 ): Promise<ApplyReport> {
   const total = none()
@@ -80,7 +102,7 @@ export async function pullOps(
     // Finish an in-flight read even after the deadline. Recovery must apply
     // its result before reserving sequence numbers for missing changes.
     if (!Array.isArray(ops)) break
-    const taken = apply(ops)
+    const taken = await apply(ops)
     add(total, taken)
     if (ops.length < MAX_BATCH || taken.applied === 0) break
   }
@@ -202,8 +224,15 @@ export class OplogSync extends Service {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
-    }, () => this.ctx.oplog.vector(scope), ops => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops))
+    }, () => this.ctx.oplog.vector(scope), async ops => {
+      const changes = sharedOps(ops)
+      const reach = sharedReachChange(this.ctx, scope, changes)
+      if (reach !== undefined) {
+        const confirm = confirmPulledReach.get(this.ctx.root)
+        if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
+        await confirm(nodeId, scope, reach)
+      }
+      const taken = this.ctx.oplog.apply(scope, changes)
       add(report.pulled, taken)
       return taken
     })

@@ -43,6 +43,18 @@ function field(value: unknown, key: string): unknown {
 // RemoteAccess starts before the core services and owns the on-disk grants.
 export const linkGrants = new WeakMap<Context, (nodeId: string) => LinkPermission | undefined>()
 
+export const REACH_NEEDS_WINDOW = 'Confirm this change in the PerkOS window on the affected computer.'
+
+export interface LinkReachChange {
+  summary: string
+  detail?: string
+  /** The same shared settings can arrive through both push and pull. */
+  syncKey?: string
+}
+
+/** Pulled data can change command permissions just like a call that pushes the same data. */
+export const confirmPulledReach = new WeakMap<Context, (nodeId: string, scope: string, change: LinkReachChange) => Promise<void> | void>()
+
 function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
   return bots.filter(bot => includesId(permission.agents, bot.id)).map(bot => {
     if (permission.projects === 'all' || bot.commandDeniedUntil === undefined) return bot
