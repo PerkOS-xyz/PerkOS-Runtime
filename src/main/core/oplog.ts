@@ -19,7 +19,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { dbSubject, type Transaction } from './db'
-import { OPLOG_PROOF, savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
+import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
 import { timed } from './perf'
 
@@ -215,6 +215,8 @@ export class OpLog {
     const signed = hasSignatures || !readOnly
     const signature = signed ? ', proof.signature' : ''
     const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
+    // Filter before LIMIT so relayed legacy history cannot fill a push page.
+    const sendable = `($sender IS NULL OR o.node = $sender${signed ? ' OR proof.signature IS NOT NULL' : ''})`
     if (signed) {
       this.insertSignature = database.prepare('INSERT INTO op_signatures (op, signature) VALUES (?, ?)')
       this.lastSignature = database.prepare(`SELECT proof.signature FROM ops o ${proofs} WHERE o.node = ? ORDER BY o.rowid DESC LIMIT 1`)
@@ -236,8 +238,9 @@ export class OpLog {
       LEFT JOIN json_each($cursor) v ON v.key = w.node
       CROSS JOIN ops o ON o.scope = $scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
       ${proofs}
-      WHERE w.node IS NOT NULL ORDER BY o.lamport, o.node, o.rowid LIMIT $limit`)
-    this.firstOps = database.prepare(`SELECT o.*${signature} FROM ops o ${proofs} WHERE o.scope = ? AND o.seq > 0 ORDER BY o.lamport, o.node LIMIT ?`)
+      WHERE w.node IS NOT NULL AND ${sendable} ORDER BY o.lamport, o.node, o.rowid LIMIT $limit`)
+    this.firstOps = database.prepare(`SELECT o.*${signature} FROM ops o ${proofs}
+      WHERE o.scope = $scope AND o.seq > 0 AND ${sendable} ORDER BY o.lamport, o.node LIMIT $limit`)
     this.seenVersion = database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?')
     this.currentField = database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
     this.updateVersion = database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
@@ -307,7 +310,7 @@ export class OpLog {
     if (this.identity === undefined) return
     const key = this.identity.localKey()
     if (key === undefined) throw new Error('Unlock this computer’s key before changing shared data.')
-    op.signature = key.sign(OPLOG_PROOF, { digest: opDigest(op, json) }, op.node === key.thumbprint)
+    op.signature = key.signOplogProof(op.node, opDigest(op, json))
   }
 
   /**
@@ -453,15 +456,17 @@ export class OpLog {
    * @param scope - `global` or `project:<id>`.
    * @param vector - what the other node has seen.
    * @param limit - most changes to return; the rest come in the next call.
+   * @param forPush - send signed changes and this computer's own legacy changes.
    * @returns the changes, the earliest first.
    */
-  since(scope: string, vector: Vector, limit = MAX_BATCH): Op[] {
+  since(scope: string, vector: Vector, limit = MAX_BATCH, forPush = false): Op[] {
     const cursor = cleanVector(vector)
     const count = Math.max(1, Math.min(limit, MAX_BATCH))
+    const params = { $scope: scope, $limit: count, $sender: forPush ? this.node : null }
     // A new peer can read the first page directly in clock order.
     const rows = Object.keys(cursor).length === 0
-      ? this.firstOps.all(scope, count)
-      : this.sinceOps.all({ $cursor: JSON.stringify(cursor), $scope: scope, $limit: count })
+      ? this.firstOps.all(params)
+      : this.sinceOps.all({ ...params, $cursor: JSON.stringify(cursor) })
     return (rows as unknown as OpRow[]).map(fromRow)
   }
 
@@ -496,6 +501,9 @@ export class OpLog {
    * change whose earlier ones from the same node are missing waits.
    * @param scope - the scope the changes belong to.
    * @param incoming - changes as another node's `since` returned them.
+   * @param touched - collects the fields that landed.
+   * @param recovering - the original ids and sequences eligible for startup recovery.
+   * @param sender - the sending computer's authenticated link id, when syncing over a link.
    * @returns what happened to them.
    */
   apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string): ApplyReport {
@@ -785,6 +793,10 @@ export class Oplog extends Service {
 
   since(scope: string, vector: Vector, limit?: number): Op[] {
     return this.log.since(scope, vector, limit)
+  }
+
+  sinceForPush(scope: string, vector: Vector): Op[] {
+    return this.log.since(scope, vector, MAX_BATCH, true)
   }
 
   unsignedComputers(): Array<{ id: string; name: string }> {

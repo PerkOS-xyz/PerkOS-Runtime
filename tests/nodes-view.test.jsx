@@ -79,14 +79,15 @@ it.each(['list', 'map'])('lists computers still sending unsigned changes in %s m
   const ctx = new Context()
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-nodes-view-'))
   const windowApi = createApi(ctx, { local: true })
-  const laptop = nodes[1]
+  const [studio, laptop] = nodes
   const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
   const peerApi = createApi(ctx, { local: false, peer: laptop.id })
+  const studioApi = createApi(ctx, { local: false, peer: studio.id })
   const database = openDatabase(':memory:')
   const transaction = transactor(database)
   try {
     await sharedData(ctx, dataDir)
-    writeFileSync(join(dataDir, 'nodes.json'), JSON.stringify([{ ...laptop, key: key.jwk }]))
+    writeFileSync(join(dataDir, 'nodes.json'), JSON.stringify([studio, { ...laptop, key: key.jwk }]))
     window.perkos.nodes.self.mockImplementation(async () => windowApi.handlers['nodes.self']())
     window.perkos.onEvent = listen => forwardEvents(ctx, listen)
     await render()
@@ -96,15 +97,21 @@ it.each(['list', 'map'])('lists computers still sending unsigned changes in %s m
     const legacy = new OpLog(database, laptop.id, transaction)
     const ops = legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
     await act(async () => { peerApi.handlers['oplog.apply']('global', ops) })
-    expect(report().textContent).toContain('These computers last sent an unsigned change')
+    expect(report().textContent).toContain('Computers whose last change was unsigned')
     expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Laptop'])
+
+    const studioLog = new OpLog(database, studio.id, transaction)
+    const studioOps = studioLog.write('global', 'note', 'studio', { text: 'Unsigned' })
+    await act(async () => { studioApi.handlers['oplog.apply']('global', studioOps) })
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Studio Mac', 'Laptop'])
 
     const upgraded = new OpLog(database, laptop.id, transaction, { localKey: () => key, links: () => new Map() })
     const signed = upgraded.write('global', 'note', 'legacy', { text: 'Signed' })
     await act(async () => { peerApi.handlers['oplog.apply']('global', signed) })
-    expect(report()).toBeNull()
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Studio Mac'])
   } finally {
     database.close()
+    studioApi.dispose()
     peerApi.dispose()
     windowApi.dispose()
     await ctx.fiber.dispose()
