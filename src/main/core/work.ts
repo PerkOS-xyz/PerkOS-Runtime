@@ -55,7 +55,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, neverStarted } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, neverStarted, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -537,6 +537,7 @@ export class Work extends Service {
   private publishedAssignments: RunAssignment[] = []
   private readonly loggedTrims = new Map<string, Promise<Set<string>>>()
   private readonly runs = new Map<string, Run>()
+  private readonly taskLeaseTimers = new Map<string, NodeJS.Timeout>()
   private readonly planning = new Map<string, { attempt: PlanningAttempt; agentId: string; controller: AbortController }>()
   private readonly deferred = new Set<string>()
   private readonly journal: string
@@ -700,6 +701,9 @@ export class Work extends Service {
         }
       }
       if (touched === undefined) return
+      const leaseTasks = new Set(touched.filter(change => change.entity === TASK
+        && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'deleted')).map(change => change.entityId))
+      for (const id of leaseTasks) this.watchTaskLease(projectId, id)
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
         const move = this.buildMove(projectId, id)
@@ -715,6 +719,8 @@ export class Work extends Service {
     })
     ctx.effect(() => () => {
       this.disposed = true
+      for (const timer of this.taskLeaseTimers.values()) clearInterval(timer)
+      this.taskLeaseTimers.clear()
       checkLine.holdForUpdate(false)
       for (const run of this.planning.values()) run.controller.abort()
       for (const run of this.runs.values()) run.controller.abort()
@@ -774,6 +780,7 @@ export class Work extends Service {
   }
 
   private stopLostTask(id: string): void {
+    this.stopTaskLease(id)
     this.planning.get(id)?.controller.abort(TASK_OWNERSHIP_LOST)
     this.freshChecks.get(id)?.abort(TASK_OWNERSHIP_LOST)
     for (const merge of this.mergeCheckStops.get(id) ?? []) merge.abort(TASK_OWNERSHIP_LOST)
@@ -792,6 +799,34 @@ export class Work extends Service {
       this.push(true)
       this.next()
     }
+  }
+
+  private stopTaskLease(id: string): void {
+    clearInterval(this.taskLeaseTimers.get(id))
+    this.taskLeaseTimers.delete(id)
+  }
+
+  private watchTaskLease(projectId: string, id: string): void {
+    const task = this.ctx.projects.task(id, projectId)
+    if (task?.status !== 'In progress' || task.ownerNode !== this.ctx.nodes.self().id) {
+      this.stopTaskLease(id)
+      return
+    }
+    if (this.gone() || this.taskLeaseTimers.has(id)) return
+    let expected = task
+    const report = this.caught('work.step', 'work.ts renewTaskLease', undefined, { taskId: id })
+    const renew = (): void => {
+      if (this.taskLeaseTimers.get(id) !== timer) return
+      try {
+        const updated = this.ctx.projects.renewTaskLease(expected)
+        if (updated === undefined) this.stopTaskLease(id)
+        else expected = updated
+      } catch (error) { report(error) }
+    }
+    const timer = setInterval(renew, TASK_LEASE_RENEW_MS)
+    timer.unref()
+    this.taskLeaseTimers.set(id, timer)
+    renew()
   }
 
   /** Reclaim finished and abandoned task worktrees on this computer. */
@@ -952,6 +987,7 @@ export class Work extends Service {
     }
     for (const project of this.ctx.projects.list()) {
       for (const task of this.ctx.projects.board(project.id)) {
+        if (task.status === 'In progress') this.watchTaskLease(project.id, task.id)
         if (task.planning?.state === 'running' && !this.planning.has(task.id)
           && this.finishInterruptedPlanning(task, 'Planning was interrupted. Start planning again.')) moved += 1
         if (this.ctx.projects.owns(task) && task.status === 'Review' && (task.dispatchState === undefined && task.reviewNotice === 'Person decided.' || task.dispatchState !== 'awaiting_merge' && task.reviewNotice === PERSON_APPROVED)) {
