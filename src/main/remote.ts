@@ -7,6 +7,7 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createReadStream, existsSync, statSync } from 'node:fs'
@@ -333,6 +334,8 @@ export class RemoteAccess {
   private reachRequests = 0
   private reachQueue = Promise.resolve()
   private reachLifetime = new AbortController()
+  // API handlers are shared across reconnects, but each request belongs to the socket that sent it.
+  private readonly linkCallSignal = new AsyncLocalStorage<AbortSignal>()
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
@@ -539,9 +542,8 @@ export class RemoteAccess {
           throw new Error('Open links on this device.')
         },
       }
-      const listenerSignal = this.reachLifetime.signal
       const makeApi = (apiHost: ApiHost) => createApi(this.ctx, apiHost, nodeId === undefined ? undefined
-        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, listenerSignal, () => {
+        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, () => {
           const { error } = this.authorizeLink(deviceId, nodeId, method, args)
           if (error !== undefined) throw new Error(error)
         }))
@@ -773,8 +775,9 @@ export class RemoteAccess {
     this.changed()
   }
 
-  private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, listenerSignal: AbortSignal, check: () => void): Promise<void> | void {
-    if (listenerSignal.aborted) throw new Error(REACH_NEEDS_WINDOW)
+  private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, check: () => void): Promise<void> | void {
+    const connection = this.linkCallSignal.getStore()
+    if (connection === undefined || connection.aborted) throw new Error(REACH_NEEDS_WINDOW)
     const currentDevice = () => {
       const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
       if (device === undefined || this.unconfirmed(device)) throw new Error('That computer is no longer linked.')
@@ -787,7 +790,7 @@ export class RemoteAccess {
     if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
     if (this.reachRequests >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
     const computer = sayable(device.name) || 'A linked computer'
-    const signal = AbortSignal.any([listenerSignal, AbortSignal.timeout(50_000)])
+    const signal = AbortSignal.any([connection, AbortSignal.timeout(50_000)])
     const answer = this.reachQueue.then(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
@@ -1578,6 +1581,8 @@ export class RemoteAccess {
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
+    const connection = peer === undefined ? undefined : new AbortController()
+    const reachSignal = connection === undefined ? undefined : AbortSignal.any([connection.signal, this.reachLifetime.signal])
     if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
     if (linked?.permission !== undefined) this.sendPermissionEnd(client, linked.permission)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
@@ -1875,8 +1880,9 @@ export class RemoteAccess {
         return
       }
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
+      const invoke = () => timed(`remote.call.${method}`, () => handler(...values))
       Promise.resolve()
-        .then(() => timed(`remote.call.${method}`, () => handler(...values)))
+        .then(() => reachSignal === undefined ? invoke() : this.linkCallSignal.run(reachSignal, invoke))
         .then(result => {
           if (peer === undefined) return result
           if (client.readyState !== client.OPEN) return undefined
@@ -1891,6 +1897,7 @@ export class RemoteAccess {
         })
     })
     client.on('close', code => {
+      connection?.abort()
       events.length = 0
       frame = undefined
       clearTimeout(handshakeTimer)

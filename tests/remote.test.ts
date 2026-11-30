@@ -122,7 +122,7 @@ describe('remote access', () => {
       const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
       await new Promise(resolve => socket.once('open', resolve))
       let nextCall = 0
-      return (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
+      const call = (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
         new Promise(resolve => {
           const id = ++nextCall
           const receive = (raw: WebSocket.RawData) => {
@@ -134,12 +134,13 @@ describe('remote access', () => {
           socket.on('message', receive)
           socket.send(JSON.stringify({ id, method, args, as }))
         })
+      return { call, socket }
     }
-    const call = await connect(peer.token)
+    const { call, socket } = await connect(peer.token)
     const decisions: Array<(allow: boolean) => void> = []
     const confirm = vi.fn((_request: LinkReachRequest, _signal: AbortSignal) => new Promise<boolean>(resolve => decisions.push(resolve)))
     remote.confirmReachAtWindow = confirm
-    return { peer, call, connect, confirm, decisions, project, bot }
+    return { peer, call, socket, connect, confirm, decisions, project, bot }
   }
 
   it('waits for the affected window to approve reach changes unless that link has its switch on', async () => {
@@ -214,7 +215,7 @@ describe('remote access', () => {
   it('delegates reach changes only to the link whose switch was turned on', async () => {
     const { peer, call, connect, confirm, decisions, project } = await reachFixture()
     const laptop = legacyComputer(dataDir, 'Laptop', 'laptop')
-    const callFromLaptop = await connect(laptop.token)
+    const { call: callFromLaptop } = await connect(laptop.token)
     remote.setLinkReach(peer.deviceId, true)
 
     expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
@@ -262,6 +263,24 @@ describe('remote access', () => {
     await new Promise<void>(resolve => setImmediate(resolve))
     expect(setAccess).not.toHaveBeenCalled()
     expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+  })
+
+  it('cancels a reach request when its socket closes even if the link has another open socket', async () => {
+    const { peer, call, socket, connect, confirm, decisions, project } = await reachFixture()
+    const { call: otherCall } = await connect(peer.token)
+    void call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+
+    socket.close()
+    await vi.waitFor(() => expect(confirm.mock.calls[0]?.[1].aborted).toBe(true))
+    decisions[0]!(true)
+
+    const pending = otherCall('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+    decisions[1]!(true)
+    expect(await pending).toHaveProperty('result')
+    expect(ctx.projects.project(project.id)?.access).toBe('full')
   })
 
   it('confirms linked calls that push allowed commands through the shared log', async () => {
