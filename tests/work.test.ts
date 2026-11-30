@@ -1181,7 +1181,11 @@ exit 1
   }
 })
 
-it('widens an unchanged scope stop once and reports any further blocker', async () => {
+it.each([
+  { format: 'notice', scoped: true },
+  { format: 'prose', scoped: true },
+  { format: 'prose', scoped: false },
+])('widens an unchanged $format scope stop once and reports any further blocker (scoped: $scoped)', async ({ format, scoped }) => {
   const repo = join(dataDir, 'repo')
   mkdirSync(repo)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
@@ -1192,29 +1196,80 @@ it('widens an unchanged scope stop once and reports any further blocker', async 
   const ctx = await core()
   try {
     await ctx.plugin(ProjectChat)
-    const item = setup(ctx, false).task('Update the shared type')
+    const item = setup(ctx, false).task('Update the shared type', 'Update the shared type.\nFiles: shared.ts')
     ctx.projects.setFolder(item.projectId, testCheckout(dataDir, repo))
-    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    if (scoped) ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
     const notes = vi.spyOn(ctx.projectChat, 'note')
     const prompts: string[] = []
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
-      yield prompts.length === 1
-        ? 'I traced the change first.\n' + JSON.stringify({ action: 'missing_allowed_file', files: ['caller.ts', 'helper.ts'] })
-        : JSON.stringify({ action: 'missing_allowed_file', file: 'other.ts' })
+      if (format === 'notice') {
+        yield prompts.length === 1
+          ? 'I traced the change first.\n' + JSON.stringify({ action: 'missing_allowed_file', files: ['caller.ts', 'helper.ts'] })
+          : JSON.stringify({ action: 'missing_allowed_file', file: 'other.ts' })
+      } else {
+        yield prompts.length === 1
+          ? 'I made no changes. To finish I would need to update caller.ts and `helper.ts` outside the named files.'
+          : 'I still need to edit other.ts to finish.'
+      }
     }
 
     ctx.work.start(item.id)
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
     expect(prompts).toHaveLength(2)
-    expect(prompts[0]).toContain('["shared.ts"]')
-    expect(prompts[0]).toContain('"files":["relative/path"')
+    if (scoped) {
+      expect(prompts[0]).toContain('["shared.ts"]')
+      expect(prompts[0]).toContain('"files":["relative/path"')
+    } else {
+      expect(prompts[0]).toContain('Treat any "Files:" line in the task description as guidance')
+      expect(prompts[0]).not.toContain('"files":["relative/path"')
+    }
     expect(prompts[1]).toContain('["shared.ts","caller.ts","helper.ts"]')
     expect(ctx.projects.task(item.id)).toMatchObject({
       status: 'Backlog', scopeRetried: true, files: ['shared.ts', 'caller.ts', 'helper.ts'],
       error: expect.stringContaining('still needs other.ts'),
     })
     expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining('caller.ts, helper.ts. The app added them to the allowed files'))
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([
+  { paths: 'src/caller.ts and ../outside.ts', error: 'invalid file path' },
+  { paths: Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`).join(', '), error: 'more than 6 files' },
+])('holds an unchanged prose scope stop for the person for $error', async ({ paths, error }) => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Update the shared type', 'Files: shared.ts')
+    const answer = `No changes made. I need to edit ${paths}.`
+    const build = vi.fn()
+    reply = async function* () { build(); yield answer }
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.dispatchState === 'held' && ctx.work.states().length === 0)
+    const current = ctx.projects.task(item.id)!
+    expect(current).toMatchObject({ status: 'Backlog', error: expect.stringContaining(error), result: answer })
+    expect(current.files).toBeUndefined()
+    expect(current.scopeRetried).toBeUndefined()
+    expect(build).toHaveBeenCalledTimes(1)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('hands in a changed worktree without retrying a prose scope request', async () => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Update the shared type', 'Files: shared.ts')
+    const build = vi.fn()
+    reply = async function* (request) {
+      build()
+      writeFileSync(join(request.workspace!.folder, 'helper.ts'), 'export const helper = true\n')
+      yield 'I need to edit caller.ts as well.'
+    }
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+    const current = ctx.projects.task(item.id)!
+    expect(current.changeSize?.files).toBe(1)
+    expect(current.files).toBeUndefined()
+    expect(current.scopeRetried).toBeUndefined()
+    expect(build).toHaveBeenCalledTimes(1)
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -1776,10 +1831,10 @@ it('asks for focused builder tests when the app runs Tests', async () => {
     for (const parts of [configured, unlimited]) {
       expect(parts.find(part => part.name === 'Task scope')).toMatchObject({
         required: true,
-        text: expect.stringContaining('editing only the named files and their tests when the task names files'),
+        text: expect.stringContaining('Keep the change to what the task asks for.'),
       })
       expect(parts.find(part => part.name === 'Task scope')?.text).toContain(
-        'If you need a file outside the named files and their tests when the task names files, or the change grows beyond what the task asks for, stop and report what is missing in your result instead of widening the change.',
+        'If the change grows beyond what the task asks for, stop and report what is missing in your result.',
       )
     }
     expect(size(configured)?.text).toContain('If you find that out while working')
@@ -1808,7 +1863,7 @@ it('asks for focused builder tests when the app runs Tests', async () => {
   }
 })
 
-it('lets a builder choose the files when the task names none', async () => {
+it.each([{ files: undefined }, { files: [] as string[] }])('treats a Files line as guidance without a board file scope (%j)', async ({ files }) => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -1816,12 +1871,12 @@ it('lets a builder choose the files when the task names none', async () => {
     const parts = workContext({
       project: ctx.projects.project(item.projectId)!,
       business: 'Test',
-      task: { ...item, prompt: 'Fix the release checks.' },
+      task: { ...item, prompt: 'Fix the release checks.\nFiles: src/release.ts', files },
       agent: ctx.bots.list().find(bot => bot.id === scout)!,
     })
-    expect(parts.find(part => part.name === 'Task scope')?.text.split('. ')[0]).toContain(
-      'choosing the smallest set of files that completes the task when it names none',
-    )
+    expect(parts.find(part => part.name === 'Task scope')?.text).toContain('Treat any "Files:" line in the task description as guidance and proceed with the smallest set of files and tests needed to complete the task.')
+    expect(parts.some(part => part.name === 'Allowed files')).toBe(false)
+    expect(parts.some(part => part.text.includes('Files: src/release.ts'))).toBe(true)
   } finally {
     await ctx.fiber.dispose()
   }

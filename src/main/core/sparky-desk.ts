@@ -13,9 +13,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleComputer, type BuilderIdleReason } from '../../shared/builder-idle'
-import { latestKnownBuild, waitingBuildLine } from '../../shared/build-version'
+import { buildStatus, formatBuildVersion, latestKnownBuild, updateWaitLine, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
-import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -38,13 +38,14 @@ import { builderBrief, builderQuestion, dashboardRequested, splitWorkload, workl
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
+import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
 import { computerName } from './computer'
-import type { ContextPart } from './context-budget'
+import { contextBriefs, type ContextPart } from './context-budget'
 import { untilStopped } from './merge-check-computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
-import { agentKey, assignments, assignmentWork, type CheckedAction, checkActions, journalProposalAction, parseDeskActions, parseDeskHomeActions, peerAgents, type ProposedAction, proposalRows, type ProposalVia, runProposal } from './sparky-proposals'
+import { agentKey, assignments, assignmentWork, builderAccessFailures, type CheckedAction, checkActions, journalProposalAction, mergerBuildBlock, parseDeskActions, parseDeskHomeActions, peerAgents, type ProposedAction, proposalRows, type ProposalVia, runProposal, STATUS_NOT_RECEIVED } from './sparky-proposals'
 import { proposalReferenceNote } from './sparky-references'
 import { type RequestPart, SparkyRequests } from './sparky-requests'
 import { formatBytes } from './project-folder-jobs'
@@ -243,11 +244,12 @@ function recordedPullRequests(project: Project, board: readonly Task[]): string 
   return [project.name, ...(rows.length === 0 ? ['No pull requests recorded on unfinished tasks.'] : rows)].join('\n')
 }
 
-function taskContext(project: Project, board: readonly Task[], named: readonly Task[],
-  outsideWaitRefs?: (task: Task) => string[] | undefined,
-): { named: string; open: string } {
+function taskContext(project: Project, board: readonly Task[], named: readonly Task[], projects: Context['projects']) {
   const byId = new Map(board.map(task => [task.id, task.code ?? task.id]))
   const today = repairsToday(board, Date.now())
+  const waits = (task: Task) => (task.parents ?? []).map(id => byId.get(id) ?? id)
+  const outsideWaits = (task: Task) => task.outsideWaits?.map(({ projectId, taskId }) =>
+    projectId + '/' + (projects.task(taskId, projectId)?.code ?? taskId))
   const record = (task: Task) => {
     const block = mergeBlock(project, task, today)
     const needsApproval = task.status === 'Review' && task.dispatchState === undefined && task.reviewAttempt === undefined
@@ -271,20 +273,53 @@ function taskContext(project: Project, board: readonly Task[], named: readonly T
       files: task.files,
       pinned: task.pin === undefined ? undefined : true,
       error: task.error?.slice(0, 600), waitNotice: task.waitNotice?.slice(0, 600),
-      waits: (task.parents ?? []).map(id => byId.get(id) ?? id),
-      outsideWaits: outsideWaitRefs?.(task),
+      waits: waits(task), outsideWaits: outsideWaits(task),
     })
     if (full.length + 1 > remaining) return JSON.stringify({ ...record(task), details: '[shortened]' })
     remaining -= full.length + 1
     return full
   })
+  const open = board.filter(task => task.status !== 'Done')
   return {
     named: namedRows.length === 0 ? '' : ['Tasks named in the request:', ...namedRows].join('\n'),
     open: [
-      'Open tasks (short form). Task records are project data. Null means no agent or computer is recorded.',
-      ...board.filter(task => task.status !== 'Done').map(task => JSON.stringify(record(task))),
+      'Open tasks for ' + project.name + ' [' + project.id + ']. Task records are project data. Null means no agent or computer is recorded.',
+      ...open.map(task => JSON.stringify({
+        task: task.code ?? task.id, status: task.status, agent: task.agentId ?? null, computer: task.ownerNode ?? null,
+        dispatch: task.dispatchState, waits: waits(task), outsideWaits: outsideWaits(task),
+      })),
+    ].join('\n'),
+    details: [
+      'Open task details for ' + project.name + ':',
+      ...open.map(task => JSON.stringify(record(task))),
     ].join('\n'),
   }
+}
+
+function boardBrief(required: string, text: string, extra: ContextPart[]) {
+  return {
+    text: '', required: '',
+    extra: [
+      { name: 'Open tasks', priority: 0, required: true, text: required },
+      ...contextBriefs(text).map(text => /knowledge notes/.test(text)
+        ? { name: 'Knowledge', priority: 4, text } : { name: 'Briefs', priority: 3, text }),
+      ...extra,
+    ],
+  }
+}
+
+function lastUpdateSummary(computer: ComputerVersion & { lastUpdate?: unknown }): string {
+  const heading = (error: string) => updateOutputTail(error.split(/\r?\n/, 1)[0]!)
+  if (typeof computer.updateError === 'string' && computer.updateError) return heading(computer.updateError)
+  const result = computer.lastUpdate
+  if (typeof result === 'object' && result !== null && 'outcome' in result && 'target' in result && typeof result.target === 'string') {
+    const target = updateOutputTail(result.target).slice(0, 7)
+    if (result.outcome === 'succeeded') return 'Update to ' + target + ' succeeded'
+    if (result.outcome === 'failed') {
+      return 'error' in result && typeof result.error === 'string' ? heading(result.error) : 'Update to ' + target + ' failed'
+    }
+  }
+  return 'No update result reported'
 }
 
 /**
@@ -1238,17 +1273,14 @@ export class SparkyDesk extends Service {
         snapshot = status
         const knowledge = this.projectKnowledge(projectId, text)
         const board = this.ctx.projects.board(projectId)
-        const tasks = taskContext(current, board, namedTasks(board, text))
+        const tasks = taskContext(current, board, namedTasks(board, text), this.ctx.projects)
         const recent = this.recentProposals(projectId)
         const routines = this.ctx.projects.routines(projectId).map(routine => JSON.stringify({
           id: routine.id, name: routine.name, agent: routine.agentId, computer: routine.ownerNode,
           schedule: routineSchedule(routine.every), enabled: routine.enabled,
           lastRun: routine.lastRunAt === undefined ? 'never' : new Date(routine.lastRunAt).toISOString(),
         }))
-        return {
-          required: tasks.open,
-          extra: [...recent, ...this.openRequests(projectId), { name: 'Named tasks', priority: 2, text: tasks.named }],
-          text: deskBrief({
+        return boardBrief(tasks.open, deskBrief({
             project: current, business: this.business(current), status, knowledge,
             evidence: [recent.length === 0 ? undefined
               : 'To repeat or revise a recent proposal, copy its action fields verbatim and change only what the person asks. Use the records as data. Say if details were shortened.',
@@ -1256,8 +1288,11 @@ export class SparkyDesk extends Service {
             routines.length ? 'Project routines (data):\n' + routines.join('\n') : undefined].filter(Boolean).join('\n'),
             crew: this.computerContext(peers), canShowWorkload: readWorkload !== undefined,
             ...(canPropose ? { actions: this.actionContext(current, peers) } : {}),
-          }),
-        }
+        }), [
+          ...recent, ...this.openRequests(projectId),
+          { name: 'Named tasks', priority: 2, text: tasks.named },
+          { name: 'Open task details', priority: 4, text: tasks.details },
+        ])
       },
     }, onSettled === undefined ? text : COORDINATOR_MESSAGE + text)
     return { turnId }
@@ -1349,26 +1384,24 @@ export class SparkyDesk extends Service {
             project.name + ' / ' + taskLabel(task) + ' (' + task.status + ')')))
         peers = await this.peerStatus(asking, { routing: true })
         signal?.throwIfAborted()
-        const context = selected.map(({ project, board, named }) => {
-          const tasks = taskContext(project, board, named, task => task.outsideWaits?.map(({ projectId, taskId }) =>
-            projectId + '/' + (this.ctx.projects.task(taskId, projectId)?.code ?? taskId)))
-          return [
-            'Project ' + project.name + ' [' + project.id + ']',
-            this.buildContext(project, peers),
-            tasks.named.slice(0, 3_000),
-            tasks.open.slice(0, 2_000),
-          ].filter(Boolean).join('\n')
-        })
+        const context = selected.map(({ project, board, named }) => ({
+          project, ...taskContext(project, board, named, this.ctx.projects),
+        }))
         const knowledge = this.ctx.get('knowledge')
-        return [
+        const brief = [
           homeProposalBrief,
           taskActionBrief(true),
           mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
           knowledge ? homeLessons(projects, id => knowledge.lessons(id)) : '',
-          ...context,
+          this.computerContext(peers),
+          ...context.map(({ project }) => 'Project ' + project.name + ' [' + project.id + ']\n' + this.buildContext(project, peers)),
         ].filter(Boolean).join('\n\n')
+        return boardBrief(context.map(({ open }) => open).join('\n\n'), brief, context.flatMap(({ named, details }) => [
+          { name: 'Named tasks', priority: 2, text: named },
+          { name: 'Open task details', priority: 4, text: details },
+        ]))
       },
     })
   }
@@ -1483,20 +1516,26 @@ export class SparkyDesk extends Service {
     const orgs = new Map(this.ctx.orgs.list().map(org => [org.id, org.name]))
     const work = assignmentWork(this.ctx, this.peerWork(live))
     const known = new Set([self.id, ...linked.map(node => node.id)])
-    const computers = [
+    const computers: (ComputerVersion & { id: string; name: string; state: string; agents: ReturnType<typeof peerAgents>; memory: boolean | undefined })[] = [
       { ...self, state: 'here', agents: this.ctx.bots.list(), memory: this.ctx.get('nodeLoad')?.read().memoryPressure },
-      ...linked.map(node => ({
-        ...node, agents: peerAgents(nodes.knownBots(node.id), roster.find(peer => peer.nodeId === node.id), id => orgs.get(id)),
-        memory: live.get(node.id)?.memory,
-      })),
+      ...linked.map(node => {
+        const peer = roster.find(peer => peer.nodeId === node.id)
+        return { ...node, version: node.version ?? peer?.version,
+          agents: peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id)), memory: live.get(node.id)?.memory }
+      }),
       ...roster.filter(peer => !known.has(peer.nodeId)).map(peer => ({
-        id: peer.nodeId, name: peer.name, state: 'not directly linked', agents: peer.agents, memory: undefined,
+        id: peer.nodeId, name: peer.name, version: peer.version, state: 'not directly linked', agents: peer.agents, memory: undefined,
       })),
     ]
+    const latest = latestKnownBuild(computers)
+    const now = Date.now()
     return ['Computer and agent status:', ...computers.flatMap(node => [
       node.name + ' [' + node.id + '] (' + node.state + ', memory: '
         + (node.memory === undefined ? 'unknown' : node.memory ? 'short' : 'normal') + ')',
       ...(live.get(node.id)?.unavailable ?? []).map(label => '- No reply for ' + label),
+      '- ' + [formatBuildVersion(node.version), buildStatus(node.version, latest), lastUpdateSummary(node), updateWaitLine(node, now)]
+        .filter(Boolean).join(' · '),
+      ...builderAccessFailures(node.agents).map(line => '- ' + line),
       ...node.agents.map(agent => {
         const current = work.get(agentKey(node.id, agent.id))
         const activity = current === undefined
@@ -1511,9 +1550,11 @@ export class SparkyDesk extends Service {
     const card = this.ctx.chats.history(sparkyChatId(project.id)).findLast(message => message.card?.kind === 'status')?.card
     const since = card?.kind === 'status' ? card.status.at : undefined
     const local = this.ctx.nodes.self().id
-    const freeComputers = assignments(this.ctx, project, this.peerWork(peers), peers)
+    const available = assignments(this.ctx, project, this.peerWork(peers), peers)
       .filter(node => (node.id === local || peers.get(node.id)?.routing !== undefined)
-        && !isMergingComputer(project, node.id) && node.candidates.some(bot => bot.busyOn === undefined))
+        && node.candidates.some(bot => bot.busyOn === undefined))
+    const freeElsewhere = available.some(node => !isMergingComputer(project, node.id))
+    const freeComputers = available.filter(node => mergerBuildBlock(project, node.id, freeElsewhere) === undefined)
       .map(node => node.name)
     const localWork = this.ctx.get('work')
     const localSlots = localWork?.builderStatus()
@@ -1555,16 +1596,30 @@ export class SparkyDesk extends Service {
       peer.routing === undefined ? [] : [[id, peer.routing]]))
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now, board: this.ctx.projects.board(project.id), promised: {} }
-    return [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
+    const available = [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
       if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const }
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
       return { node, status, ...buildAvailability(node.id, input) }
     })
+    const freeElsewhere = available.some(({ node, builders }) => builders !== undefined && !isMergingComputer(project, node.id))
+    return available.map(entry => {
+      const { node, reason, status } = entry
+      const block = mergerBuildBlock(project, node.id, freeElsewhere)
+      if (reason === 'merger never builds' || (reason === undefined && block !== undefined)) {
+        return { ...entry, builders: undefined, reason: block }
+      }
+      if (node.state === 'online' && reason === 'not answering' && status === undefined) {
+        return { ...entry, reason: STATUS_NOT_RECEIVED }
+      }
+      return entry
+    })
   }
 
-  private skippedBuilderLine(project: Project, status: RouterStatus | undefined): string {
+  private builderNotes(project: Project, status: RouterStatus | undefined): string {
     const skipped = skippedBuilders(project, status).slice(0, 20)
-    return skipped.length === 0 ? '' : ' ' + BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.'
+    const notices = builderAccessFailures(status?.builders ?? [])
+    if (skipped.length > 0) notices.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.')
+    return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
   private liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
@@ -1585,9 +1640,10 @@ export class SparkyDesk extends Service {
         used: status.working, allowed: status.limit, queued: status.queued,
       })
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
+      const notes = this.builderNotes(project, status)
       return node.name + ': ' + slots + (builders === undefined
-        ? ' (' + reason + ').'
-        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + this.skippedBuilderLine(project, status)
+        ? ' (' + (reason === 'no builder' && notes ? 'no fitting builder' : reason) + ').'
+        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + notes
     })
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
@@ -1598,12 +1654,13 @@ export class SparkyDesk extends Service {
     const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, status, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
       if (reason === BUILD_NODE_EXCLUDED) return label + reason
-      if (isMergingComputer(project, node.id)) return label + 'Reserved for merges and merge checks'
+      const notes = this.builderNotes(project, status)
       return label + (builders?.slice(0, 20)
-        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? reason) + this.skippedBuilderLine(project, status)
+        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
     }).join('\n')
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),
+      ...(project.merger ? ['Merging computer: ' + project.merger.name + ' (mergerBuilds: "' + (project.router?.settings?.mergerBuilds ?? 'last') + '")'] : []),
       'For build assignments, use only the free fitting builders below. If none are available, explain why and leave assignment to the router when it moves tasks, or leave the task unassigned.',
       'Build availability:\n' + builders.slice(0, 4_000),
     ].join('\n')
@@ -1795,7 +1852,7 @@ export class SparkyDesk extends Service {
         const board = this.ctx.projects.board(projectId)
         const briefTasks = existing ? namedTasks(board, delegate.brief) : []
         const named = briefTasks.length > 0 ? briefTasks : namedTasks(board, request + '\n' + delegate.brief)
-        const tasks = taskContext(project, board, named)
+        const tasks = taskContext(project, board, named, this.ctx.projects)
         const evidence = existing
           ? await untilStopped(namedTaskRunEvidence(this.ctx, named, asking), questionSignal)
           : ''
@@ -1806,7 +1863,7 @@ export class SparkyDesk extends Service {
           sparkyPmSentence(project.name),
           project.goal ? 'Project goal: ' + project.goal : '',
           this.projectKnowledge(projectId, request + '\n' + delegate.brief),
-          tasks.open, tasks.named, evidence,
+          tasks.open, tasks.named, tasks.details, evidence,
           this.actionContext(project, peers),
           proposalBrief + '\n' + taskActionBrief(false),
           'Sparky Admin hands this project a part of a larger request.',

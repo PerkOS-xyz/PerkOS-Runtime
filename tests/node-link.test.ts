@@ -90,6 +90,37 @@ describe('the link to another computer', () => {
     expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&ticket=one-use`])
   })
 
+  it('allows a late heartbeat before declaring the peer silent', async () => {
+    const other = await otherComputer(true, 'secret-token')
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    const disconnected = vi.fn()
+    let connected!: () => void
+    const opened = new Promise<void>(resolve => { connected = resolve })
+    const link = new NodeLink(other.url, 'secret-token', {
+      state: () => undefined, connected, disconnected, event: () => undefined,
+      reset: () => undefined, unpaired: () => undefined,
+    }, { silenceMs: 2_000 })
+    try {
+      link.start()
+      await opened
+      await vi.advanceTimersByTimeAsync(7_100)
+      expect(link.open).toBe(true)
+      expect(disconnected).not.toHaveBeenCalled()
+      other.send({ tick: 0 })
+      const reply = link.call('bots.list', [], undefined)
+      other.send({ id: 1, result: true })
+      await expect(reply).resolves.toBe(true)
+      await vi.advanceTimersByTimeAsync(2_900)
+      expect(link.open).toBe(true)
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(disconnected).toHaveBeenCalledExactlyOnceWith('silence')
+    } finally {
+      link.stop()
+      await other.close()
+      vi.useRealTimers()
+    }
+  })
+
   it('is told it is unpaired when the other computer no longer knows its token', async () => {
     const other = await otherComputer(true, 'secret-token')
     closing.push(other.close)
@@ -117,7 +148,7 @@ describe('the link to another computer', () => {
     try {
       const message = link.call('bots.update', ['builder', { name: 'Updated builder' }], AT_THE_WINDOW)
         .catch((error: Error) => error.message)
-      await vi.advanceTimersByTimeAsync(60_000)
+      await vi.advanceTimersByTimeAsync(66_000)
       const notice = await message
       expect(notice).toBe("Studio did not answer in time. The request may still have been applied there. Check that computer's card in Nodes before retrying.")
       expect(notice).not.toContain('PerkOS')
