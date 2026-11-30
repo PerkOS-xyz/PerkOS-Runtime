@@ -18,7 +18,24 @@ import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
 
 type Agent = RosterNode['agents'][number] & { busyOn?: ReadonlySet<string>; free?: boolean; buildAccessNotice?: string }
-type Assignment = { id: string; name: string; pressure?: boolean; thermalPressure?: true; reason?: DestinationReason; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
+export const STATUS_NOT_RECEIVED = 'status not received yet'
+type Assignment = { id: string; name: string; pressure?: boolean; thermalPressure?: true; reason?: DestinationReason | typeof STATUS_NOT_RECEIVED; agents: Agent[]; candidates: Agent[]; agentNames: string[]; canCopy: boolean }
+
+export function mergerBuildBlock(project: Project, nodeId: string, freeElsewhere: boolean): string | undefined {
+  if (!isMergingComputer(project, nodeId)) return undefined
+  const setting = project.router?.settings?.mergerBuilds ?? 'last'
+  if (setting === 'never') return 'mergerBuilds is "never" for the merging computer in Project settings'
+  if (setting === 'last' && freeElsewhere) {
+    return 'mergerBuilds is "last" in Project settings and another computer has a free fitting builder'
+  }
+}
+
+export function builderAccessFailures(agents: ReadonlyArray<Pick<Agent, 'name' | 'buildAccessNotice' | 'commandDeniedUntil' | 'accessCheck'>>): string[] {
+  return agents.flatMap(agent => {
+    const notice = agent.buildAccessNotice ?? buildAccessNotice(agent)
+    return notice === undefined ? [] : [agent.name + ': ' + notice]
+  })
+}
 
 export function peerAgents(bots: Bot[] | undefined, peer: RosterNode | undefined, businessOf: (orgId: string) => string | undefined): Agent[] {
   const announced = peer?.agents ?? []
@@ -147,18 +164,24 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
   const business = orgs.get(project.orgId)
   const occupied = assignmentWork(ctx, remote)
   const localBots = ctx.bots.list()
+  const self = nodes.self()
   const statuses = Object.fromEntries([...(live ?? [])].flatMap(([id, peer]) =>
     peer.routing === undefined ? [] : [[id, peer.routing]]))
+  const local = live === undefined ? undefined : ctx.get('router')?.status()
+  if (local !== undefined) statuses[self.id] = local
   const input = { project, settings: project.router?.settings, statuses, now: Date.now(), board: ctx.projects.board(project.id), promised: {} }
-  const computers = [
+  const availability = local === undefined ? undefined : buildAvailability(self.id, input)
+  const computers: Assignment[] = [
     {
-      ...nodes.self(),
+      ...self,
       pressure: ctx.get('nodeLoad')?.pressure === true,
       agents: localBots.filter(bot => bot.orgId === undefined || bot.orgId === project.orgId),
       agentNames: localBots.map(bot => bot.name), canCopy: true,
-      candidates: projectBuilders(ctx, project).candidates,
+      reason: availability?.reason,
+      candidates: availability === undefined ? projectBuilders(ctx, project).candidates
+        : availability.builders?.map(bot => ({ ...bot, role: bot.role ?? '' })) ?? [],
     },
-    ...nodes.list().map(node => {
+    ...nodes.list().map<Assignment>(node => {
       const peer = roster.find(entry => entry.nodeId === node.id)
       const allAgents = peerAgents(nodes.knownBots(node.id), peer, id => orgs.get(id))
       const routing = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
@@ -186,6 +209,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
       })), project.orgId)
       return {
         ...node, agents, agentNames: allAgents.map(bot => bot.name), canCopy: node.state === 'online',
+        ...(live === undefined ? {} : { reason: STATUS_NOT_RECEIVED }),
         candidates: node.state === 'online' && !node.thermalPressure && !node.updateDraining && !node.updatingTo
           ? buildCandidates(candidates, node.pressure).filter(agent =>
             buildAccessNotice(agent) === undefined && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
@@ -387,13 +411,12 @@ export function checkActions(
     return task
   }
   const expand = taskScope(project.folder)
-  const freeOnMerger = computers.find(node => isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
-  const freeElsewhere = computers.some(node => !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot)))
-  const unseen = computers.filter(node => node.reason === 'old status' && !isMergingComputer(project, node.id))
+  const freeElsewhere = (taskId?: string) => computers.some(node =>
+    !isMergingComputer(project, node.id) && node.candidates.some(bot => freeFor(bot, taskId)))
+  const unseen = computers.filter(node => node.reason === 'old status'
+    || (node.reason === STATUS_NOT_RECEIVED && node.candidates.length === 0))
   const cannotSee = (names: string[]) => 'I cannot see yet which builders are free on ' + names.join(' and ')
     + '. Ask me again when its status arrives, or pick an agent.'
-  const onlyMerger = freeOnMerger === undefined || freeElsewhere || unseen.length > 0 ? undefined
-    : 'The only free fitting builders are on ' + freeOnMerger.name + ', which is reserved for merges and merge checks.'
   let closed = false
   return actions.map((action, index) => {
     try {
@@ -481,11 +504,13 @@ export function checkActions(
           let group: string | undefined
           let assignmentReason: string | undefined
           let moveLabel: string | undefined
+          const freeOnOtherComputer = freeElsewhere(task?.id)
           if (confirmedCreate !== undefined) {
             const { ownerNode, agentId } = confirmedCreate
             const node = computers.find(each => each.id === ownerNode)
             const builder = node?.candidates.find(each => each.id === agentId)
-            if (node !== undefined && !isMergingComputer(project, node.id) && builder !== undefined && freeFor(builder)) {
+            if (node !== undefined && mergerBuildBlock(project, node.id, freeOnOtherComputer) === undefined
+              && builder !== undefined && freeFor(builder)) {
               patch.ownerNode = node.id
               patch.agentId = builder.id
             }
@@ -496,11 +521,13 @@ export function checkActions(
             const chosen = choices[0]
             if (choices.length !== 1 || chosen === undefined) throw new Error('Choose one known computer for the assignment.')
             const bot = agent === undefined ? undefined : chosen.agents.find(each => each.id === agent)
-            if (agent !== undefined && bot === undefined) throw new Error('That agent is unavailable on the chosen computer.')
-            const merging = isMergingComputer(project, chosen.id)
+            if (agent !== undefined && bot === undefined && chosen.reason !== STATUS_NOT_RECEIVED) {
+              throw new Error('That agent is unavailable on the chosen computer.')
+            }
+            const mergerBlock = mergerBuildBlock(project, chosen.id, freeOnOtherComputer)
             const eligible = chosen.candidates.find(each => each.id === bot?.id)
-            const available = (node: Assignment) => isMergingComputer(project, node.id)
-              ? [] : node.candidates.filter(each => freeFor(each, task?.id))
+            const available = (node: Assignment) => mergerBuildBlock(project, node.id, freeOnOtherComputer) === undefined
+              ? node.candidates.filter(each => freeFor(each, task?.id)) : []
             const here = available(chosen)
             const ranked = buildCandidates([chosen, ...computers.filter(node => node !== chosen)].flatMap(node =>
               available(node).map(candidate => ({ ...candidate, node }))))
@@ -526,12 +553,15 @@ export function checkActions(
               details.push('Assignment: router (' + router.name + ')')
             }
             const exclusion = buildNodeExclusion(project, chosen.id) ?? buildAgentExclusion(project, chosen.id, bot?.id)
-            const blocked = bot !== undefined && eligible === undefined ? bot.buildAccessNotice ?? buildAccessNotice(bot) : undefined
+            const blocked = bot !== undefined && eligible === undefined ? builderAccessFailures([bot]).join(' ')
+              : bot === undefined && here.length === 0 ? builderAccessFailures(chosen.agents).join(' ') : ''
             const reason = exclusion !== undefined ? chosen.name + ': ' + exclusion
-              : merging ? chosen.name + ' is reserved for merges and merge checks'
+              : mergerBlock !== undefined ? chosen.name + ': ' + mergerBlock
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
-              : blocked !== undefined ? `${bot?.name}: ${blocked.replace(/\.$/, '')}`
+              : blocked !== '' ? blocked.replace(/\.$/, '')
               : chosen.reason === 'old status' ? 'I cannot see yet which builders are free on ' + chosen.name
+              : chosen.reason === STATUS_NOT_RECEIVED ? (here.length === 0 || (agent !== undefined && eligible === undefined)
+                ? chosen.name + ': ' + STATUS_NOT_RECEIVED : undefined)
               : chosen.reason !== undefined ? chosen.name + ': ' + chosen.reason
               : bot === undefined ? (here.length === 0 ? 'No free fitting builder is available on ' + chosen.name : undefined)
               : chosen.pressure && bot.runtime !== undefined && isLocal(bot.runtime) ? `${chosen.name} is ${pressureReason(chosen)}`
@@ -541,13 +571,9 @@ export function checkActions(
               : replacement?.id !== bot.id ? 'A builder is preferred for this task' : undefined
             if (reason !== undefined) {
               const choice = replacement?.name ?? (router === undefined ? undefined : 'the router')
-              const unavailable = project.merger === undefined ? '' : ' outside the merging computer'
               assignmentReason = choice === undefined && chosen.reason === 'old status'
                 ? cannotSee([chosen.name])
-                : reason + (choice === undefined
-                  ? '. No free fitting builder is available' + unavailable + '.'
-                  : ', so Sparky chose ' + choice + '.')
-              if (replacement === undefined && onlyMerger !== undefined) assignmentReason += ' ' + onlyMerger
+                : reason + (choice === undefined ? '.' : ', so Sparky chose ' + choice + '.')
             }
           } else if (action.kind === 'create') {
             if (!home && action.router === true && project.router?.moves !== true) throw new Error('Task routing is off for this project.')
@@ -555,7 +581,12 @@ export function checkActions(
               group = 'with the router'
               details.push('Assignment: router (' + project.router.name + ')')
             }
-            assignmentReason = onlyMerger ?? (unseen.length === 0 ? undefined : cannotSee(unseen.map(node => node.name)))
+            const missing = unseen.filter(node => node.reason === STATUS_NOT_RECEIVED)
+            const merger = computers.find(node => isMergingComputer(project, node.id))
+            const block = merger === undefined || freeOnOtherComputer ? undefined : mergerBuildBlock(project, merger.id, false)
+            assignmentReason = merger !== undefined && block !== undefined ? merger.name + ': ' + block + '.'
+              : missing.length > 0 ? missing.map(node => node.name + ': ' + STATUS_NOT_RECEIVED + '.').join(' ')
+              : unseen.length === 0 ? undefined : cannotSee(unseen.map(node => node.name))
           }
           if (action.kind === 'create' && project.router?.moves !== true && patch.agentId === undefined
             && (home || (assignmentReason !== undefined && (agent !== undefined || computer !== undefined || unseen.length > 0)))) {
@@ -639,8 +670,10 @@ export function checkActions(
           if (home) {
             const node = task!.ownerNode === undefined ? computers[0] : computers.find(each => each.id === task!.ownerNode)
             const agent = node?.candidates.find(each => each.id === task!.agentId)
-            if (node === undefined || isMergingComputer(project, node.id) || agent === undefined || !freeFor(agent, task!.id)) {
-              throw new Error('Assign a free fitting builder outside the merging computer to ' + label + ' before starting it.')
+            const block = node === undefined ? undefined : mergerBuildBlock(project, node.id, freeElsewhere(task!.id))
+            if (node !== undefined && block !== undefined) throw new Error(node.name + ': ' + block + '.')
+            if (node === undefined || agent === undefined || !freeFor(agent, task!.id)) {
+              throw new Error('Assign a free fitting builder to ' + label + ' before starting it.')
             }
           }
           if (task!.parents?.some(id => board.some(parent => parent.id === id && parent.status !== 'Done'))) throw new Error(label + ' still waits for another task.')
