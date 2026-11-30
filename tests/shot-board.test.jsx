@@ -7,7 +7,7 @@ import boardViews from '../src/renderer/src/capture-views/board.shot.mjs'
 import idleBuilderViews from '../src/renderer/src/capture-views/idle-builders.shot.mjs'
 import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
-const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
+const idleNoticeDetails = '2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
@@ -73,7 +73,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       await act(async () => { root.render(<ShotHome />) })
       if (view === 'home') {
         const notice = host.querySelector('.home-dashboard .builder-idle-notice')
-        expect(notice?.textContent).toBe(idleBuilders ? idleNotice : undefined)
+        expect(notice?.textContent).toBe(idleBuilders ? 'Nothing is ready to build. ' + idleNoticeDetails : undefined)
         return
       }
       if (view === 'home-rules') {
@@ -91,7 +91,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
     if (view === 'board-blocked-waits') {
-      expect(host.querySelector(fixture.ready)?.textContent).toMatch(/^TASK-797 Update the build scope · 4 tasks wait behind it\./)
+      expect(host.querySelector(fixture.ready)?.textContent).toMatch(/^TASK-797 waits for you and holds up 4 tasks\./)
       expect(errors).not.toHaveBeenCalled()
       return
     }
@@ -123,7 +123,16 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
       const header = host.querySelector('.project-head')
       expect(header.hasAttribute('data-builder-idle')).toBe(false)
       expect(header.textContent).not.toContain('Nothing is ready to build.')
-      expect(host.querySelector('.board-builder-idle')?.title).toBe(idleNotice)
+      const idleReason = 'TASK-67 waits for you and holds up 2 tasks. Nothing is ready to build.'
+      const line = host.querySelector('.board-builder-idle')
+      expect(line.title).toBe(idleReason + ' ' + idleNoticeDetails)
+      expect(line.textContent).toBe(idleReason + ' 2 wait for their merge, 2 wait for TASK-67, 1 waits for you, 1 waits for a builder.')
+      expect(header.querySelector('.needs-you')?.textContent).toMatch(/^1 need you/)
+      const parentGroup = [...line.querySelectorAll('button')].find(button => button.textContent === '2 wait for TASK-67')
+      await act(async () => parentGroup.click())
+      expect([...host.querySelectorAll('.board-card .board-card-name')].map(card => card.textContent)).toEqual([
+        'TASK-65 Plan the next release', 'TASK-66 Connect the team’s computers',
+      ])
       return
     }
     expect(host.querySelector('.app[data-shot-ready]').dataset.railExpanded).toBe(String(team === 'open' || team === 'closed'))

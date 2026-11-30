@@ -1,8 +1,7 @@
 import type { CoordinationMessage, Project, Task } from './contract'
 import { wasMerged } from './leftover'
-import { MANY_WAITING_TASKS, needsYou, waitingTasksLine, type NeedsYouItem } from './needs-you'
-import { baseCheckDue, CHECKS_WITHOUT_CHANGE, mergeAgainAfter, MERGE_CHECK_TIMEOUT, UNTOUCHED_FAILURES } from './review-exits'
-import { taskLabel, waitingFor } from './tasks'
+import { mergeRetry, needsYou, waitsForBuilder, type NeedsYouItem } from './needs-you'
+import { waitingFor } from './tasks'
 
 export interface BuilderIdleComputer {
   id: string
@@ -33,70 +32,50 @@ type Board = {
   project: Pick<Project, 'id' | 'merger' | 'selfRepair' | 'mergeAfterApproval'>
   tasks: readonly Task[]
   messages?: readonly CoordinationMessage[]
+  activeIds?: ReadonlySet<string>
 }
 
-function retryFor(task: Task): { retryAt?: number } | undefined {
-  const card = task.mergeRequest
-  if (card?.state === 'retry') return {}
-  const notice = card?.state === 'blocked' ? card.reason : task.reviewNotice
-  if (notice?.startsWith(CHECKS_WITHOUT_CHANGE)) {
-    const checks = card?.checksWithout ?? task.checksWithout
-    return checks === undefined ? {} : { retryAt: baseCheckDue(checks.since ?? checks.at, checks.at) }
-  }
-  if (!UNTOUCHED_FAILURES.test(notice ?? '') && !MERGE_CHECK_TIMEOUT.test(notice ?? '')) return undefined
-  if (task.dispatchState !== 'awaiting_merge') return undefined
-  const cardRetry = card?.state === 'blocked'
-  if (cardRetry ? task.approvalBy !== 'person' || task.approvedHead !== card.head : task.approvalBy !== 'reviewer') return undefined
-  const wait = mergeAgainAfter(notice, (cardRetry ? card.tries : task.mergeAgain?.tries) ?? 0)
-  if (wait === undefined) return undefined
-  const at = cardRetry ? card.blockedAt : task.reviewNoticeAt === undefined ? undefined
-    : Math.max(task.reviewNoticeAt, task.mergeAgain?.at ?? 0)
-  return at === undefined ? {} : { retryAt: at + wait }
+function readWaitingBoard(board: Board) {
+  const { project, tasks, messages, activeIds } = board
+  const waits = waitingFor(tasks)
+  const waitingIds = new Set([...waits].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+  const attention = needsYou(project, tasks, messages, { publicReasons: true, waitingIds, ...(activeIds && { activeIds }) })
+  const person = new Set(attention.map(item => item.taskId))
+  const ready = tasks.some(task => task.status === 'Backlog' && task.dispatchState === undefined
+    && !waitingIds.has(task.id) && !person.has(task.id) && !waitsForBuilder(task) && !activeIds?.has(task.id))
+  return { ...board, waits, attention, person, ready }
 }
 
-export function hasReadyBuild(tasks: readonly Task[], waits = waitingFor(tasks)): boolean {
-  return tasks.some(task => task.status === 'Backlog' && task.dispatchState === undefined
-    && waits.get(task.id)?.length === 0)
-}
-
-function buildQueued(task: Task): boolean {
-  return task.dispatchState === 'queued' || task.dispatchState === 'command_retry' || task.dispatchState === 'after_update'
+export function hasReadyBuild(board: Board): boolean {
+  return readWaitingBoard(board).ready
 }
 
 export function explainBuilderIdle(boards: readonly Board[], computers: readonly BuilderIdleComputer[], localId: string, projectId?: string) {
   const queued = new Set(boards.flatMap(({ tasks }) => tasks.flatMap(task =>
-    buildQueued(task) ? [task.ownerNode ?? task.createdOn ?? localId] : [])))
+    task.dispatchState !== undefined && waitsForBuilder(task) ? [task.ownerNode ?? task.createdOn ?? localId] : [])))
   const free = computers.filter(computer => !queued.has(computer.id) && freeBuilderSlots(computer) > 0)
   if (free.length === 0) return undefined
-  const waiting = boards.map(board => ({ ...board, waits: waitingFor(board.tasks) }))
-  if (waiting.some(({ tasks, waits }) => hasReadyBuild(tasks, waits))) return undefined
+  const waiting = boards.map(readWaitingBoard)
+  if (waiting.some(({ ready }) => ready)) return undefined
 
   const groups = new Map<string, WaitingGroup>()
-  let largest: { item: NeedsYouItem; count: number } | undefined
-  for (const { project, tasks, messages, waits } of waiting) {
+  const peopleHoldingTasks: NeedsYouItem[] = []
+  for (const { project, tasks, activeIds, waits, attention, person } of waiting) {
     if (projectId !== undefined && project.id !== projectId) continue
-    const waitingIds = new Set([...waits].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
-    const attention = needsYou(project, tasks, messages, { publicReasons: true, waitingIds, includeLargeBlockers: true })
-    const person = new Set(attention.map(item => item.taskId))
-    const first = attention[0]
-    const count = first?.waitingTasks ?? 0
-    if (first !== undefined && count >= MANY_WAITING_TASKS && count > (largest?.count ?? 0)) largest = { item: first, count }
+    peopleHoldingTasks.push(...attention.filter(item => item.waitingTasks !== undefined))
     for (const task of tasks) {
-      if (task.status === 'Done' || wasMerged(task)) continue
+      if (task.status === 'Done' || wasMerged(task) || task.mergeRequest?.state === 'merged') continue
       const blockers = waits.get(task.id) ?? []
       const parents = blockers.map(parent => parent.code || parent.name).sort()
-      const retry = task.status === 'Review' ? retryFor(task) : undefined
-      const autoMerge = task.mergeRequest?.state === 'ready' && task.approvalBy === 'person'
-        && project.mergeAfterApproval === true && task.approvedHead === task.mergeRequest.head
+      const retry = task.status === 'Review' ? mergeRetry(task) : undefined
       const reason: Omit<WaitingGroup, 'count' | 'taskIds'> =
-        retry !== undefined ? { kind: 'retry', ...retry }
-          : autoMerge ? { kind: 'merge' }
+        parents.length > 0 ? { kind: 'parent', parents }
+          : retry !== undefined ? { kind: 'retry', ...retry }
+          : waitsForBuilder(task) ? { kind: 'queued' }
           : person.has(task.id) ? { kind: 'person' }
-          : parents.length > 0 ? { kind: 'parent', parents }
-          : task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging' ? { kind: 'merge' }
+          : task.dispatchState === 'awaiting_merge' || task.mergeRequest?.state === 'merging' || task.mergeRequest?.state === 'ready' ? { kind: 'merge' }
+          : task.dispatchState === 'working' || activeIds?.has(task.id) || task.status === 'In progress' ? { kind: 'running' }
           : task.status === 'Review' ? { kind: 'review' }
-          : buildQueued(task) ? { kind: 'queued' }
-          : task.dispatchState === 'working' || task.status === 'In progress' ? { kind: 'running' }
           : { kind: 'held' }
       // Retry timestamps in the same displayed minute belong to one group.
       const key = JSON.stringify([reason.kind, reason.kind === 'parent' ? blockers.map(parent => parent.id).sort() : null,
@@ -108,10 +87,13 @@ export function explainBuilderIdle(boards: readonly Board[], computers: readonly
       groups.set(key, group)
     }
   }
+  peopleHoldingTasks.sort((a, b) => (b.waitingTasks ?? 0) - (a.waitingTasks ?? 0) || a.since - b.since)
+  const parentLines = peopleHoldingTasks.map(({ code, name, waitingTasks }) =>
+    `${code || name} waits for you and holds up ${waitingTasks} ${waitingTasks === 1 ? 'task' : 'tasks'}.`)
+  const blocker = peopleHoldingTasks[0]?.taskId
   return {
-    idleReason: largest === undefined ? 'Nothing is ready to build.'
-      : `${taskLabel(largest.item)} · ${waitingTasksLine(largest.count)}. Nothing is ready to build.`,
-    ...(largest === undefined ? {} : { blocker: largest.item.taskId }),
+    idleReason: [...parentLines, 'Nothing is ready to build.'].join(' '),
+    ...(blocker === undefined ? {} : { blocker }),
     waitingGroups: [...groups.values()].sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind)),
     free,
   }

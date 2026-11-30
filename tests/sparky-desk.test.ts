@@ -944,10 +944,11 @@ describe("a project's own chat with Sparky", () => {
       ctx.projects.setSelfRepair(project.id, false)
       const child = ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
       await ctx.sparkyDesk.status(project.id)
+      const idleReason = `${task.code} waits for you and holds up 1 task. Nothing is ready to build.`
       expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)).toMatchObject({
-        content: expect.stringContaining(`Nothing is ready to build. 1 waits for ${task.code}, 1 waits for you.`),
+        content: expect.stringContaining(`${idleReason} 1 waits for ${task.code}, 1 waits for you.`),
         card: { status: {
-          idleReason: 'Nothing is ready to build.',
+          idleReason,
           waitingGroups: [
             { kind: 'parent', count: 1, taskIds: [child.id], parents: [task.code] },
             { kind: 'person', count: 1, taskIds: [task.id] },
@@ -1259,17 +1260,24 @@ describe("a project's own chat with Sparky", () => {
     const other = ctx.projects.createTask({ projectId: project.id, name: 'Price list', ownerNode: ctx.nodes.self().id })
     // As the app does it: each merge is reported in the team's chat, then told as the task's milestone.
     watchMilestones(ctx, dataDir)
-    ctx.projects.record(task.id, { status: 'Done', result: 'Built it.', pr: 'https://github.com/o/r/pull/12', reviewNotice: 'Merged by PerkOS Runtime.' })
-    ctx.projects.record(other.id, { status: 'Done', result: 'Listed them.', pr: 'https://github.com/o/r/pull/13', reviewNotice: 'Merged by PerkOS Runtime.' })
+    // Project chat breaks ties by report ID when the merges land in the same millisecond.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      ctx.projects.record(task.id, { status: 'Done', result: 'Built it.', pr: 'https://github.com/o/r/pull/12', reviewNotice: 'Merged by PerkOS Runtime.' })
+      ctx.projects.record(other.id, { status: 'Done', result: 'Listed them.', pr: 'https://github.com/o/r/pull/13', reviewNotice: 'Merged by PerkOS Runtime.' })
+    } finally { vi.useRealTimers() }
 
     await until(() => cards(ctx.sparkyDesk.history(project.id), 'news').length === 1)
-    const reports = ctx.projectChat.history(project.id).map(message => message.content)
+    const reports = ctx.projectChat.history(project.id)
     expect(reports).toHaveLength(2)
-    expect(reports[0]).toContain(`${task.code} merged: `)
-    expect(reports[1]).toContain(`${other.code} merged: `)
+    expect(reports[0]?.at).toBe(reports[1]?.at)
+    expect(reports.map(message => message.content)).toEqual(expect.arrayContaining([
+      expect.stringContaining(`${task.code} merged: `),
+      expect.stringContaining(`${other.code} merged: `),
+    ]))
     const news = cards(ctx.sparkyDesk.history(project.id), 'news')[0]!
     if (news.card?.kind !== 'news') throw new Error('No news card.')
-    expect(news.card.items.filter(item => item.what === 'merged').map(item => item.taskId)).toEqual([task.id, other.id])
+    expect(news.card.items.filter(item => item.what === 'merged').map(item => item.taskId).sort()).toEqual([task.id, other.id].sort())
     expect(news.content.split('\n')).toHaveLength(3)
     expect(news.content.split('\n')).toEqual(expect.arrayContaining([
       `${task.code} Checkout page: Merged (PR #12).`,
