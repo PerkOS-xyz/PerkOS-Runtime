@@ -1,6 +1,7 @@
 import { taskScope } from './task-scope'
 import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { readThemeTemplate } from '../../shared/theme-template-file'
+import { waitNote } from '../../shared/file-waits'
 import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../../shared/themes'
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
@@ -1707,6 +1708,7 @@ export class Projects extends Service {
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
       ...plan({ ...draft, parents }),
+      ...(draft.waitNote ? { notes: [waitNote(id, draft.waitNote, now)] } : {}),
       ...(outsideWaits === undefined ? {} : { outsideWaits }),
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),

@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import boardViews from '../src/renderer/src/capture-views/board.shot.mjs'
+import idleBuilderViews from '../src/renderer/src/capture-views/idle-builders.shot.mjs'
 import taskAgentNoteViews from '../src/renderer/src/capture-views/task-agent-note.shot.mjs'
 
 const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task. 1 project alert. PerkOS is reserved for merges and merge checks.'
@@ -28,6 +29,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
   ['closed', undefined, 'board-folder-setup', false, 'closed'],
   ['closed', undefined, 'board-no-builder', false, 'closed'],
   ['closed', undefined, 'board', false, 'closed', undefined, false, true],
+  ['closed', undefined, 'board-blocked-waits', false, 'closed'],
   ['closed', undefined, 'home', false, 'closed', undefined, false, true],
   ['closed', undefined, 'home', false, 'closed'],
   ['closed', undefined, 'board', false, 'open', undefined, true],
@@ -38,7 +40,7 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
 ])('renders the board fixture with team %s, density %s and view %s (narrow: %s)', async (team, density, view = 'board', narrow = false, chat = 'open', composerWidth, notifications = false, idleBuilders = false, active = false) => {
   history.replaceState({}, '', `/?shot=${view}&chat=${chat}${team ? `&team=${team}` : ''}${density ? `&density=${density}` : ''}${composerWidth ? `&composerWidth=${composerWidth}` : ''}${notifications ? '&notifications=true' : ''}${idleBuilders ? '&idleBuilders=true' : ''}${active ? '&active=true' : ''}`)
   const noteView = taskAgentNoteViews.find(candidate => candidate.name === view)
-  const fixture = noteView ?? boardViews.find(candidate => candidate.name === view && candidate.query)
+  const fixture = noteView ?? [...boardViews, ...idleBuilderViews].find(candidate => candidate.name === view && candidate.query)
   if (fixture) {
     const params = new URLSearchParams(location.search)
     for (const [name, value] of Object.entries(fixture.query)) params.set(name, value)
@@ -88,6 +90,11 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view === 'board-blocked-waits') {
+      expect(host.querySelector(fixture.ready)?.textContent).toMatch(/^TASK-797 Update the build scope · 4 tasks wait behind it\./)
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'board-no-builder') {
       expect(host.querySelector(fixture.ready)?.textContent).toContain('No router is set for this project. Choose a builder on this card')
       expect(errors).not.toHaveBeenCalled()
