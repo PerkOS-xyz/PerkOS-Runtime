@@ -249,9 +249,12 @@ export function electRouter(
   now: number,
   ahead: readonly string[] | undefined,
   isSilent: (id: string) => boolean,
+  board: readonly Task[],
+  canReach: (id: string) => boolean,
 ): RouterStatus | undefined {
   if (!hasFreshRouterStatus(status, selfId, now) || !Object.hasOwn(status.projects, projectId)
     || status.stopped || status.updating || ahead === undefined || !ahead.every(isSilent)) return undefined
+  if (readyToRoute(board).some(({ ownerNode }) => ownerNode !== undefined && ownerNode !== selfId && !canReach(ownerNode))) return undefined
   return status
 }
 
