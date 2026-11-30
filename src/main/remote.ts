@@ -35,6 +35,7 @@ import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
+import { LinkQueue } from './core/link-queue'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
@@ -115,6 +116,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 }
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
+const LINK_QUEUE_BYTES = 32 * 1024 * 1024
 type WatchedSocket = WebSocket & { deviceId?: string; pingAt?: number; tls?: boolean }
 type BoardPosition = { epoch: string; revision: number }
 
@@ -1546,23 +1548,30 @@ export class RemoteAccess {
     }
     const chunkEvents = peer !== undefined && eventChunks
     type EventFrame = { text: string; offset: number; done?: () => void }
-    const events: EventFrame[] = []
+    const events = new LinkQueue()
     let frame: EventFrame | undefined
+    // The board bootstrap waits for each frame before queuing the next one.
+    let waitingBoard: { text: string; key?: string; initial: boolean; done: () => void } | undefined
     let sending = false
     let bootstrapping = peer !== undefined
     const sendNextEvent = (): void => {
       if (client.readyState !== client.OPEN) return
       if (frame === undefined) {
-        frame = events.shift()
-        if (frame === undefined) {
+        const text = events.shift()
+        if (text === undefined) {
           sending = false
           return
+        }
+        frame = { text, offset: 0 }
+        if (waitingBoard?.text === text) {
+          frame.done = waitingBoard.done
+          waitingBoard = undefined
         }
       }
       const { text, offset, done } = frame
       const end = offset + LINK_EVENT_CHARS
-      const lastChunk = end >= text.length
-      const wire = text.length <= LINK_EVENT_CHARS ? text : JSON.stringify({ eventChunk: text.slice(offset, end), lastChunk })
+      const lastChunk = !chunkEvents || end >= text.length
+      const wire = !chunkEvents || text.length <= LINK_EVENT_CHARS ? text : JSON.stringify({ eventChunk: text.slice(offset, end), lastChunk })
       if (lastChunk) frame = undefined
       else frame.offset = end
       // Hand over one bounded frame at a time. A reply can pass every event chunk still waiting here.
@@ -1572,12 +1581,20 @@ export class RemoteAccess {
         else setImmediate(sendNextEvent)
       })
     }
-    const enqueue = (encode: () => string, initial = bootstrapping, done?: () => void): void => {
+    const clearEvents = (): void => {
+      frame?.done?.()
+      waitingBoard?.done()
+      events.clear()
+      frame = undefined
+      waitingBoard = undefined
+    }
+    type EventOptions = { initial?: boolean; key?: string; done?: () => void }
+    const enqueue = (encode: () => string, { initial = bootstrapping, key, done }: EventOptions = {}): void => {
       if (client.readyState !== client.OPEN) { done?.(); return }
       const text = encode()
       // Count the UTF-8 JSON payload once, before WebSocket chunk framing.
       if (initial) bootstrapBytes += Buffer.byteLength(text)
-      if (!chunkEvents || (!sending && text.length <= LINK_EVENT_CHARS && client.bufferedAmount < LINK_EVENT_CHARS)) {
+      if (!sending && text.length <= LINK_EVENT_CHARS && client.bufferedAmount < LINK_EVENT_CHARS) {
         if (done === undefined) client.send(text)
         else client.send(text, error => {
           if (error) client.terminate()
@@ -1585,17 +1602,29 @@ export class RemoteAccess {
         })
         return
       }
-      if (events.length >= 2_048) {
-        client.terminate() // Reconnect using the replay cursor or a fresh snapshot.
+      const fits = events.push(text, key)
+      const socketBytes = client.bufferedAmount
+      const bytes = events.queuedChars + (frame?.text.length ?? 0) + socketBytes
+      if (!fits || bytes > LINK_QUEUE_BYTES) {
+        this.ctx.get('log')?.write('warn', 'link.queue_full', { data: {
+          deviceId, peerNodeId: peer, bytes, socketBytes, entries: events.length,
+        } })
+        client.terminate()
+        clearEvents()
         done?.()
         return
       }
-      events.push({ text, offset: 0, done })
+      if (done !== undefined) waitingBoard = { text, key, initial, done }
+      else if (key !== undefined && waitingBoard?.key === key) {
+        // A live snapshot can replace a bootstrap snapshot before it reaches the wire.
+        if (waitingBoard.initial) bootstrapBytes += Buffer.byteLength(text) - Buffer.byteLength(waitingBoard.text)
+        waitingBoard.text = text
+      }
       if (sending) return
       sending = true
       setImmediate(sendNextEvent)
     }
-    const enqueuePayload = (payload: unknown, initial = bootstrapping, done?: () => void): void => enqueue(() => JSON.stringify(payload), initial, done)
+    const enqueuePayload = (payload: unknown, options?: EventOptions): void => enqueue(() => JSON.stringify(payload), options)
     let grant = linked?.permission
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
@@ -1622,7 +1651,7 @@ export class RemoteAccess {
           ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
       if (payload === lastShare || client.readyState !== client.OPEN) return false
       // Reconnect with the new grant before draining any events filtered using the old one.
-      if (discardPending && chunkEvents && (frame !== undefined || events.length > 0)) {
+      if (discardPending && (frame !== undefined || events.length > 0)) {
         client.terminate()
         return false
       }
@@ -1637,6 +1666,7 @@ export class RemoteAccess {
     }
     const projects = this.ctx.get('projects')
     const sharedProjectIds = (): Set<string> => {
+      if (peer === undefined) return new Set(projects?.list().map(project => project.id))
       const permission = grant
       return new Set(permission === undefined || permissionEnd(permission) !== undefined || !permission.may.includes('see state') ? []
         : projects?.list().filter(project => includesId(permission.projects, project.id) && !projects.isLocalOnly(project.id)).map(project => project.id))
@@ -1663,7 +1693,8 @@ export class RemoteAccess {
         const event = delta !== undefined && position !== undefined && position.epoch === delta.epoch
           && position.revision === (delta.baseRevision ?? delta.revision - 1) ? delta : visible
         readyBoards.add(id)
-        await new Promise<void>(done => enqueuePayload({ event }, initial, done))
+        const key = !deltas || grant !== undefined && grant.agents !== 'all' ? snapshotKey(board) : undefined
+        await new Promise<void>(done => enqueuePayload({ event }, { initial, key, done }))
       }
       for (const key of pendingRelayedBoards.keys()) {
         await yieldTimer(0)
@@ -1671,7 +1702,7 @@ export class RemoteAccess {
         const board = pendingRelayedBoards.get(key)
         pendingRelayedBoards.delete(key)
         const event = board === undefined ? undefined : sharedEvent(board)
-        if (event !== undefined) await new Promise<void>(done => enqueuePayload({ event }, initial, done))
+        if (event !== undefined) await new Promise<void>(done => enqueuePayload({ event }, { initial, key, done }))
       }
       return client.readyState === client.OPEN && pendingBoards === pending
     }
@@ -1733,23 +1764,18 @@ export class RemoteAccess {
     this.reserveSequence()
     const hello = { seq: this.seq, boot: this.boot, run: this.run }
     const resume = peer !== undefined && boardResume && deltas ? { boardResume: [...pendingBoards] } : undefined
-    const replayedBoards = new Set<string>()
     if (since === undefined) enqueuePayload({ hello, ...resume })
     else if (boot !== this.boot || since > this.seq) enqueuePayload({ reset: true, ...hello, ...resume })
     else if (since >= this.seq) enqueuePayload({ hello, ...resume })
     else if (since >= this.dropped) {
       for (const [seq, event] of this.recent) {
         if (seq <= since) continue
-        if (peer !== undefined && event.type === 'tasks') continue
+        if (event.type === 'tasks') continue
         const visible = sharedEvent(event)
         if (visible === undefined) continue
-        if (peer !== undefined && event.type === 'node/event' && event.event.type === 'tasks') {
+        if (event.type === 'node/event' && event.event.type === 'tasks') {
           pendingRelayedBoards.set(snapshotKey(event)!, event)
           continue
-        }
-        if (event.type === 'tasks' || (event.type === 'node/event' && event.event.type === 'tasks')) {
-          const key = snapshotKey(event)
-          if (key !== undefined) replayedBoards.add(key)
         }
         enqueuePayload({ seq, event: visible })
       }
@@ -1761,50 +1787,43 @@ export class RemoteAccess {
         if (event.type === 'link/joined' && (since === undefined || boot !== this.boot || since > this.seq || seq > since)) sendEvent(event)
       }
     }
-    if (peer === undefined) {
-      if (projects !== undefined) for (const project of projects.list()) {
-        if (!replayedBoards.has(`tasks:${project.id}`)) sendEvent(projects.publishedBoard(project.id))
-      }
-    }
     for (const board of this.ctx.get('nodes')?.boardSnapshots() ?? []) {
       const event = { type: 'node/event', ...board } as const
-      const key = snapshotKey(event)!
-      if (peer !== undefined) pendingRelayedBoards.set(key, event)
-      else if (!replayedBoards.has(key)) sendEvent(event)
+      pendingRelayedBoards.set(snapshotKey(event)!, event)
     }
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
-      if (peer !== undefined) {
-        // Keep the latest copy for any relayed board still waiting to be sent.
-        if (event.type === 'node/event' && event.event.type === 'tasks') {
-          const key = snapshotKey(event)!
-          if (pendingRelayedBoards.has(key)) {
-            pendingRelayedBoards.set(key, event)
-            return
-          }
+      // Keep the latest copy for any relayed board still waiting to be built into a frame.
+      if (event.type === 'node/event' && event.event.type === 'tasks') {
+        const key = snapshotKey(event)!
+        if (pendingRelayedBoards.has(key)) {
+          pendingRelayedBoards.set(key, event)
+          return
         }
-        if (event.type === 'node/reset' && event.sharingChanged) {
-          for (const [key, board] of pendingRelayedBoards) {
-            if (board.nodeId === event.nodeId) pendingRelayedBoards.delete(key)
-          }
+      }
+      if (event.type === 'node/reset' && event.sharingChanged) {
+        for (const [key, board] of pendingRelayedBoards) {
+          if (board.nodeId === event.nodeId) pendingRelayedBoards.delete(key)
         }
-        if (event.type === 'tasks') {
-          if (pendingBoards.has(event.projectId) || projects?.isLocalOnly(event.projectId)) return
-          if (grant !== undefined && fullShare(grant)) {
-            enqueue(() => encode(deltas && readyBoards.has(event.projectId)))
-            readyBoards.add(event.projectId)
-            return
-          }
+      }
+      if (event.type === 'tasks') {
+        if (pendingBoards.has(event.projectId) || peer !== undefined && projects?.isLocalOnly(event.projectId)) return
+        if (peer === undefined || grant !== undefined && fullShare(grant)) {
+          const sendDelta = deltas && (peer === undefined || readyBoards.has(event.projectId))
+          enqueue(() => encode(sendDelta), { key: deltas ? undefined : snapshotKey(event) })
+          readyBoards.add(event.projectId)
+          return
         }
       }
       if (event.type !== 'link/joined' && (peer === undefined || (grant !== undefined && fullShare(grant)))) {
-        enqueue(() => encode(deltas))
+        // A relayed board is always sent whole, so a newer one replaces a waiting older one.
+        enqueue(() => encode(deltas), { key: event.type === 'node/event' ? snapshotKey(event) : undefined })
         return
       }
       if (grant !== undefined && event.type === 'oplog' && event.scope === 'global') sendShare(grant)
       const visible = sharedEvent(event)
-      if (visible !== undefined) enqueuePayload({ seq, event: visible })
+      if (visible !== undefined) enqueuePayload({ seq, event: visible }, { key: visible.type === 'tasks' ? snapshotKey(visible) : undefined })
     }
     this.listeners.add(listener)
     for (const run of this.ctx.get('work')?.states() ?? []) {
@@ -1812,7 +1831,7 @@ export class RemoteAccess {
     }
     bootstrapping = false
     if (resume !== undefined && pendingBoards.size > 0) resumeTimer = setTimeout(() => startBoards(), 5_000).unref()
-    else if (peer !== undefined) startBoards()
+    else startBoards(undefined, peer !== undefined)
 
     client.on('message', raw => {
       let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
@@ -1953,10 +1972,7 @@ export class RemoteAccess {
     client.on('close', code => {
       clearTimeout(resumeTimer)
       recordBootstrap?.(false)
-      frame?.done?.()
-      for (const event of events) event.done?.()
-      events.length = 0
-      frame = undefined
+      clearEvents()
       clearTimeout(handshakeTimer)
       const remaining = Math.max((this.online.get(deviceId) ?? 1) - 1, 0)
       const lastSeenAt = remaining === 0 ? this.computerLastHeard.get(deviceId) : undefined
