@@ -664,7 +664,7 @@ it('rechecks the base with Stuck work off without spending a repair try', async 
   const repair = { version: '1', count: 2, times: [Date.now()], done: [], note: 'Earlier repair' }
   ctx.projects.record(task.id, { repair, checksWithout: { key: 'types', base: 'base', checks: ['Typecheck'], firstError: 'missing types', at: Date.now() } })
   await ctx.repair.pass()
-  expect(check).toHaveBeenCalledWith(project.id)
+  expect(check).toHaveBeenCalledWith(project.id, expect.objectContaining({ project: expect.objectContaining({ id: project.id }) }))
   expect(ctx.projects.task(task.id)?.repair).toEqual(repair)
   expect(asked).toHaveLength(0)
 })
