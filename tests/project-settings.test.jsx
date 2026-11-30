@@ -33,6 +33,23 @@ function buttons(text) { return [...container.querySelectorAll('button')].filter
 async function click(text, index = 0) { await act(async () => buttons(text)[index].click()) }
 function expectNoWrites() { for (const mock of Object.values(api)) expect(mock).not.toHaveBeenCalled() }
 
+it('defaults to cleaning up finished tasks after 24 hours and saves both settings', async () => {
+  await render()
+  const cleanup = field('Clean up finished tasks')
+  const grace = field('Merged task grace period (hours)')
+  expect(cleanup.value).toBe('on')
+  expect(grace.value).toBe('24')
+  await change(grace, '-1')
+  await click('Save')
+  expect(container.querySelector('[role="alert"]').textContent).toContain('Enter a whole number of hours')
+  expectNoWrites()
+  await change(grace, '48')
+  await change(cleanup, 'off')
+  expect(grace.disabled).toBe(true)
+  await click('Save')
+  expect(api.update).toHaveBeenCalledExactlyOnceWith('p', { cleanupFinishedTasks: false, cleanupGraceHours: 48 })
+})
+
 it('confirms the displayed shared repository revision when using the local checkout origin', async () => {
   api.shareRepository = vi.fn().mockRejectedValueOnce(new Error('The checkout origin is not a supported GitHub address.'))
     .mockResolvedValueOnce(project)

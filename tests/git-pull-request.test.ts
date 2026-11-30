@@ -24,10 +24,10 @@ it('reads the merge time and GitHub account when viewing a pull request', async 
   const headRefOid = 'a'.repeat(40)
   const url = 'https://github.com/test/repo/pull/13'
   vi.mocked(execFile).mockImplementation(((_binary: unknown, _args: unknown, _options: unknown, callback: Function) => {
-    callback(null, JSON.stringify({ number: 13, url, state: 'MERGED', title: 'Task', mergedAt, mergedBy: { login: 'octocat' }, headRefOid }), '')
+    callback(null, JSON.stringify({ number: 13, url, state: 'MERGED', title: 'Task', mergedAt, mergedBy: { login: 'octocat' }, headRefOid, baseRefName: 'main' }), '')
   }) as typeof execFile)
-  expect(await gitPullRequestAt(process.cwd(), url)).toMatchObject({ url, state: 'MERGED', mergedAt, mergedBy: 'octocat', headRefOid })
-  expect(execFile).toHaveBeenCalledWith('/fake/gh', ['pr', 'view', url, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], expect.any(Object), expect.any(Function))
+  expect(await gitPullRequestAt(process.cwd(), url)).toMatchObject({ url, state: 'MERGED', mergedAt, mergedBy: 'octocat', headRefOid, baseRefName: 'main' })
+  expect(execFile).toHaveBeenCalledWith('/fake/gh', ['pr', 'view', url, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid,baseRefName'], expect.any(Object), expect.any(Function))
 })
 
 it('retries a GitHub CLI process killed by its command timeout', async () => {

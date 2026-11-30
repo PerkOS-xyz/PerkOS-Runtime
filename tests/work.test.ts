@@ -2193,22 +2193,24 @@ describe('agents working their tasks', () => {
       await ctx.work.reconcilePullRequest(ctx.projects.task(item.id)!)
       const saved = ctx.projects.task(item.id)!
       expect(saved.status).toBe('Done')
-      const keep = !['equal', 'perkos'].includes(scenario)
-      expect(existsSync(folder)).toBe(keep)
-      expect(saved.worktree).toBe(keep ? folder : undefined)
+      expect(existsSync(folder)).toBe(true)
+      expect(saved.worktree).toBe(folder)
+      const keepNotice = !['equal', 'perkos', 'empty-commit', 'untracked-perkos'].includes(scenario)
       const line = saved.proof?.find(line => line.label === 'Work kept')
       const journal = (await ctx.log.query({ eventPrefix: 'task.work_kept' })).entries.reverse()
-      if (keep && scenario !== 'empty-commit' && scenario !== 'untracked-perkos') {
+      if (keepNotice) {
         expect(line?.note).toContain(folder)
         expect(journal).toEqual([expect.objectContaining({ taskId: item.id, data: { files: scenario === 'unavailable' ? null : scenario === 'multiple' ? 2 : 1, folder } })])
         if (scenario !== 'unavailable') expect(line?.note).toContain(`work that is not in the merge (${scenario === 'multiple' ? '2 files' : '1 file'}).`)
         expect(git(folder, 'status', '--porcelain')).toBe(before)
-        await ctx.work.tidy(Date.now() + 24 * 60 * 60_000)
-        expect(existsSync(folder)).toBe(true)
       } else {
         expect(line).toBeUndefined()
         expect(journal).toEqual([])
       }
+      const keep = !['equal', 'perkos', 'unavailable'].includes(scenario)
+      expect(await ctx.work.tidy(Date.now() + 24 * 60 * 60_000)).toBe(keep ? 0 : 1)
+      expect(existsSync(folder)).toBe(keep)
+      expect(ctx.projects.task(item.id)?.worktree).toBe(keep ? folder : undefined)
     } finally { await ctx.fiber.dispose() }
   })
 

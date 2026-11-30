@@ -546,7 +546,7 @@ console.log(JSON.stringify(value));
     expect(card).toMatchObject({ state: 'merged', reason: '' })
     expect(card.checksPassed).toBeUndefined()
     expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done' })
-    expect(existsSync(worktree)).toBe(false)
+    expect(existsSync(worktree)).toBe(true)
     // Once Done, the person reads what to look at in the project chat, once.
     await ctx.work.checkMerges()
     const code = ctx.projects.task(task.id)!.code
@@ -577,7 +577,7 @@ console.log(JSON.stringify(value));
     ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
     expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1 } })
-    expect(existsSync(worktree)).toBe(false)
+    expect(existsSync(worktree)).toBe(true)
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
