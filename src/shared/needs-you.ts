@@ -1,7 +1,11 @@
 import type { CoordinationMessage, Project, Task, TaskReview } from './contract'
-import { canRepairTask, isMergeBaseMoved, MERGE_TURN_STOP, isWorkRetryNotice, personApprovalLine, repairsToday, reviewExit } from './review-exits'
+import { baseCheckDue, canRepairTask, CHECKS_WITHOUT_CHANGE, FILE_SCOPE_NOTICE, isMergeBaseMoved, isMergeTurnWaiting, isWorkRetryNotice, mergeAgainAfter, mergeAgainTries, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_TURN_STOP, personApprovalLine, PERSON_SENT_BACK, PERSON_STOPPED, repairsToday, reviewExit, UNTOUCHED_FAILURES } from './review-exits'
+import { isBuilderWait } from './activity'
+import { wasMerged } from './leftover'
 import { ownerMergeLine } from './merges'
+import { FOLDER_WAIT_SUFFIX } from './projects-across-nodes'
 import { manualMergeLine, waitingForReviewer } from './review'
+import { PLAIN_FOLDER_ELSEWHERE } from './routing'
 import { splitParts, waitingFor } from './tasks'
 import { fileWaits } from './file-waits'
 
@@ -48,26 +52,35 @@ export function waitingTasksLine(count: number): string {
 
 export const MANY_WAITING_TASKS = 4
 
-/** Unfinished descendants of each stopped task, with a shared descendant counted once. */
-export function stoppedTaskWaiters(tasks: readonly Task[]): Map<string, Set<string>> {
+function taskDependents(tasks: readonly Task[]): Map<string, string[]> {
   const dependents = new Map<string, string[]>()
   for (const task of tasks) {
-    if (task.status === 'Done') continue
+    if (task.status === 'Done' || wasMerged(task)) continue
     for (const id of task.parents ?? []) {
       const children = dependents.get(id) ?? []
       children.push(task.id)
       dependents.set(id, children)
     }
   }
+  return dependents
+}
+
+function dependentTasks(dependents: ReadonlyMap<string, string[]>, taskId: string): Set<string> {
+  const seen = new Set([taskId])
+  for (const id of seen) {
+    for (const child of dependents.get(id) ?? []) seen.add(child)
+  }
+  seen.delete(taskId)
+  return seen
+}
+
+/** Unfinished descendants of each stopped task, with a shared descendant counted once. */
+export function stoppedTaskWaiters(tasks: readonly Task[]): Map<string, Set<string>> {
+  const dependents = taskDependents(tasks)
   const stopped = new Map<string, Set<string>>()
   for (const task of tasks) {
     if (!isStoppedTask(task) || (task.dispatchState === 'held' && splitParts(task, tasks).length > 0)) continue
-    const seen = new Set([task.id])
-    for (const id of seen) {
-      for (const child of dependents.get(id) ?? []) seen.add(child)
-    }
-    seen.delete(task.id)
-    stopped.set(task.id, seen)
+    stopped.set(task.id, dependentTasks(dependents, task.id))
   }
   return stopped
 }
@@ -77,31 +90,65 @@ export function canOfferDropWait(task: Task, parent: Task, blockerId: string, wa
     && (parent.id === blockerId || waiters.has(parent.id)) && fileWaits(task.files ?? [], [parent]).length === 0
 }
 
-function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfterApproval'>, task: Task, board: readonly Task[], waiting: boolean, { publicReasons, includeHeld }: NeedsYouOptions, today: number): string | undefined {
-  if (task.conflicts?.length) return 'Changed on two computers'
-  if (task.status === 'Done') return undefined
-  if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
-  if (task.dispatchState === 'held' && includeHeld) {
-    if (splitParts(task, board).length > 0) return undefined
-    return !publicReasons && task.error ? 'Held: ' + task.error : 'Task held'
+export function waitsForBuilder(task: Task): boolean {
+  return task.dispatchState === 'queued' || task.dispatchState === 'command_retry' || task.dispatchState === 'after_update'
+    || (task.status === 'Backlog' && task.dispatchState === undefined
+      && (isBuilderWait(task.waitNotice) || task.waitNotice?.startsWith('Waits: every builder slot is taken') === true))
+}
+
+export function mergeRetry(task: Task): { retryAt?: number } | undefined {
+  const card = task.mergeRequest
+  if (card?.state === 'retry') return {}
+  const notice = card?.state === 'blocked' ? card.reason : task.reviewNotice
+  if (notice?.startsWith(CHECKS_WITHOUT_CHANGE)) {
+    const checks = card?.checksWithout ?? task.checksWithout
+    return checks === undefined ? {} : { retryAt: baseCheckDue(checks.since ?? checks.at, checks.at) }
   }
-  if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'reviewer' && task.reviewNotice?.startsWith(MERGE_TURN_STOP)) {
-    return publicReasons ? 'Merge checks take longer than the project allows' : task.reviewNotice
+  if (!UNTOUCHED_FAILURES.test(notice ?? '') && !MERGE_CHECK_TIMEOUT.test(notice ?? '')) return undefined
+  if (task.dispatchState !== 'awaiting_merge') return undefined
+  const cardRetry = card?.state === 'blocked'
+  if (cardRetry ? task.approvalBy !== 'person' || task.approvedHead !== card.head : task.approvalBy !== 'reviewer') return undefined
+  const wait = mergeAgainAfter(notice, (cardRetry ? card.tries : task.mergeAgain?.tries) ?? 0)
+  if (wait === undefined) return undefined
+  const at = cardRetry ? card.blockedAt : task.reviewNoticeAt === undefined ? undefined
+    : Math.max(task.reviewNoticeAt, task.mergeAgain?.at ?? 0)
+  return at === undefined ? {} : { retryAt: at + wait }
+}
+
+type DecisionProject = Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>
+
+function taskReason(project: DecisionProject, task: Task, board: readonly Task[], { publicReasons, includeHeld }: NeedsYouOptions, today: number): string | undefined {
+  const notice = task.reviewNotice
+  if (isMergeTurnWaiting(notice) || task.mergeRequest?.state === 'merging' || mergeRetry(task) !== undefined) return undefined
+  if (task.conflicts?.length) return 'Changed on two computers'
+  if (task.dispatchState === 'failed') return !publicReasons && task.error ? 'Stopped trying: ' + task.error : 'Dispatch failed'
+  if (notice === PERSON_STOPPED || notice === PERSON_SENT_BACK || notice === 'Merge stopped by the person.') return notice.slice(0, -1)
+  if (task.waitNotice === PLAIN_FOLDER_ELSEWHERE || task.waitNotice?.endsWith(FOLDER_WAIT_SUFFIX)) {
+    return publicReasons ? 'Project folder needs setup' : task.waitNotice
+  }
+  if (task.dispatchState === 'held') {
+    if (splitParts(task, board).length > 0) return undefined
+    if (task.error?.startsWith(FILE_SCOPE_NOTICE)) return publicReasons ? 'File scope needs a decision' : task.error
+    if (includeHeld) return !publicReasons && task.error ? 'Held: ' + task.error : 'Task held'
+  }
+  if (task.dispatchState === 'awaiting_merge' && task.approvalBy === 'reviewer' && notice?.startsWith(MERGE_TURN_STOP)) {
+    return publicReasons ? 'Merge checks take longer than the project allows' : notice
   }
   // The owner's computer merges it: a stale merge card there waits for no one.
   if (ownerMergeLine(project, task) !== undefined) return undefined
   const merge = task.mergeRequest
   if (merge?.state === 'ready') return project.mergeAfterApproval && task.approvalBy === 'person' && task.approvedHead === merge.head ? undefined : 'Ready to merge'
-  if (merge?.state === 'blocked') return isMergeBaseMoved(merge.reason) ? undefined : (!publicReasons && merge.reason) || 'Merge blocked'
-  if (merge?.state === 'dismissed') return (!publicReasons && merge.reason) || 'Merge dismissed'
-  if (task.status !== 'Review' || waiting || task.dispatchState === 'working' || task.dispatchState === 'queued' || merge?.state === 'merging' || merge?.state === 'merged' || merge?.state === 'retry') return undefined
-  if (task.reviewAttempt !== undefined) {
-    const state = task.reviews?.find(review => review.id === task.reviewAttempt)?.state
-    if (state === undefined || state === 'queued' || state === 'reviewing') return undefined
+  if (merge?.state === 'blocked') {
+    const conflictRepair = merge.reason === MERGE_CARD_CONFLICT && task.dispatchState === 'awaiting_merge'
+      && task.approvalBy === 'person' && project.selfRepair !== false && task.approvedHead === merge.head && task.pr === merge.pr
+      && task.agentId !== undefined && task.worktree !== undefined && task.pushRepo !== undefined && task.branch !== undefined
+    if (isMergeBaseMoved(merge.reason) || conflictRepair) return undefined
+    return (!publicReasons && merge.reason) || 'Merge blocked'
   }
+  if (merge?.state === 'dismissed') return (!publicReasons && merge.reason) || 'Merge dismissed'
+  if (task.status !== 'Review' || merge?.state === 'merged' || merge?.state === 'retry') return undefined
   if (personApprovalLine(task) !== undefined) return undefined
-  const notice = task.reviewNotice
-  if (waitingForReviewer(notice) || isWorkRetryNotice(notice)) return undefined
+  if (waitingForReviewer(notice) || isWorkRetryNotice(notice) || (task.reviewedBy !== undefined && mergeAgainTries(task) !== undefined)) return undefined
   const exit = reviewExit(notice)
   if (notice && (exit.kind === 'none' || (exit.kind !== 'person' && canRepairTask(project.selfRepair !== false, task.repair, today)))) return undefined
   if (task.dispatchState !== undefined && (!notice || /^Person decided/.test(notice))) return undefined
@@ -111,18 +158,18 @@ function taskReason(project: Pick<Project, 'selfRepair' | 'merger' | 'mergeAfter
 }
 
 /** One item per task or standalone question, with blockers first and age breaking ties. */
-export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' | 'mergeAfterApproval'>, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: NeedsYouOptions = {}): NeedsYouItem[] {
+export function needsYou(project: DecisionProject, tasks: readonly Task[], messages: readonly CoordinationMessage[] = [], options: NeedsYouOptions = {}): NeedsYouItem[] {
   const { owner, activeIds, publicReasons = false } = options
   const today = options.repairsToday ?? repairsToday(tasks, Date.now())
   const byId = new Map(tasks.map(task => [task.id, task]))
   const waiting = options.waitingIds ?? new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
-  const stopped = stoppedTaskWaiters(tasks)
+  const dependents = taskDependents(tasks)
   const questions = new Map<string, CoordinationMessage>()
   const items: NeedsYouItem[] = []
   for (const message of messages) {
     if (message.to !== 'person' || message.ok === true || message.action?.kind === 'accept-rule') continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
-    if (task?.status === 'Done' || (task !== undefined && personApprovalLine(task) !== undefined)) continue
+    if (task?.status === 'Done' || (task !== undefined && (wasMerged(task) || personApprovalLine(task) !== undefined))) continue
     if (task !== undefined) {
       const previous = questions.get(task.id)
       if (previous === undefined || previous.ts < message.ts) questions.set(task.id, message)
@@ -131,11 +178,21 @@ export function needsYou(project: Pick<Project, 'id' | 'selfRepair' | 'merger' |
     }
   }
   for (const task of tasks) {
-    const question = questions.get(task.id)
-    const waitingTasks = stopped.get(task.id)?.size ?? 0
-    const largeBlocker = (options.includeHeld || options.includeLargeBlockers) && waitingTasks >= MANY_WAITING_TASKS
-    const boardReason = taskReason(project, task, tasks, waiting.has(task.id) || activeIds?.has(task.id) === true,
-      largeBlocker ? { ...options, includeHeld: true } : options, today) ?? (largeBlocker ? 'Task stopped' : undefined)
+    if (task.status === 'Done' || wasMerged(task) || task.mergeRequest?.state === 'merged' || waiting.has(task.id)
+      || waitsForBuilder(task) || task.dispatchState === 'working' || activeIds?.has(task.id)
+      || task.reviewNotice?.startsWith('Sparky is rethinking')) continue
+    if (task.status === 'Review' && task.reviewAttempt !== undefined) {
+      const state = task.reviews?.find(review => review.id === task.reviewAttempt)?.state
+      if (state === undefined || state === 'queued' || state === 'reviewing' || activeIds?.has(task.reviewAttempt)) continue
+    }
+    const mergeWait = task.dispatchState === 'awaiting_merge' || task.mergeRequest !== undefined
+    const waitingTasks = dependents.has(task.id) ? dependentTasks(dependents, task.id).size : 0
+    const largeBlocker = !mergeWait && (options.includeHeld || options.includeLargeBlockers) && isStoppedTask(task)
+      && (task.dispatchState !== 'held' || splitParts(task, tasks).length === 0)
+      && waitingTasks >= MANY_WAITING_TASKS
+    const boardReason = taskReason(project, task, tasks, largeBlocker ? { ...options, includeHeld: true } : options, today)
+      ?? (largeBlocker ? 'Task stopped' : undefined)
+    const question = mergeWait && boardReason === undefined ? undefined : questions.get(task.id)
     // An already listed task belongs to its owner. A question that adds an item belongs to its sender.
     const taskOwner = boardReason === undefined ? question?.from : task.ownerNode ?? task.createdOn
     if (owner !== undefined && taskOwner !== undefined && taskOwner !== owner) continue
