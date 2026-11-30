@@ -306,10 +306,8 @@ export function useCrossProjectViews(input: Inputs) {
         else loadBoard(id, read)
       }
     }, DECISIONS_MS)
-    const workTimer = setInterval(() => {
-      refreshPeers()
-      setReads(current => ({ ...current, now: Date.now() }))
-    }, BOARD_POLL_MS)
+    const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
+    const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
     return () => {
       active = false
       actions.current = undefined
@@ -318,6 +316,7 @@ export function useCrossProjectViews(input: Inputs) {
       offBoards()
       clearInterval(decisionTimer)
       clearInterval(workTimer)
+      clearInterval(clock)
       setReads(emptyReads())
     }
   }, [enabled, boards, localId, queue])

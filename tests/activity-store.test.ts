@@ -166,7 +166,9 @@ it('keeps recurring desktop renderer reads at least ten seconds apart outside ac
       if (!callback || !delay) return
       const call = callback.getText(source)
       const argument = delay.getText(source)
-      if (call === '() => setNow(Date.now())' || fastSteps.has(file + ':' + argument)) return
+      const clockOnly = call === '() => setNow(Date.now())' ||
+        (file === 'work/useCrossProjectViews.ts' && call === '() => setReads(current => ({ ...current, now: Date.now() }))')
+      if (clockOnly || fastSteps.has(file + ':' + argument)) return
       if (file === 'work/SparkyPanel.tsx' && call === 'check' && argument === 'delay') {
         expect(delays.get('PROPOSAL_READ_GAP_MS')).toBeGreaterThanOrEqual(10_000)
         return
@@ -174,10 +176,11 @@ it('keeps recurring desktop renderer reads at least ten seconds apart outside ac
       if (method === 'setTimeout') {
         // A callback scheduling itself is a poll. Event-driven coalescing has separate fake-timer tests.
         const functionName = call.match(/^(?:\(\) => (?:void )?)?(\w+)(?:\(\))?$/)?.[1]
+        if (functionName === undefined) return
         let parent: ts.Node | undefined = node.parent
-        while (parent && !(ts.isVariableDeclaration(parent) || ts.isFunctionDeclaration(parent) &&
-          parent.name?.getText(source) === functionName)) parent = parent.parent
-        if (!functionName || !parent || !('name' in parent) || (parent.name as ts.Node | undefined)?.getText(source) !== functionName) return
+        while (parent && !((ts.isVariableDeclaration(parent) || ts.isFunctionDeclaration(parent))
+          && parent.name?.getText(source) === functionName)) parent = parent.parent
+        if (!parent) return
       }
       const ms = ts.isNumericLiteral(delay) ? Number(delay.text) : delays.get(argument)
       if (ms === undefined || ms < 10_000) {
