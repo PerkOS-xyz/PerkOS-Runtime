@@ -1,8 +1,12 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
-import { isSafeSetup, runWorktreeSetup } from '../src/main/core/worktree-setup'
+import { pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { runChecks } from '../src/main/core/proof'
+import { IMPLICIT_NPM_SETUP, isSafeSetup, runWorktreeSetup } from '../src/main/core/worktree-setup'
 
 let dir: string
 let projectRoot: string
@@ -14,12 +18,89 @@ beforeEach(() => {
   mkdirSync(projectRoot)
   mkdirSync(worktreePath)
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.unstubAllEnvs()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 const marker = (name: string): string => join(worktreePath, '.perkos', `setup-${name}`)
 const config = (root: string, setup: unknown): void => writeFileSync(join(root, 'perkos.json'), JSON.stringify({ setup }))
 const command = (code: string): string => `"${process.execPath}" -e '${code}'`
 const run = async (signal?: AbortSignal): Promise<void> => { await runWorktreeSetup({ projectRoot, worktreePath, ...(signal === undefined ? {} : { signal }) }) }
+
+function gitPackageFixture(fails: boolean): void {
+  const write = (folder: string, name: string, data: unknown) => writeFileSync(join(folder, name), JSON.stringify(data))
+  const run = (cwd: string, file: string, ...args: string[]) => execFileSync(file, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  vi.stubEnv('npm_config_cache', join(dir, 'npm-cache'))
+  vi.stubEnv('FIXTURE_API_TOKEN', 'should not reach setup')
+  const failScript = 'node -e "process.exit(42)"'
+  const lifecycle = { preinstall: failScript, install: failScript, postinstall: failScript, prepare: failScript }
+  const registry = join(dir, 'registry')
+  mkdirSync(registry)
+  write(registry, 'package.json', { name: 'fixture-tool', version: '1.0.0', scripts: lifecycle })
+  writeFileSync(join(registry, 'index.js'), 'module.exports = "module.exports = 42"')
+  const archive = join(registry, run(registry, 'npm', 'pack', '--ignore-scripts', '--silent'))
+  run(registry, 'npm', 'cache', 'add', archive)
+  const integrity = 'sha512-' + createHash('sha512').update(readFileSync(archive)).digest('base64')
+
+  const source = join(dir, 'shared types')
+  mkdirSync(source)
+  const devDependencies = { 'fixture-tool': pathToFileURL(archive).href }
+  write(source, 'package.json', {
+    name: '@perkos/shared-types', version: '1.0.0', main: 'dist/index.js', files: ['dist'],
+    scripts: { ...lifecycle, preprepare: failScript, prepare: 'node prepare.cjs', postprepare: failScript }, devDependencies,
+  })
+  write(source, 'package-lock.json', {
+    lockfileVersion: 3, packages: { '': { devDependencies }, 'node_modules/fixture-tool': { version: '1.0.0', resolved: pathToFileURL(archive).href, integrity, dev: true, hasInstallScript: true } },
+  })
+  writeFileSync(join(source, 'prepare.cjs'), fails ? 'console.error("broken compile"); process.exit(7)' : [
+    'const assert = require("node:assert/strict")',
+    'const fs = require("node:fs")',
+    'const path = require("node:path")',
+    'assert.equal(process.cwd(), path.join(fs.realpathSync(process.env.PERKOS_WORKTREE_PATH), "node_modules/@perkos/shared-types"))',
+    'assert.equal(process.env.FIXTURE_API_TOKEN, undefined)',
+    'assert.equal(require.resolve("fixture-tool"), path.join(process.cwd(), "node_modules/fixture-tool/index.js"))',
+    'fs.mkdirSync("dist", { recursive: true })',
+    'fs.writeFileSync("dist/index.js", require("fixture-tool"))',
+  ].join('\n'))
+  run(source, 'git', 'init', '-q')
+  run(source, 'git', 'add', '.')
+  run(source, 'git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'Git package')
+  const resolved = 'git+' + pathToFileURL(source).href + '#' + run(source, 'git', 'rev-parse', 'HEAD')
+  const dependencies = { '@perkos/shared-types': resolved, 'fixture-tool': '1.0.0' }
+  write(worktreePath, 'package.json', { dependencies, scripts: { ...lifecycle, test: 'node fixture.cjs' } })
+  write(worktreePath, 'package-lock.json', {
+    lockfileVersion: 3, packages: { '': { dependencies },
+      'node_modules/@perkos/shared-types': { version: '1.0.0', resolved, hasInstallScript: true },
+      'node_modules/fixture-tool': { version: '1.0.0', resolved: 'https://registry.npmjs.org/fixture-tool/-/fixture-tool-1.0.0.tgz', integrity, hasInstallScript: true },
+    },
+  })
+  writeFileSync(join(worktreePath, 'fixture.cjs'), 'require("node:assert/strict").equal(require("@perkos/shared-types"), 42)')
+}
+
+it('prepares a git package from source and keeps project, registry and adjacent lifecycle scripts off', async () => {
+  gitPackageFixture(false)
+  const options = { projectRoot, worktreePath, implicitNpm: true }
+  await expect(runWorktreeSetup(options)).resolves.toBe('done')
+  await expect(runChecks({ folder: worktreePath, full: false })).resolves.toEqual([expect.objectContaining({ label: 'Tests', status: 'passed' })])
+  expect(existsSync(join(worktreePath, 'node_modules/@perkos/shared-types/prepare.cjs'))).toBe(false)
+  expect(existsSync(join(worktreePath, 'node_modules/@perkos/shared-types/node_modules/fixture-tool'))).toBe(false)
+  await expect(runWorktreeSetup(options)).resolves.toBe('done')
+}, 15_000)
+
+it('reports the named git prepare failure as setup and keeps it retryable', async () => {
+  gitPackageFixture(true)
+  config(worktreePath, IMPLICIT_NPM_SETUP)
+  const onFinished = vi.fn()
+  const notice = 'Could not build git dependency @perkos/shared-types'
+  const options = { projectRoot, worktreePath, onFinished, allow: isSafeSetup }
+  await expect(runWorktreeSetup(options)).rejects.toThrow(notice)
+  expect(onFinished).toHaveBeenCalledWith(expect.objectContaining({ label: 'Setup', status: 'failed', note: notice }),
+    expect.any(Number), expect.stringContaining('broken compile'), undefined, expect.any(Array))
+  expect(existsSync(marker('done'))).toBe(false)
+  expect(existsSync(marker('running'))).toBe(false)
+  await expect(runWorktreeSetup(options)).rejects.toThrow(notice)
+}, 15_000)
 
 it('runs in the worktree with both environment variables, captures output, and skips completed setup', async () => {
   config(projectRoot, 'exit 1')
