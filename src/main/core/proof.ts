@@ -38,6 +38,7 @@ export type CheckRetried = (files: string[], passed: boolean) => void
 interface CheckMetrics {
   scope?: 'affected'
   setupMode?: 'warm' | 'clone' | 'install' | 'marker' | 'none' | 'denied' | 'unknown'
+  setupError?: string
   proofProducer?: CheckProofProducer | 'unknown'
   workerCap?: number
   effectiveWorkers?: number | null
@@ -68,6 +69,7 @@ export function checkJournal(log: Log | undefined, fields: LogFields, context: {
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       ...(check.reusedFrom === undefined ? {} : { reused: true, proofSource: 'local-cache', proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
+      ...(context.phase === 'setup' && check.status === 'failed' ? { note: check.note } : {}),
       ...(check.captureToolFailure ? { captureToolFailure: check.captureToolFailure } : {}),
       ...(context.kind === 'merge' && context.phase !== 'setup' && check.reusedFrom === undefined && check.status !== 'skipped' ? { proofSource: 'fresh' } : {}),
       durationMs, loadavg: loadavg(), processors: cpus().length,
@@ -253,6 +255,9 @@ interface FailedNames {
   /** File paths named in each failed test file's diagnostic text. */
   mentions: Map<string, Set<string>>
   heading: string | undefined
+  /** A suite failed to load before any of its tests could run. */
+  suiteHeading?: boolean
+  setupError?: string
   /** The runner's own count of failed test files. */
   count?: number
   unhandled?: true
@@ -263,6 +268,7 @@ interface FailedNames {
 const TEST_PATH = String.raw`((?:[\w@ .-]+\/)*[\w@ .-]+\.(?:[cm]?[jt]sx?|py))`
 /** `FAIL <file> > test`, `FAIL <file> [ ... ]`, Jest's `FAIL <file> (2 s)` and pytest's `FAILED <file>::test`. */
 const FAIL_HEADING = new RegExp(String.raw`^\s*FAIL(?:ED)?\s+${TEST_PATH}(?=\s+[>[(]|::|\s*$)`)
+const MISSING_MODULE = /^(?:\w*Error(?: \[\w+\])?:\s*)?(?:Cannot find (?:package|module)\b|Failed to (?:resolve (?:import|entry for package)|load url)\b)/i
 /** Vitest's per-file line, `❯ <file> (N tests | M failed)`. */
 const FILE_SUMMARY = new RegExp(String.raw`^\s*[×✕❯]\s+${TEST_PATH}\s+\(\d+ tests?\s*\|[^)]*\b\d+ failed`)
 /** A stack frame, `❯ fn src/lib.ts:2:67` or `❯ tests/a.test.ts:5:10`. */
@@ -280,6 +286,7 @@ function hearFailure(found: FailedNames, line: string): void {
   if (frame) found.frames.add(frame[1]!.replace(/^\.\//, ''))
   if (heading) {
     found.heading = heading[1]!.replace(/^\.\//, '')
+    found.suiteHeading = !/^\s*(?:>|::)/.test(clean.slice(heading[0].length))
   } else if (found.heading && !frame) {
     // Recognized stack frames keep their existing attribution.
     let mentions = found.mentions.get(found.heading)
@@ -296,6 +303,8 @@ function hearFailure(found: FailedNames, line: string): void {
   if (count) found.count = Number(count[1])
 
   const diagnostic = clean.trim()
+  if (found.suiteHeading && MISSING_MODULE.test(diagnostic)) found.setupError ??= diagnostic
+  if (/^⎯.*\[\d+\/\d+\]/.test(diagnostic)) found.suiteHeading = false
   if (/^Vitest caught [1-9]\d* unhandled errors? during the test run\./.test(diagnostic)) {
     found.unhandled = true
     found.error = undefined
@@ -515,7 +524,16 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     if (tests && result.code !== 0 && !result.timedOut) {
       // The retained tail can begin inside an earlier failure's diagnostic.
       found.heading = undefined
+      found.suiteHeading = false
       for (const line of result.output.split('\n')) hearFailure(found, line)
+      if (found.setupError) {
+        const line: TaskProof = { ...check, status: 'failed', at: Date.now(), note: `Check setup failed. ${found.setupError}\n${suiteNote}`.trimEnd() }
+        const reported = options.computer ? suiteOnComputer(line, options.computer) : line
+        proof.push(reported)
+        options.onFinished?.(reported, Math.round(performance.now() - started), result.output, undefined, startLoad, undefined, { ...metrics, setupError: found.setupError })
+        await reportSelection('failed')
+        continue
+      }
       failedFiles = await failedTestFiles(folder, found, base)
       // A truncated failure summary must never turn a partial retry into a pass.
       const complete = found.count === undefined || found.count === failedFiles?.untouched.length

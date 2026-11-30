@@ -1026,6 +1026,33 @@ it.each([
   expect(merged).toBe(false)
 })
 
+it('reports a missing module in an unchanged test file as setup before attempting a base comparison', async () => {
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command: 'npm test' }] }))
+  const error = "Error: Cannot find package '@perkos/shared-types' imported from tests/conv-registry.test.ts"
+  const check = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 1, signal: null, timedOut: false, output: [
+    ' ❯ tests/conv-registry.test.ts (0 test)',
+    ' FAIL  tests/conv-registry.test.ts [ tests/conv-registry.test.ts ]',
+    error,
+    ' ❯ resolveId node_modules/vite/dist/node/chunks/config.js:10:12',
+    ' Test Files  1 failed | 5 passed (6)',
+  ].join('\n') })
+  expect(await run()).toBe('Merge check setup failed. Could not load Tests in the temporary copy: ' + error)
+  expect(check).toHaveBeenCalledOnce()
+  expect(failures).toEqual([])
+  expect(pauses).toEqual([])
+  expect(merged).toBe(false)
+})
+
+it('stops before running checks and names the git dependency whose prepare failed', async () => {
+  const notice = 'Could not build git dependency @perkos/shared-types'
+  vi.spyOn(setup, 'runWorktreeSetup').mockRejectedValue(new Error(notice))
+  const check = vi.spyOn(shell, 'runShell')
+  expect(await run()).toBe('Waiting for you: ' + notice)
+  expect(check).not.toHaveBeenCalled()
+  expect(failures).toEqual([])
+  expect(merged).toBe(false)
+})
+
 it('still reports a TypeScript diagnostic reproduced on the base', async () => {
   const output = "src/index.ts(1,1): error TS2307: Cannot find module './missing' or its corresponding type declarations."
   vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 1, signal: null, timedOut: false, output })
