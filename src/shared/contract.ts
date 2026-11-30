@@ -33,6 +33,11 @@ import type { RouterOverview } from './routing'
 
 export type BuilderLimit = 'auto' | number
 export const MAX_BUILDER_LIMIT = 25
+export const DEFAULT_CLEANUP_GRACE_HOURS = 24
+
+export function isCleanupGraceHours(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
 
 export type BuilderHold =
   | { kind: 'pressure'; reason?: 'temperature'; memoryFreePercent?: number; swapUsedPercent?: number }
@@ -224,6 +229,10 @@ export interface Project {
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
   checkMinutes?: number
+  /** Reclaim finished task folders on the computers that built them. On by default. */
+  cleanupFinishedTasks?: boolean
+  /** Hours to keep a merged task's checkout and local branch after it reaches Done. */
+  cleanupGraceHours?: number
   merger?: { nodeId: string; agentId: string; name: string }
   router?: {
     nodeId: string
@@ -914,6 +923,7 @@ export interface GitStatus {
 
 /** A pull request on GitHub. */
 export interface GitPullRequest {
+  baseRefName?: string
   headRefOid?: string
   mergedAt?: string | null
   mergedBy?: string | null
@@ -970,6 +980,7 @@ export interface PlanTask {
   files?: string[]
   /** Plan tasks this one starts after. */
   deps: string[]
+  waitReasons?: Record<string, string>
   /** The computer that does it, and its agent; with no agent, Sparky there picks one. */
   ownerNode?: string
   ownerName?: string
@@ -1040,7 +1051,7 @@ export interface TaskRepair {
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
   | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
-  | { kind: 'drop-wait'; label: string; parentId: string }
+  | { kind: 'drop-wait'; label: string; parentId: string; blockerId?: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
 
@@ -1102,6 +1113,7 @@ export interface PlannedTask {
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & {
+  waitNote?: string
   pin?: boolean
   outsideWaits?: { projectId: string; task: string }[]
 }
@@ -2058,7 +2070,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */

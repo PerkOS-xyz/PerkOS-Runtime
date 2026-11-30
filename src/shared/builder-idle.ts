@@ -1,8 +1,8 @@
 import type { CoordinationMessage, Project, Task } from './contract'
 import { wasMerged } from './leftover'
-import { needsYou } from './needs-you'
+import { MANY_WAITING_TASKS, needsYou, waitingTasksLine, type NeedsYouItem } from './needs-you'
 import { baseCheckDue, CHECKS_WITHOUT_CHANGE, mergeAgainAfter, MERGE_CHECK_TIMEOUT, UNTOUCHED_FAILURES } from './review-exits'
-import { waitingFor } from './tasks'
+import { taskLabel, waitingFor } from './tasks'
 
 export interface BuilderIdleComputer {
   id: string
@@ -72,10 +72,15 @@ export function explainBuilderIdle(boards: readonly Board[], computers: readonly
   if (waiting.some(({ tasks, waits }) => hasReadyBuild(tasks, waits))) return undefined
 
   const groups = new Map<string, WaitingGroup>()
+  let largest: { item: NeedsYouItem; count: number } | undefined
   for (const { project, tasks, messages, waits } of waiting) {
     if (projectId !== undefined && project.id !== projectId) continue
     const waitingIds = new Set([...waits].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
-    const person = new Set(needsYou(project, tasks, messages, { publicReasons: true, waitingIds }).map(item => item.taskId))
+    const attention = needsYou(project, tasks, messages, { publicReasons: true, waitingIds, includeLargeBlockers: true })
+    const person = new Set(attention.map(item => item.taskId))
+    const first = attention[0]
+    const count = first?.waitingTasks ?? 0
+    if (first !== undefined && count >= MANY_WAITING_TASKS && count > (largest?.count ?? 0)) largest = { item: first, count }
     for (const task of tasks) {
       if (task.status === 'Done' || wasMerged(task)) continue
       const blockers = waits.get(task.id) ?? []
@@ -104,7 +109,9 @@ export function explainBuilderIdle(boards: readonly Board[], computers: readonly
     }
   }
   return {
-    idleReason: 'Nothing is ready to build.',
+    idleReason: largest === undefined ? 'Nothing is ready to build.'
+      : `${taskLabel(largest.item)} · ${waitingTasksLine(largest.count)}. Nothing is ready to build.`,
+    ...(largest === undefined ? {} : { blocker: largest.item.taskId }),
     waitingGroups: [...groups.values()].sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind)),
     free,
   }

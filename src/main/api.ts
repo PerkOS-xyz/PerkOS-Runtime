@@ -284,6 +284,8 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
   return {
     ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}),
+    cleanupFinishedTasks: field(value, 'cleanupFinishedTasks'),
+    cleanupGraceHours: field(value, 'cleanupGraceHours'),
     theme,
     excludedBuildAgents: field(value, 'excludedBuildAgents'),
     excludedReviewAgents: field(value, 'excludedReviewAgents'),
@@ -656,7 +658,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
-    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined)
+    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
+      || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error('Change this setting in the PerkOS Runtime window.')
     }
@@ -754,9 +757,23 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     )
   }
 
+  const createTask = async (value: unknown, waitNote?: string) => {
+    const projectId = text(field(value, 'projectId'), 'project')
+    const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate),
+      ...(waitNote === undefined ? {} : { waitNote: waitNote.slice(0, 40_000) }) }
+    if (coordinate && draft.files === undefined) {
+      const files = filesNamedInBrief(taskBrief(draft))
+      if (files.length > 0) draft.files = files
+    }
+    if (draft.ownerNode !== undefined || draft.agentId) {
+      await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
+    }
+    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
+  }
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
     if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
+    if (call[0] === 'tasks.create') return createTask(call[1], call[1].waitNote)
     if (coordinate && Object.hasOwn(projectActions, method)) return projectActions[method as keyof typeof projectActions](...args)
     if (method !== PR_RETRY) return handlers[method]!(...args)
     const [, taskId, owner, token] = call
@@ -1262,18 +1279,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
-    'tasks.create': async value => {
-      const projectId = text(field(value, 'projectId'), 'project')
-      const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate) }
-      if (coordinate && draft.files === undefined) {
-        const files = filesNamedInBrief(taskBrief(draft))
-        if (files.length > 0) draft.files = files
-      }
-      if (draft.ownerNode !== undefined || draft.agentId) {
-        await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
-      }
-      return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
-    },
+    'tasks.create': value => createTask(value),
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
