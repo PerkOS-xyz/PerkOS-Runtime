@@ -727,7 +727,6 @@ describe("a project's own chat with Sparky", () => {
   })
 
   it.each(['project', 'Home'])('reads all 60 open tasks before named task text in %s chat', async chat => {
-    writeFileSync(join(dataDir, 'node.json'), JSON.stringify({ name: 'Test computer' }))
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
@@ -1826,6 +1825,7 @@ describe('Sparky proposals', () => {
       ctx.sparkyDesk.send(project.id, 'Compare my recent proposals.')
       await until(() => requests.length === 3)
       const request = requests.at(-1)!
+      expect(request.bot.instructions).toContain('Test computer (this computer, seen now).')
       const size = [request.bot.instructions, ...request.messages.map(message => message.content)].join('\n\n').length
       expect(Math.ceil(size / 4)).toBeLessThanOrEqual(Math.floor(contextWindow / 2))
       expect(recalled(request)).toMatchObject([
