@@ -22,6 +22,7 @@ import { Work } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
+import { OpLog } from '../src/main/core/oplog'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -271,6 +272,44 @@ it('withholds global history when the sharing computer initiates a sync on a rec
 })
 
 describe('shared data between two nodes', () => {
+  it('passes a change over a third computer with its author’s original proof intact', async () => {
+    const relay = await machine(true)
+    const author = await machine(false)
+    const receiver = await machine(false)
+    for (const { ctx } of [relay, author, receiver]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const relayId = relay.ctx.nodes.self().id
+    for (const { ctx } of [author, receiver]) {
+      await linkComputers(ctx.nodes, relay.remote!)
+      await until(() => ctx.nodes.onlineIds().includes(relayId))
+    }
+    const [op] = author.ctx.oplog.write('global', 'note', 'forwarded', { text: 'Written on the original computer' })
+    expect(op?.signature).toEqual(expect.any(String))
+    expect(receiver.ctx.nodes.list().map(node => node.id)).toEqual([relayId])
+    expect(receiver.ctx.oplog.get('global', 'note', 'forwarded')).toBeUndefined()
+    await author.ctx.oplogSync.sync(relayId)
+    expect(relay.ctx.oplog.since('global', {}).find(each => each.id === op!.id)).toEqual(op)
+    await receiver.ctx.oplogSync.sync(relayId)
+    expect(receiver.ctx.oplog.get('global', 'note', 'forwarded')).toEqual({ text: 'Written on the original computer' })
+    expect(receiver.ctx.oplog.since('global', {}).find(each => each.id === op!.id)).toEqual(op)
+  })
+
+  it('reports a linked computer after a legacy change and clears it after a signed change', async () => {
+    const { home, laptop, homeId } = await pair()
+    const { id, name } = laptop.ctx.nodes.self()
+    const legacy = new OpLog(laptop.ctx.db.database, id, laptop.ctx.db.transaction)
+    legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
+    await laptop.ctx.oplogSync.sync(homeId)
+    const { handlers, dispose } = createApi(home.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      expect(await handlers['nodes.self']!()).toMatchObject({ unsignedComputers: [{ id, name }] })
+      laptop.ctx.oplog.write('global', 'note', 'legacy', { text: 'Signed' })
+      await laptop.ctx.oplogSync.sync(homeId)
+      expect(await handlers['nodes.self']!()).not.toHaveProperty('unsignedComputers')
+    } finally { dispose() }
+  })
+
   it('journals moved operations, warnings and failures, and skips an idle pass', async () => {
     const { laptop, home, homeId } = await pair()
     const sync = () => laptop.ctx.oplogSync.sync(homeId)

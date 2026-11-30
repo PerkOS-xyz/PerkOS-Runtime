@@ -42,6 +42,27 @@ interface SavedAgent {
   previous: Bot | undefined
 }
 
+type UnsignedComputer = { id: string; name: string }
+
+function useUnsignedComputers(): UnsignedComputer[] {
+  const [computers, setComputers] = useState<UnsignedComputer[]>([])
+  useEffect(() => {
+    let request = 0
+    const refresh = (): void => {
+      const current = ++request
+      void window.perkos.nodes.self().then((computer: { unsignedComputers?: UnsignedComputer[]; id: string }) => {
+        if (current === request) setComputers(computer.unsignedComputers ?? [])
+      }).catch(() => undefined)
+    }
+    refresh()
+    const stop = window.perkos.onEvent(event => {
+      if (event.type === 'oplog' || event.type === 'nodes' || event.type === 'remote') refresh()
+    })
+    return () => { request += 1; stop() }
+  }, [])
+  return computers
+}
+
 export { nodeLine }
 
 type NodesMode = 'list' | 'map'
@@ -147,6 +168,11 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
     missingOwnedLinks?: Array<{ computers: [{ id: string; name: string }, { id: string; name: string }]; unconfirmed?: true }>
   } = useComputer()
   const missingLinks = computer.missingOwnedLinks ?? []
+  const unsignedComputers = useUnsignedComputers()
+  const unsignedReport = unsignedComputers.length > 0 && <section className="notice" aria-label="Unsigned changes" role="status">
+    <p>Last received change was unsigned</p>
+    <ul>{unsignedComputers.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
+  </section>
   const linkReport = missingLinks.length > 0 && <section className="notice" aria-label="Own computer links" role="status">
     <ul>
       {missingLinks.map(({ computers: [first, second], unconfirmed }) =>
@@ -290,6 +316,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
         <div className="overview-scroll">
           {updateReport}
           {linkReport}
+          {unsignedReport}
           {overview !== undefined && <RouterSummary overview={overview} />}
           {linkPanel}
           <div className="netmap-wrap">
@@ -324,6 +351,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
       ) : (
       <div className="overview-scroll">
         {updateReport}
+        {unsignedReport}
         {overview !== undefined && <RouterSummary overview={overview} />}
         <section className="computer" aria-label="This computer" id={`node-${here.id}`} tabIndex={-1}>
           <header className="computer-head">

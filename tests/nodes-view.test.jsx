@@ -47,6 +47,23 @@ afterEach(() => { act(() => root.unmount()); container.remove(); vi.useRealTimer
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const listeners = new Set()
+  window.perkos.onEvent = listen => {
+    listeners.add(listen)
+    return () => listeners.delete(listen)
+  }
+  window.perkos.nodes.self.mockResolvedValue({ name: 'Here', unsignedComputers: [{ id: 'laptop', name: 'Laptop' }] })
+  await render()
+  const report = () => container.querySelector('[aria-label="Unsigned changes"]')
+  expect(report().textContent).toContain('Last received change was unsigned')
+  expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Laptop'])
+  window.perkos.nodes.self.mockResolvedValue({ name: 'Here' })
+  await act(async () => { for (const notify of listeners) notify({ type: 'oplog', scope: 'global' }) })
+  expect(report()).toBeNull()
+})
+
 it.each(['list', 'map'])('shows missing pairs in %s mode and clears them when every pair is linked', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   let notify
