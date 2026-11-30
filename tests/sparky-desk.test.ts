@@ -944,10 +944,11 @@ describe("a project's own chat with Sparky", () => {
       ctx.projects.setSelfRepair(project.id, false)
       const child = ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
       await ctx.sparkyDesk.status(project.id)
+      const idleReason = `${task.code} waits for you and holds up 1 task. Nothing is ready to build.`
       expect(cards(ctx.sparkyDesk.history(project.id), 'status').at(-1)).toMatchObject({
-        content: expect.stringContaining(`Nothing is ready to build. 1 waits for ${task.code}, 1 waits for you.`),
+        content: expect.stringContaining(`${idleReason} 1 waits for ${task.code}, 1 waits for you.`),
         card: { status: {
-          idleReason: 'Nothing is ready to build.',
+          idleReason,
           waitingGroups: [
             { kind: 'parent', count: 1, taskIds: [child.id], parents: [task.code] },
             { kind: 'person', count: 1, taskIds: [task.id] },

@@ -3,7 +3,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { createApi } from '../src/main/api'
-import type { HomeWorkload } from '../src/shared/contract'
+import type { CoordinationMessage, HomeWorkload, Task, WorkState } from '../src/shared/contract'
+import { FILE_SCOPE_NOTICE, MERGE_TURN_WAITING } from '../src/shared/review-exits'
 
 const local = { id: 'local', name: 'Laptop', version: '1.2.3' }
 const remote = { id: 'remote', name: 'Studio', state: 'online', version: '1.2.2', lastSeenAt: 123 }
@@ -14,17 +15,19 @@ const idle = { ...agent, id: 'idle', name: 'Idle' }
 
 it('reports idle builder slots and the groups of cards that are waiting', async () => {
   const client = new Coordinator()
-  const tasks = [
+  const tasks: (Pick<Task, 'id' | 'projectId' | 'status'> & Partial<Task>)[] = [
     { id: 'merge', projectId: 'project', code: 'TASK-309', status: 'Review', dispatchState: 'awaiting_merge' },
     { id: 'child', projectId: 'project', status: 'Backlog', parents: ['merge'] },
     { id: 'approval', projectId: 'project', status: 'Review' },
   ]
   const project = { id: 'project', name: 'Runtime changes', merger: { nodeId: remote.id }, router: { settings: { mergerBuilds: 'never' } } }
   let running = 3
+  const messages: CoordinationMessage[] = []
+  const work: WorkState[] = []
   const otherTasks: { id: string; status: string }[] = []
   vi.spyOn(client, 'call').mockImplementation(async (method, args) => ({
     'nodes.self': local, 'nodes.list': [{ ...remote, state: 'offline' }], 'nodes.builderStatus': { running, limit: 8, queued: 0 },
-    'tasks.list': args?.[0] === 'other' ? otherTasks : tasks, 'tasks.work': [],
+    'tasks.list': args?.[0] === 'other' ? otherTasks : tasks, 'tasks.work': work, 'coordination.get': { messages },
     'projects.list': [project, { id: 'other', name: 'Other' }],
   } as Record<string, unknown>)[method])
   const answer = await callTool(client, 'workload', { project: 'project' })
@@ -47,17 +50,37 @@ it('reports idle builder slots and the groups of cards that are waiting', async 
     const notice = api.handlers['home.workload']!
     expect(await notice('project')).toHaveProperty('idleNotice',
       'Nothing is ready to build. 1 task waits for another task. 1 project alert. Studio is reserved for merges and merge checks.')
-    const blocker = { id: 'blocker', projectId: 'project', code: 'TASK-797', name: 'Needs more files', status: 'Backlog', dispatchState: 'held' }
-    tasks.push(blocker, ...['blocker', 'wait-0', 'wait-1', 'wait-2'].map((parent, i) => ({
-      id: 'wait-' + i, projectId: 'project', status: 'Backlog', parents: [parent],
+    tasks[0]!.reviewNotice = MERGE_TURN_WAITING
+    tasks.push(
+      { id: 'blocker', projectId: 'project', code: 'TASK-797', status: 'Backlog' },
+      { id: 'dependent', projectId: 'project', status: 'Backlog', parents: ['blocker'], dispatchState: 'held', error: FILE_SCOPE_NOTICE },
+      { id: 'queued', projectId: 'project', status: 'Backlog', waitNotice: 'Waits: every builder slot is taken (2 of 2 working)' },
+      { id: 'repair', projectId: 'project', status: 'Review', reviewNotice: 'Stopped after 3 reviewer rounds.' },
+    )
+    messages.push(...['blocker', 'merge', 'dependent', 'queued'].map((taskId): CoordinationMessage => ({
+      id: 'ask-' + taskId, kind: 'question', from: local.id, fromName: 'Sparky', to: 'person',
+      taskId, text: 'What should I do?', ts: 10,
     })))
-    const reason = 'TASK-797 Needs more files · 4 tasks wait behind it. Nothing is ready to build.'
+    work.push({ taskId: 'repair', projectId: 'project', agentId: agent.id, state: 'working', text: '' })
+    const reason = 'TASK-797 waits for you and holds up 1 task. Nothing is ready to build.'
+    expect(await callTool(client, 'workload', { project: 'project' })).toHaveProperty('idleSummary',
+      reason + ' 2 wait for you, 1 waits for its merge, 1 waits for TASK-309, 1 waits for TASK-797, 1 waits for a builder, 1 is in progress.')
     expect(await notice('project')).toMatchObject({
       idleReason: reason,
-      idleNotice: expect.stringMatching(/^TASK-797 Needs more files · 4 tasks wait behind it\./),
+      idleNotice: reason + ' 2 tasks wait for another task. 2 project alerts. Studio is reserved for merges and merge checks.',
+      waitingGroups: [
+        { kind: 'person', count: 2, taskIds: ['approval', 'blocker'] },
+        { kind: 'merge', count: 1, taskIds: ['merge'] },
+        { kind: 'parent', count: 1, parents: ['TASK-309'], taskIds: ['child'] },
+        { kind: 'parent', count: 1, parents: ['TASK-797'], taskIds: ['dependent'] },
+        { kind: 'queued', count: 1, taskIds: ['queued'] },
+        { kind: 'running', count: 1, taskIds: ['repair'] },
+      ],
       computers: [{ id: local.id, idleReason: reason }, { id: remote.id }],
     })
-    tasks.splice(-5)
+    tasks.splice(-4)
+    messages.length = 0
+    work.length = 0
     otherTasks.push({ id: 'other-approval', status: 'Review' })
     expect(await notice()).toHaveProperty('idleNotice',
       'Nothing is ready to build. 1 task waits for another task. 2 project alerts. Studio is reserved for merges and merge checks for Runtime changes.')
