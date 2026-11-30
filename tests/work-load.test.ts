@@ -120,7 +120,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
     try {
       await vi.waitFor(() => expect(recordMerge).toHaveBeenCalledWith(task, {
         state: 'merging', reason: 'Waiting for the project merge turn while a computer cools.',
-      }, undefined))
+      }, undefined, undefined, { since: expect.any(Number) }))
       expect(runPeerMergeCheck).not.toHaveBeenCalled()
     } finally {
       for (const stop of mergeCheckStops.get(task.id) ?? []) stop.abort()
@@ -220,7 +220,9 @@ it('times out in the local merge queue and skips the expired job when its holder
   try {
     const second = work.inMergeLine(task('TASK-344'), options => options.runAttempt!(run, () => {}, waiting))
     expect(clock).toHaveBeenCalledWith(MERGE_TURN_WAIT_MS)
-    expect(waiting).toHaveBeenCalledWith('Waiting for the project merge turn for 0s (held by TASK-343 for 0s).')
+    expect(waiting).toHaveBeenCalledWith('Waiting for the project merge turn (held by TASK-343).', {
+      since: expect.any(Number), holder: 'TASK-343', holderSince: expect.any(Number),
+    })
     const rejected = expect(second).rejects.toBeInstanceOf(MergeTurnWaitExpired)
     timeout.abort()
     await rejected
@@ -295,7 +297,9 @@ it.each([
     const { cutoff, result } = attempt(task, waiting)
     const rejected = expect(result).rejects.toBeInstanceOf(MergeTurnWaitExpired)
     try {
-      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(expect.stringContaining('held by ' + holder)))
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(expect.stringContaining('held by ' + holder), {
+        since: expect.any(Number), holder,
+      }))
     } finally {
       cutoff.abort()
       await rejected

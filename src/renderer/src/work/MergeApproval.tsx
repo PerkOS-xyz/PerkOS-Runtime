@@ -1,14 +1,26 @@
 import { manualMergeLine } from '../../../shared/review'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Project, Task } from '../../../shared/contract'
-import { canRetryMergeCard, mergeCardState, mergeFailureOutput, mergeTurnCardNotice } from '../../../shared/merges'
-import { isMergeBaseMoved, MERGE_BASE_MOVED } from '../../../shared/review-exits'
+import { canRetryMergeCard, formatMergeTurnWait, mergeCardState, mergeFailureOutput, mergeTurnCardNotice } from '../../../shared/merges'
+import { isMergeBaseMoved, isMergeTurnWaiting, MERGE_BASE_MOVED } from '../../../shared/review-exits'
+
+export function useMergeTurnClock(active: boolean): number {
+  const [, tick] = useState(0)
+  useEffect(() => {
+    if (!active) return
+    const timer = setInterval(() => tick(value => value + 1), 1_000)
+    return () => clearInterval(timer)
+  }, [active])
+  return Date.now()
+}
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */
 export function MergeApproval({ project, task, named = false, turnNotice: boardTurnNotice }: { project: Pick<Project, 'merger'>; task: Task; named?: boolean; turnNotice?: string | undefined }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const request = task.mergeRequest
+  const savedTurnNotice = mergeTurnCardNotice(request)
+  const now = useMergeTurnClock(boardTurnNotice === undefined && task.mergeTurnWait !== undefined && isMergeTurnWaiting(savedTurnNotice))
   if (manualMergeLine(task)) return null
   if (!request || mergeCardState(project, task) === undefined) return null
   const decide = async (accept: boolean) => {
@@ -19,8 +31,7 @@ export function MergeApproval({ project, task, named = false, turnNotice: boardT
     finally { setBusy(false) }
   }
   const movingBase = request.reason === MERGE_BASE_MOVED || isMergeBaseMoved(request.reason)
-  const savedTurnNotice = mergeTurnCardNotice(request)
-  const turnNotice = savedTurnNotice === undefined ? undefined : boardTurnNotice ?? savedTurnNotice
+  const turnNotice = savedTurnNotice === undefined ? undefined : boardTurnNotice ?? formatMergeTurnWait(savedTurnNotice, task.mergeTurnWait, now)
   const reason = movingBase || turnNotice !== undefined ? '' : request.reason.includes('Unsupported host GitHub operation')
     ? 'PerkOS could not read this pull request on GitHub' : request.reason
   const pr = `PR #${request.pr.split('/').pop()}`

@@ -755,6 +755,7 @@ export interface Task {
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
+  mergeTurnWait?: { since: number; holder?: string; holderSince?: number }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }

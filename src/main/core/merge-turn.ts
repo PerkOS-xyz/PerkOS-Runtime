@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import type { Task } from '../../shared/contract'
+import { mergeElapsed, mergeTurnWaitNotice } from '../../shared/merges'
 import { MAX_CHECK_MINUTES } from '../../shared/review'
-import { MERGE_TURN_OVERRUN, MERGE_TURN_STOP, MERGE_TURN_STOP_ACTION, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
+import { MERGE_TURN_OVERRUN, MERGE_TURN_STOP, MERGE_TURN_STOP_ACTION, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } from '../../shared/review-exits'
 import { untilStopped } from './merge-check-computer'
 
 export const MERGE_TURN_WAIT_MS = MERGE_TURN_WAIT_MINUTES * 60_000
@@ -18,11 +20,11 @@ export class MergeTurnWaitExpired extends Error {
 
 export class MergeTurnOverrun extends MergeTurnWaitExpired {
   constructor(private readonly computer: string, private readonly durationMs: number) {
-    super(`${MERGE_TURN_OVERRUN}${computer} exceeded the project merge turn limit after ${elapsed(durationMs)}. The merge will try again.`)
+    super(`${MERGE_TURN_OVERRUN}${computer} exceeded the project merge turn limit after ${mergeElapsed(durationMs)}. The merge will try again.`)
   }
 
   stoppedNotice(): string {
-    return `${MERGE_TURN_STOP}${this.computer}. The last try ran for ${elapsed(this.durationMs)}. ${MERGE_TURN_STOP_ACTION}`
+    return `${MERGE_TURN_STOP}${this.computer}. The last try ran for ${mergeElapsed(this.durationMs)}. ${MERGE_TURN_STOP_ACTION}`
   }
 }
 
@@ -37,14 +39,11 @@ export interface MergeTurnBudget {
   fullTime?: boolean
 }
 
-function elapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1_000))
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
-}
+export type MergeTurnNotice = (notice: string, wait?: NonNullable<Task['mergeTurnWait']>) => void
 
-export function mergeTurnWaiting(startedAt: number, holder: string | MergeTurnHolder): string {
-  const held = typeof holder === 'string' ? holder : holder && `${holder.code} for ${elapsed(Date.now() - holder.startedAt)}`
-  return `${MERGE_TURN_WAITING} for ${elapsed(performance.now() - startedAt)} (held by ${held}).`
+export function mergeTurnWaiting(since: number, holder: string | MergeTurnHolder): [string, NonNullable<Task['mergeTurnWait']>] {
+  const wait = typeof holder === 'string' ? { since, holder } : { since, holder: holder.code, holderSince: holder.startedAt }
+  return [mergeTurnWaitNotice(wait.holder), wait]
 }
 
 export interface MergeTurnLease {
@@ -69,11 +68,12 @@ type TurnEvent = 'merge.turn_taken' | 'merge.turn_released' | 'merge.turn_expire
 
 export async function withMergeTurn<T>(
   store: MergeTurnStore | undefined, stop: AbortSignal, validate: () => void,
-  waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
+  waiting: MergeTurnNotice, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
   run: (turn?: MergeTurn) => Promise<T>,
-  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, released, waitingHolder, probing, storeError }: {
+  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), since = Date.now(), canTake = () => true, prepare, acquired, released, waitingHolder, probing, storeError }: {
     pollMs?: number
     startedAt?: number
+    since?: number
     canTake?: () => boolean
     prepare?: (signal: AbortSignal) => Promise<MergeTurnBudget | undefined>
     acquired?: (startedAt: number, expiresAt: number) => void
@@ -94,7 +94,7 @@ export async function withMergeTurn<T>(
   let holder: string | MergeTurnHolder | undefined
   const showWaiting = () => {
     const current = holder ?? waitingHolder?.()
-    if (current) waiting(mergeTurnWaiting(waitStarted, current))
+    if (current) waiting(...mergeTurnWaiting(since, current))
   }
   let failures = 0
   for (;;) {
@@ -145,6 +145,7 @@ export async function withMergeTurn<T>(
       try {
         reportHolder(await store.observe(waitSignal))
       } catch {
+        // Silent: continue polling when the holder cannot be read.
         validateWait()
       } finally {
         clearInterval(ticker)
@@ -188,6 +189,7 @@ export async function withMergeTurn<T>(
               throw overrun
             }
             waitStarted = performance.now()
+            since = Date.now()
             cutoffWait = AbortSignal.timeout(MERGE_TURN_WAIT_MS)
             continue
           }

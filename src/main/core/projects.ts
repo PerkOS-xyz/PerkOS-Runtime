@@ -237,6 +237,7 @@ export type WorkRecord = Partial<{
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
   mergeTurnOverruns: Task['mergeTurnOverruns'] | null
+  mergeTurnWait: Task['mergeTurnWait'] | null
   mergeGroup: Task['mergeGroup'] | null
   reviewRounds: number | null
   catchUps: number | null
@@ -1044,15 +1045,24 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null): void {
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
-    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
+    const fieldsToSave = {
       ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
-    })
+    }
+    const scope = projectScope(task.projectId)
+    if (wait !== undefined || (previous?.state === 'merging' && isMergeTurnWaiting(previous.reason)
+      && (value.state !== 'merging' || !isMergeTurnWaiting(value.reason))
+      && this.task(task.id, task.projectId)?.mergeTurnWait !== undefined)) {
+      this.ctx.oplog.writeBatch(scope, [
+        { entity: 'merge-request', id: task.id, fields: fieldsToSave },
+        { entity: TASK, id: task.id, fields: { mergeTurnWait: wait ?? null } },
+      ])
+    } else this.ctx.oplog.write(scope, 'merge-request', task.id, fieldsToSave)
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
     const log = this.ctx.get('log')
     const fields = { ...mergeJournal(task), pr: value.pr, by }
@@ -2493,6 +2503,12 @@ export class Projects extends Service {
     else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
       || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
+    if (record.mergeTurnWait !== undefined) fields.mergeTurnWait = record.mergeTurnWait
+    else if (current.mergeTurnWait && (
+      (record.reviewNotice !== undefined && !isMergeTurnWaiting(record.reviewNotice ?? undefined))
+      || (record.status !== undefined && record.status !== 'Review')
+      || (record.dispatchState !== undefined && record.dispatchState !== 'awaiting_merge')
+    )) fields.mergeTurnWait = null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)

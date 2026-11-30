@@ -1,6 +1,26 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_STOP } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
+
+export function mergeElapsed(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000))
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+}
+
+export function mergeTurnWaitNotice(holder?: string): string {
+  return holder ? `${MERGE_TURN_WAITING} (held by ${holder}).` : `${MERGE_TURN_WAITING}.`
+}
+
+/** Format the saved wait in the window, leaving legacy notices intact. */
+export function formatMergeTurnWait(notice: string | undefined, wait: Task['mergeTurnWait'], now: number): string | undefined {
+  if (!wait) return notice
+  const waiting = `${MERGE_TURN_WAITING} for ${mergeElapsed(now - wait.since)}`
+  if (notice === MERGE_TURN_COOLING) return waiting + ' while a computer cools.'
+  if (notice !== mergeTurnWaitNotice(wait.holder)) return notice
+  if (!wait.holder) return waiting + '.'
+  const holding = wait.holderSince === undefined ? '' : ` for ${mergeElapsed(now - wait.holderSince)}`
+  return `${waiting} (held by ${wait.holder}${holding}).`
+}
 
 export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
   return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)

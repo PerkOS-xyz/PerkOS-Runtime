@@ -3,7 +3,7 @@ import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, recentSui
 import type { Log } from '../src/main/core/log'
 import { MergeTurnWaitExpired, withMergeTurn, type MergeTurnHolder, type MergeTurnStore } from '../src/main/core/merge-turn'
 import type { NodeLoad, Task } from '../src/shared/contract'
-import { mergeTurnLine } from '../src/shared/merges'
+import { formatMergeTurnWait, mergeTurnLine } from '../src/shared/merges'
 import { mergeAgainAfter, MERGE_TURN_RETRY_MS } from '../src/shared/review-exits'
 
 function load(cpuBusy: number, agents = 0): NodeLoad {
@@ -126,11 +126,17 @@ it('releases an overlong turn and preserves the holder and waiting card notices'
     expect(held).toBe(true)
     const waiting = { ...task, mergeRequest: { state: 'merging' } } as Task
     const stopWaiting = new AbortController()
-    const queued = withMergeTurn(store, stopWaiting.signal, () => {}, reason => { waiting.mergeRequest!.reason = reason },
+    const queued = withMergeTurn(store, stopWaiting.signal, () => {}, (reason, wait) => {
+      waiting.mergeRequest!.reason = reason
+      waiting.mergeTurnWait = wait
+    },
       vi.fn(), async () => 'queued', { prepare: async () => ({ computer: 'Studio', limitMs: 2_000 }) })
     const cancelled = expect(queued).rejects.toMatchObject({ name: 'AbortError' })
     await vi.advanceTimersByTimeAsync(0)
-    expect(mergeTurnLine(waiting)).toBe('Waiting for the project merge turn for 0s (held by TASK-403 for 1s).')
+    expect(mergeTurnLine(waiting)).toBe('Waiting for the project merge turn (held by TASK-403).')
+    expect(waiting.mergeTurnWait).toEqual({ since: started + 1_100, holder: 'TASK-403', holderSince: started })
+    expect(formatMergeTurnWait(mergeTurnLine(waiting), waiting.mergeTurnWait, Date.now()))
+      .toBe('Waiting for the project merge turn for 0s (held by TASK-403 for 1s).')
     stopWaiting.abort()
     await cancelled
     await vi.advanceTimersByTimeAsync(750)

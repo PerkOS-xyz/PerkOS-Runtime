@@ -92,11 +92,12 @@ export class MergeStallWatch {
         && !/^(?:Running merge checks|Waiting for checks on )/.test(task.reviewNotice ?? '')
       if (!waiting && !startingRetry) continue
       const elapsed = notice?.match(/ for (?:(\d+)m )?(\d+)s \(/)
-      const attemptSince = elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
-        : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now
+      const wait = isMergeTurnWaiting(notice) ? task.mergeTurnWait : undefined
+      const attemptSince = wait?.since ?? (elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
+        : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now)
       const since = sameApproval ? prior.since : Math.min(now, Math.max(attemptSince, task.mergeApproval?.at ?? task.reviewedAt ?? -Infinity))
       waits.set(task.id, { head, since })
-      this.holder ??= notice?.match(/\(held by (.+?)(?: for (?:(?:\d+)m )?\d+s)?\)\.$/)?.[1]
+      this.holder ??= wait?.holder ?? notice?.match(/\(held by (.+?)(?: for (?:(?:\d+)m )?\d+s)?\)\.$/)?.[1]
     }
     this.waits = waits
     if (this.lastMerge !== previousMerge) {
