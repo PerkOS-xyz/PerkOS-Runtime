@@ -163,6 +163,17 @@ const MERGE_CHECKS_RUNNING = /^(Waiting for checks on |Running merge checks(?:$|
 export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|${MERGE_TURN_WAIT_NOTICE.source}|^Main moved (?:while merging\\. Checking again|during five merge attempts)\\.$`)
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
+const NETWORK_RETRIES_STOPPED = /^Waiting for you: .*network still unavailable after hourly retries:/i
+export const NETWORK_RETRY_MS = 60 * 60_000
+export const NETWORK_RETRY_LIMIT = 2
+
+export function isNetworkRetryNotice(notice = ''): boolean {
+  return NETWORK_RETRIES_EXHAUSTED.test(notice)
+}
+
+export function stopNetworkRetry(notice: string): string {
+  return notice.replace(/network retries exhausted:/i, 'Network still unavailable after hourly retries:')
+}
 const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused the merge)|(?:git|gh|fetch|push|merge):).*\b(?:HTTP(?: error)?[ :]+401|returned error: 401|gh auth login|bad credentials|gh (?:is )?not (?:logged|signed) in|authentication failed)\b/i
 
 /**
@@ -174,7 +185,9 @@ const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
   if (isMergeTurnRetry(notice)) return MERGE_TURN_RETRY_MS
   if (isMergeTurnWaiting(notice) || isMergeBaseMoved(notice)) return 0
-  if (notice && (NETWORK_RETRIES_EXHAUSTED.test(notice) || GITHUB_SIGN_IN_FAILED.test(notice))) return undefined
+  if (notice && GITHUB_SIGN_IN_FAILED.test(notice)) return undefined
+  if (isNetworkRetryNotice(notice)) return tries < NETWORK_RETRY_LIMIT ? NETWORK_RETRY_MS : undefined
+  if (notice !== undefined && NETWORK_RETRIES_STOPPED.test(notice)) return undefined
   if (MERGE_CHECK_TIMEOUT.test(notice ?? '')) return MERGE_AGAIN_WAITS_MS[Math.min(tries, MERGE_AGAIN_WAITS_MS.length - 1)]
   if (isMergeBaseMoveLimit(notice) || UNTOUCHED_FAILURES.test(notice ?? '')) return MERGE_AGAIN_WAITS_MS[tries]
   if (tries >= MERGE_AGAIN_TRIES) return undefined
@@ -183,8 +196,11 @@ export function mergeAgainAfter(notice: string | undefined, tries: number): numb
 }
 
 /** @returns the merges again made so far when the owner merges this task again by itself, or undefined for any other task. */
-export function mergeAgainTries(task: Pick<Task, 'approvalBy' | 'dispatchState' | 'mergeAgain' | 'reviewNotice'>): number | undefined {
-  if (task.approvalBy !== 'reviewer' || task.dispatchState !== 'awaiting_merge') return undefined
+export function mergeAgainTries(task: Pick<Task, 'approvalBy' | 'dispatchState' | 'mergeAgain' | 'reviewNotice' | 'reviewedBy'>): number | undefined {
+  const merging = task.approvalBy === 'reviewer' && task.dispatchState === 'awaiting_merge'
+  const publishing = task.approvalBy === undefined && task.dispatchState === undefined && task.reviewedBy !== undefined
+    && isNetworkRetryNotice(task.reviewNotice)
+  if (!merging && !publishing) return undefined
   const tries = task.mergeAgain?.tries ?? 0
   return mergeAgainAfter(task.reviewNotice, tries) === undefined ? undefined : tries
 }
@@ -210,7 +226,7 @@ export function isBuildSizeNotice(notice: string | undefined): boolean {
 
 /** These retries run in Work, independently of the stuck-work repair budget. */
 export function isWorkRetryNotice(notice: string | undefined): boolean {
-  return notice === REVIEW_UPDATE_DRAINING || isBuildSizeNotice(notice)
+  return notice === REVIEW_UPDATE_DRAINING || isBuildSizeNotice(notice) || isNetworkRetryNotice(notice)
 }
 export const REVIEW_STORAGE_LIMIT = /^[\w-]+ is larger than \d+ KB\.$/
 export const LARGE_REVIEW_STORAGE_NOTICE = /^diff is larger than 64 KB\. Tried \d+ reviewers on \d+ computers; none can receive it\.$/
@@ -235,6 +251,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: BUILD_SIZE_MATCH, kind: 'retry', reason: 'the change needs sizing before review' },
   { match: /^Waiting for you: the builder still declined after a size retry\./, kind: 'person', reason: 'the builder still declined after a size retry' },
   { match: /^Commit secret check refused changes in tests at\n/, kind: 'send back', reason: 'a test may add a secret', waitMs: 0, note: 'Remove the secret. If it is a made-up value a test needs, build it at run time. Unchanged lines are not checked.' },
+  { match: NETWORK_RETRIES_STOPPED, kind: 'person', reason: 'GitHub or git still cannot connect', waitMs: 0 },
   { match: /^Waiting for you: Commit secret check refused changes at\n/, kind: 'person', reason: 'it may add a secret', waitMs: 0 },
   { match: /^Checks fail without this change:/, kind: 'none', reason: 'its checks fail without this change' },
   { match: /^Edited\. A new review follows\.$/, kind: 'none', reason: 'task text edited' },
@@ -253,7 +270,7 @@ export const REVIEW_EXITS: readonly Rule[] = [
   { match: /^Sparky is rethinking|^Sparky asked you about it/, kind: 'none', reason: 'Sparky is on it' },
   { match: /^Both reviewers ran out of time/, kind: 'person', reason: 'both reviewers ran out of time' },
   { match: /^The reviewer ran out of time twice/, kind: 'person', reason: 'the reviewer ran out of time twice' },
-  { match: NETWORK_RETRIES_EXHAUSTED, kind: 'person', reason: 'GitHub or git still cannot connect' },
+  { match: NETWORK_RETRIES_EXHAUSTED, kind: 'person', reason: 'GitHub or git still cannot connect', waitMs: 0 },
   { match: GITHUB_SIGN_IN_FAILED, kind: 'person', reason: 'GitHub refused the request' },
   { match: /^Multipart review failed\./, kind: 'person', reason: 'a review part could not be completed' },
   // Passing causes: the reviewer or its computer was not there, or the work moved while it looked.
@@ -386,6 +403,9 @@ function sentenceCase(text: string): string {
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
   if (notice === MERGE_BASE_MOVED || isMergeBaseMoved(notice)) return MERGE_BASE_MOVED
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice) || notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
+  if (isNetworkRetryNotice(notice) && (againTries === undefined ? sparky : againTries < NETWORK_RETRY_LIMIT)) {
+    return 'GitHub or git cannot connect. The app tries again in an hour.'
+  }
   if (againTries !== undefined && mergeAgainAfter(notice, againTries) !== undefined) {
     if (isMergeBaseMoveLimit(notice)) return `${MERGE_BASE_MOVED_STOP} The merge runs again by itself.`
     return MERGE_CHECK_TIMEOUT.test(notice) ? `${notice}. The merge runs again by itself.` : 'The merge runs again by itself.'

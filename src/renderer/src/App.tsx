@@ -83,13 +83,18 @@ const WELCOME_MS = 10000
 
 export function App() {
   const [liveStore] = useState(() => new LiveStore())
+  const [boardStore] = useState(() => new BoardStore(async (id, nodeId) => nodeId === undefined
+    ? window.perkos.tasks.snapshot(id)
+    : window.perkos.nodes.call<BoardSnapshot>(nodeId, 'tasks.snapshot', [id])))
   const inboxApi = useMemo(createAppInboxApi, [])
   return <LiveStoreContext.Provider value={liveStore}>
-    <AppInbox inboxApi={inboxApi}><WindowContent liveStore={liveStore} inboxApi={inboxApi} /></AppInbox>
+    <AppInbox inboxApi={inboxApi} boards={boardStore}>
+      <WindowContent liveStore={liveStore} inboxApi={inboxApi} boardStore={boardStore} />
+    </AppInbox>
   </LiveStoreContext.Provider>
 }
 
-function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi: InboxReadApi }) {
+function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveStore; inboxApi: InboxReadApi; boardStore: BoardStore }) {
   const boardOnScreen = useSyncExternalStore(subscribeBoardOnScreen, readBoardOnScreen)
   const [bots, setBots] = useState<Bot[]>([])
   const [runtimes, setRuntimes] = useState<RuntimeStatus[]>([])
@@ -171,9 +176,9 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   const projectsRef = useRef(projects)
   projectsRef.current = projects
   const [projectId, setProjectId] = useState<string | undefined>()
-  const [boardStore] = useState(() => new BoardStore(async (id, nodeId) => nodeId === undefined
-    ? window.perkos.tasks.snapshot(id)
-    : window.perkos.nodes.call<BoardSnapshot>(nodeId, 'tasks.snapshot', [id])))
+  useEffect(() => {
+    if (projectId !== undefined) void boardStore.ensure(projectId)
+  }, [boardStore, projectId])
   const subscribeBoard = useCallback((listener: () => void) => projectId === undefined
     ? () => {} : boardStore.subscribe(projectId, listener), [boardStore, projectId])
   const readBoard = useCallback(() => projectId === undefined ? EMPTY_TASKS
@@ -532,13 +537,13 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
   const project = orgProjects.find(item => item.id === projectId)
   const homeSummary = useMemo(() => summary === undefined ? undefined : {
     ...summary,
-    review: [...(summary.review ?? []), ...projects.flatMap(project => {
+    review: projects.flatMap(project => {
       const stall = mergeStalls[project.id]
       return stall === undefined ? [] : [{
         name: 'Merge turn stalled', projectId: project.id, orgId: project.orgId, reason: stall.text,
         since: stall.since, action: 'open' as const, mergeStall: true as const,
       }]
-    })],
+    }),
   }, [summary, projects, mergeStalls])
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
@@ -1116,11 +1121,11 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
           />
         )
         : view === 'inbox'
-        ? <InboxPage projects={projects} orgs={orgs} nodes={nodes} onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
+        ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
         : view === 'my-tasks' || view === 'my-agents-work'
         ? <CrossProjectPage
             tasksPage={view === 'my-tasks'}
-            input={{ enabled: true, projects: allProjects, nodes, teams, localId, localName, bots, work: crossProjectWork, orgs }}
+            input={{ enabled: true, boards: boardStore, projects: allProjects, nodes, teams, localId, localName, bots, work: crossProjectWork, orgs }}
             filters={view === 'my-tasks' ? tasksFilters : agentsWorkFilters}
             onFiltersChange={view === 'my-tasks' ? setTasksFilters : setAgentsWorkFilters}
             onNavigate={openCrossProjectTask}
@@ -1170,6 +1175,7 @@ function WindowContent({ liveStore, inboxApi }: { liveStore: LiveStore; inboxApi
             onFocused={() => setSettingFocus(undefined)}
             leaveSettings={leaveProjectSettings}
             tasks={tasks}
+            boards={boardStore}
             mergeStall={mergeStalls[project.id]}
             notificationsHost={notificationsHost}
             agents={agents}
@@ -1308,8 +1314,8 @@ function createAppInboxApi(): InboxReadApi {
   }
 }
 
-function AppInbox({ inboxApi, children }: { inboxApi: InboxReadApi; children: ReactNode }) {
-  const inbox = useInbox(inboxApi)
+function AppInbox({ inboxApi, boards, children }: { inboxApi: InboxReadApi; boards: BoardStore; children: ReactNode }) {
+  const inbox = useInbox(inboxApi, boards)
   return <InboxContext.Provider value={inbox}>{children}</InboxContext.Provider>
 }
 
@@ -1359,7 +1365,8 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
   return <AllProjectNotifications groups={groups} computerAlerts={computerAlerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />
 }
 
-function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {
+function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversation }: {
+  boards: BoardStore
   projects: Project[]
   orgs: Org[]
   nodes: NodeView[]
@@ -1370,13 +1377,13 @@ function InboxPage({ projects, orgs, nodes, onOpenTask, onOpenConversation }: {
   const onDevice = useOnDevice()
   const [taskDetails, setTaskDetails] = useState<ComponentProps<typeof InboxTaskDetails>['target']>()
   if (taskDetails !== undefined) {
-    return <InboxTaskDetails target={taskDetails} node={nodes.find(node => node.id === taskDetails.nodeId)}
+    return <InboxTaskDetails boards={boards} target={taskDetails} node={nodes.find(node => node.id === taskDetails.nodeId)}
       onBack={() => setTaskDetails(undefined)} />
   }
   return <InboxView
     snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
     checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
-    onAction={createInboxActionHandler({ api: window.perkos, refresh: inbox.refresh, atWindow: () => !onDevice })}
+    onAction={createInboxActionHandler({ api: window.perkos, boards, refresh: inbox.refresh, atWindow: () => !onDevice })}
     onNavigate={(item, destination) => {
       const row = inbox.rows.find(row => row.id === item.id)
       if (row === undefined) return
@@ -1560,8 +1567,14 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
   const summary = useMemo(() => props.summary && ({
     ...props.summary,
-    review: props.summary.review.filter(item => item.action !== 'open-pull-request'),
-  }), [props.summary])
+    review: [...inbox.homeReview.flatMap(item => {
+      const repository = props.summary?.projects.find(project => project.projectId === item.projectId)?.home?.repository
+      if (repository && item.action === 'open-pull-request') return []
+      if (repository) return [item]
+      const reason = item.action === 'open-pull-request' || /merge|pull request/i.test(item.reason) ? 'Needs a decision' : item.reason
+      return [{ ...item, action: 'open' as const, reason }]
+    }), ...props.summary.review],
+  }), [inbox.homeReview, props.summary])
   return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus} live={live} completed={completed} />
 }
 
