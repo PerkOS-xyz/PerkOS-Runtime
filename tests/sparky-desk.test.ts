@@ -3923,7 +3923,7 @@ describe('Sparky proposals', () => {
       expect(created?.agentId).toBeUndefined()
 
       expect(check([{ kind: 'create', name: 'Use the last computer', computer: self.id }])[0]?.call)
-        .toEqual(['tasks.create', { projectId: project.id, name: 'Use the last computer', ownerNode: self.id, agentId: local.id }])
+        .toEqual(['tasks.create', { projectId: project.id, name: 'Use the last computer', ownerNode: self.id, agentId: local.id, pin: false }])
 
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
       const invalidIntro = 'Laptop builder will build Menu.'
