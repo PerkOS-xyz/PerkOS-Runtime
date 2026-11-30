@@ -1746,7 +1746,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      return { report: ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer), vector: ctx.oplog.vector(shared) }
+      const report = ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer)
+      return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')

@@ -2,10 +2,11 @@ import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { generateKeyPairSync } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
-import { OpLog } from '../src/main/core/oplog'
+import { OpLog, Oplog } from '../src/main/core/oplog'
 import { NodeKey } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -34,6 +35,21 @@ afterEach(() => {
 })
 
 describe('the database', () => {
+  it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {
+    const file = join(tempDir(), 'perkos.db')
+    const writable = openDatabase(file)
+    if (hasSignatures) new OpLog(writable, 'node-a', transactor(writable))
+    writable.close()
+
+    using database = new DatabaseSync(file, { readOnly: true })
+    const ctx = new Context()
+    ctx.provide('db', { database, transaction: () => { throw new Error('The statistics database is read-only.') } })
+    ctx.provide('nodes', { self: () => ({ id: 'node-a' }) })
+    const oplog = new Oplog(ctx)
+    expect(oplog.unsignedComputers()).toEqual([])
+    expect(oplog.since('global', {})).toEqual([])
+  })
+
   it('keeps its data across opens, is readable only by its owner, and refuses a newer schema', () => {
     const file = join(tempDir(), 'perkos.db')
     const first = openDatabase(file)
@@ -135,6 +151,7 @@ describe('the log of one node', () => {
     expect(receiver.apply('global', ops, undefined, undefined, 'node-a')).toMatchObject({ applied: 1, refused: 0 })
     expect(receiver.lastChangeUnsigned('node-a')).toBe(true)
     expect(receiver.since('global', {})[0]?.signature).toBeUndefined()
+    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ known: 0, refused: 1 })
   })
 
   it('writes each field as a change on the one before it, and skips values already there', () => {

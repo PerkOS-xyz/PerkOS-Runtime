@@ -310,7 +310,7 @@ describe('shared data between two nodes', () => {
     expect(self()).toMatchObject({ unsignedComputers: [] })
   })
 
-  it('refuses an unsigned push naming another computer and accepts that author’s signed change', async () => {
+  it('refuses an unsigned push naming another computer and accepts its signed change through a relay', async () => {
     const { home, laptop, homeId } = await pair()
     const author = await machine(false)
     vi.spyOn(author.ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
@@ -327,8 +327,10 @@ describe('shared data between two nodes', () => {
     await expect(push).resolves.toMatchObject({ report: { applied: 0, refused: 1 }, vector: before })
     expect(home.ctx.oplog.get(scope, 'note', 'authored')).toBeUndefined()
 
-    await author.ctx.oplogSync.sync(homeId)
+    const signedPush = laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [op]], BY_ITSELF)
+    await expect(signedPush).resolves.toMatchObject({ report: { applied: 1, refused: 0 } })
     expect(home.ctx.oplog.get(scope, 'note', 'authored')).toEqual(fields)
+    expect(home.ctx.oplog.since(scope, before)).toEqual([op])
   })
 
   it('journals moved operations, warnings and failures, and skips an idle pass', async () => {

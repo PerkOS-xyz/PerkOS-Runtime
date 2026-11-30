@@ -504,6 +504,11 @@ export class OpLog {
         continue
       }
       const { op, json } = each
+      // An unsigned change can only be authenticated by its author's own link.
+      if (op.signature === undefined && sender !== undefined && op.node !== sender) {
+        report.refused += 1
+        continue
+      }
       if (op.signature !== undefined) {
         links ??= this.identity?.links()
         const pinned = op.node === this.node ? this.identity?.localKey()?.jwk : links?.get(op.node)?.key
@@ -520,11 +525,6 @@ export class OpLog {
       for (const { op, json } of parsed) {
         if (this.knownOp.get(op.id) !== undefined) {
           report.known += 1
-          continue
-        }
-        // Legacy changes can only claim the identity of the computer on the link.
-        if (op.signature === undefined && sender !== undefined && op.node !== sender) {
-          report.refused += 1
           continue
         }
         // Only startup recovery can take back this node's own changes.

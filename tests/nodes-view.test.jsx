@@ -1,8 +1,18 @@
-// @vitest-environment jsdom
-import { readFileSync } from 'node:fs'
+// @vitest-environment node
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
+import { openDatabase, transactor } from '../src/main/core/db'
+import { NodeKey } from '../src/main/core/node-key'
+import { OpLog } from '../src/main/core/oplog'
+import { forwardEvents } from '../src/main/events'
+import { sharedData } from './shared-data'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { BotDialog } from '../src/renderer/src/BotDialog'
@@ -10,6 +20,13 @@ import { OnDevice } from '../src/renderer/src/remote/device'
 
 const agentOrb = vi.hoisted(() => vi.fn(() => null))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: agentOrb, avatarImage: () => undefined }))
+
+// Use Node transforms for the main-process API and install a DOM before React loads.
+const browser = await vi.hoisted(async () => {
+  const { builtinEnvironments } = await import('vitest/runtime')
+  return builtinEnvironments.jsdom.setup(globalThis, {})
+})
+afterAll(() => browser.teardown(globalThis))
 
 const nodes = [
   { id: 'studio', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', state: 'online', url: 'http://studio:3170', queued: [] },
@@ -49,19 +66,40 @@ const render = () => act(async () => root.render(<NodesView nodes={nodes} teams=
 
 it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
-  const listeners = new Set()
-  window.perkos.onEvent = listen => {
-    listeners.add(listen)
-    return () => listeners.delete(listen)
+  const ctx = new Context()
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-nodes-view-'))
+  const windowApi = createApi(ctx, { local: true })
+  const laptop = nodes[1]
+  const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const peerApi = createApi(ctx, { local: false, peer: laptop.id })
+  const database = openDatabase(':memory:')
+  const transaction = transactor(database)
+  try {
+    await sharedData(ctx, dataDir)
+    writeFileSync(join(dataDir, 'nodes.json'), JSON.stringify([{ ...laptop, key: key.jwk }]))
+    window.perkos.nodes.self.mockImplementation(async () => windowApi.handlers['nodes.self']())
+    window.perkos.onEvent = listen => forwardEvents(ctx, listen)
+    await render()
+    const report = () => container.querySelector('[aria-label="Unsigned changes"]')
+    expect(report()).toBeNull()
+
+    const legacy = new OpLog(database, laptop.id, transaction)
+    const ops = legacy.write('global', 'note', 'legacy', { text: 'Unsigned' })
+    await act(async () => { peerApi.handlers['oplog.apply']('global', ops) })
+    expect(report().textContent).toContain('These computers last sent an unsigned change')
+    expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Laptop'])
+
+    const upgraded = new OpLog(database, laptop.id, transaction, { localKey: () => key, links: () => new Map() })
+    const signed = upgraded.write('global', 'note', 'legacy', { text: 'Signed' })
+    await act(async () => { peerApi.handlers['oplog.apply']('global', signed) })
+    expect(report()).toBeNull()
+  } finally {
+    database.close()
+    peerApi.dispose()
+    windowApi.dispose()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
   }
-  window.perkos.nodes.self.mockResolvedValue({ name: 'Here', unsignedComputers: [{ id: 'laptop', name: 'Laptop' }] })
-  await render()
-  const report = () => container.querySelector('[aria-label="Unsigned changes"]')
-  expect(report().textContent).toContain('Last received change was unsigned')
-  expect([...report().querySelectorAll('li')].map(item => item.textContent)).toEqual(['Laptop'])
-  window.perkos.nodes.self.mockResolvedValue({ name: 'Here' })
-  await act(async () => { for (const notify of listeners) notify({ type: 'oplog', scope: 'global' }) })
-  expect(report()).toBeNull()
 })
 
 it.each(['list', 'map'])('shows missing pairs in %s mode and clears them when every pair is linked', async mode => {

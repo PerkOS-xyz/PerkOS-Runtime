@@ -170,7 +170,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const missingLinks = computer.missingOwnedLinks ?? []
   const unsignedComputers = useUnsignedComputers()
   const unsignedReport = unsignedComputers.length > 0 && <section className="notice" aria-label="Unsigned changes" role="status">
-    <p>Last received change was unsigned</p>
+    <p>These computers last sent an unsigned change</p>
     <ul>{unsignedComputers.map(({ id, name }) => <li key={id}>{name}</li>)}</ul>
   </section>
   const linkReport = missingLinks.length > 0 && <section className="notice" aria-label="Own computer links" role="status">
