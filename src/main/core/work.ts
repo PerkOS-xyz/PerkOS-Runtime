@@ -24,7 +24,7 @@ import { checkLine } from './check-line'
 import { MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnBudget, type MergeTurnHolder, type MergeTurnStore } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
-import { waitingFor } from '../../shared/tasks'
+import { waitingForTask } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 import { resolveBoardColumn } from '../../shared/board-columns'
 /**
@@ -945,11 +945,13 @@ export class Work extends Service {
 
   private readonly readyWaits = new Map<string, ReadyWait>()
 
-  noteReady(task: Task, heldBy?: HeldBy, board?: Task[]): void {
+  noteReady(task: Task, heldBy?: HeldBy, findParent?: (id: string) => Task | undefined): void {
     const prior = this.readyWaits.get(task.id)
     const since = task.statusAt ?? task.createdAt
-    const parentsReady = board?.filter(parent => task.parents?.includes(parent.id) && parent.status === 'Done')
-      .reduce((latest, parent) => Math.max(latest, parent.statusAt ?? parent.updatedAt), since) ?? since
+    const parentsReady = task.parents?.reduce((latest, id) => {
+      const parent = findParent?.(id)
+      return parent?.status === 'Done' ? Math.max(latest, parent.statusAt ?? parent.updatedAt) : latest
+    }, since) ?? since
     const readySince = heldBy === 'parents' ? parentsReady : Math.max(prior?.readySince ?? since, parentsReady)
     this.readyWaits.set(task.id, { readySince, heldBy: heldBy ?? prior?.heldBy ?? (parentsReady > since ? 'parents' : undefined) })
     if (heldBy === 'updating') {
@@ -2191,7 +2193,7 @@ export class Work extends Service {
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId, by, msg: 'Starts after the update' })
       return 'build'
     }
-    if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, this.ctx.projects.board(task.projectId))
+    if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, id => this.ctx.projects.task(id, task.projectId))
     const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
     this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, preflightInBacklog, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
@@ -2219,7 +2221,7 @@ export class Work extends Service {
   }
 
   private dependencyNotice(task: Task): string | undefined {
-    const waits = waitingFor(this.ctx.projects.board(task.projectId)).get(task.id) ?? []
+    const waits = waitingForTask(task, id => this.ctx.projects.task(id, task.projectId))
     if (waits.length === 0) return
     const names = waits.map(parent => parent.code ?? parent.name).join(', ')
     return `Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`
@@ -5959,8 +5961,9 @@ export class Work extends Service {
         })
       }
     }
-    if (!current() || signal.aborted) return
-    const dependency = this.dependencyNotice(task)
+    const starting = current()
+    if (!starting || signal.aborted) return
+    const dependency = this.dependencyNotice(starting)
     if (dependency !== undefined) return wait(dependency)
     if (folder === undefined || projectCheckout === undefined) return wait(this.ctx.projects.folderWait(projectId))
     if (projectCheckout.common === undefined) return { path: projectCheckout.path }
