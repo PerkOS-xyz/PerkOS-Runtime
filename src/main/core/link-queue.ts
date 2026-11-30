@@ -1,7 +1,10 @@
 /** Most events a slow client may have waiting before its link is closed so it reconnects and resumes. */
 export const LINK_QUEUE_EVENTS = 2_048
-/** Most characters a slow client may have waiting (queued here plus held by its socket). */
-export const LINK_QUEUE_CHARS = 32 * 1024 * 1024
+/**
+ * Most characters a slow client may have waiting (queued here plus held by its socket). A new link's first sync
+ * alone was 37 MB on 2026-11-30 (16 projects' boards), so the cap leaves room for that and only stops runaway growth.
+ */
+export const LINK_QUEUE_CHARS = 128 * 1024 * 1024
 
 type Entry = { text: string; key?: string }
 
