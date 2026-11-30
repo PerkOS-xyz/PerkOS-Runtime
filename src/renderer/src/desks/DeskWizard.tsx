@@ -9,6 +9,7 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder } from '../chat/FolderPath'
 import { ThemePreview } from '../ThemePreview'
 import { useOnDevice } from '../remote/device'
+import { BOARD_POLL_MS } from '../work/activity-store'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -83,7 +84,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
       } catch (failure) {
         if (live) setError(reason(failure))
       } finally {
-        if (live) timer = setTimeout(() => void read(), 5_000)
+        if (live) timer = setTimeout(() => void read(), BOARD_POLL_MS)
       }
     }
     void read()

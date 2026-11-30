@@ -47,7 +47,7 @@ it('drops the previous share and in-flight results when a peer revokes access', 
   api.nodes.call.mockImplementation(async (_id, method) =>
     method === 'inbox.proposals' ? new Promise(resolve => { release = resolve }) : [])
   await act(async () => { emit({ type: 'node/event', nodeId: 'peer', event: { type: 'turn/message' } }) })
-  await advance()
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(release).toBeTypeOf('function')
   nodes = []
   await act(async () => { emit({ type: 'node/reset', nodeId: 'peer', sharingChanged: true }) })
@@ -70,6 +70,23 @@ it('coalesces updates and clears a decision settled in another window', async ()
   await advance()
   expect(api.inbox.proposals).toHaveBeenCalledTimes(2)
   expect(snapshot.rows.map(row => row.sourceNode)).toEqual(['peer'])
+})
+
+it('spaces automatic reconciliation at least ten seconds apart during a burst of linked and local events', async () => {
+  await mount()
+  for (let batch = 0; batch < 2; batch++) {
+    for (let tick = 0; tick < 9; tick++) {
+      await act(async () => {
+        emit({ type: 'turn/done' })
+        emit({ type: 'node/event', nodeId: 'peer', event: { type: 'plan' } })
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+    }
+    await act(async () => vi.advanceTimersByTimeAsync(999))
+    expect(api.inbox.proposals).toHaveBeenCalledTimes(batch + 1)
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(api.inbox.proposals).toHaveBeenCalledTimes(batch + 2)
+  }
 })
 
 it('publishes a slow initial read and leaves board notices on the store path', async () => {

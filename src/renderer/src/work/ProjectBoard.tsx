@@ -5,7 +5,7 @@ import { boardPace, slowCardLine, stillCardLine } from '../../../shared/board-pa
 import { boardStatusLine } from '../../../shared/board-status-line'
 import { hasReadyBuild, waitingGroupText } from '../../../shared/builder-idle'
 import { inProgressLine, MoveLog, reviewLine } from '../../../shared/column-progress'
-import { useProgressClock } from './ColumnProgress'
+import { ColumnCount, useProgressClock } from './ColumnProgress'
 import { InProgressPanel, ReviewPanel } from './ColumnProgressDetails'
 import type { StatFacts } from '../../../shared/stats'
 import { sameSnapshot, useEntry } from '../snapshots'
@@ -139,7 +139,7 @@ const ColumnHeading = memo(function ColumnHeading({ label, owner, count, typical
     <i aria-hidden="true" />
     <span>{label}</span>{' '}
     {owner && <small>{owner}</small>}
-    <span className="board-count">{count}</span>
+    <ColumnCount count={count} />
     {typicalMs !== undefined && <span className="board-typical"> · typical {took(typicalMs)}</span>}
     {breakdown && <span className="compact-breakdown">· {breakdown}</span>}
   </header>
@@ -1351,7 +1351,11 @@ const TaskCard = memo(function TaskCard({
   )
 }, sameCard)
 
-function sameCard({ task: previous, boards: previousStore, ...before }: CardRow, { task: next, boards: nextStore, ...after }: CardRow): boolean {
+function sameCard(
+  { task: previous, boards: previousStore, index: _previousIndex, ...before }: CardRow & { index?: number },
+  { task: next, boards: nextStore, index: _nextIndex, ...after }: CardRow & { index?: number },
+): boolean {
+  // The index sets the entrance delay. Mounted cards move with their keyed rows.
   return previousStore === nextStore
     && (previous === next || CARD_TASK_FIELDS.every(field => sameSnapshot(previous[field], next[field])))
     && sameSnapshot(before, after)

@@ -70,6 +70,8 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
     let proposalTimer: ReturnType<typeof setTimeout> | undefined
     let active: AbortController | undefined
     let queued = false
+    let urgent = false
+    let lastRead = -Infinity
     let scopes: string | undefined
     let project: (() => InboxSnapshot) | undefined
     let waiters: (() => void)[] = []
@@ -85,6 +87,8 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
       clearTimeout(proposalTimer)
       proposalTimer = undefined
       queued = false
+      urgent = false
+      lastRead = Date.now()
       const controller = new AbortController()
       active = controller
       void readInbox(api, boards, controller.signal).then(result => {
@@ -99,13 +103,24 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
         }
       }).finally(() => {
         active = undefined
-        if (queued) schedule()
+        if (queued) arm()
         else finish()
       })
     }
-    const schedule = (clear = false) => {
+    const arm = () => {
+      if (active || timer !== undefined) return
+      // Let the roster and permission events settle before reading after a scope change.
+      const delay = urgent ? REFRESH_DELAY_MS : Math.max(REFRESH_DELAY_MS, lastRead + BOARD_POLL_MS - Date.now())
+      timer = setTimeout(start, delay)
+    }
+    const schedule = (clear = false, immediate = clear) => {
       if (disposed) return
       queued = true
+      if (immediate && !urgent) {
+        urgent = true
+        clearTimeout(timer)
+        timer = undefined
+      }
       // A previous reconciliation may incorporate records from a revoked peer.
       if (clear) {
         active?.abort()
@@ -113,11 +128,11 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
         setSnapshot({ ...EMPTY, loading: true })
       }
       // Routine events queue a follow-up instead of discarding every read while agents are active.
-      if (!active && timer === undefined) timer = setTimeout(start, REFRESH_DELAY_MS)
+      arm()
     }
     requestRefresh.current = () => new Promise(resolve => {
       waiters.push(resolve)
-      schedule()
+      schedule(false, true)
     })
 
     const offBoards = boards.subscribeBoards((id, nodeId) => {
@@ -148,7 +163,7 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
         else if (affectsInbox(event.event)) schedule()
       } else if (affectsInbox(event)) schedule()
     })
-    const focus = () => schedule()
+    const focus = () => schedule(false, true)
     window.addEventListener('focus', focus)
     queued = true
     start()

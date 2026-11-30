@@ -233,6 +233,19 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('checks the desk catalogue every ten seconds while the picker is open', async () => {
+    const getCatalogue = vi.fn(async () => ({ desks: [] }))
+    const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+    await act(async () => root.render(<DeskPicker getCatalogue={getCatalogue} onPick={() => {}} onBlank={() => {}} onClose={() => {}} />))
+    await advance(9_999)
+    expect(getCatalogue).toHaveBeenCalledOnce()
+    await advance(1)
+    expect(getCatalogue).toHaveBeenCalledTimes(2)
+    await act(async () => root.render(null))
+    await advance(10_000)
+    expect(getCatalogue).toHaveBeenCalledTimes(2)
+  })
+
   it('offers repository desks as cards and disables one with no published release', async () => {
     const fromRepository = deskCard(readDesk({ ...desk, id: 'research', name: 'Research',
       repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Research', release: 'v1.0.0' }))

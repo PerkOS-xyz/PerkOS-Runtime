@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, Profiler, useState } from 'react'
+import { act, Profiler, useState, useSyncExternalStore } from 'react'
 import { readFileSync } from 'node:fs'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -12,6 +12,14 @@ import { MERGE_CARD_CONFLICT, REVIEW_AGAIN } from '../src/shared/review-exits'
 import { ROUTER_STATUS_MAX_AGE_MS } from '../src/shared/routing'
 
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({ BoardMotion: ({ children }) => children, BoardCardMotion: ({ children }) => <li>{children}</li> }))
+const renderCount = vi.hoisted(() => vi.fn())
+vi.mock('react/jsx-dev-runtime', async importOriginal => {
+  const runtime = await importOriginal()
+  return { ...runtime, jsxDEV: (type, props, ...args) => {
+    if (type === 'span' && props.className === 'board-count') renderCount(props.children)
+    return runtime.jsxDEV(type, props, ...args)
+  } }
+})
 const renderActivity = vi.hoisted(() => vi.fn())
 const renderDialog = vi.hoisted(() => vi.fn())
 vi.mock('../src/renderer/src/work/CardActivity', () => ({ CardActivity: ({ taskId, run }) => {
@@ -652,6 +660,48 @@ it('shows each merge waiting for the person with the same line as its full card'
   expect(cards[0].querySelector('.board-card-live').textContent).toBe('Merging on Mac Studio')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(host.querySelector('.board-card .board-card-live').textContent).toBe('Merging on Mac Studio')
+})
+
+it('redraws a changed task and only updates counts when tasks move between columns', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.body.appendChild(document.createElement('div'))
+  root = createRoot(host)
+  const working = { ...task, status: 'In progress', agentId: 'a', dispatchState: 'working' }
+  const other = { ...working, id: 'other', name: 'Other task', createdAt: 1 }
+  const boards = new BoardStore(async projectId => ({ type: 'tasks', projectId, revision: 1, tasks: [working, other] }))
+  const subscribe = listener => boards.subscribe(project.id, listener)
+  const read = () => boards.get(project.id).tasks
+  function LiveBoard() {
+    return <ProjectBoard project={project} tasks={useSyncExternalStore(subscribe, read)} boards={boards}
+      crews={crews} agents={[]} work={[]} onEdit={() => {}} />
+  }
+  const change = (revision, fields, id = task.id) => act(async () => boards.handle({
+    type: 'tasks/delta', version: 1, projectId: project.id, revision, added: [], removed: [],
+    changed: [{ id, fields, unset: [] }],
+  }))
+  await boards.ensure(project.id)
+  renderCount.mockClear()
+  await act(async () => root.render(<LiveBoard />))
+  expect(renderCount).toHaveBeenCalledTimes(4)
+  renderCount.mockClear()
+  renderActivity.mockClear()
+  await change(2, { name: 'Changed request' })
+  expect(host.textContent).toContain('Changed request')
+  expect(renderActivity.mock.calls).toEqual([[task.id]])
+  expect(renderCount).not.toHaveBeenCalled()
+  renderActivity.mockClear()
+  await change(3, { status: 'Review' })
+  expect(renderActivity).not.toHaveBeenCalledWith(other.id)
+  expect(renderCount.mock.calls).toEqual([[1], [1]])
+  expect(host.querySelector('.board-col[data-status="In progress"] .board-count').textContent).toBe('1')
+  expect(host.querySelector('.board-col[data-status="Review"] .board-count').textContent).toBe('1')
+
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  renderCount.mockClear()
+  await change(4, { dispatchState: 'queued' }, other.id)
+  expect(host.querySelector('.board-col[data-status="In progress"] .compact-breakdown').textContent).toContain('1 queued')
+  expect(renderCount).not.toHaveBeenCalled()
 })
 
 it('renders only the affected card and dialog for each progress event across three runs', async () => {
