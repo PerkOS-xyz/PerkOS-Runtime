@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
-import { Knowledge, syncPath } from '../src/main/core/knowledge'
+import { Knowledge, hashOf, syncPath } from '../src/main/core/knowledge'
 import { KnowledgeSync } from '../src/main/core/knowledge-sync'
 import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
@@ -18,6 +18,7 @@ import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
+import type { NodeUnlinkCleanup } from '../src/shared/contract'
 
 const entry = (id: string, hash: string, path = `${id}.md`, deleted = false): SyncEntry => ({ id, path, hash, ...(deleted ? { deleted } : {}) })
 const map = (...entries: SyncEntry[]): Map<string, SyncEntry> => new Map(entries.map(item => [item.id, item]))
@@ -191,19 +192,62 @@ describe('knowledge between two nodes', () => {
     home.ctx.projects.adopt({ id: project.id, name: 'Shared' })
     const scope = `project:${project.id}`
     const globalNote = home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
-    home.ctx.knowledge.write(scope, { title: 'Home rule', category: 'Rules', body: 'Check the home schedule.' })
+    const rule = home.ctx.knowledge.write(scope, { title: 'Home rule', category: 'Rules', body: 'Check the home schedule.' })
+    const accepted = home.ctx.knowledge.write('global', { title: 'Accepted', body: 'Original accepted revision.' })
+    const edited = home.ctx.knowledge.write('global', { title: 'Edited', body: 'Original edited revision.' })
+    const mixed = home.ctx.knowledge.write('global', { title: 'Mixed', body: 'Original shared revision.' })
+    const legacy = home.ctx.knowledge.write('global', { title: 'Legacy', body: 'Imported before the eligibility record existed.' })
     laptop.ctx.knowledge.write('global', { title: 'Laptop note', body: 'Local knowledge.' })
     const studioNote = studio.ctx.knowledge.write('global', { title: 'Studio note', body: 'The studio schedule.' })
     await laptop.ctx.knowledgeSync.sync(homeId)
+    const api = desktop(laptop)
+    const revision = laptop.ctx.knowledge.read('global', accepted.id).review?.pendingRevision
+    api['knowledge.accept']?.('global', accepted.id, revision)
+    home.ctx.knowledge.write('global', { id: accepted.id, title: 'Accepted', body: 'A newer revision still awaiting review.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(laptop.ctx.knowledge.read('global', accepted.id).review?.pendingRevision).toBeDefined()
+    laptop.ctx.knowledge.write('global', { id: edited.id, title: 'Edited', body: 'Edited on the laptop.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    home.ctx.knowledge.write('global', { id: edited.id, title: 'Edited', body: 'Edited again at home.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
     await laptop.ctx.knowledgeSync.sync(studioId)
-    const revision = laptop.ctx.knowledge.read('global', globalNote.id).review?.pendingRevision
-    desktop(laptop)['knowledge.accept']?.('global', globalNote.id, revision)
+    studio.ctx.knowledge.write('global', { id: mixed.id, title: 'Mixed', body: 'Studio revised this note.' })
+    await laptop.ctx.knowledgeSync.sync(studioId)
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    home.ctx.knowledge.write('global', { id: mixed.id, title: 'Mixed', body: 'Home revised this note again.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(laptop.ctx.knowledge.read('global', mixed.id).review?.computer?.id).toBe(homeId)
 
-    await desktop(laptop)['nodes.unlink']?.(homeId, removeNotes)
-    await laptop.ctx.knowledgeSync.sync(studioId)
+    const syncDir = laptop.ctx.knowledge.syncDir
+    const reviewFile = join(syncDir, 'reviews', `${hashOf('global')}.json`)
+    const reviews = JSON.parse(readFileSync(reviewFile, 'utf8'))
+    delete reviews[legacy.id].received
+    writeFileSync(reviewFile, JSON.stringify(reviews))
+    const homeBase = join(syncDir, 'peers', homeId)
+    const studioBase = join(syncDir, 'peers', studioId, 'global.json')
+    const objectFor = (note: { path: string }) => {
+      const hash = hashOf(readFileSync(join(laptop.ctx.knowledge.dir, note.path), 'utf8'))
+      return join(syncDir, 'objects', hash.slice(0, 2), hash)
+    }
+    const exclusive = objectFor(laptop.ctx.knowledge.read(scope, rule.id))
+    const shared = objectFor(laptop.ctx.knowledge.read('global', globalNote.id))
+
+    const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
     expect(laptop.ctx.nodes.hasOutgoingLink(homeId)).toBe(false)
-    expect(titles(laptop, 'global')).toEqual(removeNotes ? ['Laptop note', 'Studio note'] : ['Home note', 'Laptop note', 'Studio note'])
+    expect(offer).toMatchObject({ notes: [
+      { id: globalNote.id, scopeId: 'global', title: 'Home note' }, { id: rule.id, scopeId: scope, title: 'Home rule' },
+    ], syncHistory: true })
+    for (const path of [homeBase, studioBase, exclusive, shared]) expect(existsSync(path), path).toBe(true)
+    expect(titles(laptop, scope)).toEqual(['Home rule'])
+    if (removeNotes) expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toBeUndefined()
+    expect(existsSync(homeBase)).toBe(!removeNotes)
+    expect(existsSync(exclusive)).toBe(!removeNotes)
+    expect(existsSync(studioBase)).toBe(true)
+    expect(existsSync(shared)).toBe(true)
+    await laptop.ctx.knowledgeSync.sync(studioId)
+    expect(titles(laptop, 'global')).toEqual(['Accepted', 'Edited', ...(removeNotes ? [] : ['Home note']), 'Laptop note', 'Legacy', 'Mixed', 'Studio note'])
     expect(titles(laptop, scope)).toEqual(removeNotes ? [] : ['Home rule'])
+    expect(existsSync(join(laptop.ctx.knowledge.dir, '.trash'))).toBe(false)
     expect(laptop.ctx.knowledge.read('global', studioNote.id).review?.computer?.id).toBe(studioId)
     expect(titles(studio, 'global')).toContain('Home note')
     expect(titles(home, 'global')).toContain('Home note')
@@ -213,14 +257,39 @@ describe('knowledge between two nodes', () => {
     const { laptop, home, homeId } = await pair()
     home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
     await laptop.ctx.knowledgeSync.sync(homeId)
-    const unlink = vi.spyOn(laptop.ctx.nodes, 'unlink').mockResolvedValueOnce(undefined)
+    const unlink = vi.spyOn(laptop.ctx.nodes, 'unlink').mockResolvedValueOnce(false)
     try {
-      await desktop(laptop)['nodes.unlink']?.(homeId, true)
+      await expect(desktop(laptop)['nodes.unlink']?.(homeId)).resolves.toBeUndefined()
       expect(laptop.ctx.nodes.hasOutgoingLink(homeId)).toBe(true)
       expect(titles(laptop, 'global')).toEqual(['Home note'])
     } finally {
       unlink.mockRestore()
     }
+  })
+
+  it('refreshes an unlink offer if a note is edited in the folder while the card is open', async () => {
+    const { laptop, home, homeId } = await pair()
+    const note = home.ctx.knowledge.write('global', { title: 'Home note', body: 'Original text.' })
+    const restored = home.ctx.knowledge.write('global', { title: 'Restored note', body: 'Original restored text.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const file = join(laptop.ctx.knowledge.dir, laptop.ctx.knowledge.read('global', note.id).path)
+    const restoredFile = join(laptop.ctx.knowledge.dir, laptop.ctx.knowledge.read('global', restored.id).path)
+    const original = readFileSync(restoredFile, 'utf8')
+    writeFileSync(restoredFile, original.replace('Original restored text.', 'Changed in an editor.'))
+    writeFileSync(restoredFile, original)
+    const api = desktop(laptop)
+    const initial = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
+    expect(initial.notes.map(item => item.id)).toEqual([note.id])
+    writeFileSync(file, readFileSync(file, 'utf8').replace('Original text.', 'Edited here.'))
+    const next = api['nodes.cleanUnlinkedKnowledge']?.(homeId, initial.revision) as NodeUnlinkCleanup
+    expect(next).toMatchObject({ notes: [], syncHistory: true })
+    expect(next.revision).not.toEqual(initial.revision)
+    const base = join(laptop.ctx.knowledge.syncDir, 'peers', homeId)
+    expect(existsSync(base)).toBe(true)
+    expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, next.revision)).toBeUndefined()
+    expect(existsSync(base)).toBe(false)
+    expect(readFileSync(file, 'utf8')).toContain('Edited here.')
+    expect(readFileSync(restoredFile, 'utf8')).toBe(original)
   })
 
   it('merges edits made apart, and keeps the other side beside it when both edited the same line', async () => {

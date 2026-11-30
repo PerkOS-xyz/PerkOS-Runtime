@@ -899,6 +899,12 @@ export interface KnowledgeNote extends KnowledgeNoteView {
   body: string
 }
 
+export interface NodeUnlinkCleanup {
+  notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
+  syncHistory: boolean
+  revision: string
+}
+
 /** A note to write: a new one, or the one with this id. */
 export interface KnowledgeDraft {
   id?: string
@@ -2404,7 +2410,9 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
+    unlink(nodeId: string): Promise<NodeUnlinkCleanup | undefined>
+    /** Remove the displayed local copies and sync history, or return a fresh offer if they changed. */
+    cleanUnlinkedKnowledge(nodeId: string, revision: string): Promise<NodeUnlinkCleanup | undefined>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */
