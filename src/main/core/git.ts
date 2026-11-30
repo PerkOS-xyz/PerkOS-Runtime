@@ -1827,6 +1827,22 @@ function safeId(id: string): string {
   return clean === '' ? 'x' : clean
 }
 
+/** New task folders live beside the data folder. The old root is still scanned for existing work. */
+export function projectWorktreeRoots(dataDir: string, projectId: string): readonly [current: string, legacy: string] {
+  const data = realpathSync(dataDir)
+  const parent = dirname(data)
+  if (parent === data) throw new WorktreeRecoveryError('The app’s data folder must have a parent folder for task worktrees.')
+  const project = safeId(projectId)
+  return [join(parent, `${basename(data)}-worktrees`, project), join(data, 'worktrees', project)]
+}
+
+/** The legacy path may have been saved using an alias for the data folder. */
+export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string): readonly [current: string, legacy: string, legacyAlias: string] {
+  const [current, legacy] = projectWorktreeRoots(dataDir, projectId)
+  const task = safeId(taskId)
+  return [join(current, task), join(legacy, task), resolve(dataDir, 'worktrees', safeId(projectId), task)]
+}
+
 /** A task's name as a branch-name part: lowercase letters, digits and single dashes, at most 40 characters. */
 export function slugify(name: string): string {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 40).replace(/-+$/, '')
@@ -1846,7 +1862,7 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
  * Give a task its own working copy of the repository on a new branch, cut from
  * the remote's default branch (or the current HEAD when there is no remote).
  * @param options.repoPath - the project's repository.
- * @param options.dataDir - the app's data folder; worktrees live in `<dataDir>/worktrees/<projectId>/<taskId>`.
+ * @param options.dataDir - the app's data folder, used to locate the current and legacy worktree roots.
  * A retained checkout must match the app-owned path, project repository and task branch.
  * The branch's local config records both its base ref and its immutable starting commit.
  * @param options.name - the task's name; the branch is `perkos/<slug of name>-<shortId>`.
@@ -1862,24 +1878,24 @@ export async function worktreeAdd(options: {
 }): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean }> {
   const { repoPath } = options
   ensureFolder(repoPath)
-  const task = safeId(options.taskId)
-  const project = safeId(options.projectId)
   const branch = options.branch ?? `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const branchRef = `refs/heads/${branch}`
-  const worktreePath = resolve(options.dataDir, 'worktrees', project, task)
   const projectTop = topOf(repoPath)
   const projectGit = gitLayout(projectTop)
   if (!projectGit) throw new WorktreeRecoveryError('Could not verify the project repository.')
   return serialized(repoPath, () => withGitTiming(options, async () => {
     await mkdir(options.dataDir, { recursive: true })
-    const root = join(realpathSync(options.dataDir), 'worktrees')
-    const parent = join(root, project)
-    const canonical = join(parent, task)
-    if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
-    if (options.savedPath !== undefined && options.savedPath !== worktreePath && options.savedPath !== canonical) {
+    const paths = taskWorktreePaths(options.dataDir, options.projectId, options.taskId)
+    const [current, legacy] = paths
+    if (options.savedPath !== undefined && !paths.includes(options.savedPath)) {
       throw new WorktreeRecoveryError('The saved worktree path is outside this task’s app-owned folder.')
     }
-    for (const path of [root, parent, canonical]) {
+    const useLegacy = options.savedPath !== current && lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
+    const canonical = useLegacy ? legacy : current
+    const worktreePath = useLegacy ? options.savedPath ?? legacy : current
+    const parent = dirname(canonical)
+    if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
+    for (const path of [dirname(parent), parent, canonical]) {
       const entry = lstatSync(path, { throwIfNoEntry: false })
       if (entry && (!entry.isDirectory() || realpathSync(path) !== path)) {
         throw new WorktreeRecoveryError('The task’s app-owned worktree path is redirected or is not a directory.')
@@ -1935,7 +1951,7 @@ export async function worktreeAdd(options: {
       }
       if (retained) return { worktreePath, branch, baseRef, startCommit, retained }
       await mkdir(parent, { recursive: true })
-      await forgetMissingTaskCheckout(repoPath, projectGit.common, [worktreePath, canonical], branchRef, tip.stdout.trimEnd())
+      await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd())
       const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not recreate the worktree on its branch.').message)
       return { worktreePath, branch, baseRef, startCommit, retained }
@@ -1972,7 +1988,7 @@ export async function worktreeAdd(options: {
 export class WorktreeRecoveryError extends Error {}
 
 /** Release the missing checkout's registration only if it has no staged work or open merge. */
-async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: [string, string], branchRef: string, tip: string): Promise<void> {
+async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string): Promise<void> {
   const registry = join(common, 'worktrees')
   if (!existsSync(registry)) return
   const matching = readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
