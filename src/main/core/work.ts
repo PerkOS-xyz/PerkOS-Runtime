@@ -1,6 +1,7 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, readMissingFileRequest, scopeExpansion, scopePathList, suggestedScopeFiles, taskScope } from './task-scope'
+import { MOST_SCOPE_FILES, scopeExpansion, scopePathList, suggestedScopeFiles, taskScope } from './task-scope'
+import { searchBuilderScope } from './scope-search'
 import { readText } from './task-files'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -221,7 +222,7 @@ interface Run {
 type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
-type BuildFolder = { path: string; worktree?: string; commitSecretLocations?: string }
+type BuildFolder = { path: string; worktree?: string; mainCommit?: string; commitSecretLocations?: string }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 
 class BuildDeadline {
@@ -6372,7 +6373,7 @@ export class Work extends Service {
       if (newWait !== undefined) return wait(newWait)
       if (comparison) this.ctx.projects.record(id, { ...comparison, branch, worktree, pushRepo: repo.github })
       if (commitSecretLocations !== undefined) this.say(ready, `Possible secret at ${commitSecretLocations}. The builder can fix the flagged lines in the task folder.`)
-      return { path: folder, worktree, commitSecretLocations }
+      return { path: folder, worktree, mainCommit: base?.commit, commitSecretLocations }
     }
     // The destination gets its own tries. A second handoff could send it back to the first computer.
     const movedAfterGitFailure = run.moved && task.error !== undefined
@@ -6503,7 +6504,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -6690,10 +6691,15 @@ export class Work extends Service {
       if (proposal === undefined && worktree !== undefined && before !== undefined && before === tree
         && scopeTask?.status === 'In progress' && scopeTask.agentId === agent.id && scopeTask.attempt?.runId === attempt.runId
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
-        const request = readMissingFileRequest(answer, worktree, scopeTask.files ?? [], project)
+        const request = await searchBuilderScope(answer, scopeTask, worktree, mainCommit, project, run.controller.signal)
         if (request !== undefined) {
+          if (this.gone()) return
+          run.controller.signal.throwIfAborted()
+          const searched = this.ctx.projects.task(taskId)
+          if (searched?.status !== 'In progress' || searched.agentId !== agent.id || searched.attempt?.runId !== attempt.runId
+            || !this.ctx.projects.owns(searched)) return
           let notice: string
-          if ('error' in request || scopeTask.scopeRetried) {
+          if ('error' in request || searched.scopeRetried) {
             notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
           } else {
             const { added } = request
