@@ -1,4 +1,5 @@
 import type { AgentAccessResult } from './agent-access'
+import type { PersonalData } from './knowledge-scan'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -1991,6 +1992,7 @@ export type CoreEvent =
   | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
   | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.

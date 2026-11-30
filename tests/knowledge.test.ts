@@ -13,6 +13,7 @@ import { sharedData } from './shared-data'
 import { buildContext } from '../src/main/core/context-budget'
 import { workContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
+import { forOthers, forwardEvents } from '../src/main/events'
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
@@ -66,6 +67,52 @@ describe('notes as Markdown files', () => {
     expect(fileTitle('a/b: c?')).toBe('a b c')
     expect(looksSecret('key: sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345')).toBe(true)
     expect(looksSecret('We chose skeleton loaders.')).toBe(false)
+  })
+})
+
+describe('checking notes before save', () => {
+  it.each([
+    ['a seed phrase', [...Array(11).fill('abandon'), 'about'].join(' ')],
+    ['a seed phrase', [...Array(23).fill('abandon'), 'art'].join(' ')],
+    ['a raw private key', 'ab019e3d'.repeat(8)],
+    ['a PEM private key', ['-----BEGIN ', 'PRIVATE KEY', '-----\nkey data'].join('')],
+    ['a Stripe secret key', ['sk', 'live', 'example0123456789'].join('_')],
+    ['a Stripe restricted key', ['rk', 'live', 'example0123456789'].join('_')],
+    ['a secret in a .env assignment', ['SERVICE_TOKEN', 'abc123def'].join('=')],
+    ['a password in a URL', ['https:', '//alice:sample@example.test'].join('')],
+  ])('refuses %s with its reason', (reason, body) => {
+    expect(() => ctx.knowledge.write('global', { title: 'Sensitive draft', body }))
+      .toThrow('This note looks like it contains ' + reason)
+    expect(ctx.knowledge.notes('global')).toEqual([])
+  })
+
+  it('checks raw titles and categories before naming the file', () => {
+    const title = ['https:', '//alice:sample@example.test'].join('')
+    expect(() => ctx.knowledge.write('global', { title, body: '' })).toThrow('a password in a URL')
+    expect(() => ctx.knowledge.write('global', { title: 'Draft', category: title, body: '' })).toThrow('a password in a URL')
+    expect(ctx.knowledge.notes('global')).toEqual([])
+  })
+
+  it('saves an agent note with personal data and sends only the kinds to the window', () => {
+    const send = vi.fn()
+    const stop = forwardEvents(ctx, send, { gatherForWindow: true })
+    try {
+      const body = 'Call 202-555-0123 or write to alex@example.test.'
+      const note = ctx.knowledge.write('global', { title: 'Contact', body }, 'agent:writer')
+      expect(ctx.knowledge.read('global', note.id).body).toContain(body)
+      const warning = {
+        type: 'knowledge/personal', scopeId: 'global', noteId: note.id,
+        found: ['email address', 'phone number'], at: expect.any(Number),
+      }
+      expect(send).toHaveBeenCalledWith(warning)
+      const event = send.mock.calls.find(([event]) => event.type === 'knowledge/personal')?.[0]
+      expect(forOthers(event)).toBeUndefined()
+      send.mockClear()
+      ctx.knowledge.write('global', { title: 'Code notes', body: 'const password = readInput()' })
+      expect(send.mock.calls.map(([event]) => event.type)).toEqual(['knowledge'])
+    } finally {
+      stop()
+    }
   })
 })
 
@@ -216,7 +263,7 @@ describe('project lessons', () => {
     expect(() => ctx.knowledge.addLesson(id, { text: `A${text}`, evidence: [] })).toThrow(/240 characters/)
     expect(() => ctx.knowledge.addLesson(id, { text: 'Check this. Check that.', evidence: [] })).toThrow(/one sentence/)
     const fakeKey = ['sk', 'ant', 'a'.repeat(32)].join('-')
-    expect(() => ctx.knowledge.addLesson(id, { text: `Use ${fakeKey}.`, evidence: [] })).toThrow(/looks like it has a key/)
+    expect(() => ctx.knowledge.addLesson(id, { text: `Use ${fakeKey}.`, evidence: [] })).toThrow('an API key')
   })
 })
 
@@ -457,7 +504,7 @@ describe('knowledge scopes', () => {
     ctx.knowledge.remove('global', note.id)
     expect(existsSync(join(vault, '.trash', 'Global', 'Team', 'Ana Ruiz.md'))).toBe(true)
     expect(ctx.knowledge.notes('global').map(each => each.title)).toEqual(['Ana Ruiz 2'])
-    expect(() => ctx.knowledge.write('global', { title: 'Keys', body: 'ghp' + '_' + 'a'.repeat(36) })).toThrow(/key, a token or a password/)
+    expect(() => ctx.knowledge.write('global', { title: 'Keys', body: 'ghp' + '_' + 'a'.repeat(36) })).toThrow('a GitHub token')
   })
 
   it('reads notes made in Obsidian, and keeps finding a project folder renamed in Finder', () => {

@@ -17,7 +17,7 @@ import type {} from './remote'
  * it and the computer, and only the window may open one: what it prints stays there too, and goes to no paired
  * phone or browser and to no linked computer.
  */
-export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open'])
+export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open', 'knowledge/personal'])
 
 /**
  * An event as a paired device or a linked computer may have it. The code that pairs a new device is shown to the
@@ -96,6 +96,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/event', (nodeId, event, snapshot) => forward({ type: 'node/event', nodeId, event }, snapshot === undefined ? undefined : { type: 'node/event', nodeId, event: snapshot })),
     ctx.on('nodes/reset', (nodeId, sharingChanged) => forward({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
+    ctx.on('knowledge/personal', event => send(event)),
     ctx.on('oplog/changed', scope => forward({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => forward({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
     ctx.on('brakes/changed', brakes => send({ type: 'brakes', brakes })),
