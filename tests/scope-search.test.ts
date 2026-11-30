@@ -39,7 +39,7 @@ it('searches the pinned tree and adds linked tests of the matching files', async
     'tests/board.test.ts': "import '../src/facade'\n",
     'tests/producer.test.ts': 'assert(true)\n',
     'tests/direct.test.ts': "expect(event).toBe('tasks/changed')\n",
-    'scripts/notifications.py': "notify('tasks/changed')\n",
+    'scripts/notifications.ts': "notify('tasks/changed')\n",
     'vendor/library.ts': "bus.emit('tasks/changed')\n",
     '.env.local': 'TOPIC=tasks/changed\n',
   })
@@ -48,22 +48,113 @@ it('searches the pinned tree and adds linked tests of the matching files', async
   const task = { name: 'Replace tasks/changed.', prompt: "Update bus.on('tasks/changed', refresh).", files: ['src/consumer.ts'] }
 
   expect(await searchBuilderScope(notice('src/producer.ts', 'src/consumer.ts'), task, folder, main, project, new AbortController().signal))
-    .toEqual({ added: ['src/producer.ts', 'scripts/notifications.py', 'tests/board.test.ts', 'tests/direct.test.ts', 'tests/producer.test.ts'] })
+    .toEqual({ added: ['src/producer.ts', 'tests/board.test.ts', 'tests/direct.test.ts', 'tests/producer.test.ts'] })
 })
 
-it('finds consumers of exported names and calls from the task and the requested files', async () => {
+it('finds uses of exports and calls named in the task', async () => {
   const main = commit({
     'src/publisher.ts': "import { notify as send } from './notify'\nexport const taskUpdate = () => send(finishRefresh(1))\n",
     'src/notify.ts': 'export function notify() {}\n',
     'src/consumer.ts': 'notify()\n',
     'src/receiver.ts': 'taskUpdate()\n',
+    'src/alias.ts': "import { taskUpdate as update } from './publisher'\nupdate()\n",
+    'src/unused.ts': "import { taskUpdate } from './publisher'\n",
     'src/legacy.ts': 'finishRefresh(1)\n',
-    'src/other.ts': 'taskUpdateLater()\nfinishRefreshLater(1)\n',
+    'src/other.ts': '// Call taskUpdate or finishRefresh here someday.\ntaskUpdateLater()\nfinishRefreshLater(1)\n',
   })
-  const task = { name: 'Revise the publish flow', prompt: 'Replace finishRefresh(1) as part of this change.' }
+  const task = { name: 'Revise the publish flow', prompt: 'Update `taskUpdate` and replace finishRefresh(1).' }
 
   expect(await searchBuilderScope(notice('src/publisher.ts'), task, folder, main, project, new AbortController().signal))
-    .toEqual({ added: ['src/publisher.ts', 'src/consumer.ts', 'src/legacy.ts', 'src/notify.ts', 'src/receiver.ts'] })
+    .toEqual({ added: ['src/publisher.ts', 'src/alias.ts', 'src/legacy.ts', 'src/receiver.ts'] })
+})
+
+it('keeps the TASK-873 request to the six paths and their direct tests', async () => {
+  const files = ['src/main/core/project-chat.ts', 'sparky-desk.ts', 'work.ts', 'projects.ts', 'board.ts', 'src/shared/contract.ts']
+  const consumers = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [
+    `src/renderer/view-${i}.tsx`, "import type { Task } from '../shared/contract'\nhistory(); send(); clear(); answer();\n",
+  ]))
+  const main = commit({
+    ...consumers,
+    [files[0]!]: 'export const projectBrief = () => chats.history()\n',
+    'src/main/core/sparky-desk.ts': 'export const deskBrief = () => chats.send()\n',
+    'src/main/core/work.ts': 'export class Work {}\n',
+    'src/main/core/projects.ts': 'export class Projects {}\n',
+    'src/main/core/board.ts': 'export const board = {}\n',
+    [files[5]!]: 'export interface Task {}\nexport interface ChatMessage {}\n',
+    'src/report.ts': "import { projectBrief } from './main/core/project-chat'\nprojectBrief()\n",
+    'tests/contract-consumer.test.ts': "import type { Task } from '../src/shared/contract'\nconst task: Task = {}\n",
+    'tests/project-chat.test.ts': "import '../src/main/core/project-chat'\n",
+    'README.md': 'Task, history, send, clear, answer, projectBrief\n',
+    'docs/plan.json': '{"name":"ChatMessage"}\n',
+  })
+  const task = {
+    name: 'Keep chat threads in order',
+    prompt: 'Update `chats.history`, `chats.send`, `chats.clear`, and `chats.answer`.\nFiles: ' + files.join(', '),
+  }
+
+  const result = await searchBuilderScope(notice(...files), task, folder, main, project, new AbortController().signal)
+  expect(result).toMatchObject({
+    builderFiles: files,
+    error: expect.stringContaining('"tests/project-chat.test.ts"'),
+    dropped: ['answer', 'clear', 'history', 'send'],
+  })
+  expect(result && 'error' in result ? result.error.match(/"[^"]+\.[jt]sx?"/g) : []).toEqual(
+    [...files, 'tests/project-chat.test.ts'].map(path => JSON.stringify(path)),
+  )
+})
+
+it('does not seed names or related tests from a shared contract', async () => {
+  const main = commit({
+    'src/shared/contract.ts': 'export interface Task {}\n',
+    'src/consumer.ts': "import type { Task } from './shared/contract'\nexport const task: Task = {}\n",
+    'src/dynamic.ts': "const load = () => import('shared/contract')\n",
+    'src/parser.ts': "import ts from 'typescript'\nts.createSourceFile()\n",
+    'tests/contract.test.ts': "import '../src/shared/contract'\n",
+    'tests/unused.test.ts': "import type { Task } from '../src/shared/contract'\n",
+  })
+  const signal = new AbortController().signal
+  const files = notice('src/shared/contract.ts')
+  const task = { name: 'Update task fields', prompt: 'Update the types in `contract.ts`.' }
+  expect(await searchBuilderScope(files, task, folder, main, project, signal))
+    .toEqual({ added: ['src/shared/contract.ts'] })
+  expect(await searchBuilderScope(files, { ...task, prompt: 'Change interface Task.' }, folder, main, project, signal))
+    .toEqual({ added: ['src/shared/contract.ts', 'src/consumer.ts'] })
+  expect(await searchBuilderScope(files, { ...task, prompt: 'Change the shared/contract module.' }, folder, main, project, signal))
+    .toEqual({ added: ['src/shared/contract.ts'] })
+})
+
+it('drops names found in over 25 code files and keeps names at the limit', async () => {
+  const main = commit({
+    ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`callers/${i}.ts`, 'send(); send();\n'])),
+    ...Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`listeners/${i}.ts`, "bus.on('tasks/changed', refresh)\n"])),
+    'docs/extra.md': 'tasks/changed\n',
+    'scripts/extra.ts': "bus.on('tasks/changed', refresh)\n",
+  })
+  const task = { name: 'Replace the event', prompt: 'Replace tasks/changed and `send`.' }
+  const result = await searchBuilderScope(notice('listeners/0.ts'), task, folder, main, project, new AbortController().signal)
+  expect(result).toMatchObject({ dropped: ['send'], builderFiles: ['listeners/0.ts'] })
+  const detail = result && 'error' in result ? result.error : ''
+  expect(detail.match(/"listeners\/\d+\.ts"/g)).toHaveLength(25)
+  expect(detail).toContain('"listeners/24.ts" (matched tasks/changed)')
+  expect(detail).not.toContain('callers/')
+})
+
+it('adds non-code files and scripts only when explicitly requested', async () => {
+  const assets = ['README.md', 'docs/plan.json', 'docs/example.ts', 'tests/ui.snap', 'package-lock.json',
+    'assets/chat.svg', 'scripts/notify.ts', 'tests/__snapshots__/ui.ts']
+  const main = commit({
+    'src/producer.ts': "bus.emit('tasks/changed')\n",
+    ...Object.fromEntries(assets.map(path => [path, "bus.on('tasks/changed', refresh)\n"])),
+  })
+  const task = { name: 'Replace tasks/changed', prompt: '' }
+  const signal = new AbortController().signal
+  const settings = { ...project, mergeSensitivePaths: [] }
+  expect(await searchBuilderScope(notice('src/producer.ts'), task, folder, main, settings, signal))
+    .toEqual({ added: ['src/producer.ts'] })
+  for (const path of assets) {
+    expect(await searchBuilderScope(notice(path), task, folder, main, settings, signal))
+      .toEqual({ added: [path, 'src/producer.ts'] })
+  }
 })
 
 it('keeps a request for an isolated file to that file', async () => {
@@ -77,17 +168,22 @@ it('keeps a request for an isolated file to that file', async () => {
     .toEqual({ added: ['src/isolated.ts'] })
 })
 
-it('holds a discovery that includes a protected file and keeps the complete list', async () => {
+it('holds a discovery of protected source and rejects explicitly requested protected files', async () => {
   const main = commit({
     'src/producer.ts': "bus.emit('tasks/changed')\n",
     'src/consumer.ts': "bus.on('tasks/changed', refresh)\n",
     'package.json': '{"topic":"tasks/changed"}\n',
   })
-  const task = { name: 'Migrate the event', prompt: '' }
-  const result = await searchBuilderScope(notice('src/producer.ts'), task, folder, main, project, new AbortController().signal)
+  const task = { name: 'Migrate tasks/changed', prompt: '' }
+  const signal = new AbortController().signal
+  const result = await searchBuilderScope(notice('src/producer.ts'), task, folder, main,
+    { ...project, mergeSensitivePaths: ['src/consumer.ts'] }, signal)
 
   expect(result).toEqual({
-    error: 'The request includes an invalid file path or a protected path ("package.json"). Requested paths are "src/producer.ts", "package.json", "src/consumer.ts".',
+    error: 'The request includes an invalid file path or a protected path ("src/consumer.ts"). Requested paths are "src/producer.ts", "src/consumer.ts".',
+  })
+  expect(await searchBuilderScope(notice('src/producer.ts', 'package.json'), task, folder, main, project, signal)).toEqual({
+    error: 'The request includes an invalid file path or a protected path ("package.json"). Requested paths are "src/producer.ts", "package.json".',
   })
 })
 

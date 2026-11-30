@@ -1067,6 +1067,7 @@ export type CoordinationAction =
   | { kind: 'drop-wait'; label: string; parentId: string; blockerId?: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
+  | { kind: 'add-builder-files'; label: string; files: string[]; revision: string }
 
 export interface CoordinationMessage {
   id: string
