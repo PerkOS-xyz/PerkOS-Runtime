@@ -7349,9 +7349,9 @@ export class Work extends Service {
           const preferPeer = timing?.stoppedMs !== undefined || (timing?.typicalMs ?? 0) > baseline * 60_000
           const task = this.ctx.projects.task(run.state.taskId)
           const signal = run.controller.signal
-          const onLocalFinished: typeof onFinished = (check, duration, output, files, startLoad) => {
+          const onLocalFinished: typeof onFinished = (check, duration, output, files, startLoad, outsideTest, metrics) => {
             if (files) suiteFailed = true
-            onFinished(check, duration, output, files, startLoad)
+            onFinished(check, duration, output, files, startLoad, outsideTest, metrics)
           }
           const local = {
             folder: worktree,
