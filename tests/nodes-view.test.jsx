@@ -74,6 +74,24 @@ afterEach(() => {
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
+it.each([false, true])('lets the person choose whether unlinking removes synced notes (%s)', async removeNotes => {
+  const unlink = vi.fn().mockResolvedValue(undefined)
+  window.perkos.nodes.unlink = unlink
+  await render()
+  const open = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
+  const dialog = () => container.querySelector('[role="alertdialog"]')
+  await open()
+  expect(dialog().textContent).toContain('Unlink Studio Mac?')
+  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent === label).click())
+  await choose('Cancel')
+  expect(dialog()).toBeNull()
+  expect(unlink).not.toHaveBeenCalled()
+  await open()
+  await choose(removeNotes ? 'Unlink and remove notes' : 'Unlink and keep notes')
+  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio', removeNotes)
+  expect(dialog()).toBeNull()
+})
+
 it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   const ctx = new Context()
