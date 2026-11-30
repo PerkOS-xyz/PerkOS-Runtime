@@ -58,6 +58,7 @@ function withOwner(board: Task[], statuses: Record<string, RouterStatus>, selfId
 
 interface LookSnapshot extends NonNullable<RouterOverview['lastLook']> {
   statuses: Record<string, RouterStatus>
+  waiting: Map<string, Map<string, string>>
 }
 
 function readySince(task: Task, byId: ReadonlyMap<string, Task>): number {
@@ -84,7 +85,7 @@ export class RouterLook {
   private readonly kept = new Map<string, Set<string>>()
   private decisions: number[] = []
   private promises: Array<{ nodeId: string; agentId: string; until: number }> = []
-  private readonly refused = new Map<string, number>()
+  private readonly refused = new Map<string, { until: number; reason: string }>()
   private readonly placed = new Map<string, number>()
 
   constructor(private readonly ctx: Context, private readonly localStatus: () => RouterStatus) {
@@ -130,6 +131,12 @@ export class RouterLook {
       projects: projects.map(project => {
         const input = { project, board: this.ctx.projects.board(project.id), statuses, agents: {}, now,
           settings: project.router?.settings, promised: project.router?.moves === true ? promised : {}, refused: new Set<string>() }
+        const lastWaiting = snapshot !== undefined && now - snapshot.at <= ROUTER_STATUS_MAX_AGE_MS
+          ? snapshot.waiting.get(project.id) : undefined
+        const waiting = lastWaiting?.size ? readyToRoute(input.board).flatMap(task => {
+          const reason = lastWaiting.get(task.id)
+          return reason === undefined ? [] : [{ taskId: task.id, reason }]
+        }) : []
         const reviewHold: RouterOverview['projects'][number]['reviewHold'] = { held: [], open: [] }
         for (const [nodeId, status] of Object.entries(statuses)) {
           const held = status.projects[project.id]?.held
@@ -140,6 +147,7 @@ export class RouterLook {
         return {
           id: project.id, name: project.name, moves: project.router?.moves === true,
           whyNot: Object.fromEntries(ids.map(nodeId => [nodeId, whyNot(nodeId, input) ?? null])),
+          ...(waiting.length === 0 ? {} : { waiting }),
           skippedBuilders: Object.fromEntries(ids.flatMap(nodeId => {
             const skipped = skippedBuilders(project, statuses[nodeId]).map(builder => builder.name)
             return skipped.length === 0 ? [] : [[nodeId, skipped]]
@@ -252,7 +260,7 @@ export class RouterLook {
     const agents = Object.fromEntries((this.ctx.get('roster')?.list() ?? []).map(node => [node.nodeId, node.agents]))
     this.promises = this.promises.filter(promise => promise.until > now)
     const promised = this.promisedAt(now)
-    for (const [taskId, until] of this.refused) {
+    for (const [taskId, { until }] of this.refused) {
       if (until <= now) this.refused.delete(taskId)
     }
     const refused = new Set(this.refused.keys())
@@ -277,7 +285,9 @@ export class RouterLook {
 
     const readyCount = plans.reduce((count, plan) => count + plan.moves.length + plan.kept.length, 0)
       + eligible.reduce((count, { board, hold }) => count + (hold.held ? readyToRoute(board).length : 0), 0)
-    this.lastLook = { at, durationMs, ready: readyCount, statuses, unanswered }
+    const waiting = new Map(plans.map(({ project, kept }) => [project.id, new Map(kept.map(({ taskId, reason, notice }) =>
+      [taskId, (reason === 'refused lately' ? this.refused.get(taskId)?.reason : notice) ?? reason]))]))
+    this.lastLook = { at, durationMs, ready: readyCount, statuses, unanswered, waiting }
     for (const id of this.lastStatuses.keys()) if (!this.ownerAnswers.has(id)) this.lastStatuses.delete(id)
     for (const id of ids) {
       const status = statuses[id]
@@ -368,7 +378,9 @@ export class RouterLook {
             const detail = reason === 'no folder' ? 'No other computer confirmed a folder for this task.' : `The move failed: ${reason}.`
             waits.set(task.id, silentOwnerNotice(move.silentOwner.name, detail))
           }
-          this.refused.set(task.id, Date.now() + REFUSAL_MS)
+          const detail = 'Move to ' + move.to.name + ' failed: ' + reason
+          this.refused.set(task.id, { until: Date.now() + REFUSAL_MS, reason: detail })
+          waiting.get(project.id)?.set(task.id, detail)
           this.write('router.move_refused', { ...fields, msg: reason, data: { ...data, reason } })
           continue
         }
