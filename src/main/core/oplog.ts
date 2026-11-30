@@ -50,7 +50,7 @@ export interface Op {
   at: string
 }
 
-type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
+export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
 export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
 interface ChangedTimes {
   entity: string
@@ -723,6 +723,14 @@ export class Oplog extends Service {
   }
 
   changedAt(scope: string, entity: string, field?: string): Map<string, string> {
+    return new Map(this.changeDates(scope, entity, field))
+  }
+
+  changedAtOf(scope: string, entity: string, entityId: string): string | undefined {
+    return this.changeDates(scope, entity).get(entityId)
+  }
+
+  private changeDates(scope: string, entity: string, field?: string): ReadonlyMap<string, string> {
     let cached = this.changedTimes.get(scope)
     if (cached === undefined) {
       cached = new Map()
@@ -734,7 +742,7 @@ export class Oplog extends Service {
       times = { entity, field, dates: this.log.changedAt(scope, entity, field) }
       cached.set(key, times)
     }
-    return new Map(times.dates)
+    return times.dates
   }
 
   /** See `OpLog.forget`. */

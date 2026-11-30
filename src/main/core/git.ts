@@ -714,10 +714,9 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
 /** Identify the configured repository without contacting its origin or running repository programs. */
 export function folderRepository(folder: string): { origin: string; common: string } | undefined {
   try {
-    const top = realpathSync(folder)
-    if (!statSync(top).isDirectory() || topOf(top) !== top || tieOf(top) === 'elsewhere') return
-    const layout = gitLayout(top)
-    if (layout === undefined) return
+    const checkout = repositoryRoot(folder)
+    if (checkout === undefined) return
+    const { top, common } = checkout
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
     const read = (...args: string[]) => execFileSync(gitBinary(), args, {
       cwd: top, env, encoding: 'utf8', timeout: 2_000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
@@ -725,10 +724,39 @@ export function folderRepository(folder: string): { origin: string; common: stri
     if (realpathSync(read('rev-parse', '--show-toplevel')) !== top) return
     const url = read('config', '--local', '--includes', '--get', 'remote.origin.url')
     if (!url) return
-    const address = originAddress(url, top)
-    if (address === undefined) return
-    const origin = address.repo === undefined ? address.url : 'github.com/' + address.repo.toLowerCase()
-    return { origin: createHash('sha256').update(origin).digest('hex'), common: layout.common }
+    const origin = originFingerprint(url, top)
+    if (origin !== undefined) return { origin, common }
+  } catch { // Silent: inaccessible folders and unreadable Git metadata are treated as unready.
+    return undefined
+  }
+}
+
+function repositoryRoot(folder: string): { top: string; common: string } | undefined {
+  const top = realpathSync(folder)
+  if (!statSync(top).isDirectory() || topOf(top) !== top || tieOf(top) === 'elsewhere') return
+  const layout = gitLayout(top)
+  if (layout !== undefined) return { top, common: layout.common }
+}
+
+function originFingerprint(url: string, top: string): string | undefined {
+  const address = originAddress(url, top)
+  if (address === undefined) return
+  const origin = address.repo === undefined ? address.url : 'github.com/' + address.repo.toLowerCase()
+  return createHash('sha256').update(origin).digest('hex')
+}
+
+/** Verify an origin in the background for status reporting. */
+export async function checkFolderOrigin(folder: string, signal: AbortSignal): Promise<string | undefined> {
+  try {
+    const checkout = repositoryRoot(folder)
+    if (checkout === undefined || signal.aborted) return
+    const { top } = checkout
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+    const read = (args: string[]) => run(gitBinary(), args, top, 2_000, env, signal, 64 * 1024)
+    const root = await read(['rev-parse', '--show-toplevel'])
+    if (root.code !== 0 || realpathSync(root.stdout.trim()) !== top) return
+    const url = await read(['config', '--local', '--includes', '--get', 'remote.origin.url'])
+    if (url.code === 0 && url.stdout.trim()) return originFingerprint(url.stdout.trim(), top)
   } catch { // Silent: inaccessible folders and unreadable Git metadata are treated as unready.
     return undefined
   }
