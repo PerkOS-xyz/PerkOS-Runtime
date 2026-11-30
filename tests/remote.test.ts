@@ -265,7 +265,7 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
-  it('cancels a reach request when its socket closes even if the link has another open socket', async () => {
+  it('lets another socket ask for confirmation before a disconnected request’s dialog returns', async () => {
     const { peer, call, socket, connect, confirm, decisions, project } = await reachFixture()
     const { call: otherCall } = await connect(peer.token)
     void call('projects.setAccess', [project.id, 'full'])
@@ -273,10 +273,11 @@ describe('remote access', () => {
 
     socket.close()
     await vi.waitFor(() => expect(confirm.mock.calls[0]?.[1].aborted).toBe(true))
-    decisions[0]!(true)
 
     const pending = otherCall('projects.setAccess', [project.id, 'full'])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    decisions[0]!(true)
+    await new Promise<void>(resolve => setImmediate(resolve))
     expect(ctx.projects.project(project.id)?.access).toBeUndefined()
     decisions[1]!(true)
     expect(await pending).toHaveProperty('result')

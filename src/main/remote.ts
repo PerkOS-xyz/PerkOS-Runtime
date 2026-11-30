@@ -10,6 +10,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { addAbortListener } from 'node:events'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
@@ -794,7 +795,10 @@ export class RemoteAccess {
     const answer = this.reachQueue.then(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
-      const approved = await confirm({ computer, change }, signal)
+      let dismiss!: (approved: boolean) => void
+      const cancelled = new Promise<boolean>(resolve => { dismiss = resolve })
+      using abort = addAbortListener(signal, () => dismiss(false))
+      const approved = await Promise.race([confirm({ computer, change }, signal), cancelled])
       if (signal.aborted || !approved) throw new Error('The affected computer did not approve the change.')
       currentDevice()
     }).finally(() => { this.reachRequests -= 1 })
