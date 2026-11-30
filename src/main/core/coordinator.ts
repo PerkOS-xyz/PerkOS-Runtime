@@ -30,6 +30,7 @@ import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinki
 import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { sparkyChatId } from '../../shared/chats'
 import { settledBy } from '../../shared/sparky-notes'
+import { canOfferDropWait, stoppedTaskWaiters } from '../../shared/needs-you'
 import { initiatorText, type Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
@@ -130,7 +131,8 @@ function readAction(value: unknown): CoordinationAction | undefined {
     }
   }
   const parentId = field(value, 'parentId')
-  if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
+  const blockerId = field(value, 'blockerId')
+  if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId, ...(typeof blockerId === 'string' && { blockerId }) }
   return undefined
 }
 
@@ -280,7 +282,9 @@ export class Coordinator extends Service {
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global' && (touched === undefined || touched.some(field => field.entity === 'node' && field.field === 'reachable'))) refreshEscalations()
       const projectId = scopeProject(scope)
-      if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
+      if (projectId === undefined || (touched && !this.escalationWakes.has(projectId)
+        && !touched.some(field => field.entity === MESSAGE || field.entity === LEAD))
+        || this.ctx.projects.project(projectId) === undefined) return
       this.publish(projectId)
     })
     ctx.on('nodes/changed', refreshEscalations)
@@ -298,8 +302,10 @@ export class Coordinator extends Service {
       }
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
+      const scope = projectScope(projectId)
+      const generation = ctx.oplog.scopeGeneration(scope)
       this.escalate(projectId, tasks)
-      this.finishSplits(projectId)
+      this.finishSplits(projectId, ctx.oplog.scopeGeneration(scope) === generation ? tasks : undefined)
       this.settle(projectId)
     })
     ctx.on('runtimes/changed', statuses => {
@@ -506,8 +512,18 @@ export class Coordinator extends Service {
         this.close(projectId, proposal.id, 'Rule proposal dismissed.')
         settled += 1
       }
+      let waiters: ReturnType<typeof stoppedTaskWaiters> | undefined
       for (const message of this.messages(projectId)) {
         let answer = settledBy(message, id => this.ctx.projects.task(id, projectId))
+        if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
+          const { parentId, blockerId } = message.action
+          const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
+          const parent = this.ctx.projects.task(parentId, projectId)
+          waiters ??= stoppedTaskWaiters(this.ctx.projects.board(projectId))
+          if (task === undefined || parent === undefined || !canOfferDropWait(task, parent, blockerId, waiters.get(blockerId))) {
+            answer = 'This wait no longer matches the offer.'
+          }
+        }
         if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
           && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
           const task = this.ctx.projects.task(message.taskId, projectId)
@@ -537,18 +553,19 @@ export class Coordinator extends Service {
    * that owns each. One finished may finish the one it was a part of.
    * @returns how many it finished.
    */
-  finishSplits(projectId: string): number {
+  finishSplits(projectId: string, board?: Task[]): number {
     // Finishing one changes the board, which asks again: the loop below already looks again.
     if (this.finishing || this.ctx.get('brakes')?.stopped === true) return 0
     this.finishing = true
     let finished = 0
     try {
       while (finished < 50) {
-        const next = finishedSplits(this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
+        const next = finishedSplits(board ?? this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
         if (next === undefined) break
         const started = performance.now()
         const parts = next.parts.map(part => part.code ?? part.name).join(', ')
         this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
+        board = undefined
         finished += 1
         this.ctx.get('log')?.write('info', 'repair.split_done', { ...taskJournal(next.task), msg: `Done through its parts: ${parts}`, data: { durationMs: Math.round(performance.now() - started) } })
       }
@@ -625,9 +642,14 @@ export class Coordinator extends Service {
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
     const scope = projectScope(projectId)
     if (message.action.kind === 'drop-wait') {
-      const parentId = message.action.parentId
-      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
+      const { parentId, blockerId } = message.action
       const parent = this.ctx.projects.task(parentId, projectId)
+      if (blockerId !== undefined && (parent === undefined
+        || !canOfferDropWait(task, parent, blockerId, stoppedTaskWaiters(this.ctx.projects.board(projectId)).get(blockerId)))) {
+        this.close(projectId, messageId, 'This wait no longer matches the offer.', by)
+        return
+      }
+      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, settledBy: initiatorText(by ?? { kind: 'person' }), answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }

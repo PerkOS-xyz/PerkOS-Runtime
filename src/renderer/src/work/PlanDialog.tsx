@@ -147,7 +147,9 @@ export function PlanDialog({ project, agents, crews, board, onClose }: { project
                       {task.prompt !== '' && <span className="plan-prompt">{task.prompt}</span>}
                       {(task.files?.length ?? 0) > 0 && <span className="plan-prompt"><b>Files</b> {task.files?.join(', ')}</span>}
                       {task.acceptance !== '' && <span className="plan-done"><b>Done when</b> {task.acceptance}</span>}
-                      {after.length > 0 && <span className="plan-after">After {after.map(each => `${tasks.indexOf(each) + 1}. ${each.name}`).join(', ')}</span>}
+                      {after.length > 0 && <span className="plan-after">{task.waitReasons === undefined
+                        ? 'After ' + after.map(each => `${tasks.indexOf(each) + 1}. ${each.name}`).join(', ')
+                        : after.map(each => task.waitReasons?.[each.id] ?? `After ${each.name}`).join(' ')}</span>}
                     </span>
                     <span className="plan-meta">
                       <span className="plan-assign">

@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { gitDefaultComparisonBase, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { gitDefaultComparisonBase, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 import { fileBox } from '../src/main/core/file-box'
 
 let seed: string
@@ -267,5 +267,20 @@ describe('worktrees', () => {
     const second = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'b', shortId: '2' })
     await worktreeRemove({ repoPath: repo, worktreePath: second.worktreePath, branch: second.branch, deleteBranch: true })
     expect(sh(repo, 'branch', '--list', second.branch)).toBe('')
+  })
+
+  it('keeps a merged task branch when its tip moves during cleanup', async () => {
+    const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1' })
+    await expect(worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath, beforeRemove: async () => false })).resolves.toBe(false)
+    expect(existsSync(first.worktreePath)).toBe(true)
+    await worktreeRemove({ repoPath: repo, worktreePath: first.worktreePath })
+    commit(repo, 'local.md')
+    const local = sh(repo, 'rev-parse', 'HEAD')
+    let checks = 0
+    await expect(removeMergedTaskBranch(repo, first.branch, first.startCommit, () => {
+      if (++checks === 2) sh(repo, 'update-ref', `refs/heads/${first.branch}`, local)
+      return true
+    })).rejects.toThrow()
+    expect(sh(repo, 'rev-parse', first.branch)).toBe(local)
   })
 })

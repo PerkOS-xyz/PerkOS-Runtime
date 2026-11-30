@@ -391,17 +391,31 @@ it('journals a move once and leaves the board and shared log unchanged over ten 
   expect(write).not.toHaveBeenCalled()
 })
 
-it('drops four-second answers, reports the second miss once, and resets on recovery', async () => {
+it('accepts status that arrives after a short main-thread pause', async () => {
+  chooseRouter()
+  fullOwner()
+  task()
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => {
+    await new Promise(resolve => setTimeout(resolve, 5_100))
+    return status()
+  })
+  await advance(5_400)
+  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 5_100, unanswered: [] })
+  expect(lines('router.would_move')).toHaveLength(1)
+  expect(lines('router.unreachable')).toHaveLength(0)
+})
+
+it('drops answers beyond the lag allowance, reports the second miss once, and resets on recovery', async () => {
   chooseRouter()
   fullOwner()
   task()
   const late = async () => {
-    await new Promise(resolve => setTimeout(resolve, 4_000))
+    await new Promise(resolve => setTimeout(resolve, 10_000))
     return status()
   }
   const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(late)
-  await advance(3_300)
-  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 3_000, unanswered: [remote] })
+  await advance(9_300)
+  expect(ctx.router.overview().lastLook).toMatchObject({ durationMs: 9_000, unanswered: [remote] })
   expect(ctx.router.overview().statuses[remote]).toBeUndefined()
   expect(ctx.router.overview().projects[0]?.whyNot[remote]).toBe('not answering')
   expect(lines('router.unreachable')).toHaveLength(0)
@@ -629,7 +643,7 @@ it('journals a refusal once and leaves the task alone for five minutes', async (
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(waiting.ownerNode)
 })
 
-it('times out a silent remote owner after three seconds', async () => {
+it('times out a silent remote owner after the lag allowance', async () => {
   chooseRouter(true)
   const waiting = task(remote)
   const local = ctx.router.status.bind(ctx.router)
@@ -641,7 +655,7 @@ it('times out a silent remote owner after three seconds', async () => {
     if (method === 'router.status') return { ...status(), working: 1 }
     return new Promise(() => {})
   })
-  await advance(3_299)
+  await advance(9_299)
   expect(lines('router.move_refused')).toEqual([])
   await advance(1)
   expect(lines('router.move_refused')).toMatchObject([{
@@ -806,11 +820,11 @@ it('drops decisions from a slow look', async () => {
   task()
   const local = ctx.router.status.bind(ctx.router)
   vi.spyOn(ctx.router, 'status').mockImplementation(() => {
-    vi.setSystemTime(Date.now() + 5_001)
+    vi.setSystemTime(Date.now() + 11_001)
     return local()
   })
   vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
   await advance(300)
-  expect(entries).toMatchObject([{ event: 'router.slow', data: { durationMs: 5_001 } }])
+  expect(entries).toMatchObject([{ event: 'router.slow', data: { durationMs: 11_001 } }])
   expect(ctx.router.overview().lastLook).toBeUndefined()
 })

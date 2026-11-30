@@ -18,6 +18,7 @@ import { networkInterfaces, platform } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
+import { heartbeatExpired } from '../shared/linked-timeout'
 import { BOARD_VERSION } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
@@ -112,6 +113,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 }
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
+type WatchedSocket = WebSocket & { deviceId?: string; pingAt?: number; tls?: boolean }
 /** How long a device's terminals and session outlive its last connection. */
 const SESSION_GRACE_MS = 5 * 60_000
 
@@ -259,7 +261,8 @@ export class RemoteAccess {
   private readonly servers = new Set<Server>()
   private readonly tlsConnections = new Set<Socket>()
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
-  private readonly sockets = new WebSocketServer({ noServer: true })
+  // Let other links and timers run between frames in a burst of synchronous RPCs.
+  private readonly sockets = new WebSocketServer({ noServer: true, allowSynchronousEvents: false })
   private readonly online = new Map<string, number>()
   private readonly computerLastHeard = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
@@ -464,7 +467,8 @@ export class RemoteAccess {
     if (this.listeners.size > 0) this.reserveSequence()
     let encodedFull: string | undefined
     let encodedDelta: string | undefined
-    const encode = (deltas: boolean): string => deltas && snapshot !== undefined
+    // A device renders another computer's board from the whole board NodeLink rebuilt, never from its changes.
+    const encode = (deltas: boolean): string => deltas && snapshot !== undefined && event.type !== 'node/event'
       ? (encodedDelta ??= JSON.stringify({ seq, event }))
       : (encodedFull ??= JSON.stringify({ seq, event: full }))
     for (const listener of this.listeners) listener(encode, full, seq)
@@ -1236,7 +1240,12 @@ export class RemoteAccess {
         this.server = plain
       }
       this.problem = undefined
-      this.ticker = setInterval(() => this.tick(), TICK_MS)
+      let tickedAt = performance.now()
+      this.ticker = setInterval(() => {
+        const now = performance.now()
+        this.tick(now, now - tickedAt - TICK_MS)
+        tickedAt = now
+      }, TICK_MS)
       this.ticker.unref()
       this.hardwarePorts = undefined
       if (platform() === 'darwin') {
@@ -1269,19 +1278,22 @@ export class RemoteAccess {
   }
 
   /** Tell every device the stream is alive, and end sockets that stopped answering pings. */
-  private tick(): void {
-    this.invitations.expire()
-    this.linkEnds.active()
+  private tick(now: number, lag: number): void {
     for (const client of this.sockets.clients) {
-      const watched = client as WebSocket & { alive?: boolean }
-      if (watched.alive === false) {
+      const watched = client as WatchedSocket
+      if (watched.readyState !== watched.OPEN) continue
+      if (watched.pingAt !== undefined && heartbeatExpired(now - watched.pingAt, TICK_MS, lag)) {
         this.terminate(watched, 'silence')
         continue
       }
-      watched.alive = false
-      watched.ping()
-      if (client.readyState === client.OPEN) client.send(JSON.stringify({ tick: this.seq }))
+      if (watched.pingAt === undefined) {
+        watched.pingAt = now
+        watched.ping()
+      }
+      watched.send(JSON.stringify({ tick: this.seq }))
     }
+    this.invitations.expire()
+    this.linkEnds.active()
   }
 
   private terminate(client: WebSocket, reason: LinkEnd): void {
@@ -1451,9 +1463,8 @@ export class RemoteAccess {
   }
 
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, tls: boolean, address?: string): void {
-    const watched = client as WebSocket & { deviceId?: string; alive?: boolean; tls?: boolean }
+    const watched = client as WatchedSocket
     watched.deviceId = deviceId
-    watched.alive = true
     watched.tls = tls
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId)
@@ -1463,7 +1474,7 @@ export class RemoteAccess {
     // A computer let in by the account just connected: is it still in the account?
     if (device?.account !== undefined) void this.ctx.get('account')?.checkLinks(true)
     client.on('pong', () => {
-      watched.alive = true
+      watched.pingAt = undefined
       heard()
     })
     this.online.set(deviceId, (this.online.get(deviceId) ?? 0) + 1)

@@ -360,8 +360,8 @@ describe('approving work done in a repository', () => {
       async view(_folder, ref) {
         const state = states.get(ref)
         const folder = opened[Number(ref.split('/').pop()) - 1]?.folder
-        const headRefOid = state === 'MERGED' && folder ? git(folder, 'rev-parse', 'HEAD') : undefined
-        return state === undefined ? undefined : { number: Number(ref.split('/').pop()), url: ref, state, title: '', headRefOid }
+        const headRefOid = state === 'MERGED' && folder && existsSync(folder) ? git(folder, 'rev-parse', 'HEAD') : undefined
+        return state === undefined ? undefined : { number: Number(ref.split('/').pop()), url: ref, state, title: '', headRefOid, baseRefName: 'main' }
       },
     }
     const prompts: string[] = []
@@ -459,17 +459,20 @@ describe('approving work done in a repository', () => {
       expect(git(origin, 'rev-parse', branch)).toBe(git(worktree, 'rev-parse', 'HEAD'))
       expect(git(origin, 'rev-list', '--count', `main..${branch}`)).toBe('2')
 
-      // Open: nothing changes. Merged: Done, and the working copy goes while the branch stays.
+      // A merged pull request reaches Done and keeps its checkout through the grace period.
       expect(await ctx.work.checkMerges()).toBe(0)
       states.set('https://github.com/perkos-test/cafe/pull/1', 'MERGED')
       expect(await ctx.work.checkMerges()).toBe(1)
       const merged = ctx.projects.task(menu)
       expect(merged).toMatchObject({ status: 'Done', branch })
       expect(merged?.dispatchState).toBeUndefined()
-      expect(merged?.worktree).toBeUndefined()
+      expect(merged?.worktree).toBe(worktree)
       expect(merged?.proof?.map(each => each.label)).toEqual(['Tests', 'Pull request #1', 'Merged'])
-      expect(existsSync(worktree)).toBe(false)
+      expect(existsSync(worktree)).toBe(true)
       expect(git(repo, 'branch', '--list', branch)).toContain(branch)
+      expect(await ctx.work.tidy(Date.now() + 24 * 60 * 60_000)).toBe(1)
+      expect(existsSync(worktree)).toBe(false)
+      expect(git(repo, 'branch', '--list', branch)).toBe('')
 
       // A pull request closed without merging goes back to the person's review.
       const sign = await run('Paint the sign')

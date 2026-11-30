@@ -92,6 +92,19 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it('reads each board once during a pass with no pin returns', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Waiting board' })
+    ctx.projects.createTask({ projectId: project.id, name: 'Unassigned task' })
+    ctx.projects.setAutoRun(project.id, true)
+    await ctx.work.reviewTasks()
+    const board = vi.spyOn(ctx.projects, 'board')
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(board).toHaveBeenCalledExactlyOnceWith(project.id)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('leaves a task assigned on a blank project waiting until a repository is selected', async () => {
   const ctx = await core()
   try {
