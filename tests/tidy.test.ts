@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -10,8 +10,9 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { findCli } from '../src/main/core/cli'
+import { projectWorktreeRoots } from '../src/main/core/git'
 import { Log } from '../src/main/core/log'
-import { removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
+import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { createApi } from '../src/main/api'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
@@ -43,6 +44,9 @@ it('lets a folder go once its task is over, and a branch only when its work was 
   // A deleted task: the folder goes once it has been still for a while, the branch never.
   expect(leftover(undefined, now, now - 60_000)).toBe('keep')
   expect(leftover(undefined, now, 0)).toBe('folder')
+  expect(leftover(undefined, now, now + 1, 0)).toBe('folder')
+  expect(leftover({ ...done, updatedAt: now }, now, 0, 0)).toBe('folder')
+  expect(leftover({ status: 'Review', updatedAt: now }, now, 0, 0)).toBe('keep')
 })
 
 it('removes published finished and deleted folders and keeps unpublished, dirty, and active work', async () => {
@@ -201,6 +205,18 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
     expect(retained).toContainEqual(expect.objectContaining({ taskCode: ignored!.code, msg: expect.stringContaining('ignored files') }))
     expect(retained).toContainEqual(expect.objectContaining({ taskCode: hidden!.code, msg: expect.stringContaining('skip checking some tracked files') }))
     expect(await ctx.work.tidy(time + 2 * WEEK)).toBe(0)
+
+    complete(going!.id)
+    ctx.projects.removeTask(sentBack!.id)
+    expect(await ctx.work.tidy()).toBe(0)
+    await api['projects.update']!(project.id, { cleanupFinishedTasks: false })
+    expect(await ctx.work.tidyForDisk()).toBe(0)
+    await api['projects.update']!(project.id, { cleanupFinishedTasks: true })
+    expect(await ctx.work.tidyForDisk()).toBe(2)
+    expect(existsSync(going!.worktree!)).toBe(false)
+    expect(existsSync(sentBack!.worktree!)).toBe(false)
+    expect(existsSync(running!.worktree!)).toBe(true)
+    expect(existsSync(staged!.worktree!)).toBe(true)
   } finally {
     await ctx.fiber.dispose()
     if (originalPath === undefined) delete process.env.PATH
@@ -209,6 +225,35 @@ it('removes published finished and deleted folders and keeps unpublished, dirty,
     delete process.env.PERKOS_TIDY_LISTINGS
   }
 }, 60_000)
+
+it('measures the app’s task folders, SQLite files, backups and temporary copies', async () => {
+  const data = join(dataDir, 'app')
+  mkdirSync(data)
+  const root = join(dataDir, 'tmp')
+  const [worktrees, legacy] = projectWorktreeRoots(data, 'project')
+  const backups = join(data, 'backups')
+  const copy = join(root, 'perkos-merge-peer-ABC123')
+  for (const dir of [worktrees, legacy, backups, copy]) mkdirSync(dir, { recursive: true })
+  const bytes = Buffer.alloc(4096, 1)
+  const empty = await readDiskUsage(data, root)
+  writeFileSync(join(worktrees, 'task'), bytes)
+  writeFileSync(join(legacy, 'old-task'), bytes)
+  writeFileSync(join(data, 'perkos.db'), bytes)
+  writeFileSync(join(data, 'perkos.db-wal'), bytes)
+  writeFileSync(join(backups, 'snapshot.db'), bytes)
+  writeFileSync(join(copy, 'checkout'), bytes)
+  const usage = await readDiskUsage(data, root)
+  expect(usage.worktreesBytes - empty.worktreesBytes).toBeGreaterThanOrEqual(8192)
+  expect(usage.databaseBytes).toBeGreaterThanOrEqual(8192)
+  expect(usage.backupsBytes).toBeGreaterThanOrEqual(4096)
+  expect(usage.temporaryBytes).toBeGreaterThanOrEqual(4096)
+
+  linkSync(join(worktrees, 'task'), join(legacy, 'same-file'))
+  writeFileSync(join(root, 'other-program'), Buffer.alloc(1024 ** 2, 1))
+  const alias = join(dataDir, 'alias')
+  symlinkSync(data, alias, 'junction')
+  expect(await readDiskUsage(alias, root)).toEqual(usage)
+})
 
 it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {
   const ctx = new Context()

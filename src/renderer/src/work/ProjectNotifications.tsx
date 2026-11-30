@@ -1,18 +1,57 @@
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Bell } from 'lucide-react'
 import { isTaskStopProposal, sparkyChatId } from '../../../shared/chats'
-import type { ChatMessage, MergeStall } from '../../../shared/contract'
+import type { ChatMessage, DiskAlert, MergeStall } from '../../../shared/contract'
 import { ProposalCard } from '../chat/ProposalCard'
 import { atTheWindow } from './SparkyCards'
 import { SparkyNotes } from './SparkyNotes'
 
-export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+type ComputerAlert = { id: string; text: string }
+
+export function useDiskAlerts(): ComputerAlert[] {
+  const [alerts, setAlerts] = useState<DiskAlert[]>([])
+  useEffect(() => {
+    if (!window.perkos?.health?.disk) return
+    let current = true
+    const off = window.perkos.onEvent(event => {
+      if (event.type !== 'health/disk') return
+      current = false
+      setAlerts(event.alerts)
+    })
+    // Silent: A connected window can still receive disk alerts if the initial read fails.
+    void window.perkos.health.disk().then(alerts => {
+      if (current) setAlerts(alerts)
+    }).catch(() => undefined)
+    return () => { current = false; off() }
+  }, [])
+  return alerts.map(({ nodeId, text }) => ({ id: 'disk:' + nodeId, text }))
+}
+
+function ComputerAlerts({ alerts, onOpen }: { alerts: readonly ComputerAlert[]; onOpen: (() => void) | undefined }) {
+  return <section aria-label="Computers">
+    <div className="project-notifications-row-title project-notifications-computers-title">
+      <strong>Computers</strong><span className="sparky-notes-count">{alerts.length}</span>
+    </div>
+    <ul className="project-notifications-computers-list">
+      {alerts.map(({ id, text }) => <li key={id}>{onOpen === undefined
+        ? <span className="project-notifications-row-alert">{text}</span>
+        : <button type="button" className="ghost project-notifications-row" onClick={onOpen}>
+          <span className="project-notifications-row-alert">{text}</span>
+        </button>}
+      </li>)}
+    </ul>
+  </section>
+}
+
+export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComputers, mergeStall, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
   mergeStall?: MergeStall | undefined
+  onOpenComputers?: (() => void) | undefined
   count: number
   open: boolean
   onToggle: (open: boolean) => void
 }) {
   const { projectId, tasks } = notes
+  const diskAlerts = useDiskAlerts()
   const [proposals, setProposals] = useState<ChatMessage[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
@@ -58,7 +97,8 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
       setBusy(false)
     }
   }
-  return <Notifications count={count + proposals.length} label="Project notifications" open={open} onToggle={onToggle}>
+  return <Notifications count={count + proposals.length + diskAlerts.length} label="Project notifications" open={open} onToggle={onToggle}>
+    {open && diskAlerts.length > 0 && <ComputerAlerts alerts={diskAlerts} onOpen={onOpenComputers === undefined ? undefined : () => { onToggle(false); onOpenComputers() }} />}
     {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
       {proposals.length > 0 && <header>
         <strong>Sparky proposals</strong>
@@ -74,36 +114,23 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, mergeStall
       <header><strong>Merge turn stalled</strong></header>
       <p>{mergeStall.text}</p>
     </section>}
-    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
+    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined || diskAlerts.length > 0} onOpen={task => { onToggle(false); onOpen(task) }} />
   </Notifications>
 }
 
 export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpenComputers }: {
   groups: { projectId: string; name: string; alerts: { id: string; text: string }[] }[]
-  computerAlerts: ReadonlySet<string>
+  computerAlerts: readonly ComputerAlert[]
   onOpen: (projectId: string) => void
   onOpenComputers: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const count = groups.reduce((total, group) => total + group.alerts.length, computerAlerts.size)
+  const count = groups.reduce((total, group) => total + group.alerts.length, computerAlerts.length)
   return <Notifications count={count} label="Notifications across projects" open={open} onToggle={setOpen}>
     {open && (count === 0
       ? <p className="sparky-notes-empty">No project alerts need you.</p>
       : <ul className="project-notifications-list">
-        {computerAlerts.size > 0 && <li>
-          <section aria-label="Computers">
-            <div className="project-notifications-row-title project-notifications-computers-title">
-              <strong>Computers</strong><span className="sparky-notes-count">{computerAlerts.size}</span>
-            </div>
-            <ul className="project-notifications-computers-list">
-              {Array.from(computerAlerts, text => <li key={text}>
-                <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpenComputers() }}>
-                  <span className="project-notifications-row-alert">{text}</span>
-                </button>
-              </li>)}
-            </ul>
-          </section>
-        </li>}
+        {computerAlerts.length > 0 && <li><ComputerAlerts alerts={computerAlerts} onOpen={() => { setOpen(false); onOpenComputers() }} /></li>}
         {groups.map(({ projectId, name, alerts }) => <li key={projectId}>
           <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(projectId) }}>
             <span className="project-notifications-row-title"><strong>{name}</strong><span className="sparky-notes-count">{alerts.length}</span></span>

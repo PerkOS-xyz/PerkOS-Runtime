@@ -3,7 +3,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { join } from 'node:path'
-import type { CoordinationMessage, Project, Task } from '../shared/contract'
+import type { CoordinationMessage, DiskAlert, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou, waitingTasksLine } from '../shared/needs-you'
 import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, reviewExit } from '../shared/review-exits'
@@ -14,6 +14,7 @@ import type { CoordinationMessageView } from './core/coordinator'
 import { field } from './core/json'
 import { journalSummary } from './core/log'
 import type {} from './core/nodes'
+import type {} from './core/health'
 import type {} from './core/profile'
 import type {} from './core/projects'
 import { listenBoard } from './core/board-queue'
@@ -45,20 +46,20 @@ export function saveNoticeWebhookUrl(dataDir: string, url: string | null): void 
   writeJson(join(dataDir, 'notice-webhook.json'), { url })
 }
 
-/** Send one POST when a stop first appears in the core's board, including when no window is open. */
+/** Send webhooks for new task stops and disk warnings, even with no window open. */
 export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
   const self = ctx.nodes.self()
   const stopped = new Map<string, Map<string, string>>()
+  const disks = new DiskNotices()
   const lifetime = new AbortController()
   let url = noticeWebhookUrl(dataDir)
 
-  const post = async (destination: string, task: Task, cause: string, action: string): Promise<void> => {
-    const taskCode = task.code ?? task.id
-    let failure = 'Could not deliver the task notice.'
+  const post = async (destination: string, payload: { cause: string; action: string } & ({ taskCode: string } | { nodeId: string; level: DiskAlert['level'] }), task?: Task): Promise<void> => {
+    let failure = task === undefined ? 'Could not deliver the disk notice.' : 'Could not deliver the task notice.'
     try {
       const response = await fetch(destination, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
-        body: JSON.stringify({ taskCode, cause: journalSummary(cause.replace(/\s+/g, ' ').trim()), action }),
+        body: JSON.stringify({ ...payload, cause: journalSummary(payload.cause.replace(/\s+/g, ' ').trim()) }),
         signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]),
       })
       await response.body?.cancel()
@@ -66,7 +67,7 @@ export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
       failure = `The notice webhook returned HTTP ${response.status}.`
     } catch { /* Transport errors can contain the destination URL. */ }
     if (!lifetime.signal.aborted) ctx.get('log')?.error('app.notify', 'notice webhook', new Error(failure), {
-      expected: true, projectId: task.projectId, taskId: task.id, taskCode,
+      expected: true, ...(task === undefined ? {} : { projectId: task.projectId, taskId: task.id, taskCode: task.code ?? task.id }),
     })
   }
 
@@ -102,14 +103,22 @@ export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
         : mergeState === 'ready' ? 'Open the task in PerkOS to merge it.'
         : mergeWait || task.conflicts?.length ? 'Open the task in PerkOS to resolve the stop.'
         : 'Review the task in PerkOS.'
-      void post(url, task, cause, action)
+      void post(url, { taskCode: task.code ?? task.id, cause, action }, task)
     }
   }
   const seed = (): void => {
     if (url !== null) for (const project of ctx.projects.list()) look(project, ctx.projects.board(project.id), true)
   }
+  const tellDisk = (alerts: readonly DiskAlert[]): void => {
+    if (url === null) return
+    for (const { nodeId, level, text } of disks.fresh(alerts, ctx.profile.noticePrefs().disk)) {
+      void post(url, { nodeId, level, cause: text, action: 'Open Activity, then Health to see what can be cleaned. Free space on the affected computer.' })
+    }
+  }
   seed()
   ctx.effect(() => {
+    const offDisk = ctx.on('health/disk', tellDisk)
+    tellDisk(ctx.get('health')?.diskAlerts() ?? [])
     const offBoard = listenBoard(ctx, 'notices', { tasks: true, reviews: true, messages: true, 'merge-requests': true }, 10_000, batch => {
       if (url === null) return
       for (const { projectId } of batch) {
@@ -123,10 +132,15 @@ export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
     const offPrefs = ctx.on('notices/prefs', () => {
       const previous = url
       url = noticeWebhookUrl(dataDir)
-      if (url === null) stopped.clear()
-      else if (previous === null) seed()
+      if (url === null) {
+        stopped.clear()
+        disks.fresh([], false)
+      } else {
+        if (previous === null) seed()
+        tellDisk(ctx.get('health')?.diskAlerts() ?? [])
+      }
     })
-    return () => { offBoard(); offProjects(); offPrefs(); lifetime.abort() }
+    return () => { offBoard(); offProjects(); offPrefs(); offDisk(); lifetime.abort() }
   })
 }
 
@@ -205,6 +219,21 @@ export class Told {
   /** Forget a key, so the same thing waiting again is told again. */
   forget(key: string): void {
     this.keys.delete(key)
+  }
+}
+
+/** One system notice per low-space episode, with another when starts are paused. */
+export class DiskNotices {
+  private readonly told = new Map<string, DiskAlert['level']>()
+
+  fresh(alerts: readonly DiskAlert[], enabled: boolean): DiskAlert[] {
+    for (const id of this.told.keys()) if (!alerts.some(alert => alert.nodeId === id)) this.told.delete(id)
+    if (!enabled) return []
+    return alerts.filter(alert => {
+      const before = this.told.get(alert.nodeId)
+      this.told.set(alert.nodeId, alert.level)
+      return before === undefined || (before === 'warning' && alert.level === 'critical')
+    })
   }
 }
 
