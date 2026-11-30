@@ -16,6 +16,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import type { BoardPass, PassWrite } from './projects'
 import { setTimeout as delay } from 'node:timers/promises'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
@@ -344,71 +345,82 @@ export class Health extends Service {
     this.watching = true
     try {
       await this.ready
-      this.watchReviewers(now)
-      const self = cleanUpdateError(this.ctx.nodes.self())
-      const nodes = this.ctx.nodes.list().map(cleanUpdateError)
-      const linked = new Set(nodes.map(node => node.id))
-      let unlinked = false
-      for (const id of this.disks.keys()) {
-        if (id !== self.id && !linked.has(id)) unlinked = this.disks.delete(id) || unlinked
-      }
-      if (unlinked) this.ctx.emit('health/disk', this.diskAlerts())
-      const projects = this.ctx.projects.list()
-      const boards = projects.map(project => this.ctx.projects.board(project.id))
-      const newer = nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
-      if (newer) {
-        const saved = projects.flatMap(project => this.ctx.oplog.list(projectScope(project.id), 'computer-watch')).find(record => record.id === self.id)?.fields['behindSince']
-        this.behindSince ??= typeof saved === 'number' ? saved : now
-      } else this.behindSince = undefined
-      for (const project of projects) {
-        const scope = projectScope(project.id)
-        const before = this.ctx.oplog.get(scope, 'computer-watch', self.id)
-        if (before?.['behindSince'] !== (this.behindSince ?? null)) this.ctx.oplog.write(scope, 'computer-watch', self.id, { behindSince: this.behindSince ?? null })
-      }
-      const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
-      const memory = this.appMemory.read(now)
-      const [, , view] = await Promise.all([
-        this.watchRouters(projects, nodes, now),
-        Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
-          const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
-          samples[node.id] = load.series
-        })),
-        memory.warnings.length === 0 ? undefined : this.readMemoryView(),
-      ])
-      const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
-      const computers = [self, ...nodes]
-      for (const problem of computerProblems(watched, nodes, boards, samples, now, memory.warnings, view)) {
-        let text = problem.text
-        if (problem.kind === 'update-failed') {
-          const output = computers.find(node => node.id === problem.nodeId)?.updateError?.split('\n').slice(1).join('\n')
-          const versions = computers.map(node => `- ${node.name} · ${formatBuildVersion(node.version)} · ${updateSummary(node)}`).sort()
-          text = [text, output && `Failure details\n${output}`, ['Computers and their last update results', ...versions].join('\n')].filter(Boolean).join('\n\n')
-        }
-        this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, text, problem.action, problem.nodeId)
-      }
-      for (const process of memory.recovered) {
-        this.over('app-memory', `${self.id}:${process}`, self.id, `The ${process} process's memory use came down.`)
-      }
-      for (const node of nodes) {
-        if (node.state !== 'online') { this.answering.delete(node.id); continue }
-        if (!this.answering.has(node.id)) this.answering.set(node.id, now)
-        if (now - this.answering.get(node.id)! >= 5 * 60_000) this.over('offline', `${node.id}:offline`, node.id)
-      }
-      this.over('behind', `${self.id}:failed`)
-      if (!newer) for (const cause of ['off', 'blocked', 'overdue']) this.over('behind', `${self.id}:${cause}`)
-      for (const node of [{ ...self, state: 'online' }, ...nodes]) {
-        if (!node.updateError && node.state === 'online') {
-          this.over('update-failed', `${node.id}:update-failed`, node.id, 'The update failure cleared.')
-        }
-        const series = samples[node.id] ?? []
-        const disk = series.at(-1)
-        if (disk?.diskFreeBytes !== undefined) {
-          if (node.id !== self.id) this.observeDisk(node, disk)
-          this.over('low-disk', `${node.id}:low-disk`, node.id, 'Disk space is now monitored in Activity under Health.')
-        }
-        if (cpuWindow(series, now, 5, cpu => cpu < 50)) this.over('busy', `${node.id}:busy`, node.id)
-      }
+      await this.ctx.projects.batchBoardChanges(() => this.checkComputers(now))
     } finally { this.watching = false }
+  }
+
+  private async checkComputers(now: number): Promise<void> {
+    const snapshot = this.ctx.projects.boardSnapshot()
+    const writes: PassWrite[] = []
+    const over = (rule: string, cause: string, nodeId?: string, answer?: string) => this.over(rule, cause, nodeId, answer, snapshot)
+    this.watchReviewers(now, snapshot)
+    const self = cleanUpdateError(this.ctx.nodes.self())
+    const nodes = this.ctx.nodes.list().map(cleanUpdateError)
+    const entries = [...snapshot.values()]
+    const projects = entries.map(({ project }) => project)
+    const boards = entries.map(({ tasks }) => tasks)
+    const newer = nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
+    if (newer) {
+      const saved = projects.flatMap(project => this.ctx.oplog.list(projectScope(project.id), 'computer-watch')).find(record => record.id === self.id)?.fields['behindSince']
+      this.behindSince ??= typeof saved === 'number' ? saved : now
+    } else this.behindSince = undefined
+    for (const project of projects) {
+      const scope = projectScope(project.id)
+      const before = this.ctx.oplog.get(scope, 'computer-watch', self.id)
+      if (before?.['behindSince'] !== (this.behindSince ?? null)) {
+        writes.push({ scope, entity: 'computer-watch', id: self.id, fields: { behindSince: this.behindSince ?? null } })
+      }
+    }
+    const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
+    const memory = this.appMemory.read(now)
+    const [, , view] = await Promise.all([
+      this.watchRouters(snapshot, nodes, now),
+      Promise.allSettled(nodes.filter(node => node.state === 'online').map(async node => {
+        const load = await this.ctx.nodes.call(node.id, 'nodes.load', [], BY_ITSELF) as NodeLoad
+        samples[node.id] = load.series
+      })),
+      memory.warnings.length === 0 ? undefined : this.readMemoryView(),
+    ])
+    const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
+    const computers = [self, ...nodes]
+    for (const problem of computerProblems(watched, nodes, boards, samples, now, memory.warnings, view)) {
+      let text = problem.text
+      if (problem.kind === 'update-failed') {
+        const output = computers.find(node => node.id === problem.nodeId)?.updateError?.split('\n').slice(1).join('\n')
+        const versions = computers.map(node => `- ${node.name} · ${formatBuildVersion(node.version)} · ${updateSummary(node)}`).sort()
+        text = [text, output && `Failure details\n${output}`, ['Computers and their last update results', ...versions].join('\n')].filter(Boolean).join('\n\n')
+      }
+      this.tellOnce(problem.kind, `${problem.nodeId}:${problem.cause}`, text, problem.action, problem.nodeId, undefined, snapshot)
+    }
+    for (const process of memory.recovered) {
+      over('app-memory', `${self.id}:${process}`, self.id, `The ${process} process's memory use came down.`)
+    }
+    for (const node of nodes) {
+      if (node.state !== 'online') { this.answering.delete(node.id); continue }
+      if (!this.answering.has(node.id)) this.answering.set(node.id, now)
+      if (now - this.answering.get(node.id)! >= 5 * 60_000) over('offline', `${node.id}:offline`, node.id)
+    }
+    over('behind', `${self.id}:failed`)
+    if (!newer) for (const cause of ['off', 'blocked', 'overdue']) over('behind', `${self.id}:${cause}`)
+    const linked = new Set(this.ctx.nodes.list().map(node => node.id))
+    let removedDisk = false
+    for (const id of this.disks.keys()) {
+      if (id !== self.id && !linked.has(id)) removedDisk = this.disks.delete(id) || removedDisk
+    }
+    if (removedDisk) this.ctx.emit('health/disk', this.diskAlerts())
+    for (const node of [{ ...self, state: 'online' }, ...nodes]) {
+      if (!node.updateError && node.state === 'online') {
+        over('update-failed', `${node.id}:update-failed`, node.id, 'The update failure cleared.')
+      }
+      const series = samples[node.id] ?? []
+      const disk = series.at(-1)
+      if (disk?.diskFreeBytes !== undefined) {
+        if (node.id !== self.id && linked.has(node.id)) this.observeDisk(node, disk)
+        over('low-disk', `${node.id}:low-disk`, node.id, 'Disk space is now monitored in Activity under Health.')
+      }
+      if (cpuWindow(series, now, 5, cpu => cpu < 50)) over('busy', `${node.id}:busy`, node.id)
+    }
+    this.ctx.projects.writePass(writes)
   }
 
   private async readMemoryView(): Promise<string | undefined> {
@@ -422,9 +434,9 @@ export class Health extends Service {
     finally { timer.abort() }
   }
 
-  private async watchRouters(projects: ReturnType<Context['projects']['list']>, nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
-    const selectedAtStart = new Map(projects.map(project => [project.id, project.router?.nodeId]))
+  private async watchRouters(snapshot: BoardPass, nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
     const self = this.ctx.nodes.self()
+    const projects = [...snapshot.values()].map(({ project }) => project)
     const watchedIds = new Set(projects.flatMap(project => {
       const routerId = project.router?.nodeId
       const ahead = routerId === undefined ? [] : routerPredecessors(project.routingOrder, routerId, self.id) ?? [routerId]
@@ -456,7 +468,7 @@ export class Health extends Service {
       await Promise.all(online.filter(node => !Object.hasOwn(statuses, node.id)).map(async node => {
         statuses[node.id] = await readRouterStatus(this.ctx, node.id)
       }))
-      statuses[self.id] = localRouter.status()
+      statuses[self.id] = localRouter.status(snapshot)
     }
 
     // The routing choice and connections can change while status requests are in flight.
@@ -464,18 +476,20 @@ export class Health extends Service {
     const linkedById = new Map(linked.map(node => [node.id, node]))
     const currentIncoming = new Map((this.config.incomingComputers?.() ?? []).map(node => [node.id, node]))
     const checkedAt = Math.max(now, Date.now())
-    for (const project of this.ctx.projects.list()) {
+    for (const before of projects) {
+      const project = this.ctx.projects.project(before.id)
+      if (!project) continue
       const routerId = project.router?.nodeId
       const incomingRouter = routerId === undefined ? undefined : currentIncoming.get(routerId)
       if (routerId !== undefined && routerId !== self.id) {
         const outgoingRouter = linkedById.get(routerId)
         const router = outgoingRouter ?? incomingRouter
         const silent = (id: string) => this.checkedRouterSilence(id, linkedById.get(id), currentIncoming.get(id), statuses, now)
-        if (router !== undefined && selectedAtStart.get(project.id) === routerId && silent(routerId)) {
+        if (router !== undefined && before.router?.nodeId === routerId && silent(routerId)) {
           const ahead = routerPredecessors(project.routingOrder, routerId, self.id)
           const winner = electRouter(project.id, self.id, statuses[self.id], checkedAt, ahead, silent)
           if (winner !== undefined && this.ctx.get('brakes')?.stopped !== true) this.ctx.projects.takeOverRouter(project.id, routerId, winner)
-          else this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for 5 minutes.`, undefined, routerId, project.id)
+          else this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for 5 minutes.`, undefined, routerId, project.id, snapshot)
         }
       }
 
@@ -489,7 +503,7 @@ export class Health extends Service {
         }
       }
       if (selected === self.id && statuses[self.id] !== undefined) {
-        this.announceRouterTakeover(project.id, linked, currentIncoming, statuses, checkedAt)
+        this.announceRouterTakeover(project.id, snapshot.get(project.id)?.tasks ?? [], linked, currentIncoming, statuses, checkedAt)
       }
       this.watchMerger(project, linkedById, currentIncoming, statuses, now)
     }
@@ -565,12 +579,11 @@ export class Health extends Service {
     return takeover !== undefined && !this.ctx.oplog.has(projectScope(projectId), ROUTER_TAKEOVER, takeover.id) ? takeover : undefined
   }
 
-  private announceRouterTakeover(projectId: string, nodes: ReturnType<Context['nodes']['list']>, incoming: ReadonlyMap<string, IncomingComputer>, statuses: Record<string, RouterStatus | undefined>, now: number): void {
+  private announceRouterTakeover(projectId: string, board: readonly Task[], nodes: ReturnType<Context['nodes']['list']>, incoming: ReadonlyMap<string, IncomingComputer>, statuses: Record<string, RouterStatus | undefined>, now: number): void {
     const takeover = this.pendingRouterNotice(projectId)
     const coordinator = this.ctx.get('coordinator')
     if (takeover === undefined || coordinator === undefined) return
     const self = this.ctx.nodes.self()
-    const board = this.ctx.projects.board(projectId)
     const computers = new Map<string, string>([[takeover.formerNodeId, takeover.formerName]])
     for (const task of board) if (task.ownerNode !== undefined) computers.set(task.ownerNode, task.ownerName ?? task.ownerNode)
     for (const node of this.ctx.get('roster')?.list() ?? []) computers.set(node.nodeId, node.name)
@@ -613,7 +626,7 @@ export class Health extends Service {
   }
 
   /** One proposal at a time on the owner computer, even when several projects are waiting. */
-  private watchReviewers(now: number): number {
+  private watchReviewers(now: number, snapshot: BoardPass): number {
     const work = this.ctx.get('work')
     const bots = this.ctx.get('bots')
     const orgs = this.ctx.get('orgs')?.list()
@@ -621,11 +634,10 @@ export class Health extends Service {
       || this.ctx.get('brakes')?.stopped === true) return 0
 
     const self = this.ctx.nodes.self()
-    const projects = this.ctx.projects.list()
     const waiting: Array<{ project: Project; task: Task; since: number }> = []
-    for (const project of projects) {
+    for (const { project, tasks: board } of snapshot.values()) {
       if (project.review !== 'reviewer') continue
-      const tasks = this.ctx.projects.board(project.id).filter(task => task.status === 'Review'
+      const tasks = board.filter(task => task.status === 'Review'
         && this.ctx.projects.owns(task) && waitingForReviewer(task.reviewNotice) && !work.hasReviewer(project, task))
       if (tasks.length === 0) continue
       const dates = this.ctx.oplog.changedAt(projectScope(project.id), TASK, 'reviewNotice')
@@ -633,15 +645,15 @@ export class Health extends Service {
     }
 
     let settled = 0
-    if (waiting.length === 0) settled += this.over('no-reviewer', REVIEWER_CAUSE)
-    const previous = projects.find(project => this.reviewerProposal(project, self.id) !== undefined)
+    if (waiting.length === 0) settled += this.over('no-reviewer', REVIEWER_CAUSE, undefined, undefined, snapshot)
+    const previous = [...snapshot.values()].map(({ project }) => project).find(project => this.reviewerProposal(project, self.id) !== undefined)
     if (previous !== undefined && !waiting.some(each => reviewBusiness(each.project, orgs) === reviewBusiness(previous, orgs))) {
-      settled += this.over(REVIEWER_PROPOSED, REVIEWER_CAUSE, self.id, 'The wait for a reviewer ended.')
+      settled += this.over(REVIEWER_PROPOSED, REVIEWER_CAUSE, self.id, 'The wait for a reviewer ended.', snapshot)
     }
     const next = waiting.filter(each => now - each.since >= REVIEWER_PROPOSAL_MS).sort((a, b) => a.since - b.since)[0]
     if (next === undefined || (previous !== undefined && this.reviewerProposal(previous, self.id) !== undefined)) return settled
 
-    settled += this.over('no-reviewer', REVIEWER_CAUSE)
+    settled += this.over('no-reviewer', REVIEWER_CAUSE, undefined, undefined, snapshot)
     const runtimes = (this.ctx.get('runtimes')?.known() ?? []).filter(runtime =>
       localRuntimeAccess(this.ctx, runtime.id).includes(next.project.access ?? 'ask'))
     const authorIds = new Set(waiting.flatMap(({ task }) => task.agentId === undefined ? [] : [task.agentId]))
@@ -656,7 +668,7 @@ export class Health extends Service {
       : `${prefix} ${agent.id === undefined ? 'Add a reviewer there that runs on' : `Switch ${agent.name} there to`} ${runtime}?`
     this.tellOnce(REVIEWER_PROPOSED, REVIEWER_CAUSE, text, agent === undefined ? undefined : {
       kind: 'add-reviewer', label: 'Add this reviewer', nodeId: self.id, agent,
-    }, self.id, next.project.id)
+    }, self.id, next.project.id, snapshot)
     return settled
   }
 
@@ -696,8 +708,9 @@ export class Health extends Service {
       const rule = RULES.find(each => name.startsWith(each.id + '\0'))
       return entries.some(each => now - each.at < this.window(rule))
     })
-    let settled = this.watchReviewers(now)
-    for (const project of this.ctx.projects.list()) {
+    const snapshot = this.ctx.projects.boardSnapshot()
+    let settled = this.watchReviewers(now, snapshot)
+    for (const { project } of snapshot.values()) {
       const scope = projectScope(project.id)
       const records = this.ctx.oplog.list(scope, RECORD)
       for (const message of coordinator.messages(project.id)) {
@@ -1026,9 +1039,9 @@ export class Health extends Service {
   }
 
   private raise(rule: Rule, cause: string, count: number, recent: readonly Failure[], options: {
-    action?: CoordinationAction; projectId?: string; nodeId?: string; main?: Awaited<ReturnType<Health['checkMain']>>
+    action?: CoordinationAction; projectId?: string; nodeId?: string; snapshot?: BoardPass; main?: Awaited<ReturnType<Health['checkMain']>>
   } = {}): void {
-    const { action, projectId, nodeId, main } = options
+    const { action, projectId, nodeId, main, snapshot } = options
     const self: { id: string; name: string; version?: string } = (nodeId === undefined ? undefined
       : this.ctx.nodes.list().find(node => node.id === nodeId)
         ?? (rule.id === ROUTER_OFFLINE ? this.config.incomingComputers?.().find(node => node.id === nodeId) : undefined)) ?? this.ctx.nodes.self()
@@ -1038,9 +1051,11 @@ export class Health extends Service {
     const originalEvidence = flaky ? this.checkEvidence(recent) : ''
     const text = rule.text(self.name, cause, count) + (rule.id === 'looping' ? ` Task: ${this.ctx.projects.task(recent[0]?.taskId ?? '')?.code ?? recent[0]?.taskId}.` : '') + originalEvidence
     const computerWarning = COMPUTER_WARNINGS.has(rule.id)
-    const projects = this.ctx.projects.list().filter(project => projectId === undefined ? computerWarning || this.worksOn(project, self.id) : project.id === projectId)
+    const projects = snapshot ? [...snapshot.values()].map(({ project }) => project) : this.ctx.projects.list()
+    const relevant = projects.filter(project => projectId === undefined
+      ? computerWarning || this.worksOn(project, self.id, snapshot?.get(project.id)?.tasks) : project.id === projectId)
     let reported: string | undefined
-    for (const project of projects) {
+    for (const project of relevant) {
       const scope = projectScope(project.id)
       // Once per cause, and again when it came back after its notice was settled as over.
       // Reuse an older version's record too, so an update does not repeat a standing notice.
@@ -1050,8 +1065,9 @@ export class Health extends Service {
       const previousVersions = Array.isArray(before?.['versions']) ? before['versions'] as string[] : []
       const newVersion = !previousVersions.includes(version)
       const versions = newVersion ? [...new Set([...previousVersions, ...(typeof before?.['version'] === 'string' ? [before['version']] : []), version])] : previousVersions
-      const appTask = rule.appTask && this.isApp(project)
-      const board = appTask ? this.ctx.projects.board(project.id) : []
+      const tasks = snapshot?.get(project.id)?.tasks
+      const appTask = rule.appTask && this.isApp(project, tasks)
+      const board = appTask ? tasks ?? this.ctx.projects.board(project.id) : []
       const covered = board.find(task => task.status !== 'Done' && (task.healthCause === cause || (!flaky && (task.name.includes(cause) || task.prompt.includes(cause)))))
       if (covered !== undefined && (!flaky || covered.ownerNode !== self.id)) {
         const noteId = `health:${cause}:${self.id}:${new Date().toISOString().slice(0, 10)}`
@@ -1162,17 +1178,18 @@ export class Health extends Service {
     } catch { /* The report is also in the project. */ }
   }
 
-  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction, nodeId?: string, projectId?: string): void {
-    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], { action, nodeId, projectId })
+  tellOnce(rule: string, cause: string, text: string, action?: CoordinationAction, nodeId?: string, projectId?: string, snapshot?: BoardPass): void {
+    this.raise({ id: rule, cause: () => undefined, limit: 1, text: () => text, line: () => text, fix: () => '', appTask: false }, cause, 1, [], { action, nodeId, projectId, snapshot })
   }
 
-  over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id, answer = 'It has not happened again.'): number {
+  over(rule: string, cause: string, nodeId = this.ctx.nodes.self().id, answer = 'It has not happened again.', snapshot?: BoardPass): number {
     let settled = 0
-    for (const project of this.ctx.projects.list()) {
-      const scope = projectScope(project.id)
+    const ids = snapshot?.keys() ?? this.ctx.projects.list().map(project => project.id)
+    for (const projectId of ids) {
+      const scope = projectScope(projectId)
       for (const record of this.ctx.oplog.list(scope, RECORD)) {
         if (record.fields['rule'] !== rule || record.fields['cause'] !== cause || record.fields['node'] !== nodeId) continue
-        if (this.settleNotice(project.id, record, answer)) settled += 1
+        if (this.settleNotice(projectId, record, answer)) settled += 1
       }
     }
     return settled
@@ -1193,15 +1210,15 @@ export class Health extends Service {
   }
 
   /** A project this computer does work for. */
-  worksOn(project: Project, self: string): boolean {
-    return this.ctx.projects.board(project.id).some(task => task.ownerNode === self && task.status !== 'Done')
+  worksOn(project: Project, self: string, tasks = this.ctx.projects.board(project.id)): boolean {
+    return tasks.some(task => task.ownerNode === self && task.status !== 'Done')
   }
 
   /** A project whose repository is this app's own, where its agents can fix the app. */
-  private isApp(project: Project): boolean {
+  private isApp(project: Project, tasks?: readonly Task[]): boolean {
     const origin = this.ctx.nodes.updateOrigin.toLowerCase().replace(/\.git$/, '')
     if (origin === '') return false
-    return this.ctx.projects.board(project.id).some(task => task.pushRepo !== undefined && (origin.endsWith(`/${task.pushRepo.toLowerCase()}`) || origin.endsWith(`:${task.pushRepo.toLowerCase()}`)))
+    return (tasks ?? this.ctx.projects.board(project.id)).some(task => task.pushRepo !== undefined && (origin.endsWith(`/${task.pushRepo.toLowerCase()}`) || origin.endsWith(`:${task.pushRepo.toLowerCase()}`)))
   }
 
   private noteFixWaiting(task: Task, project: Project): void {

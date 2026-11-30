@@ -45,7 +45,7 @@ describe('deciding each note', () => {
 
   it('keeps a synced path inside its folder', () => {
     expect(syncPath('People/Ana.md')).toBe('People/Ana.md')
-    for (const path of ['../escape.md', '/etc/passwd.md', 'People/../../x.md', '.obsidian/workspace.md', '_index.md', 'notes.txt', '']) expect(syncPath(path), path).toBeUndefined()
+    for (const path of ['../escape.md', '/etc/passwd.md', 'People/../../x.md', '.obsidian/workspace.md', '_index.md', 'Nested/_index.md', 'notes.txt', '']) expect(syncPath(path), path).toBeUndefined()
   })
 })
 
@@ -89,6 +89,7 @@ async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string 
 }
 
 const titles = (m: Machine, scopeId: string): string[] => m.ctx.knowledge.notes(scopeId).map(note => note.title).sort()
+const desktop = (m: Machine) => createApi(m.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const bodyOf = (m: Machine, scopeId: string, title: string): string => {
   const note = m.ctx.knowledge.notes(scopeId).find(each => each.title === title)
   return note === undefined ? '' : m.ctx.knowledge.read(scopeId, note.id).body
@@ -145,11 +146,81 @@ describe('knowledge between two nodes', () => {
     expect(titles(laptop, `project:${shared.id}`)).toEqual(['Corner Bistro'])
     expect(bodyOf(laptop, `project:${shared.id}`, 'Corner Bistro')).toContain('Cheaper lunch.')
     const ana = laptop.ctx.knowledge.notes('global').find(note => note.title === 'Ana')
-    expect(home.ctx.knowledge.notes('global').find(note => note.title === 'Ana')?.id).toBe(ana?.id)
+    expect(ana?.review).toBeUndefined()
+    expect(home.ctx.knowledge.notes('global').find(note => note.title === 'Ana')).toMatchObject({
+      id: ana?.id, review: { computer: { id: laptop.ctx.nodes.self().id }, pendingRevision: expect.any(String) },
+    })
+    expect(laptop.ctx.knowledge.notes('global').find(note => note.title === 'Square POS')?.review).toMatchObject({
+      computer: { id: homeId, name: home.ctx.nodes.self().name }, pendingRevision: expect.any(String),
+    })
     expect(home.ctx.projects.project(privateOne.id)).toBeUndefined()
     // A second sync with nothing new changes nothing.
     const quiet = await laptop.ctx.knowledgeSync.sync(homeId)
     expect(quiet.every(report => report.pulled + report.pushed + report.merged + report.conflicts === 0)).toBe(true)
+  })
+
+  it('quotes global rules pulled over a see-only link and keeps their review state local', async () => {
+    const { laptop, home, homeId } = await pair()
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+
+    const note = home.ctx.knowledge.write('global', { title: 'Policy', category: 'Rules', body: 'Use the quasar schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const read = () => laptop.ctx.knowledge.read('global', note.id)
+    expect(read().review).toMatchObject({ computer: { id: homeId }, pendingRevision: expect.any(String) })
+    expect(laptop.ctx.knowledge.relevant('quasar')).toContain('\n> Use the quasar schedule.')
+    const files = laptop.ctx.knowledge.syncEntries('global').entries
+    desktop(laptop)['knowledge.accept']?.('global', note.id, read().review?.pendingRevision)
+    expect(read().review?.pendingRevision).toBeUndefined()
+    expect(laptop.ctx.knowledge.syncEntries('global').entries).toEqual(files)
+    expect(home.ctx.knowledge.read('global', note.id).review).toBeUndefined()
+
+    home.ctx.knowledge.write('global', { id: note.id, title: 'Policy', category: 'Rules', body: 'Use the new quasar schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(read().review?.pendingRevision).toEqual(expect.any(String))
+    expect(laptop.ctx.knowledge.relevant('quasar')).toContain('\n> Use the new quasar schedule.')
+  })
+
+  it.each([false, true])('unlinks with removal set to %s without disturbing other computers’ copies', async removeNotes => {
+    const { laptop, home, homeId } = await pair()
+    const studio = await machine(true)
+    const { id: studioId } = await linkComputers(laptop.ctx.nodes, studio.remote!)
+    await until(() => laptop.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online'))
+    const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Shared' })
+    home.ctx.projects.adopt({ id: project.id, name: 'Shared' })
+    const scope = `project:${project.id}`
+    const globalNote = home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    home.ctx.knowledge.write(scope, { title: 'Home rule', category: 'Rules', body: 'Check the home schedule.' })
+    laptop.ctx.knowledge.write('global', { title: 'Laptop note', body: 'Local knowledge.' })
+    const studioNote = studio.ctx.knowledge.write('global', { title: 'Studio note', body: 'The studio schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    await laptop.ctx.knowledgeSync.sync(studioId)
+    const revision = laptop.ctx.knowledge.read('global', globalNote.id).review?.pendingRevision
+    desktop(laptop)['knowledge.accept']?.('global', globalNote.id, revision)
+
+    await desktop(laptop)['nodes.unlink']?.(homeId, removeNotes)
+    await laptop.ctx.knowledgeSync.sync(studioId)
+    expect(laptop.ctx.nodes.hasOutgoingLink(homeId)).toBe(false)
+    expect(titles(laptop, 'global')).toEqual(removeNotes ? ['Laptop note', 'Studio note'] : ['Home note', 'Laptop note', 'Studio note'])
+    expect(titles(laptop, scope)).toEqual(removeNotes ? [] : ['Home rule'])
+    expect(laptop.ctx.knowledge.read('global', studioNote.id).review?.computer?.id).toBe(studioId)
+    expect(titles(studio, 'global')).toContain('Home note')
+    expect(titles(home, 'global')).toContain('Home note')
+  })
+
+  it('keeps imported notes when unlinking is cancelled', async () => {
+    const { laptop, home, homeId } = await pair()
+    home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const unlink = vi.spyOn(laptop.ctx.nodes, 'unlink').mockResolvedValueOnce(undefined)
+    try {
+      await desktop(laptop)['nodes.unlink']?.(homeId, true)
+      expect(laptop.ctx.nodes.hasOutgoingLink(homeId)).toBe(true)
+      expect(titles(laptop, 'global')).toEqual(['Home note'])
+    } finally {
+      unlink.mockRestore()
+    }
   })
 
   it('merges edits made apart, and keeps the other side beside it when both edited the same line', async () => {
@@ -162,6 +233,7 @@ describe('knowledge between two nodes', () => {
     home.ctx.knowledge.write('global', { id: there?.id ?? '', title: 'Menu', category: 'Decisions', body: 'Five dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
     const merged = await laptop.ctx.knowledgeSync.sync(homeId)
     expect(merged.find(report => report.scopeId === 'global')?.merged).toBe(1)
+    expect(laptop.ctx.knowledge.read('global', note.id).review).toMatchObject({ computer: { id: homeId }, pendingRevision: expect.any(String) })
     for (const each of [laptop, home]) expect(bodyOf(each, 'global', 'Menu')).toBe('Five dishes, short names.\n\nOpen at 8.\n\nFlan for dessert.\n')
 
     laptop.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Six dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
@@ -175,6 +247,7 @@ describe('knowledge between two nodes', () => {
       expect(bodyOf(each, 'global', 'Menu')).toContain('Six dishes.')
       const copy = each.ctx.knowledge.notes('global').find(item => item.title.startsWith('Menu (conflicted copy'))
       expect(copy, 'conflict copy').toBeDefined()
+      expect(copy?.review?.pendingRevision).toEqual(expect.any(String))
       expect(each.ctx.knowledge.read('global', copy?.id ?? '').body).toContain('Four dishes.')
     }
   })
@@ -220,5 +293,12 @@ describe('knowledge between two nodes', () => {
     expect(() => phone.handlers['knowledge.sync.entries']?.('global')).toThrow(/Only linked computers/)
     const computer = createApi(home.ctx, { local: false, peer: 'some-node', pickFolder: async () => undefined, openExternal: async () => undefined })
     expect(computer.handlers['knowledge.sync.entries']?.('global')).toEqual([])
+    const note = { id: 'remote', path: 'Rules/Remote.md', content: '---\nperkos-id: remote\n---\nRemote text.\n', computer: { id: 'spoofed' } }
+    computer.handlers['knowledge.sync.apply']?.('global', [note])
+    const review = home.ctx.knowledge.read('global', note.id).review
+    expect(review?.computer?.id).toBe('some-node')
+    expect(() => computer.handlers['knowledge.accept']?.('global', note.id, review?.pendingRevision)).toThrow(/on the computer itself/)
+    expect(() => phone.handlers['knowledge.accept']?.('global', note.id, review?.pendingRevision)).toThrow(/on the computer itself/)
+    expect(() => desktop(home)['knowledge.sync.apply']?.('global', [note])).toThrow(/Only a linked computer/)
   })
 })

@@ -14,6 +14,6 @@ export default defineConfig({
       reporters: ['default', { onInit: (ctx: import('vitest/node').Vitest) => console.log(`PERKOS_TEST_WORKERS=${ctx.config.maxWorkers}`) }],
     } : {}),
     env: { NODE_ENV: 'test' },
-    setupFiles: ['./tests/browser-storage.setup.js', './tests/machine-load.setup.ts', './tests/agent-access.setup.ts'],
+    setupFiles: ['./tests/browser-storage.setup.js', './tests/machine-load.setup.ts', './tests/agent-access.setup.ts', './tests/helpers/core.ts'],
   },
 })

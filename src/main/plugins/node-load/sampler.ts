@@ -382,8 +382,7 @@ export class NodeLoadSampler extends Service {
     let reviewsQueued = 0
     let readyHeld = 0
     let awaitingMerge = 0
-    for (const project of projects.list()) {
-      const board = projects.board(project.id)
+    for (const { project, tasks: board } of projects.boardSnapshot().values()) {
       const held = project.autoRun === true && reviewHold(project, board).held
       const waiting = waitingFor(board)
       for (const task of board) {

@@ -1,9 +1,8 @@
 /**
- * What the operating system tells the person, decided without Electron so it
- * can be tested: work ready for review and Sparky's questions, on
- * every computer of a project. The computer that links the others (the
- * person's own) tells about all of them; any other tells about its own.
+ * Task notices and outgoing webhook delivery, independent of Electron.
  */
+import type { Context } from '@deepseek-ai/cordis'
+import { join } from 'node:path'
 import type { CoordinationMessage, DiskAlert, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou, waitingTasksLine } from '../shared/needs-you'
@@ -12,6 +11,15 @@ import { reviewHold, reviewHoldLine } from '../shared/review-limit'
 import { taskLabel } from '../shared/tasks'
 import { latestSendBackReason } from '../shared/review-reasons'
 import type { CoordinationMessageView } from './core/coordinator'
+import { field } from './core/json'
+import { journalSummary } from './core/log'
+import type {} from './core/nodes'
+import type {} from './core/health'
+import type {} from './core/profile'
+import type {} from './core/projects'
+import { listenBoard } from './core/board-queue'
+import { readJson, writeJson } from './core/store'
+import { taskStop } from './core/task-stop'
 
 export interface Notice {
   key: string
@@ -19,6 +27,121 @@ export interface Notice {
   body: string
   projectId: string
   reason?: string
+}
+
+export function parseNoticeWebhookUrl(value: unknown): string | null {
+  if (value === null || (typeof value === 'string' && value.trim() === '')) return null
+  const url = typeof value === 'string' && /^https:\/\//i.test(value.trim()) ? URL.parse(value.trim()) : null
+  if (url === null || url.protocol !== 'https:' || url.username || url.password || url.hash) {
+    throw new Error('Enter an HTTPS webhook URL without a username, password or fragment.')
+  }
+  return url.href
+}
+
+export function noticeWebhookUrl(dataDir: string): string | null {
+  return parseNoticeWebhookUrl(field(readJson(join(dataDir, 'notice-webhook.json'), {}), 'url') ?? null)
+}
+
+export function saveNoticeWebhookUrl(dataDir: string, url: string | null): void {
+  writeJson(join(dataDir, 'notice-webhook.json'), { url })
+}
+
+/** Send webhooks for new task stops and disk warnings, even with no window open. */
+export function watchNoticeWebhook(ctx: Context, dataDir: string): void {
+  const self = ctx.nodes.self()
+  const stopped = new Map<string, Map<string, string>>()
+  const disks = new DiskNotices()
+  const lifetime = new AbortController()
+  let url = noticeWebhookUrl(dataDir)
+
+  const post = async (destination: string, payload: { cause: string; action: string } & ({ taskCode: string } | { nodeId: string; level: DiskAlert['level'] }), task?: Task): Promise<void> => {
+    let failure = task === undefined ? 'Could not deliver the disk notice.' : 'Could not deliver the task notice.'
+    try {
+      const response = await fetch(destination, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, redirect: 'error',
+        body: JSON.stringify({ ...payload, cause: journalSummary(payload.cause.replace(/\s+/g, ' ').trim()) }),
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]),
+      })
+      await response.body?.cancel()
+      if (response.ok) return
+      failure = `The notice webhook returned HTTP ${response.status}.`
+    } catch { /* Transport errors can contain the destination URL. */ }
+    if (!lifetime.signal.aborted) ctx.get('log')?.error('app.notify', 'notice webhook', new Error(failure), {
+      expected: true, ...(task === undefined ? {} : { projectId: task.projectId, taskId: task.id, taskCode: task.code ?? task.id }),
+    })
+  }
+
+  const look = (project: Project, tasks: readonly Task[], seed = false): void => {
+    if (url === null) return
+    const items = new Map(needsYou(project, tasks, ctx.coordinator.messages(project.id)).map(item => [item.taskId, item]))
+    const previous = stopped.get(project.id)
+    const current = new Map<string, string>()
+    stopped.set(project.id, current)
+    for (const task of tasks) {
+      if (task.status === 'Done') continue
+      const item = items.get(task.id)
+      const state = task.dispatchState
+      const dispatchStop = state === 'failed' || state === 'held'
+      const mergeState = task.mergeRequest?.state
+      const mergeWait = mergeState === 'ready' || mergeState === 'blocked' || mergeState === 'dismissed'
+      const waitingForAgentReview = task.status === 'Review' && project.review === 'reviewer' && task.reviewNotice === undefined && !mergeWait
+        && !task.conflicts?.length && item?.questionId === undefined
+      if (!dispatchStop) {
+        if (task.status === 'In progress' || state === 'working' || state === 'queued' || state === 'after_update') continue
+        if ((item === undefined || waitingForAgentReview) && taskStop(task, self.version ?? 'unknown') === undefined) continue
+      }
+      const key = dispatchStop ? `${state}:${task.commandBlockId ?? task.attempt?.runId ?? ''}` : 'person'
+      current.set(task.id, key)
+      const before = previous?.get(task.id)
+      // A question or a change to the wording can follow a stop that was already sent.
+      if (seed || (task.ownerNode ?? task.createdOn) !== self.id || before === key || (before !== undefined && key === 'person')) continue
+      const cause = dispatchStop ? task.error || task.reviewNotice || task.waitNotice || (state === 'failed' ? 'Dispatch failed' : 'Task held')
+        : item?.reason ?? task.reviewNotice ?? 'Review stopped'
+      const action = dispatchStop ? 'Open the task in PerkOS to resolve the stop.'
+        : item?.questionId !== undefined ? 'Answer the task’s question in PerkOS.'
+        : item?.action === 'open-pull-request' ? 'Open the pull request on GitHub.'
+        : mergeState === 'ready' ? 'Open the task in PerkOS to merge it.'
+        : mergeWait || task.conflicts?.length ? 'Open the task in PerkOS to resolve the stop.'
+        : 'Review the task in PerkOS.'
+      void post(url, { taskCode: task.code ?? task.id, cause, action }, task)
+    }
+  }
+  const seed = (): void => {
+    if (url !== null) for (const project of ctx.projects.list()) look(project, ctx.projects.board(project.id), true)
+  }
+  const tellDisk = (alerts: readonly DiskAlert[]): void => {
+    if (url === null) return
+    for (const { nodeId, level, text } of disks.fresh(alerts, ctx.profile.noticePrefs().disk)) {
+      void post(url, { nodeId, level, cause: text, action: 'Open Activity, then Health to see what can be cleaned. Free space on the affected computer.' })
+    }
+  }
+  seed()
+  ctx.effect(() => {
+    const offDisk = ctx.on('health/disk', tellDisk)
+    tellDisk(ctx.get('health')?.diskAlerts() ?? [])
+    const offBoard = listenBoard(ctx, 'notices', { tasks: true, reviews: true, messages: true, 'merge-requests': true }, 10_000, batch => {
+      if (url === null) return
+      for (const { projectId } of batch) {
+        const project = ctx.projects.project(projectId)
+        if (project !== undefined) look(project, ctx.projects.board(projectId))
+      }
+    })
+    const offProjects = ctx.on('projects/changed', projects => {
+      for (const id of stopped.keys()) if (!projects.some(project => project.id === id)) stopped.delete(id)
+    })
+    const offPrefs = ctx.on('notices/prefs', () => {
+      const previous = url
+      url = noticeWebhookUrl(dataDir)
+      if (url === null) {
+        stopped.clear()
+        disks.fresh([], false)
+      } else {
+        if (previous === null) seed()
+        tellDisk(ctx.get('health')?.diskAlerts() ?? [])
+      }
+    })
+    return () => { offBoard(); offProjects(); offPrefs(); offDisk(); lifetime.abort() }
+  })
 }
 
 function sendBackReason(task: Task): string | undefined {

@@ -7,7 +7,9 @@ import { projectChatId, sparkyChatId } from '../src/shared/chats'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
-vi.mock('../src/renderer/src/home/HomeView', () => ({ HomeView: () => <main>Home</main> }))
+vi.mock('../src/renderer/src/home/HomeView', () => ({
+  HomeView: ({ summary }) => <main data-home>{summary?.review.map(item => item.name).join(', ')}</main>,
+}))
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({
   BoardMotion: ({ children }) => children,
   BoardCardMotion: ({ children }) => <li>{children}</li>,
@@ -41,7 +43,7 @@ const approval = (chatId, reason) => ({
   approvals: [{ id: 'approval', tool: reason, reason, state: 'asking', askedAt: 3 }],
 })
 
-let host, root, emit, setActive, readRemote
+let host, root, emit, setActive, readRemote, listLocal, call
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
@@ -50,23 +52,23 @@ beforeEach(async () => {
   const { promise: peerOverviewRead, resolve: markPeerOverviewRead } = Promise.withResolvers()
   emit = event => { for (const listener of listeners) listener(event) }
   setActive = vi.fn(async activeOrgId => emit({ type: 'orgs', orgs, activeOrgId }))
-  readRemote = vi.fn(async () => snapshot(remote.id, [
-    remoteTask, { ...remoteTask, id: 'other-task', name: 'Unrelated task', prompt: 'Unrelated instructions' },
-  ]))
+  readRemote = vi.fn(async nodeId => snapshot(remote.id, nodeId === peer.id ? [
+    remoteTask, { ...task(remote.id, 'Unrelated task'), id: 'other-task' },
+  ] : []))
+  listLocal = vi.fn(async () => [localTask])
   const empty = async () => []
   vi.stubGlobal('perkos', {
     onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     nodes: {
       self: async () => ({ id: 'here', name: 'Workstation' }),
       list: async () => [other, peer],
-      call: async (nodeId, method, args) => {
+      call: call = vi.fn(async (nodeId, method, args) => {
         if (method === 'bots.list') return [bot]
         if (method === 'projects.list') return [remote]
         if (method === 'projects.overview') {
           if (nodeId === peer.id) markPeerOverviewRead()
           return [{ projectId: remote.id, orgId: remote.orgId, name: remote.name, threads: [], waiting: 0 }]
         }
-        if (method === 'tasks.list') return nodeId === peer.id ? [remoteTask] : []
         if (method === 'tasks.snapshot') return readRemote(nodeId, args)
         if (method === 'coordination.get') return { messages: [] }
         if (method === 'plans.get') return undefined
@@ -79,7 +81,7 @@ beforeEach(async () => {
           chatId: sparkyChatId(remote.id), projectId: remote.id, proposalId: 'proposal', at: 4, label: 'Remote proposal',
         }]
         return []
-      },
+      }),
     },
     bots: { list: empty },
     runtimes: { list: empty },
@@ -91,7 +93,7 @@ beforeEach(async () => {
       list: async () => [local], chat: { history: empty }, sparky: { history: empty },
       overview: async () => [{ projectId: local.id, orgId: local.orgId, name: local.name, threads: [], waiting: 0 }],
     },
-    tasks: { work: empty, list: async () => [localTask], snapshot: async id => snapshot(id, [localTask]) },
+    tasks: { work: empty, list: listLocal, snapshot: async id => snapshot(id, [localTask]) },
     chats: { live: empty },
     checks: { list: empty },
     plans: { get: async () => undefined },
@@ -153,32 +155,57 @@ it('shows where to confirm a linked proposal', () => {
   expect(button('Open conversation', proposal)).toBeUndefined()
 })
 
-it('opens only the selected remote task from the scoped snapshot and clears it when sharing changes', async () => {
+it('opens the selected remote task from the store and applies changes to its details', async () => {
+  expect(readRemote).toHaveBeenCalledTimes(2)
+  expect(readRemote).toHaveBeenCalledWith(other.id, [remote.id])
+  expect(readRemote).toHaveBeenCalledWith(peer.id, [remote.id])
+  readRemote.mockClear()
   await click(button('Open task', row('Remote review')))
-  expect(readRemote).toHaveBeenCalledExactlyOnceWith(peer.id, [remote.id])
+  expect(readRemote).not.toHaveBeenCalled()
+  expect(listLocal).not.toHaveBeenCalled()
+  expect(call.mock.calls.some(([, method]) => method === 'tasks.list')).toBe(false)
   expect(host.textContent).toContain(remoteTask.prompt)
   expect(host.textContent).toContain(remoteTask.result)
-  expect(host.textContent).not.toContain('Unrelated instructions')
+  expect(host.textContent).not.toContain('Unrelated task instructions')
   expect(host.textContent).toContain('Open PerkOS Runtime on Studio for the full project board.')
   expect(setActive).not.toHaveBeenCalled()
 
-  let staleResponse
-  readRemote.mockImplementationOnce(() => new Promise(resolve => { staleResponse = resolve }))
-  await act(async () => emit({ type: 'node/reset', nodeId: peer.id }))
-  expect(host.textContent).not.toContain(remoteTask.prompt)
-  readRemote.mockRejectedValueOnce(new Error('Sharing revoked'))
+  await act(async () => emit({ type: 'node/event', nodeId: peer.id, event: {
+    type: 'tasks/delta', version: 1, projectId: remote.id, revision: 2,
+    added: [], removed: [], changed: [{ id: remoteTask.id, fields: { prompt: 'Updated instructions' }, unset: [] }],
+  } }))
+  expect(host.textContent).toContain('Updated instructions')
+  expect(readRemote).not.toHaveBeenCalled()
   await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
-  await act(async () => staleResponse(snapshot(remote.id, [remoteTask])))
   expect(host.textContent).toContain('This task is unavailable.')
-  expect(host.textContent).not.toContain(remoteTask.prompt)
+  expect(host.textContent).not.toContain('Updated instructions')
 
   await click(button('Back to Inbox'))
   expect(host.querySelector('.inbox-view h1')?.textContent).toBe('Inbox')
 })
 
 it('shows an unavailable state when the clicked task is missing from the snapshot', async () => {
-  readRemote.mockResolvedValueOnce(snapshot(remote.id, []))
   await click(button('Open task', row('Remote review')))
+  await act(async () => emit({ type: 'node/event', nodeId: peer.id, event: {
+    type: 'tasks/delta', version: 1, projectId: remote.id, revision: 2, added: [], removed: [remoteTask.id], changed: [],
+  } }))
   expect(host.textContent).toContain('This task is unavailable.')
   expect(host.textContent).not.toContain(remoteTask.prompt)
+})
+
+it('updates Inbox and Home from the same board without rereading task lists or snapshots', async () => {
+  expect(row('Local review')).toBeDefined()
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  await vi.waitFor(() => expect(host.querySelector('[data-home]')?.textContent).toContain('Local review'))
+  readRemote.mockClear()
+  call.mockClear()
+  await act(async () => emit({ type: 'tasks/delta', version: 1, projectId: local.id, revision: 2,
+    added: [], removed: [], changed: [{ id: localTask.id, fields: { status: 'Done' }, unset: [] }],
+  }))
+  expect(host.querySelector('[data-home]').textContent).not.toContain('Local review')
+  await click(host.querySelector('.rail-tab[aria-label^="Inbox,"]'))
+  expect(row('Local review')).toBeUndefined()
+  expect(listLocal).not.toHaveBeenCalled()
+  expect(readRemote).not.toHaveBeenCalled()
+  expect(call.mock.calls.some(([, method]) => method === 'tasks.list' || method === 'projects.list')).toBe(false)
 })

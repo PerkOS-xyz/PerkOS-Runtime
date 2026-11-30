@@ -9,13 +9,13 @@
  * It runs when a link opens, when either node takes on or drops a project, and
  * every few minutes for every shared scope, and for one scope when it changes
  * here or on the other node. What arrives from
- * one node is sent on to the others in the next sync.
+ * one node is sent on to the others in the next sync with the author's proof intact.
  */
 import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
-import { type ApplyReport, type Vector, cleanVector, MAX_BATCH } from './oplog'
+import { type ApplyReport, type Vector, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
 import { scopeProject } from './board'
 import { journalSync } from './sync-journal'
@@ -45,10 +45,24 @@ const none = (): ApplyReport => ({ applied: 0, known: 0, waiting: 0, refused: 0,
 function add(total: ApplyReport, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
   const report = value as Partial<Record<keyof ApplyReport, unknown>>
-  for (const key of Object.keys(total) as Array<keyof ApplyReport>) {
+  for (const key of ['applied', 'known', 'waiting', 'refused', 'conflicts'] as const) {
     const count = report[key]
-    if (typeof count === 'number' && Number.isFinite(count)) total[key] += count
+    if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) total[key] += count
   }
+  let remaining = report.refused
+  if (typeof remaining !== 'number' || !Number.isSafeInteger(remaining) || remaining <= 0) return
+  const counts = total.refusedBy ??= {}
+  if (typeof report.refusedBy === 'object' && report.refusedBy !== null) {
+    const reasons = report.refusedBy as Record<string, unknown>
+    for (const reason of OPLOG_REFUSAL_REASONS) {
+      const count = reasons[reason]
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0 || count > remaining) continue
+      counts[reason] = (counts[reason] ?? 0) + count
+      remaining -= count
+    }
+  }
+  // Earlier peers send a refusal total without the reasons.
+  if (remaining > 0) counts.unreported = (counts.unreported ?? 0) + remaining
 }
 
 /** The scopes this node keeps a shared log for. */
@@ -76,13 +90,14 @@ export async function pullOps(
 ): Promise<ApplyReport> {
   const total = none()
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
-    const ops = await call('oplog.since', [scope, vector(), MAX_BATCH])
+    const before = vector()
+    const ops = await call('oplog.since', [scope, before, MAX_BATCH])
     // Finish an in-flight read even after the deadline. Recovery must apply
     // its result before reserving sequence numbers for missing changes.
     if (!Array.isArray(ops)) break
     const taken = apply(ops)
     add(total, taken)
-    if (ops.length < MAX_BATCH || taken.applied === 0) break
+    if (ops.length < MAX_BATCH || !Object.entries(vector()).some(([node, seq]) => seq > (before[node] ?? 0))) break
   }
   return total
 }
@@ -162,13 +177,18 @@ export class OplogSync extends Service {
     const before = this.running.get(nodeId) ?? Promise.resolve([])
     // Silent: the earlier sync says its own error; this one only waits for it to end.
     const reports: OplogSyncReport[] = []
-    const run = before.catch(() => []).then(async () => journalSync(this.ctx.get('log'), 'oplog', nodeId, () => reports.reduce((total, { pulled, pushed }) => ({
-      pulled: total.pulled + pulled.applied,
-      pushed: total.pushed + pushed.applied,
-      merged: 0,
-      refused: total.refused + pulled.refused + pushed.refused,
-      conflicts: total.conflicts + pulled.conflicts + pushed.conflicts,
-    }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports, only)))
+    const run = before.catch(() => []).then(async () => journalSync(this.ctx.get('log'), 'oplog', nodeId, () => {
+      const total = none()
+      let pulled = 0, pushed = 0
+      for (const report of reports) {
+        pulled += report.pulled.applied
+        pushed += report.pushed.applied
+        add(total, report.pulled)
+        add(total, report.pushed)
+      }
+      const { known, refused, refusedBy, conflicts } = total
+      return { pulled, pushed, merged: 0, known, refused, ...(refusedBy === undefined ? {} : { refusedBy }), conflicts }
+    }, async () => this.syncNode(nodeId, reports, only)))
     this.running.set(nodeId, run)
     // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {
@@ -198,15 +218,16 @@ export class OplogSync extends Service {
     const { scope } = report
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    await pullOps(scope, (method, args) => {
+    const pull = () => pullOps(scope, (method, args) => {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
     }, () => this.ctx.oplog.vector(scope), ops => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops))
+      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId)
       add(report.pulled, taken)
       return taken
     })
+    await pull()
     const canPush = () => {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesLog(grant, scope))
@@ -214,10 +235,13 @@ export class OplogSync extends Service {
     if (!canPush()) return
     let vector = cleanVector(await call('oplog.vector', [scope]))
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const ops = this.ctx.oplog.since(scope, vector, MAX_BATCH)
+      const ops = this.ctx.oplog.sinceForPush(scope, vector)
       if (ops.length === 0 || !canPush()) break
-      const answer = await call('oplog.apply', [scope, ops]) as { report?: unknown; vector?: unknown } | undefined
+      const answer = await call('oplog.apply', [scope, ops]) as { report?: Partial<ApplyReport>; vector?: unknown } | undefined
       add(report.pushed, answer?.report)
+      // Ownership can change between the pull and push. Fetch the claim so the
+      // former owner hears about the loss as part of this sync.
+      if (answer?.report?.staleTaskWrites === true) await pull()
       const next = cleanVector(answer?.vector)
       const moved = Object.entries(next).some(([node, seq]) => seq > (vector[node] ?? 0))
       vector = next

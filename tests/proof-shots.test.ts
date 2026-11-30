@@ -118,12 +118,16 @@ it('ignores manifests without a shot script and gates agent instructions', async
   await writeFile(join(dir, '.perkos/proof/shots.json'), 'invalid')
   expect(await hasShotScript(dir)).toBe(false)
   expect(await runShots(dir, dir, captureRun)).toEqual([])
-  const input = { project: { name: 'Test', goal: '' }, business: 'Test', task: { name: 'Test', prompt: '' }, agent: {} } as Parameters<typeof workPrompt>[0]
+  const task = readTask('project', 'capture-task-id', { name: 'Test', code: 'TASK-819' })!
+  const input = { project: { name: 'Test', goal: '' }, business: 'Test', task, agent: {} } as Parameters<typeof workPrompt>[0]
   expect(workPrompt(input)).not.toContain('.perkos/proof/shots/')
-  expect(workPrompt({ ...input, shots: true })).toContain('.perkos/proof/shots/01-<task-code>.json')
-  expect(workPrompt({ ...input, shots: true })).toContain('captures only the first 8 entries')
-  expect(workPrompt({ ...input, shots: true })).toContain('Keep registry proof in 90-inherited-00-capture-registry.json')
-  expect(workPrompt({ ...input, shots: true })).toContain('01-capture-registry.json is reserved')
+  const prompt = workPrompt({ ...input, shots: true })
+  expect(prompt).toContain('add .perkos/proof/shots/01-TASK-819.json')
+  expect(prompt).not.toContain('<task-code>')
+  expect(prompt).toContain('captures only the first 8 entries')
+  expect(prompt).toContain('Keep registry proof in 90-inherited-00-capture-registry.json')
+  expect(prompt).toContain('01-capture-registry.json is reserved')
+  expect(workPrompt({ ...input, task: { ...task, code: undefined }, shots: true })).toContain('add .perkos/proof/shots/01-capture-task-id.json')
 })
 
 it('reads separate capture groups in filename order with legacy compatibility', async () => {

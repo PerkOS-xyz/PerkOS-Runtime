@@ -5,6 +5,29 @@ import { waitingFor } from './tasks'
 export const ROUTING_VERSION = 2
 export const ROUTER_STATUS_MAX_AGE_MS = 45_000
 export const OWNER_SILENCE_MS = 5 * 60_000
+export const TASK_LEASE = 'ownerLease'
+export const TASK_LEASE_RENEW_MS = 60_000
+export const TASK_LEASE_TAKEOVER_MS = 30 * 60_000
+export const EXPIRED_TASK_LEASE_RULE = 'expired task lease'
+
+export interface TaskLease {
+  ownerNode: string
+  counter: number
+  renewedAt: number
+  expiresAt: number
+}
+
+export function taskLease(ownerNode: string, counter: number, now: number): TaskLease {
+  return { ownerNode, counter, renewedAt: now, expiresAt: now + 2 * TASK_LEASE_RENEW_MS }
+}
+
+export function taskLeaseExpired(task: Pick<Task, 'status' | 'ownerNode' | 'ownerCounter'>, lease: unknown, now: number): boolean {
+  if (task.status !== 'In progress' || task.ownerNode === undefined || task.ownerCounter === undefined
+    || typeof lease !== 'object' || lease === null) return false
+  const { ownerNode, counter, renewedAt } = lease as Partial<TaskLease>
+  return ownerNode === task.ownerNode && counter === task.ownerCounter && typeof renewedAt === 'number'
+    && Number.isFinite(renewedAt) && now - renewedAt >= TASK_LEASE_TAKEOVER_MS
+}
 
 interface OwnerAnswer {
   name: string
@@ -28,7 +51,7 @@ export interface RouterStatus {
   queued: number
   load?: { cpuBusy: number; at: number }
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[] }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; githubAccessBlocked?: true }>
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -82,6 +105,7 @@ export interface RouteInput {
   usedDestinations?: ReadonlySet<string>
   moveLimit?: number
   ownerAnswers?: ReadonlyMap<string, OwnerAnswer>
+  expiredLeases?: ReadonlySet<string>
   now: number
 }
 
@@ -115,6 +139,7 @@ export interface RouterOverview {
     name: string
     moves: boolean
     whyNot: Record<string, DestinationReason | null>
+    waiting?: Array<{ taskId: string; reason: string }>
     skippedBuilders?: Record<string, string[]>
     reviewHold: { held: string[]; open: string[] }
   }>
@@ -163,6 +188,7 @@ interface Destination {
 }
 
 type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'free slots' | 'cpu' | 'id' | 'builder role'
+  | typeof EXPIRED_TASK_LEASE_RULE
 
 interface RouteMove {
   taskId: string
@@ -262,6 +288,7 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   if (settings?.excluded?.includes(nodeId)) return 'excluded'
   if (isMergingComputer(project, nodeId) && settings?.mergerBuilds === 'never') return 'merger never builds'
   const local = status.projects[project.id]
+  if (local?.githubAccessBlocked) return 'held there'
   if (!local?.folder) return 'no folder'
   if (local.held) return 'held there'
   if (status.limit === 0) return 'no free slot'
@@ -288,9 +315,19 @@ export function whyNot(nodeId: string, input: RouteInput): DestinationReason | u
   return buildAvailability(nodeId, input).reason
 }
 
+export function nextOwnerCounter(counter = 0): number {
+  return counter + 1
+}
+
+/** A previous version's writes have no counter. */
+export function staleTaskWrite(current: number | undefined, written: number | undefined): boolean {
+  return current !== undefined && written !== undefined && written < current
+}
+
 export function neverStarted(task: Task): boolean {
   return task.firstStartedAt === undefined && (task.statusAt ?? task.createdAt) <= task.createdAt
     && task.startedBy === undefined && task.branch === undefined && task.worktree === undefined
+    && task.attempt === undefined && task.pr === undefined && !task.reviews?.length && !task.reviewRounds
     && task.result === undefined && task.failures === undefined
 }
 
@@ -337,10 +374,12 @@ export function placeNew(input: RouteInput): Array<{
 }
 
 function immovable(task: Task, input: RouteInput): KeptReason | undefined {
-  if (task.pin !== undefined) return 'pinned'
-  if (!neverStarted(task)) return 'started before'
-  if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
-  if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
+  if (!input.expiredLeases?.has(task.id)) {
+    if (task.pin !== undefined) return 'pinned'
+    if (!neverStarted(task)) return 'started before'
+    if ((task.route?.moves ?? 0) >= 2) return 'moved twice'
+    if (task.route !== undefined && input.now - task.route.at <= 300_000) return 'moved lately'
+  }
   if (input.refused.has(task.id)) return 'refused lately'
   return undefined
 }
@@ -351,17 +390,17 @@ interface Candidate {
   runtimeMatch: boolean
   merger: boolean
   updatePending: boolean
-  freeShare: number
+  slots: number
   cpuBusy: number | undefined
 }
 
 function compare(left: Candidate, right: Candidate): [number, Rule] {
   const mergerOrder = Number(left.merger) - Number(right.merger)
   if (mergerOrder !== 0) return [mergerOrder, 'not merger']
+  if (left.slots !== right.slots) return [right.slots - left.slots, 'free slots']
   if (left.preference !== right.preference) return [left.preference - right.preference, 'builder role']
   if (left.runtimeMatch !== right.runtimeMatch) return [Number(right.runtimeMatch) - Number(left.runtimeMatch), 'runtime']
   if (left.updatePending !== right.updatePending) return [Number(left.updatePending) - Number(right.updatePending), 'update pending']
-  if (left.freeShare !== right.freeShare) return [right.freeShare - left.freeShare, 'free slots']
   if (left.cpuBusy !== undefined && right.cpuBusy !== undefined && left.cpuBusy !== right.cpuBusy) {
     return [left.cpuBusy - right.cpuBusy, 'cpu']
   }
@@ -381,6 +420,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
   const current = { ...input, promised }
   const used = new Set(input.usedDestinations)
   const ready = readyToRoute(input.board)
+    .concat(input.expiredLeases?.size ? input.board.filter(task => input.expiredLeases?.has(task.id)) : [])
     .sort((left, right) => priority[left.priority] - priority[right.priority]
       || left.createdAt - right.createdAt || byId(left.id, right.id))
   // Start from a fixed order even when only some computers have fresh load samples.
@@ -395,16 +435,17 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
     const owner = Object.hasOwn(input.statuses, from) ? input.statuses[from] : undefined
-    const offline = silentOwner(input, from)
+    const expired = input.expiredLeases?.has(task.id) === true
+    const offline = expired ? undefined : silentOwner(input, from)
     const keep = (reason: KeptReason) => kept.push({ taskId: task.id, reason,
       ...(offline === undefined ? {} : { notice: silentOwnerNotice(offline.name, offlineReason(reason)) }),
     })
-    if (owner === undefined && offline === undefined) {
+    if (!expired && owner === undefined && offline === undefined) {
       keep('owner not answering')
       continue
     }
 
-    const agentExclusion = buildAgentExclusion(input.project, from, task.agentId)
+    const agentExclusion = expired ? undefined : buildAgentExclusion(input.project, from, task.agentId)
     if (owner !== undefined && agentExclusion !== undefined) {
       keep(agentExclusion)
       continue
@@ -413,10 +454,20 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       const { builders } = buildAvailability(nodeId, current)
       return builders === undefined ? [] : [{ nodeId, builders }]
     })
-    const full = owner !== undefined && owner.working + owner.queued >= owner.limit
+    const reservation = promised[from]
+    const full = owner !== undefined && freeSlots(owner, reservation) <= 0
+    const suggested = owner?.builders.find(builder => builder.id === task.agentId)
+    const assignedRuntime = suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const incompatible = !runtimeAccess(assignedRuntime, suggested?.accessLevels).includes(input.project.access ?? 'ask')
+    const githubBlocked = owner?.projects[input.project.id]?.githubAccessBlocked === true
+    const busy = suggested !== undefined && (!suggested.free || reservation?.agents.includes(suggested.id))
+    const localBuilders = owner === undefined || (suggested !== undefined && !incompatible) ? [] : eligibleBuilders(input, owner)
+    const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
+    const noCompatibleReplacement = incompatible && freeBuilders(localBuilders, reservation).length === 0
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
     const exclusion = buildNodeExclusion(input.project, from)
-    if (owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && !freeMerger) {
+    if (!expired && owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full && (!busy || incompatible)
+      && !noFreeBuilder && !noCompatibleReplacement && !githubBlocked && !freeMerger) {
       keep('owner can start it')
       continue
     }
@@ -430,7 +481,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
 
-    const runtime = task.route?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
+    const runtime = task.route?.runtime ?? assignedRuntime
     const candidates: Candidate[] = eligible.map(({ nodeId, builders }) => {
       const status = input.statuses[nodeId]!
       const builder = pickBuilder(builders, runtime === undefined ? {} : { runtime })!.builder
@@ -440,19 +491,24 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
         runtimeMatch: runtime !== undefined && builder.runtime === runtime,
         merger: mergerBuilds === 'last' && nodeId === merger,
         updatePending: status.updatePending,
-        freeShare: freeSlots(status, promised[nodeId]) / status.limit,
+        slots: freeSlots(status, promised[nodeId]),
         cpuBusy: status.load !== undefined && input.now - status.load.at < 60_000 ? status.load.cpuBusy : undefined,
       }
     })
     candidates.sort((left, right) => compare(left, right)[0])
     const winner = candidates[0]!
     const runnerUp = candidates[1]
-    const rule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
-    const text = owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
+    const rule = expired ? EXPIRED_TASK_LEASE_RULE : runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
+    const text = expired ? 'The task lease was last renewed at least 30 minutes ago.'
+      : owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
       : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
-      : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued).`
+      : githubBlocked ? `${owner.name} could not read the project repository on GitHub.`
+      : noCompatibleReplacement ? `${owner.name} had no free builder that supports the project’s access level.`
+      : full ? `${owner.name} had no free slot (${owner.working} of ${owner.limit} working, ${owner.queued} queued${reservation ? ', ' + reservation.slots + ' reserved' : ''}).`
+      : busy ? `${suggested.name} on ${owner.name} was unavailable.`
+      : noFreeBuilder ? `${owner.name} had no free builder for the project.`
       : `${owner.name} was reserved for merging while another computer could build.`
     moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to),
       ...(offline === undefined ? {} : { silentOwner: offline }),

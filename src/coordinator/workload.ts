@@ -179,7 +179,7 @@ export async function workload(client: Pick<Coordinator, "call">, project?: stri
     const available = free.get(computer.id)
     return {
       ...computer,
-      ...(available === undefined ? {} : { idleReason: builderIdleLine(available) }),
+      ...(available === undefined ? {} : { idleReason: idled?.blocker === undefined ? builderIdleLine(available) : idled.idleReason }),
       agents: agents.map(({ id, name, runtime, model }: Agent) => {
         const run = active.get(id)
         const task = run && cards.get(run.taskId)

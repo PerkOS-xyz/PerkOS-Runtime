@@ -82,7 +82,7 @@ let thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]
 let historyOf = async () => []
 let listeners
 let setActive
-async function start(saved, unknown = false, overrides = {}, welcomeVersion, onDevice = false) {
+async function start(saved, unknown = false, { readBoard, ...overrides } = {}, welcomeVersion, onDevice = false) {
   joined.overrides = overrides
   boardRenders = 0
   vi.useFakeTimers()
@@ -103,7 +103,7 @@ async function start(saved, unknown = false, overrides = {}, welcomeVersion, onD
     connections: { list: resolved([]) }, profile: { get: resolved(profileSays) },
     orgs: { list: resolved({ orgs: [{ id: 'default', name: 'My business' }, { id: 'perkos', name: 'PerkOS' }], activeOrgId: 'default' }), setActive },
     projects: { list: resolved(ownProjects), overview: vi.fn(async () => [{ projectId: 'p', orgId: 'perkos', name: 'Runtime', working: 3, waiting: 0, updatedAt: 1, threads: [] }]), chat: { history: resolved([]) } },
-    tasks: { work: resolved([]), snapshot: async projectId => ({ type: 'tasks', projectId, tasks: tasksFor(projectId) }) }, checks: { list: resolved([]) },
+    tasks: { work: resolved([]), snapshot: readBoard ?? (async projectId => ({ type: 'tasks', projectId, tasks: tasksFor(projectId) })) }, checks: { list: resolved([]) },
     chats: { live: vi.fn(() => liveOf()), history: vi.fn(id => historyOf(id)), folder: resolved(undefined), access: resolved('ask') }, home: { summary: resolved(homeSummary) },
     folders: { info: resolved({}) },
     brakes: { get: resolved({ stopped: false }) },
@@ -192,11 +192,11 @@ it('rechecks sign-ins on window focus and removes the listener when unmounted', 
 })
 
 it('patches the open board and requests a full snapshot after a revision gap', async () => {
-  await start()
   const original = { id: 'task', projectId: 'p', name: 'Draft', createdAt: 1 }
   const snapshot = (revision, task) => ({ type: 'tasks', version: 1, projectId: 'p', revision, tasks: [task] })
   const read = vi.fn(async () => snapshot(1, original))
-  window.perkos.tasks.snapshot = read
+  await start(undefined, false, { readBoard: read })
+  expect(read).toHaveBeenCalledExactlyOnceWith('p')
   await act(async () => { container.querySelector('[data-home-open="perkos"]').click() })
   const board = () => container.querySelector('[data-board="p"]').dataset.tasks
   expect(board()).toBe('Draft')
@@ -214,8 +214,10 @@ it('patches the open board and requests a full snapshot after a revision gap', a
   expect(read).toHaveBeenCalledTimes(2)
 
   // A host restart resets its revision counter while this window stays open.
+  const restarted = { ...snapshot(0, { ...original, name: 'Restarted' }), epoch: 'new-boot' }
+  read.mockResolvedValueOnce(restarted)
   await act(async () => {
-    listeners.forEach(fn => fn({ ...snapshot(0, { ...original, name: 'Restarted' }), epoch: 'new-boot' }))
+    listeners.forEach(fn => fn(restarted))
   })
   expect(board()).toBe('Restarted')
   await act(async () => {
@@ -229,7 +231,7 @@ it('patches the open board and requests a full snapshot after a revision gap', a
     listeners.forEach(fn => fn({ type: 'tasks/delta', version: 1, epoch: 'another-boot', projectId: 'p', revision: 1, added: [], removed: [], changed: [] }))
   })
   expect(board()).toBe('Recovered restart')
-  expect(read).toHaveBeenCalledTimes(3)
+  expect(read).toHaveBeenCalledTimes(4)
 })
 
 it('asks a new computer for its names once, before the app, and never asks a paired phone or browser', async () => {

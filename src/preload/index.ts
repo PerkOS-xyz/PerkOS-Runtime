@@ -76,3 +76,7 @@ contextBridge.exposeInMainWorld('runtimeSpeech', {
 contextBridge.exposeInMainWorld('runtimeAppearance', {
   setSource: (source: 'light' | 'dark' | 'system') => ipcRenderer.send('perkos:appearance', source),
 })
+
+contextBridge.exposeInMainWorld('runtimePower', {
+  keepAwake: (enabled?: boolean) => call<boolean>('power.keepAwake', enabled),
+})

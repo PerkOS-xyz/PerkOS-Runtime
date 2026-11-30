@@ -23,6 +23,7 @@ import { readRoutine } from '../shared/routines'
  * can do (a folder picker, opening a browser) comes from the host.
  */
 import { dailyHour, projectDigests, setDailyHour } from './digest'
+import { noticeWebhookUrl, parseNoticeWebhookUrl, saveNoticeWebhookUrl } from './notices'
 import { DIGEST_DAY_MS } from '../shared/reports'
 import { projectAudit } from './core/project-audit'
 import { statSync } from 'node:fs'
@@ -64,6 +65,17 @@ import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
+import { isLinkedRequestId } from '../shared/linked-timeout'
+
+/** Only the linked transport can attach an authenticated delivery ID to a send-back. */
+export const LINKED_SEND_BACK = Symbol('linked send-back')
+type SendBackDelivery = { requestId: string; noteId: string }
+
+function sendBackRequestId(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (!isLinkedRequestId(value)) throw new Error('Use the request ID returned by the queued send-back.')
+  return value
+}
 
 /** What a transport can do on the computer it runs on. */
 export interface ApiHost {
@@ -273,6 +285,8 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
   return {
     ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}),
+    cleanupFinishedTasks: field(value, 'cleanupFinishedTasks'),
+    cleanupGraceHours: field(value, 'cleanupGraceHours'),
     theme,
     excludedBuildAgents: field(value, 'excludedBuildAgents'),
     excludedReviewAgents: field(value, 'excludedReviewAgents'),
@@ -385,6 +399,15 @@ export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handI
 export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
 const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
 
+interface PendingTaskStart {
+  cancel(): void
+  initial?: Promise<unknown>
+  notice?: string
+}
+
+const remoteStarts = new WeakMap<Context, Map<string, PendingTaskStart>>()
+const START_RETRY_MS = 5_000
+
 function workDevice(host: ApiHost): string {
   const { deviceId } = host
   if (host.local || host.peer !== undefined || host.scope !== 'coordinate' || host.buildTasks !== true || deviceId === undefined) {
@@ -452,6 +475,10 @@ function remoteOf(host: ApiHost): RemoteAccess {
  */
 export function createApi(ctx: Context, host: ApiHost): { handlers: Record<string, Handler>; dispose(): void } {
   const opened = new Set<string>()
+  const startsKey = ctx.root ?? ctx
+  const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
+  remoteStarts.set(startsKey, pendingStarts)
+  const cancelStarts = new Set<() => void>()
   // Models, subscriptions and keys are set up by the person at the computer itself, never from another device.
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Runtime on the computer itself.')
@@ -472,6 +499,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return warning === undefined ? task : { ...task, warning: warning.instead }
   }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
+  const canSetNoticeWebhook = host.local || (paired && !coordinate && !viewOnly)
+  const webhookPrefs = (): { webhookUrl?: string | null } => canSetNoticeWebhook ? { webhookUrl: noticeWebhookUrl(ctx.db.dataDir) } : {}
   // A coordinator the person let create and edit agents: at this computer, or at the one it is paired to.
   const managesAgents = coordinate && (paired ? host.manageAgents === true : behind?.agents === true)
   // An agent's run at a linked computer, or its reviewer: it looks here, and decides nothing.
@@ -525,19 +554,75 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
    * the linked computer that owns it, once that computer has the project's
    * board as this one has it. A call from a linked computer is never sent on.
    */
-  const onOwner = async (id: unknown, method: string, args: unknown[], here: (taskId: string) => unknown): Promise<unknown> => {
+  const onOwner = async (id: unknown, method: string, args: unknown[], here: (taskId: string) => unknown,
+    requestId?: string, stillStarting?: () => boolean): Promise<unknown> => {
     const taskId = text(id, 'task')
     const task = ctx.projects.task(taskId)
     if (task === undefined || task.ownerNode === undefined || ctx.projects.owns(task)) return here(taskId)
     const node = ctx.nodes.list().find(each => each.id === task.ownerNode)
     const name = node?.name ?? task.ownerName ?? 'Another computer'
     if (node === undefined || host.peer !== undefined) throw new Error(`${name} does this task. Do it from ${name}, or from the computer linked to it.`)
+    if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
     if (node.state !== 'online') throw new Error(`${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
       throw new Error(`${name} does not work on this project yet. Add the project there first.`)
     }
+    if (stillStarting?.() === false) return
     return ctx.nodes.call(node.id, method, [taskId, ...args], through())
+  }
+  const startTask = async (id: unknown): Promise<unknown> => {
+    const taskId = text(id, 'task')
+    const task = ctx.projects.task(taskId)
+    const here = (id: string) => ctx.work.assignAndStart(id, by)
+    const ownerNode = task?.ownerNode
+    const peer = ownerNode === undefined ? undefined : ctx.nodes.list().find(node => node.id === ownerNode)
+    if (task === undefined || ownerNode === undefined || ctx.projects.owns(task) || host.peer !== undefined || peer?.state !== 'online') {
+      return onOwner(taskId, 'tasks.start', [], here)
+    }
+    const existing = pendingStarts.get(taskId)
+    if (existing !== undefined) return existing.initial
+    let timer: NodeJS.Timeout | undefined
+    const pending: PendingTaskStart = {
+      cancel: () => {
+        clearTimeout(timer)
+        if (pendingStarts.get(taskId) === pending) pendingStarts.delete(taskId)
+        cancelStarts.delete(pending.cancel)
+      },
+    }
+    pendingStarts.set(taskId, pending)
+    cancelStarts.add(pending.cancel)
+    const stillStarting = () => {
+      if (pendingStarts.get(taskId) !== pending) return false
+      const current = ctx.projects.task(taskId)
+      return current !== undefined && current.ownerNode === ownerNode && current.ownerCounter === task.ownerCounter
+        && current.agentId === task.agentId && current.status === task.status && current.statusAt === task.statusAt
+        && current.dispatchState === task.dispatchState
+    }
+    const attempt = async (): Promise<unknown> => {
+      timer = undefined
+      try {
+        if (!stillStarting()) return
+        const ready = await ctx.projects.computerFolderReadiness(task.projectId, ownerNode)
+        if (!stillStarting()) return
+        if (ready === true) return await onOwner(taskId, 'tasks.start', [], here, undefined, stillStarting)
+        if (ready === false) throw new Error(ctx.projects.folderWait(task.projectId, ownerNode))
+        pending.notice = ctx.projects.computerFolderBusy(ownerNode) + ' The start will retry automatically.'
+        timer = setTimeout(() => {
+          void attempt().catch((error: unknown) => {
+            ctx.get('log')?.write('warn', 'task.start_refused', { projectId: task.projectId, taskId, taskCode: task.code,
+              by, msg: error instanceof Error ? error.message : String(error) })
+          })
+        }, START_RETRY_MS).unref()
+      } finally {
+        if (timer === undefined) pending.cancel()
+      }
+    }
+    pending.initial = attempt().then(result => {
+      if (pending.notice !== undefined && pendingStarts.get(taskId) === pending) throw new Error(pending.notice)
+      return result
+    })
+    return pending.initial
   }
   const finishReview = (id: string, reason: string) =>
     onOwner(id, FINISH_REVIEW, [reason], taskId => ctx.work.finishReplacedReview(taskId, reason, by))
@@ -644,7 +729,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
-    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined)
+    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
+      || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error('Change this setting in the PerkOS Runtime window.')
     }
@@ -732,19 +818,33 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     return handler(...args)
   }
 
-  const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task) => {
+  const withAssigneeStatus = (projectId: string, agentId: string | undefined, ownerNode: string | undefined, save: (status?: RouterStatus) => Task | Promise<Task>) => {
     if (host.peer !== undefined || !agentId || !ownerNode || ownerNode === ctx.nodes.self().id) return save()
     if (ctx.projects.project(projectId) === undefined) return save()
     // Use current builder access when the linked computer can report it.
     return ctx.nodes.call(ownerNode, 'router.status', [], through()).then(
       status => save(status as RouterStatus | undefined),
-      () => save(),
+      () => save(), // Silent: assignment can use the last known agent list when the peer cannot report its status.
     )
   }
 
+  const createTask = async (value: unknown, waitNote?: string) => {
+    const projectId = text(field(value, 'projectId'), 'project')
+    const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate),
+      ...(waitNote === undefined ? {} : { waitNote: waitNote.slice(0, 40_000) }) }
+    if (coordinate && draft.files === undefined) {
+      const files = filesNamedInBrief(taskBrief(draft))
+      if (files.length > 0) draft.files = files
+    }
+    if (draft.ownerNode !== undefined || draft.agentId) {
+      await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
+    }
+    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
+  }
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
     if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
+    if (call[0] === 'tasks.create') return createTask(call[1], call[1].waitNote)
     if (coordinate && Object.hasOwn(projectActions, method)) return projectActions[method as keyof typeof projectActions](...args)
     if (method !== PR_RETRY) return handlers[method]!(...args)
     const [, taskId, owner, token] = call
@@ -752,30 +852,40 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
     return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
   }
-  const sendBack = (id: unknown, note: unknown, from: Initiator) => {
+  const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery) => {
     const taskId = text(id, 'task')
-    const feedback = text(note, 'note')
+    const feedback = text(note, 'note').trim()
+    if (feedback === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+    const task = ctx.projects.task(taskId)
+    if (requestId !== undefined) {
+      const replay = ctx.nodes.replaySendBack(requestId, taskId, feedback, through())
+      if (replay !== undefined) return replay
+      if (task !== undefined && ctx.projects.owns(task)) throw new Error('This request ID does not belong to a linked send-back.')
+    }
     const cancelReview = (task: Task | undefined) => {
       if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
         ctx.projects.decide(task.id, {}, from)
       }
     }
-    const task = ctx.projects.task(taskId)
-    if (task && !ctx.projects.owns(task)) cancelReview(task)
+    if (task === undefined) throw new Error('That task no longer exists.')
+    if (!ctx.projects.owns(task)) cancelReview(task)
     return onOwner(taskId, 'tasks.sendBack', [feedback], async taskId => {
+      const applied = () => delivery !== undefined && ctx.projects.task(taskId)?.notes?.some(note => note.id === delivery.noteId)
+      if (applied()) return
       const editing = ctx.work.finishTaskEditing(taskId)
       if (editing) await editing
       cancelReview(ctx.projects.task(taskId))
       try {
         // Use fresh review rounds, as when the person sends a task back.
-        ctx.work.sendBack(taskId, feedback, 'person', from)
+        ctx.work.sendBack(taskId, feedback, 'person', from, undefined, delivery)
       } catch (error) {
+        if (applied()) return
         const current = ctx.projects.task(taskId)
         if (!(error instanceof Error && error.message.startsWith('Waits for ') && current?.status === 'Backlog'
           && current.feedback === feedback.trim().slice(0, 4000)
           && waitingFor(ctx.projects.board(current.projectId)).get(taskId)?.length)) throw error
       }
-    })
+    }, requestId)
   }
   const proposalWindow = host.local && !agent && !viewOnly && host.peer === undefined ? {
     by, invoke: invokeProposal,
@@ -804,8 +914,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'reports.dailyHour': () => dailyHour(ctx.db.dataDir),
     'reports.setDailyHour': hour => setDailyHour(ctx.db.dataDir, hour),
-    'notices.prefs': () => ctx.profile.noticePrefs(),
-    'notices.setPrefs': patch => ctx.profile.setNoticePrefs(Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))),
+    'notices.prefs': () => ({ ...ctx.profile.noticePrefs(), ...webhookPrefs() }),
+    'notices.setPrefs': patch => {
+      const address = field(patch, 'webhookUrl')
+      if (address !== undefined) {
+        if (!canSetNoticeWebhook) throw new Error(NOT_FROM_A_DEVICE)
+        saveNoticeWebhookUrl(ctx.db.dataDir, parseNoticeWebhookUrl(address))
+      }
+      const prefs = Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))
+      return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
+    },
     'bots.list': () => ctx.bots.list(),
     'bots.checkAccess': (id, projectId) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
@@ -958,8 +1076,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ? (await ctx.projects.folderReadiness(project.projectId))?.status === 'ready'
         : ctx.projects.readyFolder(project.projectId) !== undefined,
     }))),
-    'projects.folderReady': (id, origin) => ctx.projects.readyFolder(text(id, 'project'),
-      origin == null ? undefined : text(origin, 'repository identity')) !== undefined,
+    'projects.folderReady': (id, origin) => {
+      const projectId = text(id, 'project')
+      const expected = origin == null ? undefined : text(origin, 'repository identity')
+      return !ctx.get('work')?.githubAccessBlocked(projectId) && ctx.projects.readyFolder(projectId, expected) !== undefined
+    },
     'projects.adopt': value => {
       const plainFolderHost = field(value, 'plainFolderHost')
       const { folder: _folder, ...adopted } = ctx.projects.adopt({
@@ -1240,18 +1361,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
           ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }
     },
-    'tasks.create': async value => {
-      const projectId = text(field(value, 'projectId'), 'project')
-      const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate) }
-      if (coordinate && draft.files === undefined) {
-        const files = filesNamedInBrief(taskBrief(draft))
-        if (files.length > 0) draft.files = files
-      }
-      if (draft.ownerNode !== undefined || draft.agentId) {
-        await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
-      }
-      return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
-    },
+    'tasks.create': value => createTask(value),
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
@@ -1259,22 +1369,35 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'tasks.buildWaits': async id => {
       const project = ctx.projects.project(text(id, 'project'))
       if (project === undefined) return {}
-      const waits = buildWaits(ctx, project)
-      const tasks = ctx.projects.board(project.id).filter(task =>
-        task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
       const self = ctx.nodes.self().id
+      const nodes = ctx.nodes.list()
+      const owned = [self, ...nodes.map(node => node.id)].flatMap(owner => ctx.projects.tasks(project.id, { owner }))
+      const waits = buildWaits(ctx, project, projectId => projectId === project.id
+        ? [...owned, ...ctx.projects.publishedBoard(projectId).tasks.filter(task => task.ownerNode === undefined)]
+        : ctx.projects.publishedBoard(projectId).tasks)
+      const tasks = owned.filter(task =>
+        task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
       const local = tasks.filter(task => task.ownerNode === self)
       if (local.length > 0 && ctx.projects.readyFolder(project.id) === undefined) {
         const notice = ctx.projects.folderWait(project.id)
         for (const task of local) waits[task.id] = { ownerNode: self, notice }
       }
-      await Promise.all(ctx.nodes.list().filter(node => node.state === 'online'
+      await Promise.all(nodes.filter(node => node.state === 'online'
         && tasks.some(task => task.ownerNode === node.id)).map(async node => {
-        if (await ctx.projects.computerFolderReady(project.id, node.id)) return
-        for (const task of tasks) {
-          if (task.ownerNode !== node.id) continue
-          const notice = plainFolderReason(project.plainFolderHost, node.id)
-            ?? (task.waitNotice !== undefined && isFolderWait(task.waitNotice) ? task.waitNotice : ctx.projects.folderWait(project.id, node.id))
+        const unconfirmed = tasks.filter(task => {
+          if (task.ownerNode !== node.id) return false
+          const notice = pendingStarts.get(task.id)?.notice
+          if (notice === undefined) return true
+          waits[task.id] = { ownerNode: node.id, notice }
+          return false
+        })
+        if (unconfirmed.length === 0) return
+        const ready = await ctx.projects.computerFolderReadiness(project.id, node.id)
+        if (ready === true) return
+        for (const task of unconfirmed) {
+          const notice = ready === undefined ? ctx.projects.computerFolderBusy(node.id)
+            : plainFolderReason(project.plainFolderHost, node.id)
+              ?? (task.waitNotice !== undefined && isFolderWait(task.waitNotice) ? task.waitNotice : ctx.projects.folderWait(project.id, node.id))
           waits[task.id] = { ownerNode: node.id, notice }
         }
       }))
@@ -1318,11 +1441,20 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (update.agentId !== undefined || update.ownerNode !== undefined || update.status === 'In progress') {
         const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
         if (current !== undefined) {
-          const keepOwner = update.agentId === undefined || update.agentId === current.agentId
-          const owner = update.ownerNode ?? (keepOwner ? current.ownerNode : undefined)
+          const agentId = update.agentId ?? current.agentId
+          if (update.ownerNode === undefined && agentId && agentId !== current.agentId) {
+            return withAssigneeStatus(current.projectId, agentId, current.ownerNode, async status => {
+              const owner = ctx.projects.taskAgentComputer(current, agentId, status)
+              await ctx.projects.checkTaskComputer(current.projectId, owner)
+              if (ctx.projects.task(current.id, current.projectId)?.ownerNode !== current.ownerNode) {
+                throw new Error('The task changed computers. Try the assignment again.')
+              }
+              return save(status)
+            })
+          }
+          const owner = update.ownerNode ?? current.ownerNode
           if (update.ownerNode !== undefined || update.agentId || (update.agentId === undefined && (owner !== undefined || current.agentId))) {
             return ctx.projects.checkTaskComputer(current.projectId, owner ?? ctx.nodes.self().id).then(() => {
-              const agentId = update.agentId ?? current.agentId
               if (agentId === current.agentId && owner === current.ownerNode) return save()
               return withAssigneeStatus(current.projectId, agentId, owner, save)
             })
@@ -1336,22 +1468,21 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         if (!paired) throw new Error(COORDINATOR_NO_LINKED_TASK_REMOVAL)
         if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_TASK_REMOVAL)
       }
+      pendingStarts.get(text(id, 'task'))?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
       ctx.projects.removeTask(text(id, 'task'))
     },
     'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.
-    'tasks.start': async id => {
-      const task = ctx.projects.task(text(id, 'task'))
-      if (task?.ownerNode !== undefined && !ctx.projects.owns(task)) {
-        await ctx.projects.checkTaskComputer(task.projectId, task.ownerNode)
-      }
-      return onOwner(id, 'tasks.start', [], taskId => ctx.work.assignAndStart(taskId, by))
+    'tasks.start': startTask,
+    'tasks.stop': id => {
+      const taskId = text(id, 'task')
+      pendingStarts.get(taskId)?.cancel()
+      return ctx.projects.task(taskId)?.reviewAttempt !== undefined
+        ? ctx.work.stop(taskId, by)
+        : onOwner(taskId, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by))
     },
-    'tasks.stop': id => ctx.projects.task(text(id, 'task'))?.reviewAttempt !== undefined
-      ? ctx.work.stop(text(id, 'task'), by)
-      : onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by)),
     // The person asks for another review of a task stuck in Review; its owner starts it.
     'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], async taskId => {
       const editing = ctx.work.finishTaskEditing(taskId)
@@ -1361,7 +1492,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
     'tasks.note': (id, note, restart) => onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), by, restart === true)),
-    'tasks.sendBack': (id, note) => sendBack(id, note, by),
+    'tasks.sendBack': (id, note, request) => sendBack(id, note, by,
+      host.peer === undefined ? sendBackRequestId(request) : undefined,
+      host.peer !== undefined && typeof request === 'object' && request !== null
+        ? (request as { [LINKED_SEND_BACK]?: SendBackDelivery })[LINKED_SEND_BACK] : undefined),
     // Folder work is approved on the computer that did it.
     'tasks.mergeDecision': (id, requestId, accept) => {
       // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.
@@ -1691,6 +1825,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
       body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
     }),
+    'knowledge.accept': (scopeId, noteId, revision) => {
+      if (!host.local || host.peer !== undefined) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.knowledge.accept(text(scopeId, 'scope'), text(noteId, 'note'), text(revision, 'revision'))
+    },
     'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope')),
     'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
     'knowledge.open': async scopeId => {
@@ -1723,13 +1861,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'knowledge.sync.apply': (scopeId, changes) => {
       linkedOnly()
+      const peer = host.peer
+      if (peer === undefined) throw new Error('Only a linked computer can send synced notes.')
+      const name = ctx.nodes.list().find(node => node.id === peer)?.name
       ctx.knowledge.syncApply(text(scopeId, 'scope'), (Array.isArray(changes) ? changes : []).flatMap(change => {
         const id = field(change, 'id')
         if (typeof id !== 'string') return []
         const path = field(change, 'path')
         const content = field(change, 'content')
         return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}), ...(field(change, 'deleted') === true ? { deleted: true } : {}) }]
-      }))
+      }), { id: peer, ...(name === undefined ? {} : { name }) })
     },
     'knowledge.sync.now': async () => {
       linkedOnly()
@@ -1747,7 +1888,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      return { report: ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : [])), vector: ctx.oplog.vector(shared) }
+      const report = ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer)
+      return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
@@ -1793,7 +1935,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
     },
-    'nodes.self': () => computerForCaller(ctx.nodes.self()),
+    'nodes.self': () => {
+      const computer = computerForCaller(ctx.nodes.self())
+      return host.peer === undefined ? { ...computer, unsignedComputers: ctx.get('oplog')?.unsignedComputers() ?? [] } : computer
+    },
     'nodes.rename': name => {
       // The window names its own computer. A paired phone, a linked computer and an agent do not.
       if (!host.local || typeof name !== 'string') throw new Error('Name this computer in PerkOS Runtime on the computer itself.')
@@ -1888,9 +2033,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': nodeId => {
+    'nodes.unlink': async (nodeId, removeNotes) => {
       linksHere()
-      return ctx.nodes.unlink(text(nodeId, 'computer'))
+      const id = text(nodeId, 'computer')
+      await ctx.nodes.unlink(id)
+      if (removeNotes === true && !ctx.nodes.hasOutgoingLink(id)) ctx.knowledge.removeFrom(id)
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === 'projects.adopt' && Array.isArray(args)) {
@@ -1959,6 +2106,12 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         })()
       }
       const sent = Array.isArray(args) ? args : []
+      if (method === 'tasks.sendBack') {
+        const taskId = text(sent[0], 'task')
+        const note = text(sent[1], 'note').trim()
+        if (note === '') throw new Error('Say what to change, so the agent knows what to do differently.')
+        return ctx.nodes.call(computer, method, [taskId, note], through(), { requestId: sendBackRequestId(sent[2]) })
+      }
       const call = () => ctx.nodes.call(computer, text(method, 'call'), sent, through())
       const sync = ctx.get('oplogSync')
       // Share the project's established repository identity before the linked computer selects a checkout.
@@ -2062,6 +2215,7 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   return {
     handlers,
     dispose: () => {
+      for (const cancel of cancelStarts) cancel()
       for (const id of opened) ctx.terminals.close(id)
       opened.clear()
     },

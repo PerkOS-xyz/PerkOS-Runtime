@@ -28,6 +28,7 @@ import { TaskSteps } from './TaskSteps'
 import { taskSteps } from '../../../shared/task-steps'
 import { MergeApproval } from './MergeApproval'
 import { BulkMergeApproval } from './BulkMergeApproval'
+import type { BoardStore } from './activity-store'
 import { SparkyNotes } from './SparkyNotes'
 import { ProjectNotifications } from './ProjectNotifications'
 import { SettingSelect } from '../settings/SettingControls'
@@ -42,7 +43,8 @@ import { repairLine } from '../../../shared/sparky-notes'
 import { type CSSProperties, type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, LoaderCircle, BookOpen, CalendarClock, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Webhook, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
-import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, NodeView, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import { linkedQueued } from '../../../shared/linked-timeout'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -194,7 +196,7 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
   notificationsHost?: HTMLDivElement | null
@@ -206,6 +208,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   onFocused?: () => void
   onOpened?: (version: number) => void
   tasks: Task[]
+  boards?: BoardStore
   /** This computer's agents who can take the project's tasks. */
   agents: Bot[]
   /** The agents on this computer and on each linked one that works on the project, this one first. */
@@ -262,12 +265,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const [settingsOpen, setSettingsOpen] = useState<boolean>()
   const [dialog, setDialog] = useState<{ task?: Task; status?: TaskStatus; terminal?: boolean } | undefined>()
   const openTask = useCallback((task: Task, terminal = false) => setDialog({ task, terminal }), [])
-  const hasWaitingBuilds = tasks.some(task => task.ownerNode !== undefined
+  const waitingBuilds = JSON.stringify(tasks.filter(task => task.ownerNode !== undefined
     && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
+    .map(task => [task.id, task.ownerNode, task.status, task.dispatchState]))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
   useEffect(() => {
     const read = window.perkos?.tasks?.buildWaits
-    if (!hasWaitingBuilds || read === undefined) return
+    if (waitingBuilds === '[]' || read === undefined) return
     let active = true
     let reading = false
     const refresh = async () => {
@@ -277,14 +281,14 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
         const waits = await read(project.id)
         if (active) setBuildWaits(current => current?.projectId === project.id && sameSnapshot(current.waits, waits)
           ? current : { projectId: project.id, waits })
-      } catch {
+      } catch { // Silent: a wait that could not be confirmed should not offer a move.
         if (active) setBuildWaits(undefined)
       } finally { reading = false }
     }
     void refresh()
-    const timer = setInterval(() => void refresh(), 5_000)
+    const timer = setInterval(() => void refresh(), 10_000)
     return () => { active = false; clearInterval(timer) }
-  }, [hasWaitingBuilds, project.id])
+  }, [waitingBuilds, project.id])
   const runs = new Map(work.map(run => [run.taskId, run]))
   const suppliedRun = (taskId: string): WorkState | undefined => {
     const run = runs.get(taskId)
@@ -429,6 +433,30 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
 
   // Who leads the project, and what Sparky needs from the person.
   const [coordination, setCoordination] = useState<{ lead?: ProjectLead; messages: CoordinationMessage[] }>({ messages: [] })
+  const [linkedChanges, setLinkedChanges] = useState(new Map<string, { text: string; refused: boolean }>())
+  useEffect(() => {
+    let received = false
+    const take = (nodes: NodeView[]): void => {
+      const changes = new Map<string, { text: string; refused: boolean }>()
+      for (const node of nodes) {
+        for (const { taskId, error } of node.taskChanges ?? []) {
+          if (error !== undefined && changes.get(taskId)?.refused === false) continue
+          changes.set(taskId, error === undefined
+            ? { text: linkedQueued(node.name), refused: false }
+            : { text: `Send-back refused by ${node.name}. ${error}`, refused: true })
+        }
+      }
+      setLinkedChanges(changes)
+    }
+    const unsubscribe = window.perkos.onEvent(event => {
+      if (event.type !== 'nodes') return
+      received = true
+      take(event.nodes)
+    })
+    // Silent: the Nodes event subscription can still supply the queued changes if the initial read fails.
+    void window.perkos.nodes?.list?.().then(nodes => { if (!received) take(nodes) }, () => undefined)
+    return () => { received = true; unsubscribe() }
+  }, [])
   const moves = useMemo(() => {
     const log = new MoveLog(project.id)
     log.seed(tasks, Date.now())
@@ -632,7 +660,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const autoRun = project.autoRun === true
   const holdNotice = reviewHoldNotice(project, tasks)
   const today = repairsToday(projectTasks, now)
-  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()) })
+  const attention = needsYou(project, tasks, questions, { repairsToday: today, activeIds: new Set(runs.keys()), includeLargeBlockers: true })
   if (mergeStall !== undefined) {
     attention.push({ name: 'Merge turn stalled', projectId: project.id, reason: mergeStall.text, since: mergeStall.since, action: 'open' })
     attention.sort((a, b) => a.since - b.since)
@@ -877,12 +905,13 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     line={{ column: status, review: reviewProgress, clock: progressClock, log: moves, typicalMs, onPoint: setPointed }}
                     onOpenTask={openTask} onChangeLimit={openReviewLimit} />}
                   {!readOnly && (status === 'Review' || (typeof entry !== 'string' && entry.kind === 'approve')) &&
-                    <BulkMergeApproval key={`bulk:${scope}`} project={project} tasks={column} onOpenTask={openTask} />}
+                    boards !== undefined && <BulkMergeApproval key={`bulk:${scope}`} boards={boards} project={project} tasks={column} onOpenTask={openTask} />}
                   {status === 'Backlog' && holdNotice !== undefined && <p className="board-col-hold" role="status" title="The board finishes what is in Review before it starts more. Change the limit in Project settings, or start a task yourself.">{holdNotice}</p>}
                   <BatchedCards rows={rows} batchSize={finishedColumn ? 10 : 20} showAll={compact && finishedColumn}
                     renderCard={(task, index) => {
                       const { kind, label } = states.get(task.id)!
                       return <TaskCard key={task.id} task={task} index={index} project={cardProject} crews={crews}
+                        linkedChange={linkedChanges.get(task.id)}
                         compact={compact} stage={cardStage(task)} readOnly={readOnly || (task.cycleId ?? cycleId(project.id, 1)) !== current} liveWork={liveWork} today={today}
                         mergeHolder={task.id !== holder?.id && task.status === 'Review' && task.dispatchState === 'awaiting_merge'
                           && (mergeTurnLine(task) !== undefined || task.mergeRequest?.state === 'ready'
@@ -1069,7 +1098,7 @@ function BuildWaitLine({ taskId, wait, readOnly }: { taskId: string; wait: Build
 
 const TaskCard = memo(function TaskCard({
   task, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
-  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, builderAssignment, stage, mergeHolder,
+  approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, builderAssignment, stage, mergeHolder, linkedChange,
 }: {
   task: Task
   index: number
@@ -1088,6 +1117,7 @@ const TaskCard = memo(function TaskCard({
   stateLabel: string
   approvalBusy: boolean
   approvalError?: string
+  linkedChange?: { text: string; refused: boolean }
   slowLine?: string
   mergeHolder?: string | undefined
   buildWait?: BuildWait | undefined
@@ -1103,6 +1133,8 @@ const TaskCard = memo(function TaskCard({
   const stageMessage = stage.kind === 'legacy' ? undefined
     : stage.kind === 'plan' && task.planning?.state === 'running' ? 'Planning is in progress.' : stage.notice
   const stageNotice = stageMessage && <span className="board-card-waits">{stageMessage}</span>
+  const linkedNotice = linkedChange && <span className={linkedChange.refused ? 'board-card-error' : 'board-card-live'}
+    role={linkedChange.refused ? 'alert' : 'status'}>{linkedChange.text}</span>
   const proofActions = mayApprove && proofHandoff && <div className="board-card-proof-actions">
     <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task, true) }}>Run it here</button>
     <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); void approve(task) }}>Approve without it</button>
@@ -1228,7 +1260,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? task.reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{status}{holderStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1248,6 +1280,7 @@ const TaskCard = memo(function TaskCard({
           <TaskStatePill state={{ kind: stateKind, label: stateLabel }} />
         </div>
         {stageNotice}
+        {linkedNotice}
         {excludedAgentLine}
         {task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}
         {slowStatus}

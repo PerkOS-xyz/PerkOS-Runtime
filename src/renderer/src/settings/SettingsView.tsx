@@ -1,8 +1,8 @@
 import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind, type NoticePrefs } from '../../../shared/notice-prefs'
-import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, Profile, RuntimeStatus } from '../../../shared/contract'
+import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind } from '../../../shared/notice-prefs'
+import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, NoticeSettings, Profile, RuntimeStatus } from '../../../shared/contract'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -20,6 +20,14 @@ import { SettingsShell, type SettingsTab } from './SettingsShell'
 import { readToastPref, subscribeToastPref, writeToastPref } from '../toast-pref'
 
 const toastLabel = 'Notices inside the app'
+const webhookLabel = 'Task notice webhook'
+const keepAwakeLabel = 'Keep this computer awake while working'
+
+declare global {
+  interface Window {
+    runtimePower?: { keepAwake(enabled?: boolean): Promise<boolean> }
+  }
+}
 
 export type { SettingsTab } from './SettingsShell'
 
@@ -56,10 +64,13 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
     }
   }
   const [sendingNotice, setSendingNotice] = useState(false)
-  const [noticePrefs, setNoticePrefs] = useState<NoticePrefs>(DEFAULT_NOTICE_PREFS)
+  const [noticePrefs, setNoticePrefs] = useState<NoticeSettings>(DEFAULT_NOTICE_PREFS)
   const [savingNoticePrefs, setSavingNoticePrefs] = useState(false)
   const [noticePrefsLoaded, setNoticePrefsLoaded] = useState(false)
   const [noticePrefsError, setNoticePrefsError] = useState('')
+  const [webhookDraft, setWebhookDraft] = useState<string>()
+  const [webhookSaved, setWebhookSaved] = useState(false)
+  const webhookUrl = webhookDraft ?? noticePrefs.webhookUrl ?? ''
   useEffect(() => {
     void Promise.resolve().then(() => window.perkos.notices.prefs())
       .then(setNoticePrefs, () => undefined).finally(() => setNoticePrefsLoaded(true))
@@ -72,6 +83,19 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       setNoticePrefs(await window.perkos.notices.setPrefs({ [id]: on }))
     } catch (error) {
       setNoticePrefs(noticePrefs)
+      setNoticePrefsError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingNoticePrefs(false)
+    }
+  }
+  const saveWebhook = async (): Promise<void> => {
+    setSavingNoticePrefs(true)
+    setNoticePrefsError('')
+    try {
+      setNoticePrefs(await window.perkos.notices.setPrefs({ webhookUrl: webhookUrl.trim() || null }))
+      setWebhookDraft(undefined)
+      setWebhookSaved(true)
+    } catch (error) {
       setNoticePrefsError(error instanceof Error ? error.message : String(error))
     } finally {
       setSavingNoticePrefs(false)
@@ -99,12 +123,21 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
     entries={{
       general: [
         { names: ['Global theme'], content: <GlobalThemeSetting /> },
-        { names: ['Notifications', 'Send test', ...NOTICE_KINDS.map(({ label }) => label), toastLabel], content:
+        { names: ['Notifications', 'Send test', webhookLabel, ...NOTICE_KINDS.map(({ label }) => label), toastLabel], content:
           <section className="settings-card" aria-labelledby="notifications-title">
             <header><h3 id="notifications-title">Notifications</h3>
               {noticePrefsLoaded && <span className="hint" aria-live="polite">{noticesOn} of {NOTICE_KINDS.length} on</span>}
               <button type="button" className="ghost" disabled={sendingNotice} onClick={() => void testNotice()}>Send test</button>
             </header>
+            {(noticePrefs.webhookUrl !== undefined || shot) && <SettingRow label={<label htmlFor="notice-webhook-url">{webhookLabel}</label>}
+              help="This computer sends the task code, cause and next action for new stops on tasks it owns. Clear the address and save to turn it off.">
+              <form className="computer-name-control" onSubmit={event => { event.preventDefault(); void saveWebhook() }}>
+                <input id="notice-webhook-url" type="url" value={webhookUrl} placeholder="https://…" disabled={savingNoticePrefs}
+                  onChange={event => { setWebhookDraft(event.target.value); setWebhookSaved(false) }} />
+                <button type="submit" className="ghost" disabled={savingNoticePrefs || webhookUrl.trim() === (noticePrefs.webhookUrl ?? '')}>Save</button>
+                {webhookSaved && <span className="hint" role="status">Saved.</span>}
+              </form>
+            </SettingRow>}
             {NOTICE_KINDS.map(({ id, label }) => <SettingRow key={id} label={label} help="Show a desktop notice for this activity.">
               <SettingSwitch label={label} checked={noticePrefs[id]} disabled={!noticePrefsLoaded || savingNoticePrefs}
                 onChange={on => void saveNoticePref(id, on)} />
@@ -134,6 +167,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
+        ...(window.runtimePower || shot ? [{ names: [keepAwakeLabel], content: <KeepAwakeSetting shot={shot} /> }] : []),
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
       models: [{
@@ -164,6 +198,34 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: null }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
     }} />
+}
+
+function KeepAwakeSetting({ shot }: { shot?: boolean }) {
+  const [enabled, setEnabled] = useState<boolean | undefined>(shot ? true : undefined)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const showError = (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure))
+  useEffect(() => { void window.runtimePower?.keepAwake().then(setEnabled, showError) }, [])
+  const save = async (value: boolean): Promise<void> => {
+    const power = window.runtimePower
+    if (!power) return
+    setSaving(true)
+    setError('')
+    try {
+      setEnabled(await power.keepAwake(value))
+    } catch (failure) {
+      showError(failure)
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <div>
+    <SettingRow label={keepAwakeLabel}
+      help="Prevent sleep during builds, reviews, merge checks and merges, or while this computer routes or merges a project with open tasks. The screen can still sleep.">
+      <SettingSwitch label={keepAwakeLabel} checked={enabled} disabled={saving} onChange={value => void save(value)} />
+    </SettingRow>
+    {error && <p className="error-line" role="alert">{error}</p>}
+  </div>
 }
 
 /**

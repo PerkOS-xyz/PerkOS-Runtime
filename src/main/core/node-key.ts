@@ -18,11 +18,13 @@
  * or not anyone signs in.
  */
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
+import { join } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
 import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
 import { linkCertificate } from './link-certificate'
 import type { Log } from './log'
 import type { Secrets } from './secrets'
+import { readJson } from './store'
 
 /** Where the private half is kept in the keychain. */
 const KEY = 'account/node-key'
@@ -35,6 +37,7 @@ export type { PublicJwk } from '../../shared/key'
 export const KEY_CHANGED = "This computer's key changed"
 export const TICKET_PROOF = 'perkos-ticket+jwt'
 export const TICKET_NONCE = 'x-perkos-key-nonce'
+export const OPLOG_PROOF = 'perkos-oplog+jwt'
 
 /** The key a DPoP proof claims. Verify the proof before trusting it. */
 export function proofKey(token: unknown): PublicJwk | undefined {
@@ -43,6 +46,7 @@ export function proofKey(token: unknown): PublicJwk | undefined {
     const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8')) as { jwk?: unknown }
     return publicJwk(header.jwk)
   } catch {
+    // Silent: a malformed proof has no usable public key.
     return undefined
   }
 }
@@ -78,8 +82,36 @@ export function signedBy(token: unknown, jwk: PublicJwk, typ: string): Record<st
     const claims: unknown = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
     return typeof claims === 'object' && claims !== null && !Array.isArray(claims) ? claims as Record<string, unknown> : undefined
   } catch {
+    // Silent: a proof that cannot be decoded or verified is invalid.
     return undefined
   }
+}
+
+/** Both directions of a link pin the other computer's key in local storage. */
+export function savedNodeLinks(dataDir: string): Map<string, { name?: string; key?: PublicJwk | null }> {
+  const links = new Map<string, { name?: string; key?: PublicJwk | null }>()
+  for (const [file, idField] of [['nodes.json', 'id'], ['devices.json', 'nodeId']] as const) {
+    const records = readJson(join(dataDir, file), [])
+    if (!Array.isArray(records)) continue
+    for (const record of records) {
+      if (typeof record !== 'object' || record === null) continue
+      const id: unknown = record[idField]
+      if (typeof id !== 'string') continue
+      const link = links.get(id) ?? {}
+      if (link.name === undefined && typeof record.name === 'string') link.name = record.name
+      const key = publicJwk(record.key)
+      if (link.key === undefined) link.key = key
+      else if (link.key !== null && key !== undefined && thumbprintOf(link.key) !== thumbprintOf(key)) link.key = null
+      links.set(id, link)
+    }
+  }
+  return links
+}
+
+/** Prefer the pinned key. An unpinned author can only prove an id that is itself the hash of its key. */
+export function verifiesOplogProof(proof: string, author: string, digest: string, pinned?: PublicJwk | null): boolean {
+  const key = pinned === undefined ? proofKey(proof) : pinned
+  return key != null && (pinned !== undefined || thumbprintOf(key) === author) && signedBy(proof, key, OPLOG_PROOF)?.['digest'] === digest
 }
 
 /** The request a proof is for. */
@@ -114,14 +146,20 @@ export class NodeKey {
     return linkCertificate(this.privateKey)
   }
 
+  /** Include the key when a recipient can verify its hash against the author's id. */
+  signOplogProof(author: string, digest: string): string {
+    return this.sign(OPLOG_PROOF, { digest }, author === this.thumbprint)
+  }
+
   /**
    * Sign a statement with this computer's key.
    * @param typ - the kind of statement, so it cannot be taken for another kind.
    * @param claims - what it says.
-   * @returns a compact JWT. It does not carry the key: whoever reads it must already know which key to check it with.
+   * @param includeKey - include the public key for verifiers that can independently check its hash.
+   * @returns a compact JWT.
    */
-  sign(typ: string, claims: Record<string, unknown>): string {
-    const body = `${b64({ alg: 'ES256', typ })}.${b64(claims)}`
+  sign(typ: string, claims: Record<string, unknown>, includeKey = false): string {
+    const body = `${b64({ alg: 'ES256', typ, ...(includeKey ? { jwk: this.jwk } : {}) })}.${b64(claims)}`
     return `${body}.${sign('sha256', Buffer.from(body), { key: this.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
   }
 
@@ -175,7 +213,7 @@ async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log,
     try {
       return new NodeKey(createPrivateKey({ key: JSON.parse(kept), format: 'jwk' }))
     } catch {
-      // What is there is not a key this app made. A new one replaces it when one is asked for.
+      // Silent: an invalid stored key is replaced when a key is requested.
     }
   }
   if (!make || (kept === undefined && secrets.has?.(KEY) === true)) return undefined
@@ -183,7 +221,7 @@ async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log,
   try {
     await secrets.set(KEY, JSON.stringify(privateKey.export({ format: 'jwk' })))
   } catch {
-    // No keychain to keep it in: a key that would be gone at the next start ties nothing.
+    // Silent: without keychain storage the key cannot establish a durable identity.
     return undefined
   }
   const key = new NodeKey(privateKey)

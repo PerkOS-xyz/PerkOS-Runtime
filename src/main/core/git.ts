@@ -1263,6 +1263,7 @@ function readPullRequest(output: string): GitPullRequest | undefined {
       ? {
           number: value['number'], url: value['url'], state: String(value['state'] ?? 'OPEN'), title: String(value['title'] ?? ''),
           mergedAt: typeof value['mergedAt'] === 'string' ? value['mergedAt'] : null,
+          baseRefName: typeof value['baseRefName'] === 'string' ? value['baseRefName'] : undefined,
           headRefOid: typeof value['headRefOid'] === 'string' ? value['headRefOid'] : undefined,
           mergedBy: typeof mergedBy?.login === 'string' ? mergedBy.login : null,
         }
@@ -1289,7 +1290,7 @@ export async function gitPullRequest(folder: string): Promise<GitPullRequest | u
  */
 export async function gitPullRequestAt(folder: string, ref: string): Promise<GitPullRequest | undefined> {
   ensureFolder(folder)
-  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid'], folder, NETWORK_MS)
+  const result = await run(ghBinary(), ['pr', 'view', ref, '--json', 'number,url,state,title,mergedAt,mergedBy,headRefOid,baseRefName'], folder, NETWORK_MS)
   return result.code === 0 ? readPullRequest(result.stdout) : undefined
 }
 
@@ -1826,6 +1827,22 @@ function safeId(id: string): string {
   return clean === '' ? 'x' : clean
 }
 
+/** New task folders live beside the data folder. The old root is still scanned for existing work. */
+export function projectWorktreeRoots(dataDir: string, projectId: string): readonly [current: string, legacy: string] {
+  const data = realpathSync(dataDir)
+  const parent = dirname(data)
+  if (parent === data) throw new WorktreeRecoveryError('The app’s data folder must have a parent folder for task worktrees.')
+  const project = safeId(projectId)
+  return [join(parent, `${basename(data)}-worktrees`, project), join(data, 'worktrees', project)]
+}
+
+/** The legacy path may have been saved using an alias for the data folder. */
+export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string): readonly [current: string, legacy: string, legacyAlias: string] {
+  const [current, legacy] = projectWorktreeRoots(dataDir, projectId)
+  const task = safeId(taskId)
+  return [join(current, task), join(legacy, task), resolve(dataDir, 'worktrees', safeId(projectId), task)]
+}
+
 /** A task's name as a branch-name part: lowercase letters, digits and single dashes, at most 40 characters. */
 export function slugify(name: string): string {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 40).replace(/-+$/, '')
@@ -1841,11 +1858,25 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
   return match?.[1]
 }
 
+async function pushedTaskCommit(repoPath: string, branch: string, signal: AbortSignal): Promise<string | undefined> {
+  const head = `refs/heads/${branch}`
+  const remote = await git(repoPath, ['ls-remote', 'origin', head], NETWORK_MS, signal)
+  if (remote.code !== 0) throw failure(remote, 'Git could not check for a pushed task branch.')
+  if (!remote.stdout.split('\n').some(line => line.split('\t')[1] === head)) return undefined
+
+  const ref = `refs/remotes/origin/${branch}`
+  const fetched = await git(repoPath, ['fetch', '--no-tags', 'origin', `+${head}:${ref}`], NETWORK_MS, signal)
+  if (fetched.code !== 0) throw failure(fetched, 'Git could not fetch the pushed task branch.')
+  const commit = await gitFresh(repoPath, ['rev-parse', '--verify', ref + '^{commit}'], undefined, signal)
+  if (commit.code !== 0) throw failure(commit, 'Git could not read the pushed task branch.')
+  return commit.stdout.trim()
+}
+
 /**
  * Give a task its own working copy of the repository on a new branch, cut from
  * the remote's default branch (or the current HEAD when there is no remote).
  * @param options.repoPath - the project's repository.
- * @param options.dataDir - the app's data folder; worktrees live in `<dataDir>/worktrees/<projectId>/<taskId>`.
+ * @param options.dataDir - the app's data folder, used to locate the current and legacy worktree roots.
  * A retained checkout must match the app-owned path, project repository and task branch.
  * The branch's local config records both its base ref and its immutable starting commit.
  * @param options.name - the task's name; the branch is `perkos/<slug of name>-<shortId>`.
@@ -1853,32 +1884,33 @@ async function defaultBranch(repoPath: string): Promise<string | undefined> {
  * @param options.savedPath - the worktree path already recorded on the task.
  * @param options.savedStart - the immutable starting commit already recorded on the task.
  * @param options.startAt - a base commit already fetched and checked before dispatch.
+ * @param options.recover - verify a transferred task's starting point against origin.
  * @returns the worktree's folder, its branch, and the ref it started from.
  */
 export async function worktreeAdd(options: {
   repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string
-  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }
+  savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal
 }): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean }> {
   const { repoPath } = options
   ensureFolder(repoPath)
-  const task = safeId(options.taskId)
-  const project = safeId(options.projectId)
   const branch = options.branch ?? `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const branchRef = `refs/heads/${branch}`
-  const worktreePath = resolve(options.dataDir, 'worktrees', project, task)
   const projectTop = topOf(repoPath)
   const projectGit = gitLayout(projectTop)
   if (!projectGit) throw new WorktreeRecoveryError('Could not verify the project repository.')
   return serialized(repoPath, () => withGitTiming(options, async () => {
     await mkdir(options.dataDir, { recursive: true })
-    const root = join(realpathSync(options.dataDir), 'worktrees')
-    const parent = join(root, project)
-    const canonical = join(parent, task)
-    if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
-    if (options.savedPath !== undefined && options.savedPath !== worktreePath && options.savedPath !== canonical) {
+    const paths = taskWorktreePaths(options.dataDir, options.projectId, options.taskId)
+    const [current, legacy] = paths
+    if (options.savedPath !== undefined && !paths.includes(options.savedPath)) {
       throw new WorktreeRecoveryError('The saved worktree path is outside this task’s app-owned folder.')
     }
-    for (const path of [root, parent, canonical]) {
+    const useLegacy = options.savedPath !== current && lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
+    const canonical = useLegacy ? legacy : current
+    const worktreePath = useLegacy ? options.savedPath ?? legacy : current
+    const parent = dirname(canonical)
+    if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
+    for (const path of [dirname(parent), parent, canonical]) {
       const entry = lstatSync(path, { throwIfNoEntry: false })
       if (entry && (!entry.isDirectory() || realpathSync(path) !== path)) {
         throw new WorktreeRecoveryError('The task’s app-owned worktree path is redirected or is not a directory.')
@@ -1896,6 +1928,9 @@ export async function worktreeAdd(options: {
         branch === await baseBranch(repoPath)) {
       throw new WorktreeRecoveryError('The task’s expected branch is invalid or is the project’s base branch.')
     }
+    const pushed = options.recover && options.branch !== undefined ? await pushedTaskCommit(repoPath, branch, options.recover) : undefined
+    const recoveryHead = options.recover && (pushed ?? options.startAt?.commit)
+    options.recover?.throwIfAborted()
     const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', branchRef + '^{commit}'])
     if (tip.code !== 0 && tip.code !== 1) throw new WorktreeRecoveryError('Could not verify the task branch in the project repository.')
     const existing = tip.code === 0
@@ -1909,6 +1944,17 @@ export async function worktreeAdd(options: {
       }
       if (!existing || head.code !== 0 || head.stdout.trimEnd() !== branchRef) {
         throw new WorktreeRecoveryError('The retained worktree is off its expected task branch.')
+      }
+    }
+    if (existing && recoveryHead !== undefined) {
+      if (tip.stdout.trimEnd() !== recoveryHead) {
+        throw new WorktreeRecoveryError('An old local task branch differs from the recovery commit. Check its work before restarting.')
+      }
+      if (retained) {
+        const status = await gitFresh(canonical, ['status', '--porcelain=v1', '--untracked-files=all'], undefined, options.recover)
+        if (status.code !== 0 || status.stdout !== '') {
+          throw new WorktreeRecoveryError('An old local task folder has work that needs checking before restarting.')
+        }
       }
     }
     const baseKey = `branch.${branch}.perkos-base`
@@ -1934,7 +1980,7 @@ export async function worktreeAdd(options: {
       }
       if (retained) return { worktreePath, branch, baseRef, startCommit, retained }
       await mkdir(parent, { recursive: true })
-      await forgetMissingTaskCheckout(repoPath, projectGit.common, [worktreePath, canonical], branchRef, tip.stdout.trimEnd())
+      await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd())
       const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not recreate the worktree on its branch.').message)
       return { worktreePath, branch, baseRef, startCommit, retained }
@@ -1955,14 +2001,20 @@ export async function worktreeAdd(options: {
     }
     const start = await gitFresh(repoPath, ['rev-parse', '--verify', (options.startAt?.commit ?? baseRef) + '^{commit}'])
     if (start.code !== 0) throw new WorktreeRecoveryError('Could not verify the starting commit for the task branch.')
-    const startCommit = start.stdout.trimEnd()
+    let startCommit = start.stdout.trimEnd()
+    if (pushed !== undefined) {
+      const common = await git(repoPath, ['merge-base', startCommit, pushed], undefined, options.recover)
+      if (common.code !== 0) throw new WorktreeRecoveryError('Could not find the base shared by main and the pushed task branch.')
+      startCommit = common.stdout.trim()
+    }
     // Save the immutable start before Git can leave a branch or checkout behind.
     for (const [key, value] of [[startKey, startCommit], [baseKey, baseRef]] as const) {
       const stored = await git(repoPath, ['config', '--local', '--replace-all', key, value])
       if (stored.code !== 0) throw new WorktreeRecoveryError('Could not save the task branch’s base metadata.')
     }
     await mkdir(parent, { recursive: true })
-    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, startCommit], NETWORK_MS)
+    options.recover?.throwIfAborted()
+    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
     if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not create the worktree.').message)
     return { worktreePath, branch, baseRef, startCommit, retained }
   }))
@@ -1971,7 +2023,7 @@ export async function worktreeAdd(options: {
 export class WorktreeRecoveryError extends Error {}
 
 /** Release the missing checkout's registration only if it has no staged work or open merge. */
-async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: [string, string], branchRef: string, tip: string): Promise<void> {
+async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string): Promise<void> {
   const registry = join(common, 'worktrees')
   if (!existsSync(registry)) return
   const matching = readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
@@ -2013,55 +2065,142 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
  * Take a clean task worktree away. The branch stays unless asked: it may hold work not pushed yet.
  * @param options.deleteBranch - also delete `branch` (force, since it may be unmerged).
  */
-export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean }): Promise<void> {
-  const { repoPath, worktreePath, branch, deleteBranch = false } = options
+export async function worktreeRemove(options: { repoPath: string; worktreePath: string; branch?: string; deleteBranch?: boolean; beforeRemove?: () => Promise<boolean> }): Promise<boolean> {
+  const { repoPath, worktreePath, branch, deleteBranch = false, beforeRemove } = options
   ensureFolder(repoPath)
-  await serialized(repoPath, async () => {
-    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
+  return serialized(repoPath, async () => {
+    if (beforeRemove && !await beforeRemove()) return false
+    const removed = await git(repoPath, ['worktree', 'remove', '--', worktreePath])
+    if (beforeRemove) {
+      if (removed.code !== 0) throw failure(removed, 'Git could not remove the worktree.')
+      return true
+    }
     // A folder already gone is fine; prune below clears git's record of it.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
     await git(repoPath, ['worktree', 'prune'])
     if (deleteBranch && branch !== undefined && branch !== '') {
-      const deleted = await git(repoPath, ['branch', '-D', branch])
+      const deleted = await git(repoPath, ['branch', '-D', '--', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
     }
+    return true
   })
 }
 
-/** Remove a clean task checkout whose exact commit has reached GitHub. */
+async function containsCleanupCommit(repoPath: string, head: string, ref: string): Promise<boolean> {
+  return (await gitFresh(repoPath, ['merge-base', '--is-ancestor', head, ref])).code === 0
+}
+
+async function cleanupCommitInMain(repoPath: string, head: string, mergedHead?: string): Promise<boolean> {
+  if (head === mergedHead || await containsCleanupCommit(repoPath, head, 'refs/heads/main')) return true
+  const main = 'refs/remotes/origin/main'
+  const fetched = await git(repoPath, ['fetch', '--no-tags', 'origin', `+refs/heads/main:${main}`], NETWORK_MS)
+  return fetched.code === 0 && await containsCleanupCommit(repoPath, head, main)
+}
+
+async function cleanupChanges(worktreePath: string): Promise<string | undefined> {
+  const [status, ignored, index] = await Promise.all([
+    gitFresh(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+    gitFresh(worktreePath, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']),
+    gitFresh(worktreePath, ['ls-files', '-v', '-z']),
+  ])
+  if (status.code !== 0 || ignored.code !== 0 || index.code !== 0) return 'Git could not verify that the folder is clean.'
+  if (status.stdout !== '') return 'The folder has unsaved changes.'
+  // Skip-worktree and assume-unchanged can both hide edits from Git status.
+  if (index.stdout.split('\0').some(path => /^[Sa-z] /.test(path))) return 'Git is set to skip checking some tracked files.'
+  if (ignored.stdout.split('\0').some(path => path && path !== '.perkos/' && !/(^|\/)node_modules\/$/.test(path))) {
+    return 'The folder has ignored files outside PerkOS data and installed dependencies.'
+  }
+}
+
+/** Remove a clean task checkout once its commits are saved in main or on its push remote. */
 export async function removePublishedWorktree(options: {
   repoPath: string
   worktreePath: string
   mergedHead?: string
   pushRepo?: string
+  expectedBranch?: string
   current: () => boolean
-}): Promise<{ bytes: number | null; branch: string } | undefined> {
-  const { repoPath, worktreePath, mergedHead, pushRepo, current } = options
-  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return
-  const [branch, head, status] = await Promise.all([
+  kept: (reason: string) => void
+}): Promise<{ bytes: number } | undefined> {
+  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept } = options
+  const keep = (reason: string): undefined => {
+    kept(reason)
+    return undefined
+  }
+  if (!lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()) return keep('The task folder is missing or redirected.')
+  const project = gitLayout(topOf(repoPath))
+  const checkout = realpathSync(worktreePath)
+  const belongsToProject = (): boolean => {
+    const layout = gitLayout(checkout)
+    return !!project && !!layout && layout.common === project.common
+      && dirname(layout.gitDir) === join(project.common, 'worktrees') && tieOf(checkout) === 'own'
+  }
+  if (!belongsToProject()) return keep('The folder is not a registered worktree of the project repository.')
+  const [branch, head, changes] = await Promise.all([
     gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
     gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
-    git(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none']),
+    cleanupChanges(worktreePath),
   ])
   const ref = branch.stdout.trim()
   const oid = head.stdout.trim()
-  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid) || status.code !== 0 || status.stdout !== '') return
-  if (oid !== mergedHead) {
-    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, { pushRepo })
-    if (remote.code !== 0 || remote.stdout.trim() !== oid + '\t' + ref) return
+  if (!current()) return
+  if (changes !== undefined) return keep(changes)
+  if (branch.code !== 0 || !ref.startsWith('refs/heads/') || head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(oid)
+    || (expectedBranch !== undefined && ref !== `refs/heads/${expectedBranch}`)) {
+    return keep('Git could not verify the task branch and its commit.')
   }
-  // Silent: Size is only for the removal log.
-  const bytes = await folderBytes(worktreePath).catch(() => null)
+  const inMain = await cleanupCommitInMain(repoPath, oid, mergedHead)
+  if (!inMain) {
+    const remote = await fromOrigin(repoPath, ['ls-remote', 'origin', ref], LOCAL_MS, undefined, pushRepo === undefined ? undefined : { pushRepo })
+    const [remoteHead, remoteRef] = remote.stdout.trim().split('\t')
+    if (remote.code !== 0 || remoteRef !== ref || !remoteHead || !/^[a-f0-9]{40,64}$/.test(remoteHead)
+      || (oid !== remoteHead && !await containsCleanupCommit(repoPath, oid, remoteHead))) {
+      if (current()) kept('The local commits could not be verified in main or on the remote branch.')
+      return
+    }
+  }
+  const bytes = await folderBytes(worktreePath)
+  const removed = await worktreeRemove({
+    repoPath, worktreePath,
+    beforeRemove: async () => {
+      if (!current() || !lstatSync(worktreePath, { throwIfNoEntry: false })?.isDirectory()
+        || realpathSync(worktreePath) !== checkout || !belongsToProject()) return false
+      const [latest, latestBranch, changes] = await Promise.all([
+        gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
+        gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
+        cleanupChanges(worktreePath),
+      ])
+      if (!current()) return false
+      if (changes !== undefined) {
+        kept(changes)
+        return false
+      }
+      if (latest.code === 0 && latest.stdout.trim() === oid && latestBranch.code === 0 && latestBranch.stdout.trim() === ref) return true
+      kept('The checkout changed during cleanup.')
+      return false
+    },
+  })
+  if (removed) return { bytes }
+}
+
+/** Delete only the verified tip of a merged task branch, provided no checkout is using it. */
+export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
+  const ref = `refs/heads/${branch}`
+  if (branch === 'main' || branch === await baseBranch(repoPath) || (await git(repoPath, ['check-ref-format', ref])).code !== 0) return 'in use'
   return serialized(repoPath, async () => {
-    const [latest, latestBranch] = await Promise.all([
-      gitFresh(worktreePath, ['rev-parse', '--verify', 'HEAD']),
-      gitFresh(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']),
-    ])
-    if (latest.code !== 0 || latest.stdout.trim() !== oid || latestBranch.code !== 0 || latestBranch.stdout.trim() !== ref || !current()) return
-    // Git also checks tracked and untracked files at removal time.
-    const removed = await git(repoPath, ['worktree', 'remove', worktreePath])
-    if (removed.code !== 0) return
-    return { bytes, branch: ref.slice('refs/heads/'.length) }
+    if (!current()) return
+    const tip = await gitFresh(repoPath, ['show-ref', '--hash', '--verify', ref])
+    if (tip.code !== 0) return (await gitFresh(repoPath, ['show-ref', '--verify', '--quiet', ref])).code === 1 ? 'missing' : undefined
+    const oid = tip.stdout.trim()
+    if (!/^[a-f0-9]{40,64}$/.test(oid) || !await cleanupCommitInMain(repoPath, oid, mergedHead)) return 'unmerged'
+    const checkouts = await gitFresh(repoPath, ['worktree', 'list', '--porcelain', '-z'])
+    if (checkouts.code !== 0 || checkouts.stdout.split('\0').includes(`branch ${ref}`)) return 'in use'
+    if (!current()) return
+    const removed = await git(repoPath, ['update-ref', '--no-deref', '-d', ref, oid])
+    if (removed.code !== 0) throw failure(removed, 'Git could not delete the verified task branch.')
+    // Branch setup stores the initial comparison points here. The task has saved them by now.
+    await git(repoPath, ['config', '--local', '--remove-section', `branch.${branch}`])
+    return 'removed'
   })
 }
 

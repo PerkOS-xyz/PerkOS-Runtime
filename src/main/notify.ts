@@ -15,6 +15,7 @@ import { closedNotice } from './core/nodes'
 import { guardConsoleWrite } from './crashes'
 import type {} from './core/profile'
 import type {} from './core/projects'
+import { listenBoard } from './core/board-queue'
 import type {} from './milestones'
 import { activeMergeStalls, MergeStallWatch } from './merge-stall'
 import { DiskNotices, Told, waitingNotice } from './notices'
@@ -149,7 +150,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     app.setBadgeCount(total)
   }
   let pending: ReturnType<typeof setTimeout> | undefined
-  const look = (startup = false): void => {
+  const look = (startup = false, changed?: ReadonlySet<string>): void => {
     if (window.isDestroyed()) return
     const projects = ctx.projects.list()
     const prefs = ctx.profile.noticePrefs()
@@ -167,6 +168,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
       window.webContents.send('perkos:event', { type: 'work/notice', projectId: id, announce: false })
     }
     for (const project of projects) {
+      if (changed !== undefined && !changed.has(project.id)) continue
       known.add(project.id)
       const tasks = ctx.projects.board(project.id)
       const stall = stalls.get(project.id) ?? new MergeStallWatch()
@@ -198,8 +200,8 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     }
   }
   const offDisk = ctx.on('health/disk', tellDisk)
-  const offTasks = ctx.on('tasks/changed', schedule)
-  const offQuestions = ctx.on('coordination/changed', schedule)
+  const offBoard = listenBoard(ctx, 'notify', { tasks: true, reviews: true, messages: true, 'merge-requests': true }, 10_000,
+    batch => look(false, new Set(batch.map(({ projectId }) => projectId))))
   const offProjects = ctx.on('projects/changed', schedule)
   const offPrefs = ctx.on('notices/prefs', () => { schedule(); tellDisk() })
   const timer = setInterval(() => {
@@ -220,8 +222,7 @@ export function notifyWork(ctx: Context, window: BrowserWindow): () => void {
     window.webContents.removeListener('did-finish-load', ready)
     offDigest()
     offDisk()
-    offTasks()
-    offQuestions()
+    offBoard()
     offProjects()
     offPrefs()
   }
