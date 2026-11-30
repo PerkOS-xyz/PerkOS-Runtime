@@ -138,20 +138,24 @@ describe('the log of one node', () => {
     const [op] = writer.write('global', 'setting', 'theme', { value: 'dark' })
     const [wrongKey] = impostor.write('global', 'setting', 'theme', { value: 'light' })
     expect(receiver.apply('global', [wrongKey, { ...op, value: 'light' }, { ...op, seq: 2 }]))
-      .toMatchObject({ applied: 0, refused: 3 })
+      .toMatchObject({ applied: 0, refused: 3, refusedBy: { badSignature: 3 } })
     expect(receiver.vector('global')).toEqual({})
     expect(receiver.apply('global', [op])).toMatchObject({ applied: 1, refused: 0 })
+    expect(receiver.apply('global', [{ ...op, signature: wrongKey!.signature }]))
+      .toMatchObject({ applied: 0, known: 1, refused: 0 })
   })
 
   it('accepts and marks an unsigned change from the computer on the legacy link', () => {
     const old = log('node-a')
     const receiver = log('node-b', { localKey: () => undefined, links: () => new Map() })
     const ops = old.write('global', 'setting', 'theme', { value: 'dark' })
-    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ applied: 0, refused: 1 })
+    expect(receiver.apply('global', ops, undefined, undefined, 'other'))
+      .toMatchObject({ applied: 0, refused: 1, refusedBy: { unsigned: 1 } })
     expect(receiver.apply('global', ops, undefined, undefined, 'node-a')).toMatchObject({ applied: 1, refused: 0 })
     expect(receiver.lastChangeUnsigned('node-a')).toBe(true)
     expect(receiver.since('global', {})[0]?.signature).toBeUndefined()
-    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ known: 0, refused: 1 })
+    expect(receiver.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ known: 1, refused: 0 })
+    expect(old.apply('global', ops, undefined, undefined, 'other')).toMatchObject({ known: 1, refused: 0 })
   })
 
   it('writes each field as a change on the one before it, and skips values already there', () => {
@@ -302,7 +306,8 @@ describe('the log of one node', () => {
     const reused = { ...ops[0], id: 'another-id' }
     const wrongScope = { ...ops[0], id: 'third-id', seq: 4, scope: 'project:x' }
     const report = b.apply('global', [forged, reused, wrongScope, { id: 'x' }, null, 'text'])
-    expect(report).toEqual({ applied: 0, known: 0, waiting: 0, refused: 6, conflicts: 0 })
+    expect(report).toEqual({ applied: 0, known: 0, waiting: 0, refused: 6, conflicts: 0,
+      refusedBy: { ownChange: 1, sequenceUsed: 1, malformed: 4 } })
     expect(b.since('global', {})).toHaveLength(3)
   })
 
@@ -361,7 +366,8 @@ it('refuses a task change based on a field from another project scope', () => {
   const [prompt] = sender.write('project:mine', 'task', 'my-task', { prompt: 'My prompt' })
   receiver.apply('project:mine', [prompt])
   const [edit] = sender.write('project:mine', 'task', 'my-task', { prompt: 'Other prompt' })
-  expect(receiver.apply('project:mine', [{ ...edit, base: otherPrompt!.id }])).toMatchObject({ applied: 0, refused: 1 })
+  expect(receiver.apply('project:mine', [{ ...edit, base: otherPrompt!.id }]))
+    .toMatchObject({ applied: 0, refused: 1, refusedBy: { baseScope: 1 } })
   expect(receiver.get('project:mine', 'task', 'my-task')?.prompt).toBe('My prompt')
 })
 

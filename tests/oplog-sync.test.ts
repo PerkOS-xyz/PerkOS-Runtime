@@ -336,7 +336,7 @@ describe('shared data between two nodes', () => {
       return call(...args)
     })
     try {
-      await expect(sync()).resolves.toMatchObject([{ scope, pushed: { refused: 1 } }])
+      await expect(sync()).resolves.toMatchObject([{ scope, pushed: { refused: 1, refusedBy: { staleTaskWrite: 1 } } }])
       expect(laptop.ctx.projects.task(item.id)).toMatchObject({ ownerNode: homeId, ownerCounter: 2 })
       expect(loss).toHaveBeenCalledExactlyOnceWith(project.id, item.id)
       expect(home.ctx.projects.task(item.id)?.result).toBeUndefined()
@@ -364,13 +364,17 @@ describe('shared data between two nodes', () => {
     const wronglySigned = { ...op, signature: laptop.ctx.nodes.key!.sign(OPLOG_PROOF, claims, true) }
     // A caller-supplied sender cannot override the identity of the linked computer.
     const push = laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [unsigned, wronglySigned], op!.node], BY_ITSELF)
-    await expect(push).resolves.toMatchObject({ report: { applied: 0, refused: 2 }, vector: before })
+    await expect(push).resolves.toMatchObject({
+      report: { applied: 0, refused: 2, refusedBy: { unsigned: 1, badSignature: 1 } }, vector: before,
+    })
     expect(home.ctx.oplog.get(scope, 'note', 'authored')).toBeUndefined()
 
     const signedPush = laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [op]], BY_ITSELF)
     await expect(signedPush).resolves.toMatchObject({ report: { applied: 1, refused: 0 } })
     expect(home.ctx.oplog.get(scope, 'note', 'authored')).toEqual(fields)
     expect(home.ctx.oplog.since(scope, before)).toEqual([op])
+    await expect(laptop.ctx.nodes.call(homeId, 'oplog.apply', [scope, [unsigned, wronglySigned]], BY_ITSELF))
+      .resolves.toMatchObject({ report: { applied: 0, known: 2, refused: 0 } })
   })
 
   it('pushes signed changes past a full page of legacy changes from another computer', async () => {
@@ -421,22 +425,32 @@ describe('shared data between two nodes', () => {
       vi.useRealTimers()
     }
 
+    const author = await machine(false)
+    const [original] = author.ctx.oplog.write('global', 'note', 'known', { text: 'From another computer' })
+    const known = { ...original, signature: undefined }
+    const unsigned = { ...known, id: 'different-change', seq: original!.seq + 1 }
+    const authorId = author.ctx.nodes.self().id
+    expect(laptop.ctx.oplog.apply('global', [known], authorId).applied).toBe(1)
     home.ctx.oplog.write('global', 'note', 'shared', { text: 'From home' })
     const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
     const remote = vi.spyOn(laptop.ctx.nodes, 'call')
     remote.mockImplementation(async (...args) => {
-      if (args[1] === 'oplog.since') return [...(await call(...args) as unknown[]), {}]
+      if (args[1] === 'oplog.since') return [...(await call(...args) as unknown[]), known, unsigned, {}]
       return call(...args)
     })
     try {
-      await sync()
+      await expect(sync()).resolves.toMatchObject([
+        { scope: 'global', pulled: { applied: 1, known: 1, refused: 2, refusedBy: { malformed: 1, unsigned: 1 } } },
+      ])
       expect(await entries()).toContainEqual(expect.objectContaining({
-        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 1, refused: 1, failed: false }),
+        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 1, known: 1,
+          refused: 2, refusedBy: { malformed: 1, unsigned: 1 }, failed: false }),
       }))
 
       await sync()
       expect(await entries()).toContainEqual(expect.objectContaining({
-        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 0, refused: 1, failed: false }),
+        level: 'warn', data: expect.objectContaining({ kind: 'oplog', peerNodeId: homeId, pulled: 0, known: 1,
+          refused: 2, refusedBy: { malformed: 1, unsigned: 1 }, failed: false }),
       }))
 
       home.ctx.oplog.write('global', 'note', 'later', { text: 'Pulled before the failure' })

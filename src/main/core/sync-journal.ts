@@ -1,7 +1,11 @@
 import type { Log } from './log'
 import { timed } from './perf'
 
-type SyncCounts = { pulled: number; pushed: number; merged: number; refused: number; conflicts: number }
+type SyncCounts = {
+  pulled: number; pushed: number; merged: number; refused: number; conflicts: number
+  known?: number
+  refusedBy?: Record<string, number>
+}
 
 /** Record the work done by an actual pass, after it gets its turn on the link. */
 export async function journalSync<T>(
