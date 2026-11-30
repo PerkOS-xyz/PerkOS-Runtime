@@ -146,7 +146,7 @@ export function guestGrant(ctx: Context, peer: string | undefined): LinkPermissi
 
 export function sharesScope(permission: LinkPermission, scope: unknown): boolean {
   if (!permission.may.includes(see) || permissionEnd(permission) !== undefined || typeof scope !== 'string') return false
-  return scope === 'global' ? fullShare(permission)
+  return scope === 'global' ? permission.agents === 'all' && permission.projects === 'all'
     : scope.startsWith('project:') && includesId(permission.projects, scope.slice('project:'.length))
 }
 
