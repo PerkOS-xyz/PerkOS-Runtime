@@ -2137,7 +2137,7 @@ export class Work extends Service {
   }
 
   githubAccessBlocked(projectId: string): boolean {
-    const origin = this.githubAccess.get(projectId)
+    const origin = this.githubAccess?.get(projectId)
     return origin !== undefined && this.ctx.projects.folderOrigin(projectId) === origin
   }
 
