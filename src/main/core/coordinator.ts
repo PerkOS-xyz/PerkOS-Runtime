@@ -30,6 +30,7 @@ import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinki
 import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { sparkyChatId } from '../../shared/chats'
 import { settledBy } from '../../shared/sparky-notes'
+import { canOfferDropWait, stoppedTaskWaiters } from '../../shared/needs-you'
 import { initiatorText, type Initiator } from '../../shared/initiator'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
@@ -130,7 +131,8 @@ function readAction(value: unknown): CoordinationAction | undefined {
     }
   }
   const parentId = field(value, 'parentId')
-  if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId }
+  const blockerId = field(value, 'blockerId')
+  if (kind === 'drop-wait' && typeof parentId === 'string') return { kind, label, parentId, ...(typeof blockerId === 'string' && { blockerId }) }
   return undefined
 }
 
@@ -506,8 +508,18 @@ export class Coordinator extends Service {
         this.close(projectId, proposal.id, 'Rule proposal dismissed.')
         settled += 1
       }
+      let waiters: ReturnType<typeof stoppedTaskWaiters> | undefined
       for (const message of this.messages(projectId)) {
         let answer = settledBy(message, id => this.ctx.projects.task(id, projectId))
+        if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
+          const { parentId, blockerId } = message.action
+          const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
+          const parent = this.ctx.projects.task(parentId, projectId)
+          waiters ??= stoppedTaskWaiters(this.ctx.projects.board(projectId))
+          if (task === undefined || parent === undefined || !canOfferDropWait(task, parent, blockerId, waiters.get(blockerId))) {
+            answer = 'This wait no longer matches the offer.'
+          }
+        }
         if (answer === undefined && message.ok !== true && message.kind === 'question' && message.to === 'person'
           && message.taskId !== undefined && message.text.startsWith('Has had no reviewer for ')) {
           const task = this.ctx.projects.task(message.taskId, projectId)
@@ -625,9 +637,14 @@ export class Coordinator extends Service {
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
     const scope = projectScope(projectId)
     if (message.action.kind === 'drop-wait') {
-      const parentId = message.action.parentId
-      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
+      const { parentId, blockerId } = message.action
       const parent = this.ctx.projects.task(parentId, projectId)
+      if (blockerId !== undefined && (parent === undefined
+        || !canOfferDropWait(task, parent, blockerId, stoppedTaskWaiters(this.ctx.projects.board(projectId)).get(blockerId)))) {
+        this.close(projectId, messageId, 'This wait no longer matches the offer.', by)
+        return
+      }
+      this.ctx.projects.updateTask(task.id, { parents: (task.parents ?? []).filter(each => each !== parentId) }, by)
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, settledBy: initiatorText(by ?? { kind: 'person' }), answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }

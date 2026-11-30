@@ -3,6 +3,7 @@ import { sayable } from './initiator'
 import { sparkyAdminSentence } from './sparky-roles'
 import { hasUnseen } from './unseen'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
+import { statedWait, waitReasons } from './file-waits'
 
 export { splitProposal, proposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
@@ -13,7 +14,7 @@ export const taskScopeRules = [
   'In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.',
   'End each prompt with: "Change only the files named here and their tests. One exception: when the typecheck fails in another file only because of a type or name this task changed, make the smallest edit there that makes it pass (at most 10 lines in each such file and three such files) and list those files in the result. If the task needs anything more than that, stop and say what is missing in the result."',
   'List in "files" the paths each task changes, when you know them.',
-  'When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.',
+  'The app adds waits for shared files. On a create, use "waits" only when the person says the task needs another task’s result. Give each reference in "waits" a "waitReasons" entry quoting the exact wording in the person’s request that states that need. Numbered lists, block order and sequence alone do not qualify.',
 ].join('\n')
 
 export class InvalidTaskName extends Error {
@@ -37,7 +38,7 @@ type Fields = {
 }
 
 export type ProposedAction =
-  | ({ kind: 'create'; name: string; router?: true; key?: string } & Fields)
+  | ({ kind: 'create'; name: string; router?: true; key?: string; waitReasons?: Record<string, string> } & Fields)
   | ({ kind: 'update'; task: string; outsideWaits?: string[] } & Fields)
   | { kind: 'start' | 'stop' | 'review-again'; task: string }
   | { kind: 'note' | 'send-back'; task: string; note: string }
@@ -64,11 +65,11 @@ export const proposalBrief = [
   'When the person asks you to change this project, end your reply with a separate line starting PROPOSE: followed by a JSON array of up to 50 actions in execution order.',
   'The app adds send-back for stopped-task fixes and handles confirmation. Never claim execution or propose approval, merges, access or permission changes.',
   'Use only these objects and include only fields needed:',
-  '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
+  '- {"kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"waitReasons":{"TASK-2":"The menu uses the result of TASK-2"},"agent":"agent-id","computer":"computer-id"}. Use "router":true instead of agent or computer for the router.',
   exactAcceptance,
   taskNameRule,
   taskScopeRules,
-  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router}. Waits and files each replace the whole list. An empty array clears that list.',
+  '- {"kind":"update","task":"TASK-2",...fields to change from create, except router and waitReasons}. Waits and files each replace the whole list. An empty array clears that list.',
   '- {"kind":"start"|"stop"|"review-again","task":"TASK-2"}',
   '- {"kind":"note"|"send-back","task":"TASK-2","note":"..."}',
   '- ' + doneBrief,
@@ -93,14 +94,14 @@ export const homeProposalBrief = [
   'Use the supplied project and board records for task work. Do not run shell commands or inspect the app database or GitHub to gather task information.',
   'For task changes, end with PROPOSE: followed by a JSON array of 1 to 50 actions in execution order. Include the exact "project" ID on every action.',
   'The app adds send-back for stopped-task fixes and handles confirmation. Describe proposed changes only. Never propose approval, merges, access changes or project settings.',
-  'When a request needs new tasks in a project, do not write those tasks: hand that project its part with a delegate action and its Sparky PM writes them. Say in the brief what that project must deliver and what it can count on from the other parts. Use "needs" when a part cannot start before another is done. Keep create only for a single small task the person dictated word for word.',
-  '- {"project":"project-id","kind":"delegate","key":"api","brief":"what this project must deliver","needs":["@admin"]}. Use up to five delegates, one per project, with unique keys of 1 to 30 lowercase letters, digits or dashes, and briefs of 1 to 2,000 characters. Omit "needs" when there are no prerequisites.',
+  'When a request needs new tasks in a project, do not write those tasks: hand that project its part with a delegate action and its Sparky PM writes them. Say in the brief what that project must deliver and what it can count on from the other parts. Use "needs" only for a result the person says a part needs, and quote that wording under its reference in "waitReasons". Keep create only for a single small task the person dictated word for word.',
+  '- {"project":"project-id","kind":"delegate","key":"api","brief":"what this project must deliver","needs":["@admin"],"waitReasons":{"@admin":"the API needs the admin project’s schema"}}. Use up to five delegates, one per project, with unique keys of 1 to 30 lowercase letters, digits or dashes, and briefs of 1 to 2,000 characters. Omit "needs" when there are no prerequisites.',
   'When asked to handle or investigate existing tasks across projects, use one delegate with "mode":"existing" per project. Put the exact task references and what the person wants for those tasks in each brief. Use this for stopped work, decisions to summarize, and blocked merges. Omit "needs" on these handoffs.',
-  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"waits":["TASK-2"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
+  '- {"project":"project-id","kind":"create","name":"...","prompt":"...","acceptance":"...","priority":"Medium","files":["src/menu.ts"],"agent":"agent-id","computer":"computer-id"}. Use "router":true only when the project router moves tasks. Otherwise name a listed free fitting builder by agent and computer ID. If none fits the request, omit the assignment and say the task will be unassigned.',
   exactAcceptance,
   taskNameRule,
   taskScopeRules,
-  '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router}. To move a task, set its agent or computer. Waits and files each replace the whole list.',
+  '- {"project":"project-id","kind":"update","task":"TASK-2",...fields to change from create, except router and waitReasons}. To move a task, set its agent or computer. Waits and files each replace the whole list.',
   '- On an update, use "outsideWaits":["other-project-id/TASK-6"] to replace waits for existing tasks in other projects (up to 20). Use "outsideWaits":[] to clear them. Keep "waits" for tasks in the same project.',
   '- {"project":"project-id","kind":"start","task":"TASK-2"}. If needed, assign a free builder in an earlier action.',
   '- Include "project" on this action too: ' + doneBrief,
@@ -224,12 +225,14 @@ function parseAction(raw: unknown, index: number, home = false): ProposedAction 
   const kind = value.kind
   switch (kind) {
     case 'create': {
-      only(value, [...EDIT_FIELDS, 'router', 'key'])
+      only(value, [...EDIT_FIELDS, 'router', 'key', 'waitReasons'])
       const key = Object.hasOwn(value, 'key') ? string(value.key, 'key', 40) : undefined
       if (key !== undefined && !/^[a-zA-Z0-9_-]+$/.test(key)) throw new Error('Use letters, digits, dashes or underscores for a task key.')
       const draft = fields(value)
       if (Object.hasOwn(value, 'router') && (value.router !== true || draft.agent !== undefined || draft.computer !== undefined)) throw new Error('Choose the router or an assignment.')
-      return { kind, ...draft, name: taskName(value.name, index), ...(value.router === true ? { router: true } : {}), ...(key === undefined ? {} : { key }) }
+      const reasons = waitReasons(value.waitReasons)
+      return { kind, ...draft, name: taskName(value.name, index), ...(value.router === true ? { router: true } : {}),
+        ...(key === undefined ? {} : { key }), ...(Object.keys(reasons).length > 0 && { waitReasons: reasons }) }
     }
     case 'update': {
       only(value, ['task', ...EDIT_FIELDS, ...(home ? ['outsideWaits'] : [])])
@@ -316,21 +319,21 @@ export function parseProposal(json: string): ProposedAction[] {
   return proposalList(json).map((raw, index) => parseAction(raw, index))
 }
 
-type Delegate = { key: string; brief: string; needs: string[]; mode?: 'existing' }
+type Delegate = { key: string; brief: string; needs: string[]; mode?: 'existing'; waitReasons?: Record<string, string> }
 
 // Home entries carry either a task action or a delegate handoff.
 type HomeProposalEntry = { projectId: string } & (
   { action: ProposedAction; delegate?: never } | { delegate: Delegate; action?: never }
 )
 
-export function parseHomeProposal(json: string): HomeProposalEntry[] {
+export function parseHomeProposal(json: string, request?: string): HomeProposalEntry[] {
   const delegates = new Map<string, Delegate>()
   const projects = new Set<string>()
   const entries = proposalList(json).map((raw, index): HomeProposalEntry => {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Each action must be an object.')
     const { project, ...fields } = raw as Record<string, unknown>
     if (fields.kind === 'delegate') {
-      only(fields, ['key', 'brief', 'needs', 'mode'])
+      only(fields, ['key', 'brief', 'needs', 'mode', 'waitReasons'])
       const projectId = string(project, 'project', 200)
       const { key, needs: rawNeeds, mode } = fields
       if (mode !== undefined && mode !== 'existing') throw new Error('The delegate mode must be "existing" or omitted.')
@@ -341,16 +344,18 @@ export function parseHomeProposal(json: string): HomeProposalEntry[] {
       if (projects.has(projectId)) throw new Error(`Use only one delegate for project "${projectId}".`)
       if (delegates.size === 5) throw new Error('Use at most five delegates in one proposal.')
       if (rawNeeds !== undefined && !Array.isArray(rawNeeds)) throw new Error('Delegate needs must be a list of @key references.')
+      const reasons = waitReasons(fields.waitReasons)
       const needs = (rawNeeds ?? []).map((need: unknown): string => {
         if (typeof need !== 'string' || !need.startsWith('@') || need.length < 2 || need.length > 31 || /[^a-z0-9-]/.test(need.slice(1))) {
           throw new Error('Write each delegate need as an @key reference.')
         }
         return need
-      })
+      }).filter(need => request === undefined || (Object.hasOwn(reasons, need) && statedWait(reasons[need]!, request)))
       if (new Set(needs).size !== needs.length) throw new Error(`Delegate "${key}" repeats a need.`)
       if (needs.includes('@' + key)) throw new Error(`Delegate "${key}" cannot need itself.`)
       if (mode === 'existing' && needs.length > 0) throw new Error('Existing-task delegates cannot have prerequisites.')
-      const delegate: Delegate = { key, brief: string(fields.brief, 'delegate brief', 2000), needs, ...(mode && { mode }) }
+      const delegate: Delegate = { key, brief: string(fields.brief, 'delegate brief', 2000), needs, ...(mode && { mode }),
+        ...(Object.keys(reasons).length > 0 && { waitReasons: reasons }) }
       delegates.set('@' + key, delegate)
       projects.add(projectId)
       return { projectId, delegate }

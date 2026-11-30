@@ -970,6 +970,7 @@ export interface PlanTask {
   files?: string[]
   /** Plan tasks this one starts after. */
   deps: string[]
+  waitReasons?: Record<string, string>
   /** The computer that does it, and its agent; with no agent, Sparky there picks one. */
   ownerNode?: string
   ownerName?: string
@@ -1040,7 +1041,7 @@ export interface TaskRepair {
 export type CoordinationAction =
   | { kind: 'keep-latest'; label: string; nodeId: string }
   | { kind: 'add-reviewer'; label: string; nodeId: string; agent: ProposedReviewer }
-  | { kind: 'drop-wait'; label: string; parentId: string }
+  | { kind: 'drop-wait'; label: string; parentId: string; blockerId?: string }
   | { kind: 'review-again'; label: string }
   | { kind: 'accept-rule'; label: string; rule: string }
 
@@ -1102,6 +1103,7 @@ export interface PlannedTask {
 
 /** A new task, or changes to one. With `agentId`, `ownerNode` says which computer that agent is on; this one when absent. */
 export type TaskDraft = Pick<Task, 'projectId' | 'name'> & Partial<Pick<Task, 'prompt' | 'status' | 'priority' | 'agentId' | 'ownerNode' | 'parents' | 'acceptance' | 'healthCause' | 'files'>> & {
+  waitNote?: string
   pin?: boolean
   outsideWaits?: { projectId: string; task: string }[]
 }

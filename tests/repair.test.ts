@@ -494,6 +494,38 @@ it.each(['stopped', 'failed', 'held'] as const)('counts two hours from the first
   expect(childQuestions().map(message => message.id)).toEqual(asked.map(message => message.id))
 })
 
+it('offers to drop disjoint waits behind a held task as soon as four tasks depend on it', async () => {
+  const ctx = await machine()
+  const { project, task: blocker } = board(ctx)
+  const add = (name: string, parent: Task, file: string) => ctx.projects.createTask({
+    projectId: project.id, name, files: [file], parents: [parent.id], ownerNode: ctx.nodes.self().id,
+  })
+  ctx.projects.updateTask(blocker.id, { files: ['shared.ts'] })
+  const direct = add('Direct', blocker, 'direct.ts')
+  const shared = add('Shared', blocker, 'shared.ts')
+  const indirect = add('Indirect', shared, 'indirect.ts')
+  ctx.projects.record(blocker.id, { dispatchState: 'held', error: 'Needs a file' })
+  await ctx.repair.pass()
+  expect(questions(ctx, project.id)).toEqual([])
+
+  const fourth = add('Fourth', indirect, 'fourth.ts')
+  await ctx.repair.pass()
+  const offers = new Map(questions(ctx, project.id).map(question => [question.taskId, question]))
+  expect([...offers.keys()].sort()).toEqual([direct.id, indirect.id, fourth.id].sort())
+  expect(offers.get(indirect.id)).toMatchObject({
+    action: { kind: 'drop-wait', parentId: shared.id, blockerId: blocker.id },
+    text: expect.stringContaining('4 tasks wait behind it'),
+  })
+  expect(ctx.projects.task(indirect.id)?.parents).toEqual([shared.id])
+  ctx.coordinator.act(project.id, offers.get(indirect.id)!.id)
+  expect(ctx.projects.task(indirect.id)?.parents ?? []).toEqual([])
+  expect(ctx.projects.task(shared.id)?.parents).toEqual([blocker.id])
+  ctx.coordinator.act(project.id, offers.get(fourth.id)!.id)
+  expect(ctx.projects.task(fourth.id)?.parents).toEqual([indirect.id])
+  ctx.coordinator.act(project.id, offers.get(direct.id)!.id)
+  expect(ctx.projects.task(direct.id)?.parents ?? []).toEqual([])
+})
+
 it('starts a new wait clock after a parent resumes work', async () => {
   const ctx = await machine(); const { project, task: parent } = board(ctx)
   const child = ctx.projects.createTask({ projectId: project.id, name: 'Child', parents: [parent.id], ownerNode: ctx.nodes.self().id })

@@ -1466,7 +1466,8 @@ describe('Sparky proposals', () => {
     expect(brief).toContain('Keep each task to one small change: propose one task for each problem in the request and one task for each part of a problem when its parts change different files.')
     expect(brief).toContain('In each prompt, give the evidence you observed, name the files and functions the task changes in backticks when you know them, and say what test proves the change.')
     expect(brief).toContain('End each prompt with: "Change only the files named here and their tests. One exception: when the typecheck fails in another file only because of a type or name this task changed, make the smallest edit there that makes it pass (at most 10 lines in each such file and three such files) and list those files in the result. If the task needs anything more than that, stop and say what is missing in the result."')
-    expect(brief).toContain('When two tasks in your proposal change the same file, use "waits" on the later task to make it wait for the earlier one.')
+    expect(brief).toContain('The app adds waits for shared files.')
+    expect(brief).toContain('Numbered lists, block order and sequence alone do not qualify.')
   })
 
   it.each([
@@ -2488,7 +2489,11 @@ describe('Sparky proposals', () => {
     const ctx = await core(true)
     try {
       await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
-      const request = 'Manage public desks from the admin console.'
+      const outsideNeed = 'The admin console needs the Desk API.'
+      const testEndpoint = 'Test endpoint needs the endpoint, access check and audit entry.'
+      const documentEndpoint = 'Document endpoint needs the endpoint.'
+      const testForm = 'Test form needs the form.'
+      const request = ['Manage public desks from the admin console.', outsideNeed, testEndpoint, documentEndpoint, testForm].join(' ')
       const parts = [
         { key: 'console', name: 'Admin console', brief: 'Build the publish form.' },
         { key: 'api', name: 'Desk API', brief: 'Add the publish endpoint.' },
@@ -2506,7 +2511,7 @@ describe('Sparky proposals', () => {
         questions.push({ prompt, signal: signal!, answer: resolve })
       }))
       const offered = offerAtHome(ctx, parts.map(({ project, key, brief }, index) => ({
-        project: project.id, key, brief, kind: 'delegate', ...(index === 0 ? { needs: ['@api'] } : {}),
+        project: project.id, key, brief, kind: 'delegate', ...(index === 0 ? { needs: ['@api'], waitReasons: { '@api': outsideNeed } } : {}),
       })), request)
       const chatId = sparkyOf(ctx.bots.list())!.id
       await until(() => questions.length === 2 || ctx.chats.history(chatId).at(-1)?.role === 'assistant')
@@ -2535,12 +2540,13 @@ describe('Sparky proposals', () => {
         { kind: 'create', key: 'tests', name: 'Add endpoint' },
         { kind: 'create', key: long + 'a', name: 'Add access check' },
         { kind: 'create', key: long + 'b', name: 'Add audit entry' },
-        { kind: 'create', name: 'Test endpoint', waits: ['@tests', '@' + long + 'a', '@' + long + 'b'] },
-        { kind: 'create', name: 'Document endpoint', waits: ['@tests'] },
+        { kind: 'create', name: 'Test endpoint', waits: ['@tests', '@' + long + 'a', '@' + long + 'b'],
+          waitReasons: { '@tests': testEndpoint, ['@' + long + 'a']: testEndpoint, ['@' + long + 'b']: testEndpoint } },
+        { kind: 'create', name: 'Document endpoint', waits: ['@tests'], waitReasons: { '@tests': documentEndpoint } },
       ]))
       questions[0]!.answer(consoleAnswered ? 'PROPOSE: ' + JSON.stringify([
         { kind: 'create', key: 'tests', name: 'Build form' },
-        { kind: 'create', name: 'Test form', waits: ['@tests'] },
+        { kind: 'create', name: 'Test form', waits: ['@tests'], waitReasons: { '@tests': testForm } },
         { kind: 'create', name: 'Document form' },
       ]) : 'PROPOSE: invalid')
       const failedParts = parts.filter((_, index) => index === 0 ? !consoleAnswered : !apiAnswered)
@@ -2573,7 +2579,7 @@ describe('Sparky proposals', () => {
       const waitLine = 'Waits for Desk API: Test endpoint, Document endpoint'
       const card = proposal.reply?.card
       if (card?.kind !== 'proposal') throw new Error('Expected the Home proposal card')
-      expect(card.rows.filter(row => row.details.includes(waitLine)).map(row => row.label))
+      expect(card.rows.filter(row => row.details.some(detail => detail.startsWith(waitLine) && detail.includes(outsideNeed))).map(row => row.label))
         .toEqual(outcome === 'both answer' ? [labels[0], labels[2]] : [])
       const stored = Object.values(JSON.parse(readFileSync(join(dataDir, 'sparky-proposals.json'), 'utf8'))) as {
         actions: { key?: string }[]
@@ -2651,11 +2657,14 @@ describe('Sparky proposals', () => {
       const automatic = outcome === 'automatic retry'
       const saveFailed = outcome === 'failed card save'
       const repaired = automatic || outcome === 'successful card retry'
+      const giftNeed = 'The gift shop needs the tested campaign offer.'
+      const testNeed = 'Testing needs the prepared and published offer.'
+      const publishNeed = 'Publishing needs the prepared offer.'
       const [campaign, gifts, storefront] = ['Holiday campaign', 'Gift shop', 'Storefront'].map(name =>
         ctx.projects.create({ name, orgId: ctx.orgs.active() }))
       const entries = [
         { project: campaign!.id, key: 'campaign', brief: 'Plan the holiday campaign.' },
-        { project: gifts!.id, key: 'gifts', brief: 'Plan the gift shop.', needs: ['@campaign'] },
+        { project: gifts!.id, key: 'gifts', brief: 'Plan the gift shop.', needs: ['@campaign'], waitReasons: { '@campaign': giftNeed } },
         { project: storefront!.id, key: 'store', brief: 'Plan the storefront.' },
       ].map(part => ({ kind: 'delegate', ...part }))
       const calls = new Map<string, string[]>()
@@ -2671,19 +2680,19 @@ describe('Sparky proposals', () => {
         if (questions.length === 1) return propose(
           { kind: 'create', key: 'prep', name: 'Prepare offer' },
           { kind: 'create', key: 'publish', name: 'Publish offer', agent: null },
-          { kind: 'create', name: 'Test offer', waits: ['@prep', '@publish'] },
+          { kind: 'create', name: 'Test offer', waits: ['@prep', '@publish'], waitReasons: { '@prep': testNeed, '@publish': testNeed } },
         )
         if (!automatic && questions.length === 2) throw new Error('planning service unavailable')
         if (questions.length === 3) await new Promise<void>(resolve => { finishRetry = resolve })
         if (outcome === 'failed card retry') throw new Error('the planning model is busy')
         return propose(
           { kind: 'create', key: 'prep-copy', name: 'Prepare offer' },
-          { kind: 'create', key: 'publish', name: 'Publish offer', waits: ['@prep-copy'] },
+          { kind: 'create', key: 'publish', name: 'Publish offer', waits: ['@prep-copy'], waitReasons: { '@prep-copy': publishNeed } },
           { kind: 'create', name: 'Test offer' },
         )
       })
 
-      const proposal = await offerAtHome(ctx, entries)
+      const proposal = await offerAtHome(ctx, entries, [giftNeed, testNeed, publishNeed].join(' '))
       expect(consult).toHaveBeenCalledTimes(5)
       expect(calls.get('store')).toHaveLength(1)
       expect(calls.get('gifts')).toHaveLength(2)
@@ -2735,7 +2744,7 @@ describe('Sparky proposals', () => {
         ...(repaired ? [
           { label: 'Create Publish offer in Holiday campaign (My business)' },
           { label: 'Create Test offer in Holiday campaign (My business)' },
-          { label: 'Create List gift bundles in Gift shop (My business)', details: expect.arrayContaining(['Waits for Holiday campaign: Test offer']) },
+          { label: 'Create List gift bundles in Gift shop (My business)', details: expect.arrayContaining([expect.stringContaining('Waits for Holiday campaign: Test offer')]) },
         ] : []),
         { label: 'Create Refresh the storefront in Storefront (My business)' },
       ] })
@@ -2771,15 +2780,16 @@ describe('Sparky proposals', () => {
   it('rejects a Home handoff that exceeds the task outside-wait limit before confirmation', async () => {
     const ctx = await core(true)
     try {
+      const need = 'The console needs the API and audit results.'
       const entries = ['console', 'api', 'audit'].map(key => ({
         project: ctx.projects.create({ name: key, orgId: ctx.orgs.active() }).id,
         key, brief: 'Plan ' + key, kind: 'delegate',
-        ...(key === 'console' && { needs: ['@api', '@audit'] }),
+        ...(key === 'console' && { needs: ['@api', '@audit'], waitReasons: { '@api': need, '@audit': need } }),
       }))
       vi.spyOn(ctx.work, 'consult').mockResolvedValue('PROPOSE: ' + JSON.stringify(
         Array.from({ length: 11 }, (_, index) => ({ kind: 'create', name: 'Task ' + index })),
       ))
-      const { reply } = await offerAtHome(ctx, entries)
+      const { reply } = await offerAtHome(ctx, entries, need)
       expect(reply?.card).toBeUndefined()
       expect(reply?.content).toContain('console would need more than 20 outside waits per task.')
       expect(entries.every(({ project }) => ctx.projects.board(project).length === 0)).toBe(true)
@@ -3708,8 +3718,8 @@ describe('Sparky proposals', () => {
       const wait = { kind: 'update', task: task.code, waits: ['@charts'] }
       expect(() => check([wait, create])).toThrow('Task @charts is not in this project')
       expect(() => check([create, create])).toThrow('Duplicate task key')
-      expect(() => check([{ ...create, waits: [task.code] }, wait])).toThrow('create a cycle')
-      expect(() => check([{ ...create, waits: ['@charts'] }])).toThrow('Task @charts is not in this project')
+      expect(() => check([{ ...create, waits: [task.code], waitReasons: { [task.code!]: 'Charts needs the checkout result.' } }, wait])).toThrow('create a cycle')
+      expect(() => check([{ ...create, waits: ['@charts'], waitReasons: { '@charts': 'Charts needs the chart data.' } }])).toThrow('Task @charts is not in this project')
       expect(check([
         { kind: 'drop-wait', task: second.id, parent: task.id },
         { kind: 'update', task: task.id, waits: [second.id] },
@@ -3886,10 +3896,12 @@ describe('Sparky proposals', () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
-      const actions = [{ kind: 'create', name: 'Menu' }, { kind: 'create', name: 'Prices', waits: [task.code] }]
+      const need = `Prices needs the result of ${task.code}.`
+      const actions = [{ kind: 'create', name: 'Menu' },
+        { kind: 'create', name: 'Prices', waits: [task.code], waitReasons: { [task.code!]: need } }]
       const proposal = chat === 'Home'
-        ? await offerAtHome(ctx, actions.map(action => ({ ...action, project: project.id })))
-        : await offer(ctx, project.id, actions)
+        ? await offerAtHome(ctx, actions.map(action => ({ ...action, project: project.id })), need)
+        : await offer(ctx, project.id, actions, 'Here are the tasks.', need)
       ctx.projects.updateTask(task.id, { name: 'Renamed checkout', status: 'Backlog' })
       ctx.projects.createTask({ projectId: project.id, name: 'Other work' })
       ctx.projects.closeCycle(project.id, ctx.projects.currentCycleId(project.id)!)
@@ -3949,12 +3961,13 @@ describe('Sparky proposals', () => {
     const ctx = await core()
     try {
       const { project, task } = stuck(ctx)
+      const need = 'Exports needs the chart data.'
       const proposal = await offer(ctx, project.id, [
         { kind: 'create', name: 'Charts', key: 'charts' },
-        { kind: 'create', name: 'Exports', key: 'exports', waits: ['@charts'] },
+        { kind: 'create', name: 'Exports', key: 'exports', waits: ['@charts'], waitReasons: { '@charts': need } },
         { kind: 'update', task: task.code, waits: ['@charts', '@exports'] },
         { kind: 'update', task: '@charts', acceptance: 'Pie charts show totals' },
-      ])
+      ], 'Here are the tasks.', need)
       const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!.card
       expect(card?.kind === 'proposal' && card.rows[1]?.details).toEqual(['Waits: Charts, Exports'])
       expect(ctx.projects.board(project.id)).toHaveLength(1)
@@ -4021,8 +4034,30 @@ describe('Sparky proposals', () => {
       await proposal.decide(true)
       const board = ctx.projects.board(project.id)
       expect(board.find(task => task.name === 'Prices')?.parents).toEqual([board.find(task => task.name === 'Menu')?.id])
+      expect(board.find(task => task.name === 'Prices')?.notes?.[0]?.text).toBe('Waits for Menu: both change `src/menu.ts`.')
       expect(board.find(task => task.name === 'Checkout')).toMatchObject({ name: 'Checkout' })
       expect(board.find(task => task.name === 'Checkout')?.parents).toBeUndefined()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('drops disjoint block order and keeps the dependency stated in the request', async () => {
+    const ctx = await core()
+    try {
+      const { project } = stuck(ctx)
+      const need = 'The import task needs the schema from Export.'
+      const proposal = await offer(ctx, project.id, [
+        { kind: 'create', key: 'export', name: 'Export', files: ['export.ts'] },
+        { kind: 'create', key: 'docs', name: 'Write docs', files: ['readme.md'], waits: ['@export'] },
+        { kind: 'create', name: 'Import', files: ['import.ts'], waits: ['@export', '@docs'],
+          waitReasons: { '@export': need, '@docs': 'The import task needs the documentation.' } },
+      ], 'Here are the tasks.', `Block 1. Export. Block 2. Write docs and import. ${need}`)
+      await proposal.decide(true)
+      const board = ctx.projects.board(project.id)
+      expect(board.find(task => task.name === 'Write docs')?.parents).toBeUndefined()
+      expect(board.find(task => task.name === 'Import')).toMatchObject({
+        parents: [board.find(task => task.name === 'Export')!.id],
+        notes: [{ text: expect.stringContaining(need) }],
+      })
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -4032,10 +4067,12 @@ describe('Sparky proposals', () => {
       const { project, task } = stuck(ctx)
       const files = ['src/menu.ts']
       const existing = ctx.projects.createTask({ projectId: project.id, name: 'Menu', files, status })
-      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Prices', files, waits: [task.code] }])
+      const need = `Prices needs the result of ${task.code}.`
+      const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Prices', files, waits: [task.code],
+        waitReasons: { [task.code!]: need } }], 'Here are the tasks.', need)
       const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]?.card
       expect(card).toMatchObject({ rows: [{ details: [
-        `Waits: ${task.code} ${task.name}`,
+        `Waits for ${task.code}: the request says “${need}”`,
         ...(status === 'Done' ? [] : [`Waits for ${existing.code}: both change \`src/menu.ts\`.`]),
       ] }] })
       await proposal.decide(true)
@@ -4107,13 +4144,14 @@ describe('Sparky proposals', () => {
       ctx.projects.setFolder(project.id, testCheckout(dataDir))
       const { id: computer, name } = ctx.nodes.self()
       ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const need = `The menu needs the pricing data from ${task.code}.`
       const proposal = await offer(ctx, project.id, [
         { kind: 'close-cycle', cycle: 1 },
-        { kind: 'create', name: 'Menu', prompt: 'Show prices', acceptance: 'All prices shown', waits: [task.code], computer },
+        { kind: 'create', name: 'Menu', prompt: 'Show prices', acceptance: 'All prices shown', waits: [task.code], waitReasons: { [task.code!]: need }, computer },
         { kind: 'create', name: 'Order form', computer },
         { kind: 'update', task: task.code, priority: 'High', prompt: 'Add mobile styling' },
         { kind: 'goal', goal: 'Sell roasted coffee' },
-      ])
+      ], 'Here are the tasks.', need)
       expect(ctx.projects.board(project.id)).toHaveLength(1)
       expect(ctx.projects.project(project.id)?.goal).toBe('Sell beans online.')
       const card = cards(ctx.sparkyDesk.history(project.id), 'proposal')[0]!.card

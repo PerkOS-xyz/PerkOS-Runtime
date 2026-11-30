@@ -211,7 +211,7 @@ export class Home extends Service {
   }
 
   private waiting(project: Project, tasks: readonly Task[]) {
-    return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { owner: this.ctx.get('nodes')?.self().id })
+    return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { owner: this.ctx.get('nodes')?.self().id, includeLargeBlockers: true })
   }
 
   /** @returns where to pick up, and the system graph. */
@@ -301,7 +301,7 @@ export class Home extends Service {
       const tasks = boards.get(project.id) ?? []
       const byId = new Map(tasks.map(task => [task.id, task]))
       const repository = project.folder !== undefined && repositories.has(project.folder)
-      return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { publicReasons: true, includePullRequests: repository }).map(item => {
+      return needsYou(project, tasks, this.ctx.get('coordinator')?.messages(project.id), { publicReasons: true, includePullRequests: repository, includeLargeBlockers: true }).map(item => {
         const agentId = item.taskId === undefined ? undefined : byId.get(item.taskId)?.agentId
         const safeItem = repository ? item : {
           ...item,

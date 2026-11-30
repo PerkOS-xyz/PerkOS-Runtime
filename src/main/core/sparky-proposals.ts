@@ -12,7 +12,7 @@ import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteA
 import { buildAccessNotice } from '../../shared/command-status'
 import { buildAgentExclusion, buildAvailability, buildNodeExclusion, canMoveBeforeBuild, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
-import { fileWaits } from '../../shared/file-waits'
+import { fileWaits, statedWait, statedWaitReason } from '../../shared/file-waits'
 import { projectBuilders } from './runtime'
 import { PR_RETRY } from './pull-request-retry'
 import { builtInThemes } from '../../renderer/public/theme-palette.js'
@@ -68,16 +68,26 @@ function deskTaskActions(json: string, home: boolean) {
   return { json: replacements.size === 0 ? json : JSON.stringify(actions), replacements }
 }
 
-export function parseDeskActions(json: string): ProposedAction[] {
-  const parsed = deskTaskActions(json, false)
-  return parseProposal(parsed.json).map((action, index) => parsed.replacements.get(index) ?? action)
+function verifyWaitReasons(action: ProposedAction, request: string): ProposedAction {
+  if (action.kind !== 'create') return action
+  const { waits: proposed, waitReasons, ...create } = action
+  const verified = (proposed ?? []).flatMap(ref => {
+    const quote = waitReasons?.[ref]
+    return typeof quote === 'string' && statedWait(quote, request) ? [[ref, quote] as const] : []
+  })
+  return verified.length === 0 ? create : { ...create, waits: verified.map(([ref]) => ref), waitReasons: Object.fromEntries(verified) }
 }
 
-export function parseDeskHomeActions(json: string) {
+export function parseDeskActions(json: string, request: string): ProposedAction[] {
+  const parsed = deskTaskActions(json, false)
+  return parseProposal(parsed.json).map((action, index) => verifyWaitReasons(parsed.replacements.get(index) ?? action, request))
+}
+
+export function parseDeskHomeActions(json: string, request: string) {
   const parsed = deskTaskActions(json, true)
-  return parseHomeProposal(parsed.json).map((entry, index) => {
-    const action = parsed.replacements.get(index)
-    return action === undefined ? entry : { projectId: entry.projectId, action, delegate: undefined }
+  return parseHomeProposal(parsed.json, request).map((entry, index) => {
+    const action = parsed.replacements.get(index) ?? entry.action
+    return action === undefined ? entry : { projectId: entry.projectId, action: verifyWaitReasons(action, request), delegate: undefined }
   })
 }
 
@@ -353,7 +363,7 @@ function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId:
   const waiters = waitersOf(graph, taskId)
   for (const action of actions) {
     if (action.kind === 'create' && action.key !== undefined) {
-      const parents = action.waits?.map(ref => resolve(ref)?.id ?? ref)
+      const parents = action.waits?.filter(ref => Object.hasOwn(action.waitReasons ?? {}, ref)).map(ref => resolve(ref)?.id ?? ref)
       graph.push({ id: '@' + action.key, code: undefined, parents })
     } else if (action.kind === 'update' && action.waits !== undefined) {
       const task = resolve(action.task)
@@ -469,14 +479,17 @@ export function checkActions(
             Object.assign(patch, { [key]: value })
             if (key !== 'name' || action.kind !== 'create') details.push(title + ': ' + (value || 'Clear'))
           }
-          if (waits !== undefined) {
+          if (action.kind === 'update' && waits !== undefined) {
             const parents = waits.map(get)
             const waiters = task === undefined ? new Set<string>() : waitersOf(board, task.id)
             if (parents.some(parent => parent.id === task?.id || waiters.has(parent.id))) throw new Error('Those waits would create a cycle.')
             patch.parents = [...new Set(parents.map(parent => parent.id))]
             details.push('Waits: ' + (parents.map(taskLabel).join(', ') || 'None'))
           }
-          if (confirmedCreate?.parents !== undefined) patch.parents = confirmedCreate.parents.map(ref => get(ref).id)
+          if (confirmedCreate !== undefined) {
+            if (confirmedCreate.parents !== undefined) patch.parents = confirmedCreate.parents.map(ref => get(ref).id)
+            if (confirmedCreate.waitNote !== undefined) patch.waitNote = confirmedCreate.waitNote
+          }
           if (files !== undefined) patch.files = files
           let group: string | undefined
           let assignmentReason: string | undefined
@@ -565,20 +578,34 @@ export function checkActions(
           const explanation = assignmentReason === undefined ? {} : { assignmentReason }
           if (action.kind === 'create') {
             const creates = action.key !== undefined ? '@' + action.key : shown?.[index]?.creates
-              ?? (files?.length ? '@file-waits:' + index : undefined)
+              ?? (files?.length || waits?.length ? '@file-waits:' + index : undefined)
             if (creates !== undefined) {
               if (board.some(each => each.id === creates)) throw new Error('Duplicate task key ' + action.key + '.')
-              if (shown === undefined && files?.length) {
-                const matches = fileWaits(files, board.filter(each => each.status !== 'Done'))
+              if (shown === undefined) {
+                const reasons = new Map<string, string>()
+                for (const ref of waits ?? []) {
+                  if (!Object.hasOwn(action.waitReasons ?? {}, ref)) continue
+                  const parent = get(ref)
+                  reasons.set(parent.id, statedWaitReason(action.waitReasons![ref]!))
+                }
+                if (reasons.size > 0) patch.parents = [...reasons.keys()]
+                const matches = fileWaits(files ?? [], board.filter(each => each.status !== 'Done'))
                 const waiters = matches.length === 0 ? undefined
                   : futureWaiters([...board, { id: creates, name: action.name, status: 'Backlog', parents: patch.parents }],
                     actions.slice(index + 1), creates)
                 for (const { id, file } of matches) {
-                  if (patch.parents?.includes(id) || waiters?.has(id)) continue
-                  patch.parents ??= []
-                  patch.parents.push(id)
-                  const parent = get(id)
-                  details.push('Waits for ' + (parent.code ?? parent.name) + ': both change `' + file + '`.')
+                  if (!reasons.has(id) && waiters?.has(id)) continue
+                  if (!reasons.has(id) && reasons.size >= 50) break
+                  reasons.set(id, 'both change `' + file + '`.')
+                }
+                if (reasons.size > 0) {
+                  patch.parents = [...reasons.keys()]
+                  const lines = [...reasons].map(([id, why]) => {
+                    const parent = get(id)
+                    return 'Waits for ' + (parent.code ?? parent.name) + ': ' + why
+                  })
+                  patch.waitNote = lines.join('\n')
+                  details.push(...lines)
                 }
               }
             }

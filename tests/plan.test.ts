@@ -31,13 +31,17 @@ const roster: RosterNode[] = [
 
 describe('reading Sparky\'s draft', () => {
   it('matches each task to a computer and an agent by name, and keeps what each starts after to earlier tasks', () => {
+    const requiresDesign = 'The API needs the menu design.'
+    const requiresCopy = 'The API needs the copy.'
+    const requiresApi = 'The copy needs the API schema.'
+    const checkDesign = 'The check needs the menu design.'
     const reply = `Here is the plan:\n${JSON.stringify({ tasks: [
       { key: 'a', name: 'Design the menu page', prompt: 'One page.', acceptance: 'It shows every dish.', priority: 'High', agent: 'Claude' },
-      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Mac Studio', after: ['a', 'c'] },
-      { key: 'c', name: 'Write the copy', agent: 'Nobody', computer: 'Mac Studio', after: ['b'] },
-      { key: 'd', name: 'Check it', agent: 'Claude', computer: 'zkNexus’s Mac Studio', after: ['a', 'a'] },
+      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Mac Studio', needs: { a: requiresDesign, c: requiresCopy } },
+      { key: 'c', name: 'Write the copy', agent: 'Nobody', computer: 'Mac Studio', needs: { b: requiresApi } },
+      { key: 'd', name: 'Check it', agent: 'Claude', computer: 'zkNexus’s Mac Studio', needs: { a: checkDesign } },
     ] })}\nThat is all.`
-    const [design, api, copy, check] = readDraft(reply, roster, 'laptop')
+    const [design, api, copy, check] = readDraft(reply, roster, 'laptop', [], [requiresDesign, requiresCopy, requiresApi, checkDesign].join(' '))
     // Without a computer, this computer's agent of that name comes first.
     expect(design).toMatchObject({ name: 'Design the menu page', acceptance: 'It shows every dish.', priority: 'High', ownerNode: 'laptop', agentId: 'l-claude', deps: [] })
     // A task waits only for tasks before it, so no loop can form.
@@ -73,14 +77,17 @@ describe('reading Sparky\'s draft', () => {
 
   it('keeps Git tasks and dependencies, and explains edits and omissions', () => {
     const notes: string[] = []
+    const readPage = 'Tests and docs need the finished page.'
+    const readTests = 'Delivery and docs need the test result.'
+    const readDelivery = 'Docs need the delivery summary.'
     const tasks = readDraft(JSON.stringify({ tasks: [
       { key: 'a', name: 'Build the page', prompt: 'Fix the regression introduced in PR #312.' },
       { key: 'b', name: 'Deploy to the server', after: ['a'] },
-      { key: 'c', name: 'Test the page', after: ['a', 'b'] },
-      { key: 'd', name: 'Finish delivery', prompt: 'Fix the test. Open a PR. Keep the regression coverage.', acceptance: 'Done means: the change is in a pull request', after: ['c'] },
+      { key: 'c', name: 'Test the page', needs: { a: readPage, b: 'Tests need the deployed page.' } },
+      { key: 'd', name: 'Finish delivery', prompt: 'Fix the test. Open a PR. Keep the regression coverage.', acceptance: 'Done means: the change is in a pull request', needs: { c: readTests } },
       { key: 'e', name: 'Polish the page', acceptance: 'A screenshot confirms the layout.', after: ['c'] },
-      { key: 'f', name: 'Document the page', after: ['a', 'c', 'd', 'e'] },
-    ] }), roster, 'laptop', notes)
+      { key: 'f', name: 'Document the page', needs: { a: readPage, c: readTests, d: readDelivery } },
+    ] }), roster, 'laptop', notes, [readPage, readTests, readDelivery, 'Tests need the deployed page.'].join(' '))
     expect(tasks.map(task => task.name)).toEqual(['Build the page', 'Test the page', 'Finish delivery', 'Document the page'])
     expect(tasks.map(task => task.deps)).toEqual([[], [tasks[0]?.id], [tasks[1]?.id], [tasks[0]?.id, tasks[1]?.id, tasks[2]?.id]])
     expect(tasks[0]?.prompt).toBe('Fix the regression introduced in PR #312.')
@@ -108,11 +115,13 @@ describe('reading Sparky\'s draft', () => {
   it('cleans draft file lists and finds files shared by distinct tasks', () => {
     const tasks = readDraft(JSON.stringify({ tasks: [
       { key: 'a', name: 'First', files: [' src/shared.ts ', 'src/shared.ts', '', 42, 'src/first.ts'] },
-      { key: 'b', name: 'Second', files: ['src/shared.ts'], after: ['a'] },
+      { key: 'b', name: 'Second', files: ['src/shared.ts'] },
       { key: 'c', name: 'Legacy' },
       { key: 'd', name: 'Malformed', files: 'src/shared.ts' },
     ] }), roster, 'laptop')
     expect(tasks[0]?.files).toEqual(['src/shared.ts', 'src/first.ts'])
+    expect(tasks[1]?.deps).toEqual([tasks[0]?.id])
+    expect(tasks[1]?.waitReasons?.[tasks[0]!.id]).toBe('Waits for First: both change `src/shared.ts`.')
     expect(tasks[2]?.files).toEqual([])
     expect(tasks[3]?.files).toEqual([])
     expect(planFileOverlaps(tasks)).toEqual([{ file: 'src/shared.ts', tasks: tasks.slice(0, 2) }])
@@ -120,6 +129,18 @@ describe('reading Sparky\'s draft', () => {
     expect(planFileOverlaps([{ ...tasks[0]!, files: ['src/shared.ts', 'src/shared.ts'] }])).toEqual([])
     expect(planFileOverlaps([{ ...tasks[0]!, files: undefined }])).toEqual([])
     expect(cleanPlanTasks(tasks)[0]?.files).toEqual(tasks[0]?.files)
+  })
+
+  it('drops ordering between disjoint blocks and checks the request for a stated need', () => {
+    const need = 'The test needs the finished report.'
+    const [report, docs, test] = readDraft(JSON.stringify({ tasks: [
+      { key: 'report', name: 'Build report', files: ['report.ts'] },
+      { key: 'docs', name: 'Write docs', files: ['docs.md'], after: ['report'], needs: { report: 'The docs need the report.' } },
+      { key: 'test', name: 'Test report', files: ['report.test.ts'], after: ['docs'], needs: { report: need } },
+    ] }), roster, 'laptop', [], `Block 1. Build report. Block 2. Write docs and test the report. ${need}`)
+    expect(docs?.deps).toEqual([])
+    expect(test?.deps).toEqual([report?.id])
+    expect(test?.waitReasons?.[report!.id]).toContain(need)
   })
 
   it('keeps ten tasks at most, each once, waiting only for tasks before it', () => {
@@ -218,11 +239,15 @@ describe('a project\'s shared plan', () => {
       const consumers = Array.from({ length: 31 }, (_, index) => `src/consumer-${index}.ts`)
       for (const file of consumers) writeFileSync(join(folder, file), 'import type { Booking } from "./booking.js"')
       ctx.projects.setFolder(project.id, folder)
-      draftReply = JSON.stringify({ tasks: [{ name: 'Require a date on Booking', files: ['src/booking.ts'] }] })
+      draftReply = JSON.stringify({ tasks: [
+        { name: 'Require a date on Booking', files: ['src/booking.ts'] },
+        { name: 'Show the date on the page', files: ['src/page.tsx'] },
+      ] })
 
       const plan = await ctx.plans.draft(project.id)
       const expected = ['src/booking.ts', 'src/index.ts', 'src/page.tsx', 'tests/page.test.ts', ...consumers].sort()
       expect(plan.tasks[0]?.files?.toSorted()).toEqual(expected)
+      expect(plan.tasks[1]?.deps).toEqual([plan.tasks[0]?.id])
       ctx.plans.approve(project.id, plan.id, false)
       expect(ctx.projects.board(project.id)[0]?.files?.toSorted()).toEqual(expected)
     } finally { await ctx.fiber.dispose() }
@@ -238,16 +263,17 @@ describe('a project\'s shared plan', () => {
     ctx.oplog.apply('global', kitchen.since('global', {}))
     expect(ctx.roster.list().map(node => node.name)).toEqual([ctx.nodes.self().name, 'Julio’s Kitchen Mac'])
 
+    const brief = 'Take bookings for groups of up to six. The API needs the page’s booking fields.'
     draftReply = JSON.stringify({ tasks: [
       { key: 'a', name: 'Design the booking page', files: ['src/booking.tsx'], agent: 'Claude', prompt: 'Add the table picker, then open a PR.', acceptance: 'A guest can pick a table.' },
-      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Kitchen Mac', after: ['a'], priority: 'High' },
+      { key: 'b', name: 'Add the booking API', agent: 'Codex', computer: 'Kitchen Mac', needs: { a: 'The API needs the page’s booking fields.' }, priority: 'High' },
       { key: 'c', name: 'Write the menu copy', agent: 'Claude' },
     ] })
     const events: Array<string | undefined> = []
     ctx.on('plans/changed', (projectId, plan) => {
       if (projectId === project.id) events.push(plan?.state)
     })
-    const plan = await ctx.plans.draft(project.id, { brief: 'Take bookings for groups of up to six.' })
+    const plan = await ctx.plans.draft(project.id, { brief })
     expect(plan).toMatchObject({ state: 'plan_proposed', byName: ctx.nodes.self().name })
     expect(plan.notes).toEqual([expect.stringContaining('open a PR.')])
     expect(plan.tasks[0]?.prompt).toBe('Add the table picker.')
@@ -282,6 +308,7 @@ describe('a project\'s shared plan', () => {
     expect(board.map(task => task.id)).toEqual([design?.id, api?.id])
     expect(board[0]).toMatchObject({ name: 'Design the booking page', acceptance: 'A guest can pick a table.', agentName: 'Claude', status: 'Backlog' })
     expect(board[1]).toMatchObject({ parents: [design?.id], ownerNode: 'node-z', ownerName: 'Julio’s Kitchen Mac', agentId: 'k-codex', priority: 'High' })
+    expect(board[1]?.notes?.[0]?.text).toBe('Waits for Design the booking page: the request says “The API needs the page’s booking fields.”')
 
     // Approving again adds nothing; an old plan cannot be edited.
     const vector = ctx.oplog.vector(`project:${project.id}`)
@@ -321,7 +348,7 @@ describe('a project\'s shared plan', () => {
     const project = laptop.projects.create({ orgId: laptop.orgs.active(), name: 'Cafe site' })
     studio.projects.adopt({ id: project.id, name: project.name })
     const scope = `project:${project.id}`
-    draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Design the booking page' }, { key: 'b', name: 'Add the booking API', after: ['a'] }] })
+    draftReply = JSON.stringify({ tasks: [{ key: 'a', name: 'Design the booking page', files: ['booking.ts'] }, { key: 'b', name: 'Add the booking API', files: ['booking.ts'] }] })
     const plan = await laptop.plans.draft(project.id)
     swap(laptop, studio, scope)
     expect(studio.plans.get(project.id)?.tasks.map(task => task.name)).toEqual(['Design the booking page', 'Add the booking API'])
