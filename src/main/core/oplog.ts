@@ -19,6 +19,7 @@ import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { dbSubject, type Transaction } from './db'
+import { OPLOG_PROOF, savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
 import { timed } from './perf'
 
@@ -48,6 +49,8 @@ export interface Op {
   /** The change this one replaced where it was made; `null` for a field's first value. */
   base: string | null
   at: string
+  /** The author's proof. Absent on a change from a version that did not sign. */
+  signature?: string
 }
 
 export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
@@ -72,7 +75,7 @@ export interface ApplyReport {
   known: number
   /** An earlier change from the same node is missing; they come again in a later sync. */
   waiting: number
-  /** Malformed, too large, or claiming to come from this node. */
+  /** Malformed, unauthenticated, or claiming to come from this node. */
   refused: number
   conflicts: number
 }
@@ -113,9 +116,22 @@ interface OpRow {
   value: string
   base: string | null
   at: string
+  signature?: string | null
 }
 
 type OpMetadata = Omit<Op, 'value'>
+
+interface OpIdentity {
+  localKey(): NodeKey | undefined
+  links(): ReturnType<typeof savedNodeLinks>
+}
+
+/** Bind the proof to every field using a fixed tuple and the same JSON written to SQLite. */
+function opDigest(op: OpMetadata, json: string): string {
+  return createHash('sha256').update(JSON.stringify([
+    op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, op.base, op.at,
+  ])).update(json).digest('base64url')
+}
 
 interface StateRow {
   value: string
@@ -149,6 +165,7 @@ function fromRow(row: OpRow): Op {
   return {
     id: row.id, scope: row.scope, node: row.node, seq: Number(row.seq), lamport: Number(row.lamport),
     entity: row.entity, entityId: row.entity_id, field: row.field, value: JSON.parse(row.value) as unknown, base: row.base, at: row.at,
+    ...(row.signature == null ? {} : { signature: row.signature }),
   }
 }
 
@@ -162,6 +179,8 @@ export function cleanVector(value: unknown): Vector {
 export class OpLog {
   private readonly recordedAt: boolean
   private readonly insertOp: StatementSync
+  private readonly insertSignature?: StatementSync
+  private readonly lastSignature?: StatementSync
   private readonly sinceOps: StatementSync
   private readonly firstOps: StatementSync
   private readonly seenVersion: StatementSync
@@ -179,9 +198,27 @@ export class OpLog {
     /** This node's id. */
     readonly node: string,
     private readonly transaction: Transaction,
+    private readonly identity?: OpIdentity,
+    readOnly = false,
   ) {
     const { user_version } = database.prepare('PRAGMA user_version').get() as { user_version: number }
     this.recordedAt = user_version >= 4
+    const hasSignatures = database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_signatures' AND type = 'table'").get() !== undefined
+    if (!hasSignatures && !readOnly) {
+      // Keep the base log schema usable by the previous version, including after a rollback.
+      transaction(() => database.exec(`CREATE TABLE IF NOT EXISTS op_signatures (
+        op TEXT PRIMARY KEY REFERENCES ops(id) ON DELETE CASCADE,
+        signature TEXT NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS ops_writer ON ops (node);`))
+    }
+    const signed = hasSignatures || !readOnly
+    const signature = signed ? ', proof.signature' : ''
+    const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
+    if (signed) {
+      this.insertSignature = database.prepare('INSERT INTO op_signatures (op, signature) VALUES (?, ?)')
+      this.lastSignature = database.prepare(`SELECT proof.signature FROM ops o ${proofs} WHERE o.node = ? ORDER BY o.rowid DESC LIMIT 1`)
+    }
     const extraColumn = this.recordedAt ? ', recorded_at' : ''
     const extraValue = this.recordedAt ? ', ?' : ''
     this.insertOp = database.prepare(`INSERT INTO ops (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at${extraColumn})
@@ -195,11 +232,12 @@ export class OpLog {
       SELECT (SELECT node FROM ops WHERE scope = $scope AND node > w.node ORDER BY node LIMIT 1)
       FROM writers w WHERE w.node IS NOT NULL
     )
-    SELECT o.* FROM writers w
+    SELECT o.*${signature} FROM writers w
       LEFT JOIN json_each($cursor) v ON v.key = w.node
       CROSS JOIN ops o ON o.scope = $scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
+      ${proofs}
       WHERE w.node IS NOT NULL ORDER BY o.lamport, o.node, o.rowid LIMIT $limit`)
-    this.firstOps = database.prepare('SELECT * FROM ops WHERE scope = ? AND seq > 0 ORDER BY lamport, node LIMIT ?')
+    this.firstOps = database.prepare(`SELECT o.*${signature} FROM ops o ${proofs} WHERE o.scope = ? AND o.seq > 0 ORDER BY o.lamport, o.node LIMIT ?`)
     this.seenVersion = database.prepare('SELECT seq FROM versions WHERE scope = ? AND node = ?')
     this.currentField = database.prepare('SELECT value, op, lamport, node FROM state WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ?')
     this.updateVersion = database.prepare('INSERT INTO versions (scope, node, seq) VALUES (?, ?, ?) ON CONFLICT (scope, node) DO UPDATE SET seq = excluded.seq')
@@ -238,6 +276,7 @@ export class OpLog {
   private record(op: OpMetadata, value: string): void {
     const at = this.recordedAt ? [new Date().toISOString()] : []
     this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
+    if (op.signature !== undefined) this.insertSignature!.run(op.id, op.signature)
     let contiguous = op.seq
     const deferred = op.node === this.node ? this.deferredSeq.get(op.scope) : undefined
     if (deferred !== undefined) {
@@ -262,6 +301,13 @@ export class OpLog {
   /** A write that saw the current value settles the field's open conflicts. */
   private settle(op: OpMetadata): void {
     this.closeConflicts.run(op.at, op.scope, op.entity, op.entityId, op.field)
+  }
+
+  private sign(op: OpMetadata, json: string): void {
+    if (this.identity === undefined) return
+    const key = this.identity.localKey()
+    if (key === undefined) throw new Error('Unlock this computer’s key before changing shared data.')
+    op.signature = key.sign(OPLOG_PROOF, { digest: opDigest(op, json) }, op.node === key.thumbprint)
   }
 
   /**
@@ -291,6 +337,7 @@ export class OpLog {
         seq += 1
         lamport += 1
         const op: Op = { id: randomUUID(), scope, node: this.node, seq, lamport, entity, entityId, field, value: JSON.parse(value) as unknown, base: now?.op ?? null, at: new Date().toISOString() }
+        this.sign(op, value)
         timed(`db.write.${dbSubject(op.entity, op.field)}`, () => {
           this.record(op, value)
           this.show(op, value)
@@ -412,12 +459,19 @@ export class OpLog {
     return (rows as unknown as OpRow[]).map(fromRow)
   }
 
+  /** Whether the last change received from this author arrived without a signature. */
+  lastChangeUnsigned(node: string): boolean {
+    return this.lastSignature?.get(node)?.signature === null
+  }
+
   private parse(scope: string, value: unknown): { op: OpMetadata; json: string } | undefined {
     if (typeof value !== 'object' || value === null) return undefined
     const raw = value as Record<string, unknown>
     if (!isName(raw['id']) || raw['scope'] !== scope || !isName(raw['node']) || !isCount(raw['seq']) || !isCount(raw['lamport'])) return undefined
     if (!isName(raw['entity']) || !isName(raw['entityId']) || !isName(raw['field']) || typeof raw['at'] !== 'string' || raw['at'].length > 64) return undefined
     if (raw['base'] !== null && !isName(raw['base'])) return undefined
+    const signature = raw['signature']
+    if (signature !== undefined && (typeof signature !== 'string' || signature.length === 0 || signature.length > 4096)) return undefined
     if (!('value' in raw) || raw['value'] === undefined) return undefined
     const json = JSON.stringify(raw['value']) as string | undefined
     if (json === undefined || json.length > valueLimit(raw['entity'], raw['field'])) return undefined
@@ -426,6 +480,7 @@ export class OpLog {
       op: {
         id: raw['id'], scope, node: raw['node'], seq: raw['seq'], lamport: raw['lamport'], entity: raw['entity'],
         entityId: raw['entityId'], field: raw['field'], base: raw['base'], at: raw['at'],
+        ...(signature === undefined ? {} : { signature }),
       },
     }
   }
@@ -437,14 +492,32 @@ export class OpLog {
    * @param incoming - changes as another node's `since` returned them.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const parsed: Array<{ op: OpMetadata; json: string }> = []
+    let links: ReturnType<typeof savedNodeLinks> | undefined
     for (const value of incoming.slice(0, MAX_BATCH)) {
       const each = this.parse(scope, value)
-      if (each === undefined) report.refused += 1
-      else parsed.push(each)
+      if (each === undefined) {
+        report.refused += 1
+        continue
+      }
+      const { op, json } = each
+      // An unsigned change can only be authenticated by its author's own link.
+      if (op.signature === undefined && sender !== undefined && op.node !== sender) {
+        report.refused += 1
+        continue
+      }
+      if (op.signature !== undefined) {
+        links ??= this.identity?.links()
+        const pinned = op.node === this.node ? this.identity?.localKey()?.jwk : links?.get(op.node)?.key
+        if (this.insertSignature === undefined || !verifiesOplogProof(op.signature, op.node, opDigest(op, json), pinned)) {
+          report.refused += 1
+          continue
+        }
+      }
+      parsed.push(each)
     }
     report.refused += Math.max(0, incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
@@ -527,10 +600,12 @@ export class OpLog {
         if (this.knownOp.get(op.id) !== undefined) continue
         // Peers still need contiguous sequences. The original id also satisfies
         // references from changes that were based on the missing record.
-        timed(`db.write.${ROLLBACK_GAP}`, () => this.record({
+        const gap: OpMetadata = {
           ...op, node: this.node, entity: ROLLBACK_GAP, entityId: recovery,
           field: 'lost', base: null,
-        }, 'null'), { thresholdMs: 100 })
+        }
+        this.sign(gap, 'null')
+        timed(`db.write.${ROLLBACK_GAP}`, () => this.record(gap, 'null'), { thresholdMs: 100 })
         lost += 1
       }
       return lost
@@ -575,7 +650,12 @@ export class Oplog extends Service {
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
-    this.log = new OpLog(ctx.db.database, ctx.nodes.self().id, ctx.db.transaction)
+    // The statistics worker provides a read-only database without a data directory.
+    const { dataDir } = ctx.db
+    this.log = new OpLog(ctx.db.database, ctx.nodes.self().id, ctx.db.transaction, dataDir === undefined ? undefined : {
+      localKey: () => this.ctx.nodes.key,
+      links: () => savedNodeLinks(dataDir),
+    }, dataDir === undefined)
   }
 
   /** A number that moves on every change to the log, so a reader can keep what it read until then. */
@@ -678,10 +758,17 @@ export class Oplog extends Service {
     return this.log.since(scope, vector, limit)
   }
 
+  unsignedComputers(): Array<{ id: string; name: string }> {
+    const { dataDir } = this.ctx.db
+    if (dataDir === undefined) return []
+    return [...savedNodeLinks(dataDir)].flatMap(([id, { name }]) =>
+      id !== this.log.node && this.log.lastChangeUnsigned(id) ? [{ id, name: name ?? id }] : [])
+  }
+
   /** See `OpLog.apply`. */
-  apply(scope: string, incoming: readonly unknown[]): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], sender?: string): ApplyReport {
     const touched: ChangedField[] = []
-    const report = this.log.apply(scope, incoming, touched)
+    const report = this.log.apply(scope, incoming, touched, undefined, sender)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
