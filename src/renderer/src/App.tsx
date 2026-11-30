@@ -1690,16 +1690,17 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
                 )}
             </div>
           )}
-          {working && (
+          {working && <>
             <div className="access-switch" role="group" aria-label={`How far ${bot.name} may reach`} data-access={access}>
               <button type="button" aria-pressed={access === 'ask'} disabled={onDevice} onClick={() => void changeAccess('ask')} title={`${bot.name} works freely in ${folderName ?? 'the folder'} and asks you before writing anywhere else`}>
                 <ShieldCheck size={13} aria-hidden="true" /> Ask first
               </button>
-              <button type="button" aria-pressed={access === 'full'} disabled={onDevice} onClick={() => void changeAccess('full')} title={`${bot.name} may run any command on this computer without asking`}>
+              <button type="button" aria-pressed={access === 'full'} aria-describedby={access === 'full' ? 'chat-full-access-hint' : undefined} disabled={onDevice} onClick={() => void changeAccess('full')} title={`${bot.name} may run any command on this computer without asking`}>
                 <ShieldAlert size={13} aria-hidden="true" /> Full access
               </button>
             </div>
-          )}
+            {access === 'full' && <p id="chat-full-access-hint" className="hint">With Full access this agent can read any file of this user on this computer, your notes included.</p>}
+          </>}
         </div>
         <div className="head-actions">
           {!onDevice && <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
@@ -1730,7 +1731,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
             <AgentOrb name={bot.name} role={bot.role} {...face} size={120} />
             <h2>Say hello to {bot.name}</h2>
             <p>{working
-              ? `${bot.name} works in ${folderName ?? 'your folder'}: it reads and changes files there and runs commands, and asks you before it goes outside the folder.`
+              ? `${bot.name} works in ${folderName ?? 'your folder'}: it reads and changes files there and runs commands${access === 'ask' ? ', and asks you before it goes outside the folder' : ''}.`
               : runtime?.state === 'ready' ? `${bot.name} runs on ${runtime.label}, ${runtime.where.toLowerCase()}.` : runtime?.detail ?? 'This agent\'s runtime is not available.'}</p>
           </div>
         )}
