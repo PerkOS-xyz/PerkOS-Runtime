@@ -726,7 +726,7 @@ describe("a project's own chat with Sparky", () => {
     }
   })
 
-  it('reads full named tasks from this project and compact records for other open tasks', async () => {
+  it.each(['project', 'Home'])('reads all 60 open tasks before named task text in %s chat', async chat => {
     writeFileSync(join(dataDir, 'node.json'), JSON.stringify({ name: 'Test computer' }))
     const ctx = await core()
     try {
@@ -742,35 +742,42 @@ describe("a project's own chat with Sparky", () => {
         projectId: project.id, name: 'Reporting', status: 'Done', prompt, acceptance, parents: [task.id], agentId: agent, ownerNode: computer,
       })
       const open = ctx.projects.createTask({ projectId: project.id, name: 'Dashboard', prompt, acceptance, parents: [named.id] })
+      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
+      const outside = ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
       // Supply a large board without timing the shared store's task creation.
-      const active = Array.from({ length: 70 }, (_, index): Task => {
+      const active = Array.from({ length: 58 }, (_, index): Task => {
         const status = index % 3 === 0 ? 'In progress' : 'Review'
         const dispatchState = index % 3 === 0 ? 'working' : index % 3 === 1 ? undefined : 'awaiting_merge'
         return {
-          ...open, id: 'board-task-' + index, code: 'BOARD-' + index, name: 'Board task ' + index,
-          status, dispatchState, agentId: agent, ownerNode: computer,
+          ...open, id: 'board-task-' + index, code: 'BOARD-' + index, name: 'Board task ' + index + ' detail'.repeat(60),
+          status, dispatchState, agentId: agent + '-' + index, ownerNode: index % 2 === 0 ? computer : 'omarchy',
+          outsideWaits: [{ projectId: other.id, taskId: outside.id, label: outside.name, status: outside.status }],
         }
       })
       ctx.projects.createTask({ projectId: project.id, name: 'Archived', status: 'Done' })
-      const other = ctx.projects.create({ orgId: project.orgId, name: 'Other' })
-      ctx.projects.createTask({ projectId: other.id, name: 'Reporting', prompt: 'Foreign project prompt' })
       const board = ctx.projects.board.bind(ctx.projects)
       vi.spyOn(ctx.projects, 'board').mockImplementation(id => id === project.id ? [...board(id), ...active] : board(id))
-      ctx.sparkyDesk.send(project.id, 'Add pie charts to ' + named.code!.toLowerCase() + '.')
+      const request = 'Add pie charts to ' + named.code!.toLowerCase() + ' in ' + project.name + '.'
+      if (chat === 'Home') ctx.sparkyDesk.sendHome(request)
+      else ctx.sparkyDesk.send(project.id, request)
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
-      expect(instructions).toContain('Briefs left out:')
       expect(instructions).toContain('Tasks named in the request:')
       expect(instructions).toContain(JSON.stringify({
         task: named.code, name: named.name, status: 'Done', agent, computer, prompt: prompt.trim(), acceptance: acceptance.trim(),
         waits: [task.code],
       }))
-      expect(instructions).toContain(JSON.stringify({
-        task: open.code, name: open.name, status: 'Backlog', agent: null, computer: null,
-      }))
-      for (const row of active) expect(instructions).toContain(JSON.stringify({
-        task: row.code, name: row.name, status: row.status, agent, computer, dispatch: row.dispatchState,
-      }))
+      const compact = instructions.split('Open tasks for ' + project.name)[1]!.split('\n\n')[0]!
+      const rows = compact.split('\n').slice(1).map(line => JSON.parse(line))
+      expect(rows).toHaveLength(60)
+      expect(rows).toContainEqual(expect.objectContaining({ task: task.code, status: 'Review' }))
+      expect(rows).toContainEqual({ task: open.code, status: 'Backlog', agent: null, computer: null, waits: [named.code] })
+      for (const row of active) expect(rows).toContainEqual({
+        task: row.code, status: row.status, agent: row.agentId, computer: row.ownerNode, waits: [named.code],
+        outsideWaits: [other.id + '/' + outside.code], ...(row.dispatchState && { dispatch: row.dispatchState }),
+      })
+      expect(instructions.indexOf(prompt.trim())).toBeGreaterThan(instructions.indexOf(compact))
+      expect(instructions.length).toBeLessThan(2 * contextWindow)
       expect(instructions).not.toContain('Additional tasks omitted')
       expect(instructions).not.toContain('Foreign project prompt')
       expect(instructions).not.toContain('Archived')
@@ -844,6 +851,7 @@ describe("a project's own chat with Sparky", () => {
       await until(() => requests.length > 0)
       const instructions = requests[0]!.bot.instructions
       const rows = instructions.split('\n').filter(line => line.startsWith('{"task":')).map(line => JSON.parse(line))
+        .filter(row => row.name !== undefined)
       expect(rows.filter(row => row.task === blocked.code)).toEqual([
         expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
         expect.objectContaining({ merge: 'blocked', mergeBlock: { reason, next } }),
@@ -1983,6 +1991,7 @@ describe('Sparky proposals', () => {
       const full = { ...peer, id: 'full', name: 'Full computer' }
       const noFolder = { ...peer, id: 'no-folder', name: 'Computer without a folder' }
       const noStatus = { ...peer, id: 'no-status', name: 'Computer without live status' }
+      const denied = { ...peer, id: 'denied', name: 'Computer with denied access' }
       const offline = { ...peer, state: 'offline' as const }
       const working = chat === 'Home' ? 2 : 1
       const builders = Array.from({ length: 8 }, (_, index) => ({
@@ -1993,7 +2002,9 @@ describe('Sparky proposals', () => {
         { id: 'reviewer', name: 'Ollama Reviewer', runtime: 'ollama', role: 'reviewer', free: true },
         { id: 'ask-only', name: 'Ask-only Agent', runtime: 'echo', role: 'builder', accessLevels: ['ask' as const], free: true },
       ]
-      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, offline, leftOut])
+      const deniedBuilder = { ...builders[0]!, name: 'Denied Codex', free: false,
+        buildAccessNotice: 'Access check failed for running the project check.' }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio, mini, full, noFolder, noStatus, denied, offline, leftOut])
       // The stale announcement lacks the project's access setting and the newer builders.
       vi.spyOn(ctx.roster, 'list').mockReturnValue([...[studio, mini, offline].map(node => ({
         nodeId: node.id, name: node.name, busy: 0, agents: builders.slice(0, 3).map(bot => ({ ...bot, accessLevels: ['ask' as const] })),
@@ -2010,8 +2021,9 @@ describe('Sparky proposals', () => {
           version: nodeId === leftOut.id ? ROUTING_VERSION - 1 : ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId,
           stopped: false, updating: nodeId === mini.id, updatePending: false, takes: true,
           limit: 8, working: nodeId === studio.id ? working : nodeId === full.id ? 7 : 0,
-          queued: nodeId === full.id ? 1 : 0, builders: advertised,
-          projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false, builders: advertised.map(bot => bot.id) } },
+          queued: nodeId === full.id ? 1 : 0, builders: nodeId === denied.id ? [deniedBuilder] : advertised,
+          projects: { [project.id]: { folder: nodeId !== noFolder.id, held: false,
+            builders: nodeId === denied.id ? [] : advertised.map(bot => bot.id) } },
         } satisfies RouterStatus
         throw new Error('Unavailable in test')
       })
@@ -2035,7 +2047,9 @@ describe('Sparky proposals', () => {
       expect(brief).toContain('Mac mini [mini]: updating')
       expect(brief?.split('\n').find(line => line.startsWith('Left-out computer'))).toBe('Left-out computer [left-out]: Left out in Project settings')
       expect(brief).toContain('Full computer [full]: no free slot')
-      expect(brief).toContain('Computer without live status [no-status]: not answering')
+      expect(brief).toContain('Computer without live status [no-status]: status not received yet')
+      expect(brief?.split('\n').find(line => line.startsWith(noStatus.name))).not.toContain('no builder')
+      expect(brief).toContain('Computer with denied access [denied]: no fitting builder Denied Codex: Access check failed for running the project check.')
       expect(brief).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
       expect(brief).toContain('Omarchy [omarchy]: not answering')
       await proposal.decide(true)
@@ -2067,7 +2081,8 @@ describe('Sparky proposals', () => {
             expect(reply.content).toContain('Left-out computer: slots unknown (Left out in Project settings).')
             expect(reply.content).toContain('Full computer: 8 of 8 slots in use (no free slot).')
             expect(reply.content).toContain('Computer without a folder: 0 of 8 slots in use (no folder).')
-            expect(reply.content).toContain('Computer without live status: slots unknown (not answering).')
+            expect(reply.content).toContain('Computer without live status: slots unknown (status not received yet).')
+            expect(reply.content).toContain('Computer with denied access: 0 of 8 slots in use (no fitting builder). Denied Codex: Access check failed for running the project check.')
             expect(reply.content).toContain('Omarchy: offline (slots unknown).')
             expect(reply.content).not.toMatch(/Ollama Reviewer|Ask-only Agent/)
           }
@@ -2188,7 +2203,7 @@ describe('Sparky proposals', () => {
       expect(assignments(ctx, { ...project, access: 'full' }).find(node => node.id === computer.id)?.candidates).toEqual([])
 
       const assignment = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', computer: computer.id, agent: copies[0]!.id }])
-      expect(requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]).toContain(computer.name + ' [' + computer.id + ']: not answering')
+      expect(requests.at(-1)?.bot.instructions.split('Build availability:\n')[1]).toContain(computer.name + ' [' + computer.id + ']: status not received yet')
       await assignment.decide(true)
       expect(ctx.projects.board(project.id)).toEqual(expect.arrayContaining([
         expect.objectContaining({ name: 'Menu', agentId: copies[0]!.id, ownerNode: computer.id }),
@@ -2868,6 +2883,17 @@ describe('Sparky proposals', () => {
       })
     }
 
+    it('reports missing status when a proposal names a computer before its first report', async () => {
+      const ctx = await core(true)
+      try {
+        const { project } = stuck(ctx)
+        vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+        const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'create', name: 'Menu', computer: peer.id }])
+        expect(proposal.reply?.content).toContain('Omarchy: status not received yet.')
+        expect(proposal.reply?.content).not.toMatch(/no builder|no free fitting builder/i)
+      } finally { await ctx.fiber.dispose() }
+    })
+
     it('assigns the task as soon as the computer’s status arrives, without another request', async () => {
       const ctx = await core(true)
       try {
@@ -3118,14 +3144,18 @@ describe('Sparky proposals', () => {
       const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
       const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: builder.id })
       if (reason === 'busy') ctx.projects.createTask({ projectId: project.id, name: 'Busy work', agentId: builder.id, status: 'In progress' })
-      if (reason === 'merger') ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: builder.id, name: 'Builder' })
+      if (reason === 'merger') {
+        const self = ctx.nodes.self()
+        ctx.projects.setMerger(project.id, { nodeId: self.id, agentId: builder.id, name: 'Builder' })
+        ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, settings: { mergerBuilds: 'never' } })
+      }
       if (reason === 'access') ctx.bots.update(builder.id, { runtime: 'grok' })
       if (reason === 'excluded') ctx.projects.update(project.id, { excludedBuildAgents: [ctx.nodes.self().id + ':' + builder.id] })
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'start', task: task.code }])
       expect(proposal.reply?.card).toBeUndefined()
       expect(proposal.reply?.content).toContain(reason === 'excluded'
         ? 'Kept out of building in Project settings. Open the task card to start it with its current assignee.'
-        : 'Assign a free fitting builder')
+        : reason === 'merger' ? 'mergerBuilds is "never"' : 'Assign a free fitting builder')
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', agentId: builder.id })
     } finally { await ctx.fiber.dispose() }
   })
@@ -3296,6 +3326,29 @@ describe('Sparky proposals', () => {
         '- No reply for memory',
       ].join('\n'))
       expect(requests[0]!.bot.instructions).toContain('Codex [codex] (codex): unknown')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['project', 'Home'])('gives %s chat each computer’s version and last update result', async chat => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      Object.assign(ctx.nodes.version, { version: '0.0.1029', lastUpdate: { outcome: 'succeeded', target: 'abcdef0123' } })
+      const failed = {
+        ...peer, version: '0.0.1028', updateError: 'Update to abcdef0 failed at install dependencies\nLong output',
+        lastUpdate: { outcome: 'failed', target: 'abcdef0123' },
+      }
+      const offline = { ...peer, id: 'offline', name: 'Laptop', version: '0.0.1029', state: 'offline' as const }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([failed, offline])
+      const question = 'Which computers are up to date for ' + project.name + '?'
+      if (chat === 'Home') ctx.sparkyDesk.sendHome(question)
+      else ctx.sparkyDesk.send(project.id, question)
+      await until(() => requests.length === 1)
+      const brief = requests[0]!.bot.instructions
+      expect(brief).toMatch(/\(here, memory: unknown\)\n- v0\.0\.1029 · Up to date · Update to abcdef0 succeeded/)
+      expect(brief).toMatch(/Omarchy \[omarchy\] \(online,[^\n]+\)\n(?:- No reply[^\n]+\n)*- v0\.0\.1028 · 1 build behind · Update to abcdef0 failed at install dependencies/)
+      expect(brief).toContain('Laptop [offline] (offline, memory: unknown)\n- v0.0.1029 · Up to date · No update result reported')
+      expect(brief).not.toContain('Long output')
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -3838,7 +3891,7 @@ describe('Sparky proposals', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('keeps assignments off the merger and busy builders and creates unassigned if the confirmed builder becomes busy', async () => {
+  it('reserves the merger for last while other builders are free and rechecks builders at confirmation', async () => {
     const ctx = await core(true)
     try {
       const { project } = stuck(ctx)
@@ -3867,7 +3920,7 @@ describe('Sparky proposals', () => {
       ])
       expect(actions.map(({ call }) => call[0] === 'tasks.create' ? call[1].agentId : call[0] === 'tasks.update' ? call[2].agentId : null))
         .toEqual(['free', 'free', 'free'])
-      expect(actions[0]?.assignmentReason).toContain('reserved for merges and merge checks')
+      expect(actions[0]?.assignmentReason).toContain('mergerBuilds is "last"')
       expect(actions[2]?.assignmentReason).toContain('Codex 2 is busy with another task')
 
       const stale = await offer(ctx, project.id, [{ kind: 'create', name: 'Stale assignment', agent: 'free' }])
@@ -3879,16 +3932,54 @@ describe('Sparky proposals', () => {
       expect(created?.status).toBe('Backlog')
       expect(created?.agentId).toBeUndefined()
 
+      expect(check([{ kind: 'create', name: 'Use the last computer', computer: self.id }])[0]?.call)
+        .toEqual(['tasks.create', { projectId: project.id, name: 'Use the last computer', ownerNode: self.id, agentId: local.id, pin: false }])
+
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: 'Router', moves: true, settings: { mergerBuilds: 'never' } })
       const invalidIntro = 'Laptop builder will build Menu.'
       const proposal = await offer(ctx, project.id, [{ kind: 'create', name: 'Menu', agent: local.id }], invalidIntro)
       const message = ctx.sparkyDesk.history(project.id).find(each => each.id === proposal.id)
-      expect(message?.content).toContain('is reserved for merges and merge checks, so Sparky chose the router.')
+      expect(message?.content).toContain('mergerBuilds is "never" for the merging computer in Project settings, so Sparky chose the router.')
       expect(message?.content).not.toContain(invalidIntro)
       expect(check([{ kind: 'create', name: 'Menu', agent: 'busy' }])[0]?.call)
         .toEqual(['tasks.create', { projectId: project.id, name: 'Menu' }])
       expect(check([{ kind: 'create', name: 'Menu', router: true }])[0]?.assignmentReason)
-        .toContain('The only free fitting builders are on ' + self.name)
+        .toContain('mergerBuilds is "never"')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('assigns a Home proposal to the merging computer when mergerBuilds is any', async () => {
+    const ctx = await core(true)
+    try {
+      const { project } = stuck(ctx)
+      const self = ctx.nodes.self()
+      const builder = ctx.bots.create({ name: 'Merger builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const other = ctx.bots.create({ name: 'Other builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const studio = { ...peer, id: 'studio', name: 'Mac Studio' }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
+      vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method) => {
+        if (method === 'projects.folderReady') return true
+        if (method === 'router.status') return {
+          version: ROUTING_VERSION, at: Date.now(), nodeId, name: studio.name,
+          stopped: false, updating: false, updatePending: false, takes: true,
+          limit: 1, working: 0, queued: 0, builders: [{ ...builder, free: true }],
+          projects: { [project.id]: { folder: true, held: false, builders: [builder.id] } },
+        } satisfies RouterStatus
+        throw new Error('Unavailable in test')
+      })
+      ctx.projects.setMerger(project.id, { nodeId: studio.id, agentId: builder.id, name: studio.name })
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true, settings: { mergerBuilds: 'any' } })
+      const proposal = await offerAtHome(ctx, [
+        { project: project.id, kind: 'create', name: 'Menu', computer: studio.id, agent: builder.id },
+      ], 'Assign Menu in ' + project.name + ' to the Mac Studio.')
+      const instructions = requests.at(-1)?.bot.instructions
+      expect(instructions).toContain('Mac Studio [studio]: ' + builder.name + ' [' + builder.id + ']')
+      expect(instructions).toContain(other.name + ' [' + other.id + ']')
+      expect(proposal.reply?.card).toMatchObject({ rows: [{ details: expect.arrayContaining(['Assignment: Merger builder on Mac Studio']) }] })
+      await proposal.decide(true)
+      expect(ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({
+        name: 'Menu', ownerNode: studio.id, agentId: builder.id,
+      }))
     } finally { await ctx.fiber.dispose() }
   })
 

@@ -105,6 +105,36 @@ describe('remote access', () => {
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
 
+  it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
+    let socket: WebSocket | undefined
+    try {
+      await remote.enable()
+      const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+      const client = socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, { autoPong: false })
+      await new Promise<void>(resolve => client.once('open', resolve))
+      const ping = new Promise<Buffer>(resolve => client.once('ping', resolve))
+      await vi.advanceTimersByTimeAsync(10_000)
+      const payload = await ping
+      await vi.advanceTimersByTimeAsync(15_100)
+      expect(client.readyState).toBe(WebSocket.OPEN)
+      const reply = new Promise<unknown>(resolve => client.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number }
+        if (message.id === 71) resolve(message)
+      }))
+      client.pong(payload)
+      client.send(JSON.stringify({ id: 71, method: 'bots.list', args: [] }))
+      expect(await reply).toMatchObject({ id: 71, result: expect.any(Array) })
+      const closed = new Promise<number>(resolve => client.once('close', resolve))
+      await vi.advanceTimersByTimeAsync(35_000)
+      expect(await closed).toBe(1006)
+    } finally {
+      socket?.terminate()
+      await remote.stop()
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['linux', 'macOS success', 'macOS failure'] as const)('labels network addresses with %s', async mode => {
     const entry = (address: string) => ({
       address, family: 'IPv4' as const, internal: false,
@@ -784,7 +814,7 @@ describe('remote access', () => {
     for (const { socket } of [modern, legacy, back]) socket.close()
   })
 
-  it('delivers a renderable linked board update to a versioned device and the local window', async () => {
+  it('delivers a renderable linked board update to a versioned device and only the change to the local window', async () => {
     await sharedData(ctx, dataDir)
     await ctx.plugin(Projects, { dataDir })
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked project' })
@@ -819,7 +849,8 @@ describe('remote access', () => {
       ctx.emit('nodes/event', nodeId, delta, updated)
       await vi.waitFor(() => expect(device).toHaveLength(2))
       expect.soft(device[1]).toEqual(envelope(updated))
-      expect.soft(window).toEqual([envelope(initial), envelope(updated)])
+      // The window never gets another computer's whole board again on a change: it reads none from this envelope.
+      expect.soft(window).toEqual([envelope(initial), { type: 'node/event', nodeId, event: delta }])
     } finally {
       stop()
       socket.close()

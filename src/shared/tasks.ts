@@ -26,15 +26,21 @@ export function resolveTaskParents(text: string, board: readonly Pick<Task, 'id'
  */
 export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents' | 'outsideWaits'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>> {
   const byId = new Map(board.map(task => [task.id, task]))
-  return new Map(board.map(task => [task.id, [
+  return new Map(board.map(task => [task.id, waitingForTask(task, id => byId.get(id))]))
+}
+
+type Parent = Pick<Task, 'id' | 'name' | 'status' | 'code'>
+
+export function waitingForTask(task: Pick<Task, 'parents' | 'outsideWaits'>, find: (id: string) => Parent | undefined): Parent[] {
+  return [
     ...(task.parents ?? []).flatMap(id => {
-      const parent = byId.get(id)
+      const parent = find(id)
       return parent === undefined || parent.status === 'Done' ? [] : [parent]
     }),
     ...(task.outsideWaits ?? []).flatMap(({ projectId, taskId, label, status }) => status === 'Done' ? [] : [{
       id: `outside:${projectId}:${taskId}`, name: label, code: label, status: status === 'unknown' ? 'Backlog' : status,
     }]),
-  ]]))
+  ]
 }
 
 /**

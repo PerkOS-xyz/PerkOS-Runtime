@@ -282,7 +282,9 @@ export class Coordinator extends Service {
     ctx.on('oplog/changed', (scope, touched) => {
       if (scope === 'global' && (touched === undefined || touched.some(field => field.entity === 'node' && field.field === 'reachable'))) refreshEscalations()
       const projectId = scopeProject(scope)
-      if (projectId === undefined || this.ctx.projects.project(projectId) === undefined) return
+      if (projectId === undefined || (touched && !this.escalationWakes.has(projectId)
+        && !touched.some(field => field.entity === MESSAGE || field.entity === LEAD))
+        || this.ctx.projects.project(projectId) === undefined) return
       this.publish(projectId)
     })
     ctx.on('nodes/changed', refreshEscalations)
@@ -300,8 +302,10 @@ export class Coordinator extends Service {
       }
     })
     ctx.on('tasks/changed', (projectId, tasks) => {
+      const scope = projectScope(projectId)
+      const generation = ctx.oplog.scopeGeneration(scope)
       this.escalate(projectId, tasks)
-      this.finishSplits(projectId)
+      this.finishSplits(projectId, ctx.oplog.scopeGeneration(scope) === generation ? tasks : undefined)
       this.settle(projectId)
     })
     ctx.on('runtimes/changed', statuses => {
@@ -549,18 +553,19 @@ export class Coordinator extends Service {
    * that owns each. One finished may finish the one it was a part of.
    * @returns how many it finished.
    */
-  finishSplits(projectId: string): number {
+  finishSplits(projectId: string, board?: Task[]): number {
     // Finishing one changes the board, which asks again: the loop below already looks again.
     if (this.finishing || this.ctx.get('brakes')?.stopped === true) return 0
     this.finishing = true
     let finished = 0
     try {
       while (finished < 50) {
-        const next = finishedSplits(this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
+        const next = finishedSplits(board ?? this.ctx.projects.board(projectId)).find(each => this.ctx.projects.owns(each.task))
         if (next === undefined) break
         const started = performance.now()
         const parts = next.parts.map(part => part.code ?? part.name).join(', ')
         this.ctx.projects.record(next.task.id, { status: 'Done', dispatchState: null, error: null, result: `Done through its parts: ${parts}.` })
+        board = undefined
         finished += 1
         this.ctx.get('log')?.write('info', 'repair.split_done', { ...taskJournal(next.task), msg: `Done through its parts: ${parts}`, data: { durationMs: Math.round(performance.now() - started) } })
       }

@@ -162,7 +162,7 @@ it('reports the builder slots, queue, availability and last finish across busine
   expect(idleSince).toBeLessThanOrEqual(Date.now())
 })
 
-it('reports the review hold and whether the project folder exists', async () => {
+it('reports the review hold and whether the project folder exists', { timeout: 10_000 }, async () => {
   await core()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Project' })
   const folder = join(dataDir, 'project')
@@ -170,9 +170,25 @@ it('reports the review hold and whether the project folder exists', async () => 
   ctx.projects.setReviewLimit(project.id, 1)
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Review me' })
   ctx.projects.record(task.id, { status: 'Review' })
-  expect(ctx.router.status().projects[project.id]).toEqual({ folder: true, held: true, builders: [] })
+  await expect.poll(() => ctx.router.status().projects[project.id]).toEqual({ folder: true, held: true, builders: [] })
   rmSync(folder, { recursive: true })
-  expect(ctx.router.status().projects[project.id]).toEqual({ folder: false, held: true, builders: [] })
+  await expect.poll(() => ctx.router.status().projects[project.id], { timeout: 7_000 }).toEqual({ folder: false, held: true, builders: [] })
+})
+
+it('answers linked status from cached projects, folders and review holds', async () => {
+  await core()
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Linked project' })
+  const status = createApi(ctx, peer).handlers['router.status']!
+  await expect.poll(() => status()).toMatchObject({ projects: { [project.id]: { folder: true, held: false } } })
+  const board = vi.spyOn(ctx.projects, 'board')
+  const folder = vi.spyOn(ctx.projects, 'readyFolder')
+  const projects = vi.spyOn(ctx.projects, 'list')
+  for (let index = 0; index < 50; index++) {
+    expect(status()).toMatchObject({ projects: { [project.id]: { folder: true, held: false } } })
+  }
+  expect(board).not.toHaveBeenCalled()
+  expect(folder).not.toHaveBeenCalled()
+  expect(projects).not.toHaveBeenCalled()
 })
 
 it('reports only the CPU measurement and timestamp from the latest load sample', async () => {
@@ -182,7 +198,7 @@ it('reports only the CPU measurement and timestamp from the latest load sample',
     at: Date.now(), cpuBusy: 38, loadAverage: [1, 2, 3] as [number, number, number], cores: 4,
     memoryUsedBytes: 1024, memoryFreePercent: 60, work: ctx.work.load(),
   }
-  vi.spyOn(ctx.nodeLoad, 'read').mockReturnValue({ latest, series: [latest] })
+  vi.spyOn(ctx.nodeLoad, 'latest', 'get').mockReturnValue(latest)
   expect(ctx.router.status().load).toEqual({ at: latest.at, cpuBusy: 38 })
 })
 

@@ -114,7 +114,9 @@ export const MOST_SCOPE_FILES = 6
 function readScopeStop(answer: string): unknown {
   try { return JSON.parse(answer) } catch {
     // A builder often says what it looked at first: the notice also counts when it stands alone on the last line.
-    try { return JSON.parse(answer.trim().split('\n').at(-1)!) } catch { return undefined }
+    const last = answer.trim().split('\n').at(-1)?.trim()
+    if (!last?.startsWith('{')) return
+    try { return JSON.parse(last) } catch { return undefined }
   }
 }
 
@@ -139,21 +141,72 @@ function scopePath(folder: string, path: unknown): string | undefined {
   return path
 }
 
-/**
- * Only a standalone scope stop can request more files for the same task: `{"action":"missing_allowed_file","file":…}`
- * or `{"action":"missing_allowed_file","files":[…]}` with up to MOST_SCOPE_FILES paths.
- * @returns the paths to add, or undefined when the answer is not a valid scope stop.
- */
-export function missingAllowedFiles(answer: string, folder: string, files: readonly string[]): string[] | undefined {
+function prosePaths(text: string): string[] {
+  const pathLike = /[/\\]|\.[\p{L}\p{N}_-]+(?:$|:)|^(?:README|LICENSE|Makefile|Dockerfile|Gemfile|Rakefile|Procfile)$/iu
+  const tokens = /`([^`\r\n]+)`|"([^"\r\n]+)"|“([^”\r\n]+)”|(?<!\w)'([^'\r\n]+)'|[^\s`"“”'()\[\]{},;!?<>*]+/g
+  return Array.from(text.matchAll(tokens), ([token, code, double, curly, single]) => code ?? double ?? curly ?? single ?? token.replace(/\.$/, ''))
+    .filter(path => pathLike.test(path))
+}
+
+/** Keep safe suggested files available when an unscoped task gets a file-scope retry. */
+export function suggestedScopeFiles(prompt: string, folder: string): string[] {
+  const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
+  return line === undefined ? [] : prosePaths(line).map(path => scopePath(folder, path)).filter(path => path !== undefined)
+}
+
+function proseScopePaths(answer: string): string[] | undefined {
+  const needsFiles = /\b(?:needs?|requires?)\b(?!\s+(?:to (?:run|rerun|execute|verify|know|decide)|running|rerunning|executing|verifying)\b)/i
+  const neededFiles = /\b(?:(?:required|missing|additional) (?:allowed )?(?:files|paths)|(?:files|paths|are|is) (?:still )?(?:needed|required|missing))\b/i
+  const outsideScope = /\boutside (?:the |my )?(?:allowed|named|listed|permitted|file scope|scope)\b/i
+  const needsEdits = /\b(?:without (?:editing|changing|updating|modifying|touching)|(?:must|would have to) (?:also )?(?:edit|change|update|modify|touch))\b/i
+  const noNeed = /\b(?:no (?:need|(?:changes|edits|files) (?:(?:are|were) )?needed)|(?:not|don't|doesn't|didn't) (?:need|require|needed|required)|(?:needed|required) no (?:changes|edits|files))\b/i
+
+  const paths: string[] = []
+  let inList = false
+  for (const line of answer.split(/\r?\n/)) {
+    if (line.trim() === '') continue
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+/.exec(line)
+    const text = line.slice(item?.[0].length ?? 0).trim()
+    if (inList && (item || /^(?:`[^`]+`|"[^"]+"|“[^”]+”|'[^']+'|\S+)$/.test(text))) {
+      const listed = prosePaths(text)
+      if (listed.length) {
+        paths.push(...listed)
+        continue
+      }
+    }
+    inList = false
+    for (const clause of text.split(/[.!?;](?=\s|$)|\s+but\s+|\s+and\s+(?=(?:I )?(?:need|must)\b)/i)) {
+      if (noNeed.test(clause) || !(needsFiles.test(clause) || neededFiles.test(clause) || needsEdits.test(clause) || outsideScope.test(clause))) continue
+      paths.push(...prosePaths(clause))
+      inList = true
+    }
+  }
+  return paths.length ? paths : undefined
+}
+
+/** Read a structured scope stop or an explicit request for files in the builder's answer. */
+export function readMissingFileRequest(answer: string, folder: string, files: readonly string[]): { added: string[] } | { error: string } | undefined {
   const reply = readScopeStop(answer)
-  if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
-    || !('action' in reply) || reply.action !== 'missing_allowed_file') return
-  const asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
-  if (!Array.isArray(asked) || asked.length === 0 || asked.length > MOST_SCOPE_FILES) return
+  let asked: unknown
+  if (reply === undefined) {
+    asked = proseScopePaths(answer)
+  } else {
+    if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
+      || !('action' in reply) || reply.action !== 'missing_allowed_file') return
+    asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
+  }
+  if (!Array.isArray(asked) || asked.length === 0) return
+  if (asked.length > MOST_SCOPE_FILES) return { error: `The builder requested more than ${MOST_SCOPE_FILES} files. Review the requested file scope.` }
   const paths = asked.map(path => scopePath(folder, path))
-  if (paths.some(path => path === undefined)) return
+  if (paths.some(path => path === undefined)) return { error: 'The builder requested an invalid file path. Review the requested file scope.' }
   const added = [...new Set(paths as string[])].filter(path => !files.includes(path))
-  return added.length === 0 ? undefined : added
+  return added.length ? { added } : undefined
+}
+
+/** The validated paths to add, if any. */
+export function missingAllowedFiles(answer: string, folder: string, files: readonly string[]): string[] | undefined {
+  const request = readMissingFileRequest(answer, folder, files)
+  return request && 'added' in request ? request.added : undefined
 }
 
 /** One missing file, for callers that ask for a single path. */
