@@ -281,6 +281,26 @@ async function main(): Promise<void> {
     })
     return choice.response === 1
   }
+  remote.confirmReachAtWindow = async ({ computer, change }, signal) => {
+    if (window.isDestroyed() || signal.aborted) return false
+    if (!window.isVisible() || window.isMinimized()) showPrimary()
+    const visible = (value: string): string => value.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' ? char : '')
+    const detail = visible(change.detail ?? '')
+    const preview = detail.split('\n', 12).join('\n').slice(0, 1200)
+    const response = await dialog.showMessageBox(window, {
+      type: 'question',
+      title: 'Confirm agent access',
+      message: `${visible(computer)} is asking to change agent access`,
+      detail: [visible(change.summary), preview === detail ? preview : preview + '\n… (preview)'].filter(Boolean).join('\n\n'),
+      buttons: ['Decline', 'Allow change'],
+      defaultId: 0,
+      cancelId: 0,
+      signal,
+    })
+    return response.response === 1
+  }
+  // Commands another computer allowed while this one was closed wait for the person here.
+  remote.askSharedAllowed()
   startLinks()
   void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.
@@ -432,7 +452,35 @@ async function main(): Promise<void> {
       ? { label: item.label ?? `About ${MENU_NAME}`, click: () => void showAbout(BrowserWindow.getFocusedWindow() ?? primaryWindow) }
       : item)
   }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(menu))
+  let lastReachLinks: string | undefined
+  const refreshReachMenu = (): void => {
+    const links = remote.agentReachLinks()
+    const key = JSON.stringify(links)
+    if (lastReachLinks === key) return
+    const computers: Electron.MenuItemConstructorOptions = {
+      label: 'Linked Computers',
+      submenu: links.length === 0 ? [{ label: 'No active incoming links', enabled: false }] : links.map(link => ({
+        label: link.name,
+        submenu: [{
+          label: 'May change agent access and instructions without asking',
+          type: 'checkbox',
+          checked: link.delegated,
+          click: item => {
+            try {
+              remote.setLinkReach(link.id, item.checked)
+            } catch (error) {
+              item.checked = link.delegated
+              dialog.showErrorBox('Could not change link permission', error instanceof Error ? error.message : String(error))
+            }
+          },
+        }],
+      })),
+    }
+    Menu.setApplicationMenu(Menu.buildFromTemplate([...menu.slice(0, -1), computers, ...menu.slice(-1)]))
+    lastReachLinks = key
+  }
+  refreshReachMenu()
+  const stopReachMenu = ctx.on('remote/changed', refreshReachMenu)
 
   keepRunning(window, {
     icon,
@@ -445,6 +493,7 @@ async function main(): Promise<void> {
     dispose: async () => {
       noteStopping(ctx, 'quit')
       stopNotices()
+      stopReachMenu()
       stopSpeech()
       disconnect()
       await remote.dispose()

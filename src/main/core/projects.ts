@@ -48,6 +48,7 @@ import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
 import type { ChangedField } from './oplog'
+import { AllowDecisions } from './allow-decisions'
 import { readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
@@ -98,6 +99,8 @@ declare module '@deepseek-ai/cordis' {
     'projects/changed'(projects: BoardProject[]): void
     /** A new project's settings are ready. */
     'projects/initialized'(projectId: string): void
+    /** Another computer allowed commands that wait for this computer's person; `writer` is that computer, when known. */
+    'projects/allowPending'(projectId: string, writer: string | undefined): void
     'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
   }
 }
@@ -391,6 +394,7 @@ export class Projects extends Service {
   private readonly projectsFile: string
   private readonly readOnly: boolean
   private readonly folderJobs: ProjectFolderJobs
+  private readonly allowDecisions: AllowDecisions
   private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: SavedProject[]
@@ -432,6 +436,16 @@ export class Projects extends Service {
     if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
+    this.allowDecisions = new AllowDecisions(join(config.dataDir, 'allowed-commands.json'), this.readOnly)
+    if (this.allowDecisions.fresh) {
+      // The commands this computer allowed before decisions were kept stay in effect.
+      const self = ctx.nodes.self().id
+      for (const project of this.items) {
+        const own = ctx.oplog.authored(projectScope(project.id), PROJECT, project.id, self)['allow']
+        this.allowDecisions.decide(project.id, Array.isArray(own) ? own.filter((each): each is string => typeof each === 'string') : [], 'approved')
+      }
+      this.allowDecisions.save()
+    }
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
     // Existing selected folders supply their identity for boards created before it was shared.
@@ -495,14 +509,12 @@ export class Projects extends Service {
         field.entity === TASK && field.field === 'status' ? [field.entityId] : []))
       const changes = boardChanges(touched)
       if (changes.length > 0) this.announceBoard(projectId, changes)
-      const project = this.project(projectId)
-      const previous = this.settings.get(projectId)
-      if (!project) this.settings.delete(projectId)
-      else if (previous?.project !== project) {
-        const settings = { project, folderOrigin: this.folderOrigin(projectId) }
-        this.settings.set(projectId, settings)
-        if (!isDeepStrictEqual(previous, settings)) ctx.emit('projects/changed', this.list())
+      // Pulled or pushed alike, commands another computer allowed wait here for this computer's person.
+      const allowed = touched === undefined ? undefined : touched.find(field => field.entity === PROJECT && field.entityId === projectId && field.field === 'allow')
+      if ((touched === undefined || (allowed !== undefined && allowed.node !== self)) && this.pendingAllowed(projectId).length > 0) {
+        ctx.emit('projects/allowPending', projectId, allowed?.node)
       }
+      this.announceSettings(projectId)
       if (touched?.some(field => field.entity === PROJECT && ['folderOrigin', 'repository', 'plainFolderHost'].includes(field.field))) ctx.emit('projects/folder', projectId)
     })
     for (const id of new Set([...this.items.map(project => project.id), ...ctx.oplog.scopes().flatMap(scope => scopeProject(scope) ?? [])])) {
@@ -676,6 +688,18 @@ export class Projects extends Service {
       for (const [projectId, changes] of pass.boards) this.announceBoard(projectId, changes)
       pass.journal.clear()
       pass.boards.clear()
+    }
+  }
+
+  /** Tell the window when a project's settings, as read on this computer, changed. */
+  private announceSettings(projectId: string): void {
+    const project = this.project(projectId)
+    const previous = this.settings.get(projectId)
+    if (!project) this.settings.delete(projectId)
+    else if (previous?.project !== project) {
+      const settings = { project, folderOrigin: this.folderOrigin(projectId) }
+      this.settings.set(projectId, settings)
+      if (!isDeepStrictEqual(previous, settings)) this.ctx.emit('projects/changed', this.list())
     }
   }
 
@@ -1173,9 +1197,33 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
-  private allowed(projectId: string): string[] {
+  /** The project's shared list, as every computer on it sees it. */
+  private sharedAllowed(projectId: string): string[] {
     const allow = this.sharedSettings(projectId)?.['allow']
     return Array.isArray(allow) ? allow.filter((each): each is string => typeof each === 'string') : []
+  }
+
+  /** The shared list limited to the commands this computer's person approved: the list in effect here. */
+  private allowed(projectId: string): string[] {
+    return this.allowDecisions.inEffect(projectId, this.sharedAllowed(projectId))
+  }
+
+  /** @returns the commands another computer allowed that wait for this computer's person. */
+  pendingAllowed(projectId: string): string[] {
+    if (!this.items.some(item => item.id === projectId)) return []
+    return this.allowDecisions.undecided(projectId, this.sharedAllowed(projectId))
+  }
+
+  /**
+   * Put commands another computer allowed in effect here, or keep them out; the decision is kept on this computer.
+   * @param projectId - the project.
+   * @param commands - the commands the person was shown.
+   * @param approved - whether the person approved them.
+   */
+  decideAllowed(projectId: string, commands: readonly string[], approved: boolean): void {
+    if (!this.allowDecisions.decide(projectId, commands, approved ? 'approved' : 'declined')) return
+    this.projectReads.delete(projectId)
+    this.announceSettings(projectId)
   }
 
   /**
@@ -1193,7 +1241,14 @@ export class Projects extends Service {
       if (command.length > 120 || !/^[\w@./:=+-]+( [\w@./:=+-]+)*$/.test(command)) throw new Error(`"${command.slice(0, 60)}" is not one plain command. Allow a command like npm run e2e, without pipes, chains or redirections.`)
     }
     if (clean.length > 20) throw new Error('Allow up to 20 commands.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: clean })
+    // Commands another computer allowed that are not in effect here stay on the shared list for the others.
+    const shared = this.sharedAllowed(id)
+    const inEffect = this.allowed(id)
+    const next = [...clean, ...shared.filter(command => !inEffect.includes(command) && !clean.includes(command))]
+    if (next.length > 20) throw new Error('Allow up to 20 commands, counting those another computer allowed that are not in effect here.')
+    if (this.allowDecisions.decide(id, clean, 'approved')) this.projectReads.delete(id)
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next })
+    this.announceSettings(id)
     return this.withBoard(project)
   }
 
@@ -1326,6 +1381,11 @@ export class Projects extends Service {
   startProjectFolder(id: string, consent: string, caller = 'window', settled?: (job: ProjectFolderJob) => void,
     progress?: (job: ProjectFolderJob) => void): ProjectFolderJob {
     return this.folderJobs.start(id, consent, caller, settled, progress)
+  }
+
+  /** @returns the destination a previewed folder setup would use, or undefined when the consent is unknown. */
+  projectFolderDestination(id: string, consent: string, caller = 'window'): string | undefined {
+    return this.folderJobs.destination(id, consent, caller)
   }
 
   projectFolderJob(id: string): ProjectFolderJob | undefined {
