@@ -5,6 +5,7 @@ import { basename, dirname, join, relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
+import { journalPerformance } from '../src/main/core/perf'
 import { isTaskTempFolder, WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
 import { currentTaskStep, disks, outsideTaskStep, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, removeTaskTemp, STEP_TMPDIR_MAX, stepTempEnvironment, taskFolderInUse, tempEnvironment, tempRoot, tempRoots, useWorkFolderTemp, withTaskStep } from '../src/main/core/run-temp'
 
@@ -233,6 +234,25 @@ it('gives each step of a task its own folder in the task\'s folder and removes i
   expect(await removeTaskTemp(folder, 'task-1')).toBe(true)
   expect(existsSync(folder)).toBe(false)
   expect(readdirSync(join(root, WORK_TMP)).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+})
+
+it.each([
+  { folder: 'without a step folder', createFolder: false },
+  { folder: 'after removing a step folder', createFolder: true },
+])('logs a cleanup callback failure $folder', async ({ createFolder }) => {
+  const write = vi.fn()
+  const stopJournal = journalPerformance({ write })
+  try {
+    const result = await withTaskStep('task-1', 'build', () => data, async () => {
+      if (createFolder) tempRoot()
+      return 'finished'
+    }, () => { throw new Error('cleanup failed') })
+    expect(result).toBe('finished')
+    await vi.waitFor(() => expect(write).toHaveBeenCalledWith('warn', 'error.caught', expect.objectContaining({
+      taskId: 'task-1',
+      data: expect.objectContaining({ message: 'cleanup failed' }),
+    })))
+  } finally { stopJournal() }
 })
 
 it('never lets a step that ends remove the folder of one it set going, of the same task too', async () => {
