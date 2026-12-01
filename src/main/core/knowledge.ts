@@ -23,11 +23,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyTarget, KnowledgeScope, Project, RouteClass, Task } from '../../shared/contract'
+import { businessOfScope, isPrivacyLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
+import { privacyFilter, readKnowledgePrivacy, saveKnowledgePrivacy } from './knowledge-privacy'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -40,6 +42,8 @@ declare module '@deepseek-ai/cordis' {
     /** Notes in a scope changed, through the app or in the folder; `*` when it is not known which. */
     'knowledge/changed'(scopeId: string): void
     'knowledge/personal'(notice: Extract<CoreEvent, { type: 'knowledge/personal' }>): void
+    /** The person changed a privacy label: all of this computer's labels. Notes did not change. */
+    'knowledge/privacy'(privacy: KnowledgePrivacy): void
   }
 }
 
@@ -49,6 +53,8 @@ export interface KnowledgeConfig {
 }
 
 export const GLOBAL_SCOPE = 'global'
+const NOTE_ID = /^[\w-]{1,80}$/
+
 const INDEX = '_index.md'
 const TRASH = '.trash'
 /** Folders that are never knowledge: editors' settings (Obsidian plugins keep tokens there), trash, repositories. */
@@ -282,6 +288,65 @@ export class Knowledge extends Service {
   /** @returns the knowledge folder on this computer. */
   folder(): string {
     return this.dir
+  }
+
+  /** This computer's data folder, where its own settings live. */
+  private get dataDir(): string {
+    return this.ctx.get('db')?.dataDir ?? dirname(this.dir)
+  }
+
+  /** @returns this computer's privacy labels, by scope and by note. */
+  privacy(): KnowledgePrivacy {
+    return readKnowledgePrivacy(this.dataDir)
+  }
+
+  /**
+   * Label a scope or a note on this computer. The API takes it only from this computer's window (`WINDOW_ONLY`).
+   * @returns all labels as saved.
+   */
+  setPrivacy(target: KnowledgePrivacyTarget, label: unknown): KnowledgePrivacy {
+    if (!isPrivacyLabel(label)) throw new Error('Choose a valid knowledge privacy label.')
+    if (target.kind === 'note' && !NOTE_ID.test(target.id)) throw new Error('Invalid note id.')
+    if (target.kind === 'note' && !this.hasNote(target.id)) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
+    if (target.kind === 'scope' && !this.privacyScopeExists(target.id)) throw new Error('That knowledge scope no longer exists.')
+    const saved = saveKnowledgePrivacy(this.dataDir, target, label)
+    this.ctx.emit('knowledge/privacy', saved)
+    return saved
+  }
+
+  private privacyScopeExists(scopeId: string): boolean {
+    if (scopeId === GLOBAL_SCOPE) return true
+    const orgId = businessOfScope(scopeId)
+    if (orgId !== undefined) return this.ctx.orgs.has(orgId)
+    return this.projectOf(scopeId) !== undefined
+  }
+
+  private hasNote(noteId: string): boolean {
+    for (const scopeId of this.located().keys()) {
+      try {
+        if (this.all(scopeId).some(note => note.id === noteId)) return true
+      } catch { /* A folder of a project that is gone holds no note to label. */ }
+    }
+    return false
+  }
+
+  /**
+   * Read the labels and the trusted routes once, for a reader about to send notes to one route.
+   * @param routeClass - the route the notes would go to; unknown routes get Open notes only.
+   * @returns whether each note may go there.
+   */
+  privacyFilter(routeClass: RouteClass | undefined): (note: PrivacyNote) => boolean {
+    const orgs = new Map<string, string | undefined>()
+    const orgOf = (scopeId: string): string | undefined => {
+      if (!orgs.has(scopeId)) orgs.set(scopeId, this.projectOf(scopeId)?.orgId)
+      return orgs.get(scopeId)
+    }
+    return privacyFilter(this.dataDir, routeClass, orgOf)
+  }
+
+  /** @returns whether one note may go to a model on this route class. To test many notes, use `privacyFilter`. */
+  readableBy(note: PrivacyNote, routeClass: RouteClass | undefined): boolean {
+    return this.privacyFilter(routeClass)(note)
   }
 
   /** Each scope's folder, by the `perkos-scope` its `_index.md` names, up to two levels down. */

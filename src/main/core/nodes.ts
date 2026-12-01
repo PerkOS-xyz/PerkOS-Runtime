@@ -104,9 +104,9 @@ interface PendingSendBack {
 const sendBackPayload = (taskId: string, note: string, asking: Asking): string => tokenHash(JSON.stringify([taskId, note, asking]))
 /**
  * Events that belong to the other computer's own window, never forwarded from it. A computer on an older version
- * still sends what its terminals print: it stops here.
+ * still sends what its terminals print: it stops here, and so do the privacy labels it sent before it stopped.
  */
-const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit'])
+const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit', 'knowledge/privacy'])
 
 /** Why a link made by the account was closed. */
 export type LinkClosed = 'taken-out' | 'signed-out' | 'peer-ended'
