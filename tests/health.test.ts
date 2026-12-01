@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
@@ -84,7 +84,7 @@ function questions(ctx: Context, projectId: string) {
 
 it('suggests a roomier disk and reports a missing work folder without requiring a project', async () => {
   const { ctx, dir } = await machine({ everyMs: 0 })
-  const disk = join(dir, 'HD')
+  const disk = join(realpathSync(dir), 'HD')
   mkdirSync(disk)
   vi.spyOn(ctx.work.workFolder, 'disks').mockResolvedValue([
     { path: '/', name: 'Internal disk', internal: true, freeBytes: 36e9, totalBytes: 460e9 },
@@ -103,6 +103,53 @@ it('suggests a roomier disk and reports a missing work folder without requiring 
   }))
   renameSync(disk + '-unplugged', disk)
   expect(await problems()).toEqual([])
+})
+
+it('shows the app’s disk share and the reason work is paused, even without projects', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const self = ctx.nodes.self()
+  const disk = {
+    diskTotalBytes: 200e9,
+    diskFreeBytes: 22e9,
+    diskUsage: { worktreesBytes: 12e9, databaseBytes: 2e9, backupsBytes: 3e9, temporaryBytes: 4e9 },
+  }
+  ctx.health.observeDisk(self, disk)
+  const [warning] = ctx.health.diskAlerts()
+  expect(warning).toMatchObject({ level: 'warning', text: expect.stringContaining('22.0 GB free (11.0%)') })
+  expect(warning!.text).toContain('PerkOS files use 21.0 GB: 12.0 GB in task folders, 2.0 GB in the database, 3.0 GB in database copies, and 4.0 GB in temporary copies.')
+  expect(warning!.text).toContain('published folders of finished or deleted tasks and abandoned merge copies')
+  expect((await ctx.health.report()).computers).toMatchObject([{ nodeId: self.id, disk: warning }])
+
+  ctx.health.observeDisk(self, { ...disk, diskFreeBytes: 8e9 })
+  const [critical] = ctx.health.diskAlerts()
+  expect(critical).toMatchObject({ level: 'critical', text: expect.stringContaining('New builds, reviews and merge checks are paused') })
+  expect((await ctx.health.report()).computers).toMatchObject([{ nodeId: self.id, disk: critical }])
+  ctx.health.observeDisk(self, {})
+  expect(ctx.health.diskAlerts()).toEqual([critical])
+  ctx.health.observeDisk(self, { ...disk, diskFreeBytes: 40e9 })
+  expect(ctx.health.diskAlerts()).toEqual([])
+  expect((await ctx.health.report()).computers[0]).not.toHaveProperty('disk')
+})
+
+it('reports disk pressure from a linked computer and clears it after space returns or the link is removed', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const peer: NodeView = { id: 'mini', name: 'Mac mini', url: '', state: 'online', linkedAt: 0, queued: [] }
+  const links = vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  let free = 22e9
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => ({ series: [{ diskFreeBytes: free, diskTotalBytes: 500e9 }] }))
+
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([{ nodeId: peer.id, level: 'critical', text: expect.stringContaining('22.0 GB free (4.4%)') }])
+  free = 100e9
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([])
+
+  free = 22e9
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toHaveLength(1)
+  links.mockReturnValue([])
+  await ctx.health.watchComputers()
+  expect(ctx.health.diskAlerts()).toEqual([])
 })
 
 it('reads local main-thread warnings from the journal for Health', async () => {

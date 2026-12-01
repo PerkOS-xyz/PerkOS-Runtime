@@ -17,13 +17,14 @@ export async function checkTestOnMain(ctx: Context, projectId: string, file: str
   const folder = ctx.projects.project(projectId)?.folder
   const repo = githubRepo(ctx.nodes.updateOrigin)?.toLowerCase()
   const work = ctx.get('work')
-  const paused = () => ctx.nodes.updater?.updating || ctx.get('brakes')?.stopped
+  const paused = () => ctx.nodes.updater?.updating || ctx.get('brakes')?.stopped || work?.diskHold !== undefined
   if (!folder || !repo || paused() || work?.computerBusy() || checkLine.running > 0 || checkLine.depth > 0
     || (loadavg()[0] ?? 0) / availableParallelism() > 0.8
     || (ctx.get('nodeLoad')?.read().latest?.cpuBusy ?? 0) >= 75) return
 
   const signal = AbortSignal.timeout(MAIN_TEST_RUN_MS)
   return checkLine.run<MainTestResult | undefined>({ code: 'test on main', whenIdle: true, signal }, async ({ workers }) => {
+    if (paused()) return
     const origin = await git(folder, ['remote', 'get-url', 'origin'], undefined, signal)
     if (origin.code !== 0 || githubRepo(origin.stdout)?.toLowerCase() !== repo) return
     const ref = 'refs/remotes/origin/main'
@@ -33,7 +34,9 @@ export async function checkTestOnMain(ctx: Context, projectId: string, file: str
     const commit = head.stdout.trim()
     if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(commit)) return
 
-    const temporary = await mkdtemp(join(await realpath(tmpdir()), 'perkos-main-test-'))
+    const tempRoot = await realpath(tmpdir())
+    if (paused()) return
+    const temporary = await mkdtemp(join(tempRoot, 'perkos-main-test-'))
     const checkout = join(temporary, 'main')
     try {
       const added = await git(folder, ['worktree', 'add', '--detach', checkout, commit], undefined, signal)

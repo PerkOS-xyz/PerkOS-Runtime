@@ -8,6 +8,7 @@ export function builderHoldLine(hold: BuilderHold | undefined, limit: number | n
   if (hold.kind === 'load') return `Waiting for room: load ${Math.round(hold.load)} on ${hold.cores} cores (last minute)`
   if (hold.kind === 'memory') return `Waiting for room: ${Math.round(hold.freePercent)}% memory free`
   if (hold.kind === 'merge') return 'Waiting for room: merge checks have priority'
+  if (hold.kind === 'disk') return hold.reason
   if (hold.reason === 'temperature') return 'Temperature pressure · Computer is too hot'
 
   const { memoryFreePercent, swapUsedPercent } = hold

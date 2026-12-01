@@ -45,6 +45,7 @@ export type BuilderHold =
   | { kind: 'memory'; freePercent: number }
   | { kind: 'merge' }
   | { kind: 'work-folder'; reason: string }
+  | { kind: 'disk'; reason: string }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -838,6 +839,8 @@ export interface Task {
    */
   createdBy?: string
   startedBy?: string
+  /** Keep resumed builds of a guest-started task on project knowledge. */
+  projectOnlyKnowledge?: true
   /** GitHub owner/repo recorded by the host before the task's agent starts. */
   pushRepo?: string
   /** The branch and working copy kept for this task's runs. */
@@ -1114,6 +1117,7 @@ export interface RosterNode {
   version?: string
   /** Forced update drain; relayed so indirect peers do not assign new reviews. */
   updateDraining?: boolean
+  diskHeld?: boolean
   /** Online neighbors; shared-log review requests can travel through these nodes. */
   reachable?: string[]
   nodeId: string
@@ -1446,6 +1450,7 @@ export interface HealthComputer {
   updateBlocked?: 'not on main' | 'uncommitted changes'
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  disk?: DiskAlert
   /** How many agents it announced, and the names of its reviewer agents. */
   agents: number
   reviewers: string[]
@@ -1919,14 +1924,33 @@ export interface NodeWorkLoad {
   queued: number
 }
 
-export interface NodeLoadSample {
+export interface NodeDiskUsage {
+  worktreesBytes: number
+  databaseBytes: number
+  backupsBytes: number
+  temporaryBytes: number
+}
+
+export interface NodeDiskReading {
+  /** Space available to the app and total capacity on its data volume. */
+  diskFreeBytes?: number
+  diskTotalBytes?: number
+  /** Latest measured local footprint of the app's data and copies. */
+  diskUsage?: NodeDiskUsage
+}
+
+export interface DiskAlert {
+  nodeId: string
+  level: 'warning' | 'critical'
+  text: string
+}
+
+export interface NodeLoadSample extends NodeDiskReading {
   at: number
   cpuBusy: number
   loadAverage: [number, number, number]
   cores: number
   memoryUsedBytes: number
-  /** Available space on the volume holding the app data. */
-  diskFreeBytes?: number
   swapUsedPercent?: number
   tempC?: number
   tempCriticalC?: number
@@ -1959,6 +1983,7 @@ export interface MergeStall {
 }
 
 export type CoreEvent =
+  | { type: 'health/disk'; alerts: DiskAlert[] }
   // A question names its coordination message, so one that is not a task's can be told from another.
   | { type: 'task/milestone'; projectId: string; taskId?: string; code?: string; name?: string; pr?: string; summary?: string; reason?: string; stopKey?: string; digest?: Digest; milestone: 'started' | 'finished' | 'needs-you' | 'approved' | 'merged' | 'done' | 'sent-back' | 'failed' | 'question' | 'digest' | 'review-cancelled'; at: number; by?: string; messageId?: string }
   | { type: 'merge/stall'; projectId: string; alert?: MergeStall }
@@ -2358,6 +2383,7 @@ export interface PerkosApi {
     report(report: WindowErrorReport | WindowLongTaskReport): Promise<void>
   }
   health: {
+    disk(): Promise<DiskAlert[]>
     /** Every computer of the person and what kept failing on them lately. */
     report(): Promise<HealthReport>
     setWatchdog(enabled: boolean): Promise<void>

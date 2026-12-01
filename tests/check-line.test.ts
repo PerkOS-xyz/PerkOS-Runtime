@@ -29,10 +29,30 @@ it('keeps a merge check queued if its disk disconnects while a slot is occupied'
   expect(line.running).toBe(0)
   expect(line.depth).toBe(1)
   expect(run).not.toHaveBeenCalled()
+  line.holdMergesForDisk(true)
   connected = true
   line.recheck()
+  expect(line.depth).toBe(1)
+  line.holdMergesForDisk(false)
   await queued
   expect(run).toHaveBeenCalledOnce()
+})
+
+it('holds queued merge checks for disk space and leaves running work alone', async () => {
+  const line = lineOf(1)
+  const running = latch()
+  const active = line.run({ code: 'active', kind: 'merge' }, () => running.promise)
+  const next = vi.fn(async () => {})
+  const merge = line.run({ code: 'next', kind: 'merge' }, next)
+  line.holdMergesForDisk(true)
+  running.release()
+  await active
+  await line.run({ code: 'existing build', kind: 'build' }, async () => {})
+  expect(next).not.toHaveBeenCalled()
+  expect(line.depth).toBe(1)
+  line.holdMergesForDisk(false)
+  await merge
+  expect(next).toHaveBeenCalledOnce()
 })
 
 it('runs in request order and updates the task blocking each waiting card', async () => {

@@ -22,12 +22,12 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
-import type { ComputerVersion, CoordinationAction, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeView, Project, Task } from '../../shared/contract'
+import type { ComputerVersion, CoordinationAction, DiskAlert, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeDiskReading, NodeView, Project, Task } from '../../shared/contract'
 import { formatBuildVersion } from '../../shared/build-version'
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
-import { AppMemoryWatch, computerProblems, cpuWindow, UPDATE_DISK_MIN_BYTES, type WatchedComputer } from '../../shared/computer-watch'
+import { AppMemoryWatch, computerProblems, cpuWindow, diskAlert, type WatchedComputer } from '../../shared/computer-watch'
 import { sparkyChatId } from '../../shared/chats'
 import { electRouter, hasFreshRouterStatus, routerPredecessors, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -53,6 +53,9 @@ import { isMainTestResult, MAIN_TEST_CALL, type MainTestResult } from './main-te
 import { roomierWorkDisk } from './work-folder'
 
 declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'health/disk'(alerts: DiskAlert[]): void
+  }
   interface Context {
     health: Health
   }
@@ -262,9 +265,24 @@ export class Health extends Service {
   private readonly answering = new Map<string, number>()
   private readonly routerAnswers = new Map<string, { since: number; lastAnsweredAt?: number }>()
   private readonly appMemory = new AppMemoryWatch()
+  private readonly disks = new Map<string, DiskAlert>()
   private readingMemoryView = false
   private watching = false
   readonly ready: Promise<void>
+
+  diskAlerts(): DiskAlert[] {
+    return [...this.disks.values()]
+  }
+
+  observeDisk(node: { id: string; name: string }, disk: NodeDiskReading): void {
+    if (disk.diskFreeBytes === undefined || !Number.isFinite(disk.diskFreeBytes) || disk.diskFreeBytes < 0) return
+    const previous = this.disks.get(node.id)
+    const alert = diskAlert(node, disk)
+    if (alert?.text === previous?.text) return
+    if (alert === undefined) this.disks.delete(node.id)
+    else this.disks.set(node.id, alert)
+    this.ctx.emit('health/disk', this.diskAlerts())
+  }
 
   constructor(ctx: Context, private readonly config: HealthConfig) {
     super(ctx, 'health')
@@ -318,6 +336,8 @@ export class Health extends Service {
       timer.unref?.()
       ctx.effect(() => () => clearInterval(timer))
     }
+    const disk = ctx.get('nodeLoad')?.diskReading
+    if (disk !== undefined) this.observeDisk(ctx.nodes.self(), disk)
   }
 
   /** A silent computer cannot write its own failure, so check links as well as local samples. */
@@ -383,13 +403,22 @@ export class Health extends Service {
     }
     over('behind', `${self.id}:failed`)
     if (!newer) for (const cause of ['off', 'blocked', 'overdue']) over('behind', `${self.id}:${cause}`)
+    const linked = new Set(this.ctx.nodes.list().map(node => node.id))
+    let removedDisk = false
+    for (const id of this.disks.keys()) {
+      if (id !== self.id && !linked.has(id)) removedDisk = this.disks.delete(id) || removedDisk
+    }
+    if (removedDisk) this.ctx.emit('health/disk', this.diskAlerts())
     for (const node of [{ ...self, state: 'online' }, ...nodes]) {
       if (!node.updateError && node.state === 'online') {
         over('update-failed', `${node.id}:update-failed`, node.id, 'The update failure cleared.')
       }
       const series = samples[node.id] ?? []
-      const free = series.at(-1)?.diskFreeBytes
-      if (free !== undefined && free >= UPDATE_DISK_MIN_BYTES) over('low-disk', `${node.id}:low-disk`, node.id, 'There is free space for an update again.')
+      const disk = series.at(-1)
+      if (disk?.diskFreeBytes !== undefined) {
+        if (node.id !== self.id && linked.has(node.id)) this.observeDisk(node, disk)
+        over('low-disk', `${node.id}:low-disk`, node.id, 'Disk space is now monitored in Activity under Health.')
+      }
       if (cpuWindow(series, now, 5, cpu => cpu < 50)) over('busy', `${node.id}:busy`, node.id)
     }
     this.ctx.projects.writePass(writes)
@@ -802,6 +831,10 @@ export class Health extends Service {
         diskProblem('roomier-work-disk', `The internal disk is low on space. ${roomier.name} has ${(roomier.freeBytes / 1e9).toFixed(0)} GB free.`,
           `Choose a work folder on ${roomier.name} in Computer settings.`)
       }
+    }
+    for (const computer of computers) {
+      const disk = this.disks.get(computer.nodeId)
+      if (disk !== undefined) computer.disk = disk
     }
     // What still happens first, then the latest: the view shows what needs the person at the top.
     return {

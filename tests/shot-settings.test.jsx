@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest'
 it.each([
   ['updates-waiting', 'General', '.settings-update-status .hint', '59 builds behind main'],
   ['updates-current', 'General', '.settings-update-status .hint', 'Up to date'],
-  ['general', 'General', '[aria-labelledby="notifications-title"] [aria-live]', '4 of 5 on'],
+  ['general', 'General', '[aria-labelledby="notifications-title"] [aria-live]', '5 of 6 on'],
   ['themes', 'Themes', '.theme-entry[aria-label="Matrix"] .theme-card-label', 'Matrix'],
   ['models', 'Models', '.models li', 'qwen2.5:7b'],
   ['voice-listening', 'Voice', '.voice-listening', 'Listening on Studio Display Microphone  2.4 s'],
