@@ -41,6 +41,15 @@ function signedLogs<const Name extends string>(names: readonly Name[]): Record<N
   return Object.fromEntries(names.map(name => [name, log(name, { localKey: () => keys.get(name), links })])) as Record<Name, OpLog>
 }
 
+/** Changes as a build from before ownership claims writes them: plain ids, after every clock in `lamport`. */
+function oldComputer(node: string, scope: string, lamport: number) {
+  let seq = 0
+  return (entity: string, entityId: string, field: string, value: unknown, base: string | null = null) => {
+    seq += 1
+    return { id: randomUUID(), scope, node, seq, lamport: lamport + seq, entity, entityId, field, value, base, at: new Date().toISOString() }
+  }
+}
+
 /** One read with checkpoints, as a sync does: `to` takes a page of what `from` has. */
 function pull(from: OpLog, to: OpLog, markers: MarkerSource = 'own', limit = MAX_BATCH): ApplyReport {
   const batch = from.syncBatch(scope, to.vector(scope), limit)
@@ -572,25 +581,19 @@ describe('the log of one node', () => {
     expect(builder.apply(scope, router.since(scope, builder.vector(scope)))).toMatchObject({ applied: 1, refused: 1, refusedBy: { unauthorizedField: 1 } })
   })
 
-  it('takes the owner of a claimed task from its claim, not from a plain owner change', () => {
+  it('refuses work written without a claim by a computer the claimed task does not name', () => {
     const [owner, receiver] = [log('owner'), log('receiver')] as const
     const scope = 'project:shared'
     const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
     const written = owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node, proof })
     receiver.apply(scope, owner.since(scope, {}))
-    const base = (field: string) => written.find(op => op.field === field)!.id
-    let seq = 0
-    const forged = (entity: string, entityId: string, field: string, value: unknown, previous: string | null = null) => {
-      seq += 1
-      return { id: randomUUID(), scope, node: 'forger', seq, lamport: 100 + seq, entity, entityId, field, value, base: previous, at: new Date().toISOString() }
-    }
+    const forged = oldComputer('forger', scope, 100)
     expect(receiver.apply(scope, [
-      forged('task', 'task', 'ownerNode', 'forger', base('ownerNode')),
-      forged('task', 'task', 'proof', [], base('proof')),
+      forged('task', 'task', 'proof', [], written.find(op => op.field === 'proof')!.id),
       forged('review', 'request', 'taskId', 'task'),
       forged('review', 'request', 'nodeId', 'forger'),
       forged('task', 'other', 'name', 'A shared edit'),
-    ])).toMatchObject({ applied: 2, refused: 3, refusedBy: { unauthorizedField: 3 } })
+    ])).toMatchObject({ applied: 1, refused: 3, refusedBy: { unauthorizedField: 3 } })
     expect(receiver.get(scope, 'task', 'task')).toMatchObject({ proof })
     expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
     expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'A shared edit' })
@@ -598,6 +601,59 @@ describe('the log of one node', () => {
     owner.write(scope, 'task', 'task', { proof: later })
     expect(receiver.apply(scope, owner.since(scope, receiver.vector(scope)))).toMatchObject({ applied: 1, refused: 0 })
     expect(receiver.get(scope, 'task', 'task')).toMatchObject({ proof: later })
+  })
+
+  it('takes the work of a computer from before claims on a task an updated router assigned to it', () => {
+    const [router, receiver] = [log('router'), log('receiver')] as const
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Mixed versions' })
+    router.write(scope, 'task', 'task', { ownerNode: 'old-mac', agentId: 'builder' })
+    receiver.apply(scope, router.since(scope, {}))
+    const old = oldComputer('old-mac', scope, 100)
+    const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
+    expect(receiver.apply(scope, [old('task', 'task', 'worktree', '/work/task'), old('task', 'task', 'proof', proof)]))
+      .toMatchObject({ applied: 2, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'old-mac', worktree: '/work/task', proof })
+  })
+
+  it('takes a move by a router from before claims, with the values it clears and the new owner’s work', () => {
+    const [builder, receiver] = [log('builder'), log('receiver')] as const
+    const scope = 'project:shared'
+    const written = [
+      ...builder.write(scope, 'task', 'task', { createdAt: 1, ownerNode: builder.node }),
+      ...builder.write(scope, 'task', 'task', { worktree: '/work/task', pr: 'https://example.test/pull/1' }),
+    ]
+    receiver.apply(scope, builder.since(scope, {}))
+    const base = (field: string) => written.find(op => op.field === field)!.id
+    const router = oldComputer('old-router', scope, 100)
+    expect(receiver.apply(scope, [
+      router('task', 'task', 'ownerNode', 'old-mac', base('ownerNode')),
+      router('task', 'task', 'worktree', null, base('worktree')),
+      router('task', 'task', 'pr', null, base('pr')),
+    ])).toMatchObject({ applied: 3, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'old-mac', worktree: null, pr: null })
+    const owner = oldComputer('old-mac', scope, 200)
+    expect(receiver.apply(scope, [owner('task', 'task', 'result', 'Built on the old computer')])).toMatchObject({ applied: 1, refused: 0 })
+  })
+
+  it('takes the review request of an owner from before claims and its reviewer’s verdict', () => {
+    const [creator, reviewer, receiver] = [log('creator'), log('reviewer'), log('receiver')] as const
+    const scope = 'project:shared'
+    const written = creator.write(scope, 'task', 'task', { createdAt: 1, ownerNode: creator.node })
+    // A router from before claims moves the task to another computer of that version, which asks for a review.
+    const router = oldComputer('old-router', scope, 100)
+    const owner = oldComputer('old-owner', scope, 200)
+    const old = [
+      router('task', 'task', 'ownerNode', 'old-owner', written.find(op => op.field === 'ownerNode')!.id),
+      owner('review', 'request', 'taskId', 'task'),
+      owner('review', 'request', 'nodeId', reviewer.node),
+    ]
+    reviewer.apply(scope, [...creator.since(scope, {}), ...old])
+    reviewer.write(scope, 'review', 'request', { state: 'approved', note: 'Checks passed' })
+    receiver.apply(scope, creator.since(scope, {}))
+    expect(receiver.apply(scope, old)).toMatchObject({ applied: 3, refused: 0 })
+    expect(receiver.apply(scope, reviewer.since(scope, receiver.vector(scope)))).toMatchObject({ applied: 2, refused: 0 })
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved', note: 'Checks passed' })
   })
 
   it('takes work on a task that was never claimed only from the computer that created it', () => {

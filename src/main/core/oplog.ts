@@ -617,11 +617,24 @@ export class OpLog {
   }
 
   /**
-   * The computer a task's claim names or, for a task nobody claimed, the one that made its first change. Neither
-   * a plain `ownerNode` change nor a later rewrite of `createdAt` can name it: any linked computer may write those.
+   * The computer a task's claim names or, for a task nobody claimed, the one that made its first change. A later
+   * rewrite of `createdAt` does not name it: any linked computer may write that.
    */
   private taskOwner(scope: string, id: string): string | undefined {
     return this.ownership(scope, id)?.claim.ownerNode ?? this.taskCreator(scope, id)
+  }
+
+  /**
+   * Builds from before ownership claims write a task's work without a claim, and move a task with a plain
+   * `ownerNode` change, which stays shown over an earlier claim. Such a write is taken from the computer the
+   * claim names (or the creator), and from the one a plain move gave the task to.
+   */
+  private writesWithoutClaim(scope: string, id: string, node: string): boolean {
+    if (this.taskOwner(scope, id) === node) return true
+    const shown = this.current(scope, 'task', id, 'ownerNode')
+    if (shown === undefined || taskWrite(shown.op) || JSON.parse(shown.value) !== node) return false
+    // A claim shows its owner under its own id; only a plain `ownerNode` change is a move by an earlier build.
+    return (this.operation.get(shown.op) as OpRow | undefined)?.field === 'ownerNode'
   }
 
   private taskCreator(scope: string, id: string): string | undefined {
@@ -647,8 +660,10 @@ export class OpLog {
     if (!scope.startsWith('project:')) return 'allowed'
     if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
       const write = taskWrite(op.id)
-      // Every write under a claim carries it, so a write without one only counts on a task nobody claimed.
-      if (!write) return this.ownership(scope, entityId) === undefined && this.taskCreator(scope, entityId) === node ? 'allowed' : 'refused'
+      if (!write) {
+        if (this.writesWithoutClaim(scope, entityId, node)) return 'allowed'
+        return json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op) ? 'allowed' : 'refused'
+      }
       const row = this.operation.get(write.claimId) as OpRow | undefined
       const claim = row?.scope === scope && row.entity === 'task' && row.entity_id === entityId && row.field === TASK_OWNERSHIP
         ? readTaskOwnership(JSON.parse(row.value)) : undefined
@@ -676,7 +691,7 @@ export class OpLog {
       }
       const taskId: unknown = JSON.parse(json)
       if (!isName(taskId) || (request && (request.value !== json || request.node !== node))) return 'refused'
-      if (node === this.taskOwner(scope, taskId)) return 'allowed'
+      if (this.writesWithoutClaim(scope, taskId, node)) return 'allowed'
       // A request accepted before a handoff still belongs to the task's former owner.
       for (const { ownerNode, cutoff } of this.taskEpochs(scope, taskId).values()) {
         if (ownerNode === node && cutoff !== undefined && op.seq <= sequence(cutoff, node)) return 'allowed'
