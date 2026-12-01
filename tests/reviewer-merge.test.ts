@@ -12,14 +12,14 @@ import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/g
 import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
 import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
-import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
+import { MERGE_MEMORY_NOTICE, MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, MergeTurnDeferred, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 vi.mock('node:timers/promises', { spy: true })
 // Real Git and check subprocesses can take longer when other checks are running.
@@ -285,6 +285,24 @@ it('expires an idle turn, releases its shared lease and journals both transition
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('stops after a held turn gives way for the same head three times, with a notice', async () => {
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  task.approvedHead = head
+  const notices: string[] = []
+  for (let attempt = 0; attempt < 3; attempt++) {
+    notices.push(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+      ...options,
+      turnOverruns: value => { task.mergeTurnOverruns = value },
+      runAttempt: (finish, validate) => withMergeTurn(undefined, new AbortController().signal, validate, vi.fn(), vi.fn(), async () => {
+        throw new MergeTurnDeferred(MERGE_MEMORY_NOTICE)
+      }, { prepare: async () => ({ computer: 'Workshop', limitMs: 60_000 }) }),
+    }))
+  }
+  expect(notices.slice(0, 2)).toEqual([new MergeTurnDeferred(MERGE_MEMORY_NOTICE).message, new MergeTurnDeferred(MERGE_MEMORY_NOTICE).message])
+  expect(notices[2]).toBe(`Merge checks take longer than the project allows on Workshop. The last try gave up the turn: ${MERGE_MEMORY_NOTICE} ${MERGE_TURN_STOP_ACTION}`)
+  expect(merged).toBe(false)
 })
 
 it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])(

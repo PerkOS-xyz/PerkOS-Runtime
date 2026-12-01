@@ -88,7 +88,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
   const peer = { id: 'linked', name: 'Workshop', cpuBusy: 0 }
   const call = vi.fn(async () => linkedFree ? peer : undefined)
   const recordMerge = vi.fn()
-  const runPeerMergeCheck = vi.fn(async () => true)
+  const runPeerCheck = vi.fn(async () => 'passed')
   const mergeCheckStops = new Map<string, Set<AbortController>>()
   const work = Object.assign(Object.create(Work.prototype), {
     ctx: {
@@ -99,7 +99,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
     braked: () => false, load: () => ({ agents: 0, checks: 0, reviews: 0 }),
     mergeCheckStops, waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
     peerMergeJobs: new Map(), mergeCheckTimes: new Map(),
-    mergeOptions: () => ({}), workFinished: vi.fn(), runPeerMergeCheck,
+    mergeOptions: () => ({}), workFinished: vi.fn(), runPeerCheck,
   }) as {
     mergeCheckComputer(projectId: string, remote: boolean): Promise<MergeCheckComputer | undefined>
     inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T>
@@ -113,7 +113,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
   })
   if (linkedFree) {
     await result
-    expect(runPeerMergeCheck).toHaveBeenCalledWith(peer, task, input, expect.any(Number), expect.any(AbortSignal))
+    expect(runPeerCheck).toHaveBeenCalledWith(peer, task, input, expect.any(Number), expect.any(AbortSignal))
     expect(recordMerge).not.toHaveBeenCalled()
   } else {
     const rejected = expect(result).rejects.toHaveProperty('name', 'AbortError')
@@ -121,7 +121,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
       await vi.waitFor(() => expect(recordMerge).toHaveBeenCalledWith(task, {
         state: 'merging', reason: 'Waiting for the project merge turn while a computer cools.',
       }, undefined))
-      expect(runPeerMergeCheck).not.toHaveBeenCalled()
+      expect(runPeerCheck).not.toHaveBeenCalled()
     } finally {
       for (const stop of mergeCheckStops.get(task.id) ?? []) stop.abort()
       await rejected
@@ -242,12 +242,13 @@ it.each([
   { state: 'offline', minutesAgo: 6, approvalBy: 'person', bypass: true },
   { state: 'offline', minutesAgo: 6, approvalBy: 'reviewer', bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: cooling, bypass: true },
-  { state: 'online', minutesAgo: 4, approvalBy: 'person', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 4, approvalBy: 'person', notice: cooling, bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: 'Running merge checks', bypass: false },
   { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: cooling, bypass: true },
-  { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: 'Running merge checks', bypass: false },
-  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: true },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: 'Waiting for checks on TASK-845', bypass: true },
   { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: NOTHING_TO_MERGE, bypass: true },
 ] as const)('queues by approval after a turn timeout ($state, $minutesAgo minutes ago, $approvalBy approval, $notice)', async (row) => {
   const { state, minutesAgo, approvalBy, bypass } = row
