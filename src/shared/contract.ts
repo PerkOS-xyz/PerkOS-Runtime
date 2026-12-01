@@ -1650,8 +1650,10 @@ export interface LinkRequest {
   requestedAt: number
   fingerprint: string
   permission: LinkPermission
-  permissionSource: 'invitation' | 'account link'
+  permissionSource: 'invitation' | 'account link' | 'introduction'
   invitationId?: string
+  /** One of the person's linked computers that asks to link this one with the computer the request names. */
+  introducedBy?: { id: string; name: string }
 }
 
 export interface LinkPermissionDraft {

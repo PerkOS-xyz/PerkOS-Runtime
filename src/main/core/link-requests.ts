@@ -6,14 +6,41 @@ import { answerExchange, type LinkChannel, sameSecret } from './link-exchange'
 import { type NodeKey, thumbprintOf } from './node-key'
 
 const TTL = 600_000
+/** What a linked computer is told while the person at this one has not answered its introduction. */
+export const INTRODUCTION_WAITS = 'Waiting for the person to approve linking to'
 const TRIES = 5
 const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
 type LinkDecision = 'approved' | 'denied' | 'wrong-check' | 'unavailable'
 type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired' | 'cancelled'
 type Exchange = ReturnType<typeof answerExchange>
 type Request = Omit<LinkRequest, 'network'> & { key: PublicJwk }
-type Pending = { request: Request; channel: LinkChannel; accountId?: string; tls: boolean }
+/** A request with no channel came from one of the person's own computers, introducing a third: it has no code. */
+type Pending = { request: Request; channel?: LinkChannel; accountId?: string; tls: boolean }
 type Decision = { poll: string; expiresAt: number; tls: boolean; grant?: { deviceId: string; sealed: string } }
+
+/**
+ * @param address - a peer's IP address.
+ * @returns whether it is this computer, a private network, link-local, or Tailscale (100.64.0.0/10, fd7a::/16).
+ */
+export function nearby(address: string | undefined): boolean {
+  if (address === undefined) return false
+  const ip = address.replace(/^::ffff:/, '')
+  if (overlay(ip)) return true
+  if (ip === '::1' || ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true
+  const second = Number(/^172\.(\d+)\./.exec(ip)?.[1])
+  if (second >= 16 && second <= 31) return true
+  return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
+}
+
+function overlay(ip: string): boolean {
+  const second = Number(/^100\.(\d+)\./.exec(ip)?.[1])
+  return (second >= 64 && second <= 127) || /^fd7a:115c:a1e0:/i.test(ip)
+}
+
+export function linkNetwork(address: string): LinkRequest['network'] {
+  if (overlay(address.replace(/^::ffff:/i, ''))) return 'Private overlay network'
+  return nearby(address) ? 'Same network' : 'Outside your network'
+}
 
 export class LinkRequests {
   private invitation?: LinkInvitation
@@ -83,7 +110,7 @@ export class LinkRequests {
     if (path.endsWith('/status')) {
       const pending = this.pending.get(id)
       const decision = this.decisions.get(id)
-      const poll = pending?.channel.poll ?? decision?.poll
+      const poll = pending?.channel?.poll ?? decision?.poll
       if (poll === undefined || !sameSecret(poll, sent.poll)) return [410, { error: 'That link request expired.' }]
       if (!tls && (pending?.tls === true || decision?.tls === true)) return [403, { error: 'Use the encrypted link port.' }]
       if (pending !== undefined && sent.cancel === true) this.decide(id)
@@ -135,6 +162,33 @@ export class LinkRequests {
     return { id, expiresAt, waiting: channel.seal('waiting', { name: self?.name }) }
   }
 
+  /**
+   * Queue a request from one of the person's own computers to link this one with a third. It waits with the
+   * invitations for the person at this computer's window. There is no code and no check number: the person approves
+   * the computer the card names, and the journal names the computer that asked.
+   * @param by - the linked computer that asks.
+   * @param newcomer - the computer it wants linked with this one.
+   * @param permission - what the link would allow.
+   * @param address - the address this computer would dial, or empty when the newcomer dials this one.
+   * @returns the waiting request, the same one while it waits, or undefined when too many wait.
+   */
+  introduce(by: { id: string; name: string }, newcomer: { nodeId: string; name: string; key: PublicJwk },
+    permission: LinkPermission, address = ''): Request | undefined {
+    this.expire()
+    const thumbprint = thumbprintOf(newcomer.key)
+    const waiting = [...this.pending.values()].find(pending => pending.channel === undefined && thumbprintOf(pending.request.key) === thumbprint)
+    if (waiting !== undefined) return structuredClone(waiting.request)
+    if (this.pending.size >= 3) return undefined
+    const id = randomUUID()
+    const requestedAt = Date.now()
+    const request: Request = { id, nodeId: newcomer.nodeId, name: cleanComputerName(newcomer.name) || 'A computer', system: '', version: '',
+      requestedAt, expiresAt: requestedAt + TTL, address, fingerprint: nodeFingerprint(newcomer.key), key: newcomer.key, permission,
+      permissionSource: 'introduction', introducedBy: { id: by.id, name: cleanComputerName(by.name) || 'A linked computer' } }
+    this.pending.set(id, { request, tls: true })
+    this.journal('requested', id, request.fingerprint, request)
+    return structuredClone(request)
+  }
+
   get count(): number { return this.pending.size }
 
   list(): Request[] {
@@ -147,13 +201,15 @@ export class LinkRequests {
     const pending = this.pending.get(id)
     if (pending === undefined) return 'unavailable'
     const { request, channel, accountId, tls } = pending
-    const matches = sameSecret(channel.check, check)
+    // An introduction has no check number: the person at this window approves the computer its card names.
+    const matches = channel === undefined ? request.introducedBy !== undefined : sameSecret(channel.check, check)
     const admitted = matches ? admit?.(request, accountId, tls) : undefined
-    const grant = admitted === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
+    const grant = admitted === undefined || channel === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
     this.pending.delete(id)
-    this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant, tls })
-    this.journal(grant === undefined ? 'denied' : 'approved', id, request.fingerprint, request)
-    if (grant !== undefined) return 'approved'
+    if (channel !== undefined) this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant, tls })
+    const approved = channel === undefined ? admitted !== undefined : grant !== undefined
+    this.journal(approved ? 'approved' : 'denied', id, request.fingerprint, request)
+    if (approved) return 'approved'
     return admit !== undefined && !matches ? 'wrong-check' : 'denied'
   }
 

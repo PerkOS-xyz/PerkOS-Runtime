@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BuilderLimit, ChatMessage, CoreEvent, EncryptionPublicJwk, NodeLoadSample } from '../src/shared/contract'
+import { LINK_ACTIONS, type BuilderLimit, type ChatMessage, type CoreEvent, type EncryptionPublicJwk, type NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
@@ -67,7 +67,7 @@ async function computer(options: { delayMs?: number; serve?: boolean; dataDir?: 
   await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
-  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 }, ownedCheckMs: 200 })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
@@ -115,7 +115,14 @@ function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json'
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
-it('links both own computers from the existing two links and repairs their missing link on startup', async () => {
+/** Approve at each computer's own window every link another of its computers asked for. */
+function approveIntroductions(...machines: Computer[]): void {
+  for (const { remote } of machines) {
+    for (const request of remote?.linkRequests() ?? []) if (request.introducedBy !== undefined) remote!.approveLink(request.id, '')
+  }
+}
+
+it('links both own computers from the existing two links once each approved, and repairs their link on startup without asking again', async () => {
   const laptop = await computer()
   const studio = await computer({ serve: true })
   const mini = await computer({ serve: true })
@@ -125,7 +132,13 @@ it('links both own computers from the existing two links and repairs their missi
     { from: studio, to: miniId },
     { from: mini, to: studioId },
   ].find(({ from, to }) => from.ctx.nodes.list().some(node => node.id === to && node.state === 'online'))
-  await until(() => direct() !== undefined)
+  // Nothing links before the person at each computer approved it there.
+  await until(() => studio.remote!.linkRequests().length + mini.remote!.linkRequests().length > 0)
+  expect(direct()).toBeUndefined()
+  await until(() => {
+    approveIntroductions(studio, mini)
+    return direct() !== undefined
+  }, 8000)
   await until(() => laptop.ctx.nodes.self().missingOwnedLinks === undefined)
   const { from, to } = direct()!
 
@@ -137,6 +150,70 @@ it('links both own computers from the existing two links and repairs their missi
   const restarted = await computer({ dataDir: laptop.dataDir })
   await until(() => restarted.ctx.nodes.onlineIds().length === 2 && direct() !== undefined)
   await until(() => restarted.ctx.nodes.self().missingOwnedLinks === undefined)
+  expect(studio.remote!.linkRequests()).toEqual([])
+  expect(mini.remote!.linkRequests()).toEqual([])
+})
+
+it('puts a linked computer\'s request to link a third one in the approval queue, names the asking computer, and links the pair once approved', async () => {
+  const laptop = await computer()
+  const studio = await computer({ serve: true })
+  const mini = await computer({ serve: true })
+  laptop.ctx.nodes.rename('Laptop')
+  studio.ctx.nodes.rename('Studio')
+  mini.ctx.nodes.rename('Mini')
+  const studioJournal = vi.spyOn(studio.ctx.log, 'write')
+  const miniJournal = vi.spyOn(mini.ctx.log, 'write')
+  const studioId = await linkTo(laptop, studio)
+  const miniId = await linkTo(laptop, mini)
+  await until(() => laptop.ctx.nodes.onlineIds().length === 2)
+  const laptopId = laptop.ctx.nodes.self().id
+  const askedBy = { id: laptopId, name: 'Laptop' }
+
+  // Studio would let Mini in: the request waits for Studio's window, and Mini is not let in. The laptop's own
+  // checks ask the same, so whichever asks first, there is one request.
+  await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow()
+  await until(() => studio.remote!.linkRequests().length > 0)
+  expect(studio.remote!.linkRequests()).toHaveLength(1)
+  const [atStudio] = studio.remote!.linkRequests()
+  expect(atStudio).toMatchObject({ nodeId: miniId, name: 'Mini', fingerprint: mini.ctx.nodes.self().fingerprint, introducedBy: askedBy, permissionSource: 'introduction' })
+  expect(studioJournal).toHaveBeenCalledWith('info', 'link.requested', { data: { id: atStudio!.id, fingerprint: mini.ctx.nodes.self().fingerprint, askedBy } })
+  expect(studio.remote!.status().devices.some(device => device.fingerprint === mini.ctx.nodes.self().fingerprint)).toBe(false)
+  expect(studio.remote!.approveLink(atStudio!.id, '')).toBe(true)
+  expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: { id: atStudio!.id, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: 'This computer’s person', askedBy } })
+
+  // Mini would dial Studio: the same at Mini's window.
+  await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow()
+  await until(() => mini.remote!.linkRequests().length > 0)
+  expect(mini.remote!.linkRequests()).toHaveLength(1)
+  const [atMini] = mini.remote!.linkRequests()
+  expect(atMini).toMatchObject({ nodeId: studioId, name: 'Studio', fingerprint: studio.ctx.nodes.self().fingerprint, introducedBy: askedBy })
+  expect(miniJournal).toHaveBeenCalledWith('info', 'link.requested', { data: { id: atMini!.id, fingerprint: studio.ctx.nodes.self().fingerprint, askedBy } })
+  expect(mini.ctx.nodes.list().some(node => node.id === studioId)).toBe(false)
+  expect(mini.remote!.approveLink(atMini!.id, '')).toBe(true)
+
+  // Approved at both: the pair links, encrypted from the first connection, whether the laptop's own checks or this
+  // request gets there first.
+  await laptop.ctx.nodes.linkOwned(miniId, studioId).catch(() => undefined)
+  await until(() => mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online'), 8000)
+  expect(records(mini, 'nodes.json').find(row => (row as { id?: string }).id === studioId)).toMatchObject({ tlsRequired: true, tlsPort: expect.any(Number) })
+  expect(records(studio, 'devices.json').find(row => row.key?.x === mini.ctx.nodes.key!.jwk.x)).toMatchObject({ tlsRequired: true })
+  expect(miniJournal).toHaveBeenCalledWith('info', 'link.approved', { data: { id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: 'This computer’s person', askedBy } })
+  expect(studio.remote!.linkRequests()).toEqual([])
+  expect(mini.remote!.linkRequests()).toEqual([])
+}, 20_000)
+
+it('never dials an address outside this network or the private network the links use', async () => {
+  const mini = await computer({ serve: true })
+  const studio = await computer()
+  const asking = { id: 'laptop-node', name: 'Laptop' }
+  const permission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: Date.now(), givenBy: 'Test' }
+  const host = { id: studio.ctx.nodes.self().id, name: 'Studio' }
+  for (const addresses of [['https://8.8.8.8:4443'], ['https://[2001:db8::1]:4443', 'https://100.128.0.1:4443'], 'https://203.0.113.7:4443']) {
+    await expect(mini.ctx.nodes.ownedRequest('nodes.acceptOwned', [addresses, host, studio.ctx.nodes.key!.jwk, 'a-token-long-enough-to-keep', permission,
+      { automatic: true, tlsPort: 4443 }], false, asking)).rejects.toThrow('Nothing was dialed.')
+  }
+  expect(mini.remote!.linkRequests()).toEqual([])
+  expect(mini.ctx.nodes.list()).toEqual([])
 })
 
 it('reports a missing direct link between two own computers that cannot accept each other', async () => {

@@ -18,6 +18,7 @@ import { Chats } from '../src/main/core/chats'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
 import { fileBox } from '../src/main/core/file-box'
 import { LINK_GUEST, LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
+
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Plans } from '../src/main/core/plan'
@@ -37,6 +38,24 @@ import { RemoteAccess } from '../src/main/remote'
 import { AutoUpdate } from '../src/main/core/auto-update'
 import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
+
+/**
+ * Link two own computers the way the person does: each computer's window approves, once, the request the linking
+ * computer left there; no coordinator or linked computer approves.
+ */
+async function linkOnceApproved<T>(link: () => Promise<T>, ...windows: RemoteAccess[]): Promise<T> {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await link()
+    } catch (error) {
+      if (tries >= 40) throw error
+      for (const remote of windows) {
+        for (const request of remote.linkRequests()) if (request.introducedBy !== undefined) remote.approveLink(request.id, '')
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+}
 
 const folders: string[] = []
 const machines: Array<{ ctx: Context; remote?: RemoteAccess }> = []
@@ -1402,7 +1421,11 @@ describe('linking two owned computers', () => {
     const miniJournal = vi.spyOn(mini.ctx.log, 'write')
     const studioId = studio.ctx.nodes.self().id
     const miniId = mini.ctx.nodes.self().id
-    const linked = await callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId }) as { permission: { until?: number; taskLimit?: number; givenBy: string } }
+    // The coordinator cannot approve: each computer's window does, once.
+    await expect(callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId })).rejects.toThrow()
+    const linked = await linkOnceApproved(() => callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId }),
+      studio.remote!, mini.remote!) as { permission: { until?: number; taskLimit?: number; givenBy: string } }
+    const askedBy = { id: laptop.ctx.nodes.self().id, name: expect.any(String) }
     expect(linked.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
     expect(linked.permission.until).toBeUndefined()
     expect(linked.permission.taskLimit).toBeUndefined()
@@ -1413,13 +1436,14 @@ describe('linking two owned computers', () => {
     expect(miniDevice()?.invitationId).toBeUndefined()
     expect(studio.remote!.currentInvitation()).toBeUndefined()
     expect(mini.remote!.currentInvitation()).toBeUndefined()
-    expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }])
+    // Studio says the join once Mini connects: until then the laptop could still take it back.
+    await vi.waitFor(() => expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }]), { timeout: 8000 })
     expect(miniHeard).toEqual([{ type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }])
     expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
-      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy,
+      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy, askedBy,
     } })
     expect(miniJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
-      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy,
+      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: linked.permission.givenBy, askedBy,
     } })
     await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
     await mini.ctx.nodes.unlink(studioId)
