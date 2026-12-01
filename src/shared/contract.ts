@@ -929,6 +929,32 @@ export interface KnowledgeNote extends KnowledgeNoteView {
   body: string
 }
 
+/**
+ * Where a note may go, least strict first: Open goes to any model route, Trusted to this computer's trusted routes
+ * (`runtimes.trustedRoutes`), Private to local routes only. The strictest of a note's own label and its scopes' wins.
+ */
+export const KNOWLEDGE_PRIVACY_LABELS = ['open', 'trusted', 'private'] as const
+export type KnowledgePrivacyLabel = typeof KNOWLEDGE_PRIVACY_LABELS[number]
+/** The label of a scope or note nobody labelled: existing knowledge stays Open until the person labels it. */
+export const DEFAULT_KNOWLEDGE_PRIVACY: KnowledgePrivacyLabel = 'open'
+
+/** What a privacy label is set on. */
+export interface KnowledgePrivacyTarget {
+  kind: 'scope' | 'note'
+  /** A note id, or a scope id: `global`, `business:<orgId>` or `project:<projectId>`. */
+  id: string
+}
+
+/** This computer's own privacy labels. They are kept in its data folder, never in the notes, and never synced. */
+export interface KnowledgePrivacy {
+  /** By scope id. A scope with no entry has `DEFAULT_KNOWLEDGE_PRIVACY`. */
+  scopes: Record<string, KnowledgePrivacyLabel>
+  /** By note id. A note with no entry has only its scopes' labels. */
+  notes: Record<string, KnowledgePrivacyLabel>
+  /** The labels could not be read: every note counts as Private until the file is fixed or replaced. */
+  unreadable?: true
+}
+
 export interface NodeUnlinkCleanup {
   notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
   syncHistory: boolean
@@ -1650,8 +1676,10 @@ export interface LinkRequest {
   requestedAt: number
   fingerprint: string
   permission: LinkPermission
-  permissionSource: 'invitation' | 'account link'
+  permissionSource: 'invitation' | 'account link' | 'introduction'
   invitationId?: string
+  /** One of the person's linked computers that asks to link this one with the computer the request names. */
+  introducedBy?: { id: string; name: string }
 }
 
 export interface LinkPermissionDraft {
@@ -2096,6 +2124,8 @@ export type CoreEvent =
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
   | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
+  // The person changed a privacy label in this computer's window: all of this computer's labels.
+  | { type: 'knowledge/privacy'; privacy: KnowledgePrivacy }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
   | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.
@@ -2551,6 +2581,10 @@ export interface PerkosApi {
     /** The scope's overview: its `_index.md` text. */
     overview(scopeId: string): Promise<string>
     write(scopeId: string, draft: KnowledgeDraft): Promise<KnowledgeNoteView>
+    /** This computer's privacy labels, by scope and by note. */
+    privacy(): Promise<KnowledgePrivacy>
+    /** Label a scope or note. Only this computer's own window may. @returns the labels as saved. */
+    setPrivacy(target: KnowledgePrivacyTarget, label: KnowledgePrivacyLabel): Promise<KnowledgePrivacy>
     /** Accept the version of a synced note shown in this computer's window. */
     accept(scopeId: string, noteId: string, revision: string): Promise<KnowledgeNote>
     /** The whole scope as one Markdown document, to give to an agent anywhere. */

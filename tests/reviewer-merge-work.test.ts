@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -130,7 +130,6 @@ it.each([
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   // Where the check signals this test: its TMPDIR is the work folder's temporary folder, not this one.
   vi.stubEnv('MERGE_CHECK_SIGNALS', dir)
-  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path.split(sep).includes('.perkos-tmp') ? 2 : 1)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
@@ -192,6 +191,14 @@ it.each([
       throw new Error(`Unexpected GitHub call ${args}`)
     },
   })
+  if (inTurn) {
+    // Force the shared TMPDIR fallback by making the merge step's path too long for Unix sockets.
+    const workFolder = join(dir, 'work-folder-with-a-long-path-to-exercise-the-tmpdir-fallback')
+    mkdirSync(workFolder)
+    ctx.work.workFolder.select(workFolder)
+  }
+  const workTmp = ctx.work.workFolder.workTmp()
+  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path === workTmp ? 2 : 1)
   const author = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
   ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
@@ -267,8 +274,7 @@ it.each([
       })
       const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
       expect(process.kill(pid, 0)).toBe(true)
-      // The merge check runs in a copy in the work folder's temporary folder, with its TMPDIR there too.
-      const workTmp = realpathSync(ctx.work.workFolder.workTmp())
+      // The checkout and the long-path TMPDIR fallback both use the work folder's temporary root.
       const [checkTmp, checkCwd] = readFileSync(join(dir, 'check-tmpdir'), 'utf8').split('|')
       expect(realpathSync(checkTmp!)).toBe(workTmp)
       expect(realpathSync(checkCwd!).startsWith(workTmp + sep)).toBe(true)
@@ -908,13 +914,20 @@ it('automatically retries a saved five-base-moves notice after 15 minutes', asyn
 it('backs off between five merge tries, retries after each wait, and asks the person after the final round', async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   const triesAt: number[] = []
-  const { ctx: work, project, now, task, puts } = await approved({
+  let moveMain: () => void
+  const { ctx: work, project, now, task, puts, repo, mainSha } = await approved({
     notice: 'Waiting for you: GitHub could not merge pull request: Gh: Base branch was modified.',
     onMerge: () => {
       triesAt.push(performance.now())
+      moveMain()
       throw new Error('Base branch was modified. Review and try the merge again.')
     },
   })
+  moveMain = () => {
+    const parent = mainSha()
+    const next = git(repo, 'commit-tree', parent + '^{tree}', '-p', parent, '-m', 'Main advances')
+    git(repo, 'push', '-q', 'origin', next + ':refs/heads/main')
+  }
   await work.plugin(Roster)
   await work.plugin(Coordinator)
   await work.plugin(Repair, { everyMs: 0 })
@@ -951,6 +964,36 @@ it('backs off between five merge tries, retries after each wait, and asks the pe
   expect(puts).toHaveLength(20)
   noRepairTry(now())
 }, 60_000)
+
+it('shows the GitHub refusal on the approved task when the live main is unchanged', async () => {
+  const reason = 'Base branch was modified. Review and try the merge again.'
+  const { ctx: work, now, puts, journal, mainSha } = await approved({
+    notice: 'Waiting for you: GitHub could not merge pull request: ' + reason,
+    onMerge: () => { throw new Error(reason) },
+  })
+  const base = mainSha()
+  // The merge asks GitHub again after 5 and 20 seconds; this test does not wait them out.
+  const realSetTimeout = globalThis.setTimeout
+  const asked: number[] = []
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 5_000 && ms !== 20_000) return realSetTimeout(callback, ms, ...args)
+    asked.push(ms)
+    return realSetTimeout(callback, 0, ...args)
+  }) as typeof setTimeout)
+  try {
+    await work.work.checkMerges()
+  } finally { timers.mockRestore() }
+  expect(asked).toEqual([5_000, 20_000])
+  expect(now().reviewNotice).toBe('Waiting for you: GitHub declined to merge the pull request: ' + reason)
+  expect(puts).toHaveLength(3)
+  expect(mainSha()).toBe(base)
+  expect(caught(journal, 'merge.base_moved')).toEqual([['info', 'merge.base_moved', expect.objectContaining({
+    data: expect.objectContaining({
+      comparison: 'GitHub merge', expected: base, actual: base, actualBase: base,
+      reason: 'GitHub declined to merge the pull request: ' + reason,
+    }),
+  })]])
+}, 30_000)
 
 it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
   const { ctx: work, now, journal, puts, task, project } = await approved({ notice })

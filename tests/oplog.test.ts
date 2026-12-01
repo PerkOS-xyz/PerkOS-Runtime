@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
-import { generateKeyPairSync } from 'node:crypto'
+import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
-import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog } from '../src/main/core/oplog'
+import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog, sqliteTempFolder } from '../src/main/core/oplog'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -39,6 +39,15 @@ function signedLogs<const Name extends string>(names: readonly Name[]): Record<N
   const keys = new Map(names.map(name => [name, key()]))
   const links = () => new Map([...keys].map(([name, each]) => [name, { key: each.jwk }]))
   return Object.fromEntries(names.map(name => [name, log(name, { localKey: () => keys.get(name), links })])) as Record<Name, OpLog>
+}
+
+/** Changes as a build from before ownership claims writes them: plain ids, after every clock in `lamport`. */
+function oldComputer(node: string, scope: string, lamport: number) {
+  let seq = 0
+  return (entity: string, entityId: string, field: string, value: unknown, base: string | null = null) => {
+    seq += 1
+    return { id: randomUUID(), scope, node, seq, lamport: lamport + seq, entity, entityId, field, value, base, at: new Date().toISOString() }
+  }
 }
 
 /** One read with checkpoints, as a sync does: `to` takes a page of what `from` has. */
@@ -299,24 +308,72 @@ describe('the database', () => {
     expect(await writer.compact(Date.now(), () => [], false, { chunk: 30, idle: () => chunks++ < 1 })).toBe(30)
     expect(await writer.compact(Date.now(), () => [])).toBe(70)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    expect(await writer.reclaim({ idle: () => false })).toEqual({})
+    expect(await writer.reclaim({ idle: () => false })).toEqual({ stopped: true })
     expect(pragma('auto_vacuum')).toBe(0)
     // A file above the limit is not rewritten: it keeps reusing its free pages.
     const size = pragma('page_count') * pragma('page_size')
     expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
     expect(pragma('auto_vacuum')).toBe(0)
-    // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
+    // Nor is one whose disk lacks room for twice its size plus 256 MB or 5% of the disk, whichever is more.
+    const MB = 1024 * 1024
+    const GB = 1024 * MB
+    const tempFolder = join(tempDir(), 'sqlite-temp')
+    const roomy = { freeBytes: 100 * GB, totalBytes: 200 * GB }
+    const room = (disk: { freeBytes: number; totalBytes: number } | undefined, temp: { freeBytes: number; totalBytes: number } | undefined) =>
+      ({ tempFolder, diskSpace: (folder: string) => folder === tempFolder ? temp : disk })
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + 256 * MB - 1, totalBytes: GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + 256 * MB - 1, neededBytes: 2 * size + 256 * MB })
+    const margin = Math.ceil(10 * GB * 0.05)
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + margin - 1, totalBytes: 10 * GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + margin - 1, neededBytes: 2 * size + margin })
+    expect(await writer.reclaim(room(undefined, roomy))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: 2 * size + 256 * MB })
+    // Nor one whose size is not free in SQLite's temporary folder, which can be another disk or memory.
+    expect(await writer.reclaim(room(roomy, { freeBytes: size - 1, totalBytes: GB })))
+      .toEqual({ skippedBytes: size, freeBytes: size - 1, neededBytes: size, tempFolder })
+    expect(await writer.reclaim(room(roomy, undefined))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: size, tempFolder })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // Nor when the computer got busy during those checks: the rewrite would hold the app up.
+    let checks = 0
+    expect(await writer.reclaim({ idle: () => checks++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // The one-time rewrite leaves the live connection's temporary storage in memory.
     expect(pragma('temp_store')).toBe(2)
-    expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
+    // The rewrite goes through the write-ahead log; a checkpoint then shrinks the file and empties the log.
+    const rewritten = await writer.reclaim()
+    expect(rewritten).toEqual({ vacuumMs: expect.any(Number), freedBytes: expect.any(Number) })
+    expect(rewritten.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('temp_store')).toBe(2)
     expect(pragma('auto_vacuum')).toBe(2)
     expect(pragma('freelist_count')).toBe(0)
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    await writer.reclaim()
+    // A pass the computer interrupts makes no checkpoint, so the main thread never waits on one while busy.
+    database.exec(`CREATE TABLE filler (x); INSERT INTO filler
+      WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM rows WHERE n < 3000) SELECT randomblob(4000) FROM rows; DROP TABLE filler`)
+    const walBefore = statSync(`${file}-wal`).size
+    expect(walBefore).toBeGreaterThan(0)
+    let steps = 0
+    expect(await writer.reclaim({ idle: () => steps++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('freelist_count')).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBeGreaterThanOrEqual(walBefore)
+    // Giving pages back in steps rewrites nothing, so it needs no free space; the checkpoint shrinks the file.
+    const stepped = await writer.reclaim({ diskSpace: () => undefined })
+    expect(stepped).toEqual({ freedBytes: expect.any(Number) })
+    expect(stepped.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
+  })
+
+  it.skipIf(process.platform === 'win32')('finds the temporary folder SQLite writes a rewrite to, as SQLite does', () => {
+    const own = tempDir()
+    const other = tempDir()
+    const missing = join(own, 'missing')
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: own, TMPDIR: other })).toBe(own)
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: missing, TMPDIR: other })).toBe(other)
+    expect(sqliteTempFolder({ TMPDIR: missing })).toBe('/var/tmp')
   })
 
   it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {
@@ -418,11 +475,29 @@ describe('the log of one node', () => {
       expect(ctx.oplog.history(scope, 'task', 'proof').map(entry => entry.value)).toEqual([proof])
       expect(ctx.oplog.taskHistory(scope, ['proof']).map(op => op.value)).toEqual([proof])
       expect(ctx.oplog.replaced(forged!.id)).toBeUndefined()
-      expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([
-        expect.objectContaining({ level: 'warn', projectId: 'shared', data: expect.objectContaining({
-          kind: 'oplog', peerNodeId: author, refused: 1, refusedBy: { unauthorizedField: 1 },
-        }) }),
+      // The sync pass journals its totals; the log names each refused author and field once.
+      expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([])
+      expect((await ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toEqual([
+        expect.objectContaining({ level: 'warn', projectId: 'shared', data: {
+          entity: 'task', field: 'proof', author, count: 1, entityIds: ['task'], peerNodeId: author,
+        } }),
       ])
+      // One sync pass of several pages journals one line per author and field, with the count.
+      ctx.oplog.write(scope, 'task', 'second', { ownerNode: owner })
+      swapChangesToPeer()
+      const pages = [
+        peer.write(scope, 'task', 'task', { proof: [{ status: 'failed', label: 'Not mine', at: 3 }], result: 'Not mine' }),
+        peer.write(scope, 'task', 'second', { proof: [] }),
+      ]
+      await ctx.oplog.syncPass(scope, author, async () => {
+        for (const page of pages) expect(ctx.oplog.apply(scope, page, author)).toMatchObject({ refusedBy: { unauthorizedField: page.length } })
+      })
+      const lines = (await ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries.map(entry => entry.data)
+      expect(lines).toHaveLength(3)
+      expect(lines).toEqual(expect.arrayContaining([
+        { entity: 'task', field: 'proof', author, count: 2, entityIds: ['task', 'second'], peerNodeId: author },
+        { entity: 'task', field: 'result', author, count: 1, entityIds: ['task'], peerNodeId: author },
+      ]))
       ctx.oplog.write(scope, 'task', 'task', { ownerNode: author })
       swapChangesToPeer()
       const [latest] = peer.write(scope, 'task', 'task', { proof: [{ status: 'passed', label: 'Tests', at: 2 }] })
@@ -460,6 +535,157 @@ describe('the log of one node', () => {
       expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node })
       expect(receiver.authored(scope, 'review', 'request', other.node)).toEqual({})
     }
+  })
+
+  it('refuses a verdict on a review request refused here, and takes the reviewer’s later changes', () => {
+    const [owner, router, reviewer, receiver] = [log('owner'), log('router'), log('reviewer'), log('receiver')] as const
+    const scope = 'project:shared'
+    owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node })
+    for (const each of [router, reviewer, receiver]) each.apply(scope, owner.since(scope, {}))
+    // The router moves the task while its owner asks for a review.
+    router.write(scope, 'task', 'task', { ownerNode: 'builder' })
+    owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, owner.since(scope, reviewer.vector(scope)))
+    reviewer.write(scope, 'review', 'request', { state: 'approved' })
+    reviewer.write(scope, 'task', 'other', { name: 'An unrelated edit' })
+
+    receiver.apply(scope, router.since(scope, receiver.vector(scope)))
+    expect(receiver.apply(scope, owner.since(scope, receiver.vector(scope))))
+      .toMatchObject({ applied: 0, refused: 2, refusedBy: { unauthorizedField: 2 } })
+    expect(receiver.apply(scope, reviewer.since(scope, receiver.vector(scope))))
+      .toMatchObject({ applied: 1, waiting: 0, refused: 1, refusedBy: { unauthorizedField: 1 } })
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'An unrelated edit' })
+    expect(receiver.vector(scope)[reviewer.node]).toBe(2)
+  })
+
+  it('takes the values a router clears when it assigns or moves a task to another computer', () => {
+    const [router, builder, receiver] = [log('router'), log('builder'), log('receiver')] as const
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Unassigned' })
+    // The first assignment of a task nobody owned yet.
+    router.write(scope, 'task', 'task', { ownerNode: builder.node, error: null, worktree: null })
+    expect(receiver.apply(scope, router.since(scope, {}))).toMatchObject({ refused: 0, applied: 6 })
+    builder.apply(scope, router.since(scope, {}))
+    builder.write(scope, 'task', 'task', { worktree: '/work/task', error: 'Checks failed' })
+    expect(receiver.apply(scope, builder.since(scope, receiver.vector(scope)))).toMatchObject({ refused: 0, applied: 2 })
+    // A move to a third computer clears what the builder left.
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    router.write(scope, 'task', 'task', { ownerNode: 'third', error: null, worktree: null, pr: null })
+    expect(receiver.apply(scope, router.since(scope, receiver.vector(scope)))).toMatchObject({ refused: 0, applied: 5 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'third', error: null, worktree: null, pr: null })
+  })
+
+  it('ends with the same task on both computers when the router gives it to another agent on the same computer', () => {
+    const [router, builder] = [log('router'), log('builder')] as const
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Same computer' })
+    builder.apply(scope, router.since(scope, {}))
+    // The builder claims the task and leaves values from its run.
+    builder.write(scope, 'task', 'task', { ownerNode: builder.node, agentId: 'first' })
+    builder.write(scope, 'task', 'task', { worktree: '/work/task', error: 'Checks failed', attempt: { runId: 'run-1' } })
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    // The owner stays, so no new claim: the router clears the run under the builder's claim.
+    router.write(scope, 'task', 'task', { agentId: 'second', agentName: 'Second', error: null, worktree: null, attempt: null })
+    expect(builder.apply(scope, router.since(scope, builder.vector(scope)))).toMatchObject({ refused: 0, applied: 5 })
+    expect(builder.get(scope, 'task', 'task')).toEqual(router.get(scope, 'task', 'task'))
+    expect(builder.get(scope, 'task', 'task')).toMatchObject({ ownerNode: builder.node, agentId: 'second', error: null, worktree: null, attempt: null })
+    // A clear that comes with no new assignment stays the owner's to write.
+    builder.write(scope, 'task', 'task', { worktree: '/work/again' })
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    router.write(scope, 'task', 'task', { name: 'Renamed', worktree: null })
+    expect(builder.apply(scope, router.since(scope, builder.vector(scope)))).toMatchObject({ applied: 1, refused: 1, refusedBy: { unauthorizedField: 1 } })
+  })
+
+  it('refuses work written without a claim by a computer the claimed task does not name', () => {
+    const [owner, receiver] = [log('owner'), log('receiver')] as const
+    const scope = 'project:shared'
+    const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
+    const written = owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node, proof })
+    receiver.apply(scope, owner.since(scope, {}))
+    const forged = oldComputer('forger', scope, 100)
+    expect(receiver.apply(scope, [
+      forged('task', 'task', 'proof', [], written.find(op => op.field === 'proof')!.id),
+      forged('review', 'request', 'taskId', 'task'),
+      forged('review', 'request', 'nodeId', 'forger'),
+      forged('task', 'other', 'name', 'A shared edit'),
+    ])).toMatchObject({ applied: 1, refused: 3, refusedBy: { unauthorizedField: 3 } })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ proof })
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'A shared edit' })
+    const later = [{ status: 'passed', label: 'Tests', at: 2 }]
+    owner.write(scope, 'task', 'task', { proof: later })
+    expect(receiver.apply(scope, owner.since(scope, receiver.vector(scope)))).toMatchObject({ applied: 1, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ proof: later })
+  })
+
+  it('takes the work of a computer from before claims on a task an updated router assigned to it', () => {
+    const [router, receiver] = [log('router'), log('receiver')] as const
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Mixed versions' })
+    router.write(scope, 'task', 'task', { ownerNode: 'old-mac', agentId: 'builder' })
+    receiver.apply(scope, router.since(scope, {}))
+    const old = oldComputer('old-mac', scope, 100)
+    const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
+    expect(receiver.apply(scope, [old('task', 'task', 'worktree', '/work/task'), old('task', 'task', 'proof', proof)]))
+      .toMatchObject({ applied: 2, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'old-mac', worktree: '/work/task', proof })
+  })
+
+  it('takes a move by a router from before claims, with the values it clears and the new owner’s work', () => {
+    const [builder, receiver] = [log('builder'), log('receiver')] as const
+    const scope = 'project:shared'
+    const written = [
+      ...builder.write(scope, 'task', 'task', { createdAt: 1, ownerNode: builder.node }),
+      ...builder.write(scope, 'task', 'task', { worktree: '/work/task', pr: 'https://example.test/pull/1' }),
+    ]
+    receiver.apply(scope, builder.since(scope, {}))
+    const base = (field: string) => written.find(op => op.field === field)!.id
+    const router = oldComputer('old-router', scope, 100)
+    expect(receiver.apply(scope, [
+      router('task', 'task', 'ownerNode', 'old-mac', base('ownerNode')),
+      router('task', 'task', 'worktree', null, base('worktree')),
+      router('task', 'task', 'pr', null, base('pr')),
+    ])).toMatchObject({ applied: 3, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'old-mac', worktree: null, pr: null })
+    const owner = oldComputer('old-mac', scope, 200)
+    expect(receiver.apply(scope, [owner('task', 'task', 'result', 'Built on the old computer')])).toMatchObject({ applied: 1, refused: 0 })
+  })
+
+  it('takes the review request of an owner from before claims and its reviewer’s verdict', () => {
+    const [creator, reviewer, receiver] = [log('creator'), log('reviewer'), log('receiver')] as const
+    const scope = 'project:shared'
+    const written = creator.write(scope, 'task', 'task', { createdAt: 1, ownerNode: creator.node })
+    // A router from before claims moves the task to another computer of that version, which asks for a review.
+    const router = oldComputer('old-router', scope, 100)
+    const owner = oldComputer('old-owner', scope, 200)
+    const old = [
+      router('task', 'task', 'ownerNode', 'old-owner', written.find(op => op.field === 'ownerNode')!.id),
+      owner('review', 'request', 'taskId', 'task'),
+      owner('review', 'request', 'nodeId', reviewer.node),
+    ]
+    reviewer.apply(scope, [...creator.since(scope, {}), ...old])
+    reviewer.write(scope, 'review', 'request', { state: 'approved', note: 'Checks passed' })
+    receiver.apply(scope, creator.since(scope, {}))
+    expect(receiver.apply(scope, old)).toMatchObject({ applied: 3, refused: 0 })
+    expect(receiver.apply(scope, reviewer.since(scope, receiver.vector(scope)))).toMatchObject({ applied: 2, refused: 0 })
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved', note: 'Checks passed' })
+  })
+
+  it('takes work on a task that was never claimed only from the computer that created it', () => {
+    const [creator, other, receiver] = [log('creator'), log('other'), log('receiver')] as const
+    const scope = 'project:shared'
+    creator.write(scope, 'task', 'task', { createdAt: 1, name: 'Before ownership claims' })
+    for (const each of [other, receiver]) each.apply(scope, creator.since(scope, {}))
+    // Rewriting the creation time does not make another computer the creator.
+    other.write(scope, 'task', 'task', { createdAt: 2 })
+    other.write(scope, 'task', 'task', { proof: [] })
+    expect(receiver.apply(scope, other.since(scope, receiver.vector(scope))))
+      .toMatchObject({ applied: 1, refused: 1, refusedBy: { unauthorizedField: 1 } })
+    const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
+    creator.write(scope, 'task', 'task', { proof })
+    expect(receiver.apply(scope, creator.since(scope, receiver.vector(scope)))).toMatchObject({ applied: 1, refused: 0 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ createdAt: 2, proof })
   })
 
   it('applies a change signed by its named computer and preserves the proof across opens', () => {

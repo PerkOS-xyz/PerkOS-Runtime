@@ -22,7 +22,7 @@ import { extname, join, resolve, sep } from 'node:path'
 import { setTimeout as yieldTimer } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
-import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
+import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
@@ -33,7 +33,7 @@ import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
-import { LinkRequests } from './core/link-requests'
+import { INTRODUCTION_DECLINED, INTRODUCTION_WAITS, IntroductionDeclined, IntroductionWaits, LinkRequests, linkNetwork, nearby } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
@@ -43,10 +43,11 @@ import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
-import { forOthers, forwardEvents } from './events'
+import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
+import { linkedReachProgress } from './core/node-link'
 import type { AllowWriter } from './core/projects'
 
 declare module '@deepseek-ai/cordis' {
@@ -93,6 +94,8 @@ const MAX_BODY = 4096
 /** Events kept so a device that drops can catch up when it reconnects. */
 const RECENT_EVENTS = 4000
 const SEQUENCE_BLOCK = 1000
+/** Renew the caller's reply timer while a confirmation waits for its turn or for the person. */
+const REACH_PROGRESS_MS = 15_000
 
 type ReplayItem = { seq: number; event: CoreEvent; key?: string }
 type SavedReplay = { boot: string; seq: number; dropped: number; recent: ReplayItem[] }
@@ -110,7 +113,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
   switch (event.type) {
     case 'tasks': case 'plan': case 'coordination': return `${event.type}:${event.projectId}`
     case 'bots': case 'runtimes': case 'connections': case 'orgs': case 'projects': case 'work': case 'checks':
-    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': return event.type
+    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': case 'knowledge/privacy': return event.type
     case 'oplog': return `oplog:${event.scope}`
     case 'knowledge': return `knowledge:${event.scopeId}`
     case 'node/event': {
@@ -211,29 +214,8 @@ export function fromJson(args: unknown): unknown[] {
   return Array.isArray(args) ? args.map(arg => (arg === null ? undefined : arg)) : []
 }
 
-/**
- * @param address - a peer's IP address.
- * @returns whether it is this computer, a private network, link-local, or Tailscale (100.64.0.0/10, fd7a::/16).
- */
-export function nearby(address: string | undefined): boolean {
-  if (address === undefined) return false
-  const ip = address.replace(/^::ffff:/, '')
-  if (overlay(ip)) return true
-  if (ip === '::1' || ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true
-  const second = Number(/^172\.(\d+)\./.exec(ip)?.[1])
-  if (second >= 16 && second <= 31) return true
-  return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
-}
-
-function overlay(ip: string): boolean {
-  const second = Number(/^100\.(\d+)\./.exec(ip)?.[1])
-  return (second >= 64 && second <= 127) || /^fd7a:115c:a1e0:/i.test(ip)
-}
-
-export function linkNetwork(address: string): LinkRequest['network'] {
-  if (overlay(address.replace(/^::ffff:/i, ''))) return 'Private overlay network'
-  return nearby(address) ? 'Same network' : 'Outside your network'
-}
+// Where a peer's address is: kept with the link requests, which show it, and used here to let devices in.
+export { linkNetwork, nearby }
 
 function loopback(address: string | undefined): boolean {
   const ip = address?.replace(/^::ffff:/, '')
@@ -304,7 +286,10 @@ export class RemoteAccess {
   private readonly agentCalls = new Map<string, number>()
   private readonly invitations = new LinkRequests((step, id, fingerprint, request) => {
     const approvedBy = step === 'approved' ? this.permissionGiver() : undefined
-    this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint, ...(approvedBy === undefined ? {} : { approvedBy }) } })
+    // An introduction names the linked computer that asked for it.
+    const askedBy = request?.introducedBy
+    this.ctx.get('log')?.write('info', `link.${step}`, { data: { id, fingerprint, ...(approvedBy === undefined ? {} : { approvedBy }),
+      ...(askedBy === undefined ? {} : { askedBy }) } })
     if (request !== undefined || step === 'invited' || step === 'expired' || step === 'cancelled') {
       this.ctx.emit('link/requests', this.invitations.count, step === 'requested')
     }
@@ -317,11 +302,17 @@ export class RemoteAccess {
   private readonly tickets = new Map<string, { deviceId: string; expiresAt: number; tls: boolean; key?: PublicJwk }>()
   /** Computers just admitted for another owned computer, not connected yet: only these can be taken back. */
   private readonly freshOwned = new Set<string>()
+  /**
+   * The join of a computer let in for another one, said and journaled once it connects: until then the computer that
+   * asked may still take it back, as when the newcomer's own window has not approved yet.
+   */
+  private readonly ownedJoins = new Map<string, () => void>()
   private readonly ownedSockets = new Map<WebSocket, { deviceId: string; address?: string }>()
   private readonly ownedReplies = new WeakMap<WebSocket, Map<string, (result: unknown, error?: string) => void>>()
   private problem: string | undefined
   private readonly settingsFile: string
   private readonly devicesFile: string
+  private readonly introductionsFile: string
   private readonly linkEnds: LinkEndNotes
   private permissionTimer?: NodeJS.Timeout
   private permissionsReady = false
@@ -362,13 +353,14 @@ export class RemoteAccess {
   confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
   /** Link requests waiting for the window: a linked computer waits on each one. */
   private readonly reachQueue = new QuestionQueue()
-  /** Questions about commands another computer allowed, apart so they never hold a link request back. */
+  /** Questions about commands another computer allowed. They yield the window to link requests. */
   private readonly allowQueue = new QuestionQueue()
+  private allowAtWindow?: { pause: AbortController; closed: Promise<void> }
   private reachLifetime = new AbortController()
   /** Per project, the commands the person left for later; they are not asked about again until something new comes. */
   private readonly allowLater = new Map<string, Set<string>>()
   // API handlers are shared across reconnects, but each request belongs to the socket that sent it.
-  private readonly linkCallSignal = new AsyncLocalStorage<AbortSignal>()
+  private readonly linkCallContext = new AsyncLocalStorage<{ signal: AbortSignal; progress?: () => void }>()
   /** Projects whose commands allowed on another computer are being asked about at the window. */
   private readonly allowAsks = new Set<string>()
 
@@ -380,19 +372,23 @@ export class RemoteAccess {
       urls: () => this.server === undefined || this.tlsPort === undefined ? [] : this.urls(this.reach()).urls,
       port: () => this.server === undefined ? undefined : this.tlsPort,
       call: id => this.ownedIncomingCall(id),
-      grant: async (args, options, accountRequired) => {
-        if (options?.automatic !== true) return this.admitOwned(args[0], args[1], args[2])
+      grant: async (args, options, accountRequired, from) => {
+        if (options?.automatic !== true) return this.admitOwned(args[0], args[1], args[2], undefined, from)
         const nodes = this.ctx.get('nodes')
         const id = args[0]
         if (nodes === undefined || typeof id !== 'string') throw new Error('That computer is not one this link can name.')
         const accountId = accountRequired || options.certificate !== undefined
           ? await nodes.ownedAccountId(id, args[2], options.certificate) : undefined
-        return this.admitOwned(id, args[1], args[2], { accountId })
+        return this.admitOwned(id, args[1], args[2], { accountId }, from)
       },
+      introduce: (from, newcomer, permission, address) => this.introduction(from, newcomer, permission, address),
+      forget: key => this.forgetIntroduction(key),
       drop: (id, grant) => this.dropOwned(id, grant),
     })
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
+    this.introductionsFile = join(options.dataDir, 'introductions.json')
+    if (!existsSync(this.introductionsFile)) this.seedIntroductions(options.dataDir)
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
     this.replayFile = join(options.dataDir, 'remote-events.json')
     this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
@@ -826,8 +822,8 @@ export class RemoteAccess {
   }
 
   private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, check: () => void): Promise<void> | void {
-    const connection = this.linkCallSignal.getStore()
-    if (connection === undefined || connection.aborted) throw new Error(REACH_NEEDS_WINDOW)
+    const call = this.linkCallContext.getStore()
+    if (call === undefined || call.signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
     const currentDevice = () => {
       const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
       if (device === undefined || this.unconfirmed(device)) throw new Error('That computer is no longer linked.')
@@ -841,26 +837,37 @@ export class RemoteAccess {
     // Only requests still waiting count: one whose signal aborted has already left the queue.
     if (this.reachQueue.size >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
     const computer = sayable(device.name) || 'A linked computer'
-    const signal = AbortSignal.any([connection, AbortSignal.timeout(50_000)])
+    // Older callers have a fixed reply deadline and cannot wait through multiple reading budgets.
+    const signal = call.progress === undefined
+      ? AbortSignal.any([call.signal, AbortSignal.timeout(LINK_REACH_PART_MS)]) : call.signal
+    call.progress?.()
+    const progress = call.progress === undefined ? undefined : setInterval(call.progress, REACH_PROGRESS_MS).unref()
     return this.reachQueue.run(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
       let dismiss!: (approved: undefined) => void
       const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
       using abort = addAbortListener(signal, () => dismiss(undefined))
+      const allowed = this.allowAtWindow
+      if (allowed !== undefined) {
+        allowed.pause.abort()
+        await Promise.race([allowed.closed, cancelled])
+        if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
+        currentDevice()
+      }
       const approved = await Promise.race([confirm({ computer, change }, signal), cancelled])
       if (signal.aborted || approved !== true) throw new Error('The affected computer did not approve the change.')
       currentDevice()
     }, signal).catch(error => {
       throw signal.aborted && error === signal.reason ? new Error(REACH_NEEDS_WINDOW) : error
-    })
+    }).finally(() => clearInterval(progress))
   }
 
   /**
    * Ask this computer's person about the commands another computer allowed on a shared project. They are not in
    * effect here until approved; the shared log applies them either way, so the project keeps syncing, and the
-   * decision is kept here, so a Decline is not asked again. These questions wait in their own queue: a link request
-   * never waits behind one.
+   * decision is kept here, so a Decline is not asked again. A link request pauses the current question, which
+   * resumes when the link requests are finished.
    * @param projectId - one project, or every project when left out.
    * @param writers - the changes that came in and what each computer added in its own change. A link whose switch
    * is on decides for the person only about the commands it added itself; everything else is asked about.
@@ -896,26 +903,46 @@ export class RemoteAccess {
       this.allowAsks.add(id)
       let decided = false
       void this.allowQueue.run(async () => {
-        const shown = projects.pendingAllowed(id)
-        if (signal.aborted || shown.length === 0) return
         let dismiss!: (approved: undefined) => void
         const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
         using abort = addAbortListener(signal, () => dismiss(undefined))
-        const approved = await Promise.race([confirm({ computer, kept: true, change: {
-          summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
-          detail: shown.join('\n'),
-        } }, signal), cancelled])
-        if (signal.aborted) return
-        if (approved === undefined) {
-          // Not decided: it waits in Project settings, and is not asked about again until something new comes.
-          this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+        while (!signal.aborted) {
+          if (this.reachQueue.size > 0) {
+            await Promise.race([this.reachQueue.whenIdle(), cancelled])
+            continue
+          }
+          const shown = projects.pendingAllowed(id)
+          if (shown.length === 0) return
+          const pause = new AbortController()
+          let close!: () => void
+          const closed = new Promise<void>(done => { close = done })
+          this.allowAtWindow = { pause, closed }
+          let approved: boolean | undefined
+          try {
+            approved = await Promise.race([confirm({ computer, kept: true, change: {
+              summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
+              detail: shown.join('\n'),
+            } }, AbortSignal.any([signal, pause.signal])), cancelled])
+          } finally {
+            this.allowAtWindow = undefined
+            close()
+          }
+          if (signal.aborted) return
+          if (pause.signal.aborted) continue
+          if (approved === undefined) {
+            // It waits in Project settings until a new command arrives or the person decides there.
+            this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+            return
+          }
+          // Only what is still undecided: a link with its switch on may have approved some meanwhile.
+          const open = projects.pendingAllowed(id)
+          projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
+          decided = true
           return
         }
-        // Only what is still undecided: a link with its switch on may have approved some meanwhile.
-        const open = projects.pendingAllowed(id)
-        projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
-        decided = true
-      }).catch(error => this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)).finally(() => {
+      }, signal).catch(error => {
+        if (!signal.aborted) this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)
+      }).finally(() => {
         this.allowAsks.delete(id)
         // Commands that arrived while the person was deciding are asked about next.
         if (decided) this.askSharedAllowed(id)
@@ -1089,6 +1116,12 @@ export class RemoteAccess {
     const recipients = this.devices().filter(device => device.nodeId !== undefined).map(device => device.id)
     let joined: string | undefined
     const decision = this.invitations.decide(id, check, (request, accountId, tls) => {
+      // An introduction lets nothing in now: it is kept, and the computer that asked links the pair by itself.
+      if (request.introducedBy !== undefined) {
+        this.keepIntroduction(request, true)
+        this.ctx.get('nodes')?.introductionAnswered(request.introducedBy.id, request.nodeId)
+        return { deviceId: request.nodeId }
+      }
       if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) return undefined
       const admitted = this.letIn(request.name, { id: request.nodeId, key: request.key, permission: request.permission, accountId, invitationId: request.invitationId, tls })
       if ('error' in admitted) return undefined
@@ -1105,7 +1138,81 @@ export class RemoteAccess {
   }
 
   denyLink(id: string): boolean {
-    return this.invitations.decide(id) === 'denied'
+    const request = this.invitations.list().find(each => each.id === id)
+    const denied = this.invitations.decide(id) === 'denied'
+    if (denied && request?.introducedBy !== undefined) {
+      this.keepIntroduction(request, false)
+      this.ctx.get('nodes')?.introductionAnswered(request.introducedBy.id, request.nodeId)
+    }
+    return denied
+  }
+
+  /**
+   * On the first start with introductions, the person's own computers already linked here count as approved: they
+   * were approved when they were linked. Only a link whose key this computer saved counts.
+   */
+  private seedIntroductions(dataDir: string): void {
+    const approved: ReturnType<RemoteAccess['introductions']> = {}
+    const at = Date.now()
+    const keep = (nodeId: unknown, key: unknown): void => {
+      const jwk = publicJwk(key)
+      if (typeof nodeId === 'string' && jwk !== undefined) approved[thumbprintOf(jwk)] = { nodeId, approved: true, at, askedBy: '' }
+    }
+    // Only a link with every action of "One of my computers", still in effect and confirmed: a guest, an ended
+    // permission, an account link not confirmed lately, or a grant that never connected is asked about.
+    for (const device of this.devices()) {
+      if (this.ownedDevice(device) && (device.permission === undefined || permissionEnd(device.permission) === undefined)
+        && !(device.introduced === true && device.lastSeenAt === undefined)) keep(device.nodeId, device.key)
+    }
+    const outgoing = readJson(join(dataDir, 'nodes.json'), []) as Array<{ id?: unknown; key?: unknown; permission?: LinkPermission; permissionEnded?: unknown }>
+    for (const node of Array.isArray(outgoing) ? outgoing : []) {
+      if (node.permissionEnded == null && ownComputerLink(node.permission)) keep(node.id, node.key)
+    }
+    writeJson(this.introductionsFile, approved)
+  }
+
+  /** A link to that computer ended here: linking it again for another computer asks the person again. */
+  private forgetIntroduction(key: PublicJwk | undefined): void {
+    if (key === undefined) return
+    const kept = this.introductions()
+    const thumbprint = thumbprintOf(key)
+    if (!(thumbprint in kept)) return
+    delete kept[thumbprint]
+    writeJson(this.introductionsFile, kept)
+  }
+
+  /** The person's answers here about computers another of their computers introduced, by key thumbprint. */
+  private introductions(): Record<string, { nodeId: string; approved: boolean; at: number; askedBy: string }> {
+    const saved = readJson(this.introductionsFile, {})
+    return typeof saved === 'object' && saved !== null && !Array.isArray(saved) ? saved as ReturnType<RemoteAccess['introductions']> : {}
+  }
+
+  private keepIntroduction(request: { nodeId: string; key: PublicJwk; introducedBy?: { id: string } }, approved: boolean): void {
+    writeJson(this.introductionsFile, { ...this.introductions(),
+      [thumbprintOf(request.key)]: { nodeId: request.nodeId, approved, at: Date.now(), askedBy: request.introducedBy?.id ?? '' } })
+  }
+
+  /**
+   * Let a linked computer introduce a third one only once the person here agreed. The first time, the request waits
+   * with the invitations, at this window only, and the computer that asked tries again later; after the person's
+   * answer the pair links by itself, or never this way.
+   * @param from - the linked computer that asks.
+   * @param newcomer - the computer it wants linked with this one.
+   * @param permission - what the link would allow.
+   * @param address - the address this computer would dial, when it is the one that dials.
+   * @throws while the request waits, or once the person declined.
+   */
+  introduction(from: { id: string; name: string }, newcomer: { id: string; name: string; key: PublicJwk }, permission: LinkPermission, address = ''): void {
+    const decided = this.introductions()[thumbprintOf(newcomer.key)]
+    if (decided?.nodeId === newcomer.id && decided.approved) return
+    const here = sayable(this.ctx.get('nodes')?.self().name ?? '') || 'the other computer'
+    const name = sayable(cleanComputerName(newcomer.name)) || 'that computer'
+    if (decided?.nodeId === newcomer.id) throw new IntroductionDeclined(`${INTRODUCTION_DECLINED} ${name} on ${here}. Link it with an invitation instead.`)
+    // A full queue is a wait too: the computer that asked tries again later.
+    if (this.invitations.introduce(from, { nodeId: newcomer.id, name: newcomer.name, key: newcomer.key }, permission, address) === undefined) {
+      throw new IntroductionWaits(`${INTRODUCTION_WAITS} ${name} on ${here}. That computer has too many link requests.`)
+    }
+    throw new IntroductionWaits(`${INTRODUCTION_WAITS} ${name} on ${here}, in Settings, Devices.`)
   }
 
   pairAgent(permission: unknown, projectId?: unknown): AgentPairing {
@@ -1136,14 +1243,14 @@ export class RemoteAccess {
   }
 
   /** Unpair a device and close its connection. */
-  revoke(deviceId: string): RemoteStatus {
+  revoke(deviceId: string, keepIntroduction = false): RemoteStatus {
     const device = this.devices().find(each => each.id === deviceId)
     const nodes = this.ctx.get('nodes')
     if (device?.nodeId !== undefined && nodes?.key !== undefined) {
       const note = this.linkEnds.keep(nodes.key, { from: nodes.self().id, to: device.nodeId, grant: grantId(device.tokenHash) })
-      return this.removeDevice(deviceId, note.proof)
+      return this.removeDevice(deviceId, note.proof, keepIntroduction)
     }
-    return this.removeDevice(deviceId)
+    return this.removeDevice(deviceId, undefined, keepIntroduction)
   }
 
   /**
@@ -1154,7 +1261,7 @@ export class RemoteAccess {
    * @param key - its public key.
    * @returns the token it dials with, the grant, and this computer's own identity and key.
    */
-  admitOwned(nodeId: unknown, name: unknown, key: unknown, automatic?: { accountId?: string }): {
+  admitOwned(nodeId: unknown, name: unknown, key: unknown, automatic?: { accountId?: string }, from?: { id: string; name: string }): {
     token: string; permission: LinkPermission; deviceId: string; node: { id: string; name: string }; key: PublicJwk; tlsPort?: number
   } {
     if (typeof nodeId !== 'string' || !/^[\w-]{1,64}$/.test(nodeId)) throw new Error('That computer is not one this link can name.')
@@ -1167,8 +1274,9 @@ export class RemoteAccess {
     const ownKey = nodes?.key?.jwk
     if (self === undefined || ownKey === undefined) throw new Error('Unlock this computer’s key before linking.')
     if (nodeId === self.id) throw new Error('That is this computer.')
+    // A computer let in for another one uses the encrypted port from its first connection.
+    if (this.server === undefined || this.tlsPort === undefined) throw new Error('This computer is not accepting encrypted links.')
     if (automatic !== undefined) {
-      if (this.server === undefined || this.tlsPort === undefined) throw new Error('This computer is not accepting encrypted links.')
       if (automatic.accountId !== undefined && this.ctx.get('account')?.get() === undefined) throw new Error(NOT_LINKED['signed-out'])
       const existing = this.devices().find(device => device.nodeId === nodeId)
       // A grant can be left here if its reply was lost. Give an active attempt time to finish before replacing it.
@@ -1177,18 +1285,19 @@ export class RemoteAccess {
       if (nodes?.hasOutgoingLink(nodeId) || (existing !== undefined && !stale)) throw new Error('These computers already have a link.')
     }
     const permission = this.fullPermission()
+    if (from !== undefined) this.introduction(from, { id: nodeId, name: clean, key: offered }, permission)
     const admitted = this.letIn(clean, { id: nodeId, key: offered, permission, accountId: automatic?.accountId,
-      tls: automatic !== undefined, introduced: automatic !== undefined })
+      tls: true, introduced: automatic !== undefined })
     if ('error' in admitted) throw new Error(admitted.error)
     this.freshOwned.add(admitted.deviceId)
     this.changed()
-    if (automatic === undefined) this.ownedJoined(nodeId, clean, offered)
-    return { token: admitted.token, permission, deviceId: admitted.deviceId, node: { id: self.id, name: self.name }, key: ownKey,
-      ...(automatic === undefined ? {} : { tlsPort: this.tlsPort }) }
+    this.ownedJoins.set(admitted.deviceId, () => this.ownedJoined(nodeId, clean, offered, from))
+    return { token: admitted.token, permission, deviceId: admitted.deviceId, node: { id: self.id, name: self.name }, key: ownKey, tlsPort: this.tlsPort }
   }
 
-  private ownedJoined(id: string, name: string, key: PublicJwk): void {
-    this.ctx.get('log')?.write('info', 'link.approved', { data: { id, fingerprint: nodeFingerprint(key), approvedBy: this.permissionGiver() } })
+  private ownedJoined(id: string, name: string, key: PublicJwk, askedBy?: { id: string; name: string }): void {
+    this.ctx.get('log')?.write('info', 'link.approved', { data: { id, fingerprint: nodeFingerprint(key), approvedBy: this.permissionGiver(),
+      ...(askedBy === undefined ? {} : { askedBy: { id: askedBy.id, name: cleanComputerName(askedBy.name) || 'A linked computer' } }) } })
     this.ctx.emit('link/joined', { type: 'link/joined', id, name })
   }
 
@@ -1200,18 +1309,26 @@ export class RemoteAccess {
     if ((device.introduced === true || grant !== undefined) && grant !== device.id) return false
     if (!ownComputerLink(device.permission)) return false
     this.freshOwned.delete(device.id)
-    this.revoke(device.id)
+    // Taken back before it connected. The end notice stays: the computer may have kept the link after all, as when the
+    // answer to the one that asked was lost, and the notice tells it to drop the link. The person's answer still stands.
+    this.revoke(device.id, true)
     return true
   }
 
-  private removeDevice(deviceId: string, ended?: string): RemoteStatus {
+  /**
+   * @param keepIntroduction - keep the person's answer about that computer, as when a grant that never connected is
+   *   taken back. Otherwise linking it again for another computer asks the person again.
+   */
+  private removeDevice(deviceId: string, ended?: string, keepIntroduction = false): RemoteStatus {
     this.freshOwned.delete(deviceId)
+    this.ownedJoins.delete(deviceId)
     this.agentCalls.delete(deviceId)
     this.keyMismatches.delete(deviceId)
     const devices = this.devices()
     const removed = devices.find(device => device.id === deviceId)
     const grant = removed?.permission
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
+    if (!keepIntroduction && removed?.nodeId !== undefined) this.forgetIntroduction(removed.key)
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
     if (removed?.mcp === true) {
@@ -1745,6 +1862,8 @@ export class RemoteAccess {
     const connectedAt = Date.now()
     if (device !== undefined && device.nodeId === undefined) this.deviceUse.set(deviceId, { at: connectedAt, savedAt: connectedAt })
     this.freshOwned.delete(deviceId)
+    const joined = this.ownedJoins.get(deviceId)
+    this.ownedJoins.delete(deviceId)
     const heard = (): void => { if (device?.nodeId !== undefined) this.computerLastHeard.set(deviceId, Date.now()) }
     heard()
     // A computer let in by the account just connected: is it still in the account?
@@ -1774,7 +1893,8 @@ export class RemoteAccess {
     const peer = linked?.nodeId
     const connection = peer === undefined ? undefined : new AbortController()
     const reachSignal = connection === undefined ? undefined : AbortSignal.any([connection.signal, this.reachLifetime.signal])
-    if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
+    if (peer !== undefined && joined !== undefined) joined()
+    else if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
     let bootstrapBytes = linked?.permission === undefined ? 0 : this.sendPermissionEnd(client, linked.permission)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
@@ -1863,6 +1983,7 @@ export class RemoteAccess {
     const enqueuePayload = (payload: unknown, options?: EventOptions): void => enqueue(() => JSON.stringify(payload), options)
     let grant = linked?.permission
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
+      if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
       if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
@@ -2033,6 +2154,8 @@ export class RemoteAccess {
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
+      // Before the full-share shortcut below: these never reach a linked computer.
+      if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return
       // Keep the latest copy for any relayed board still waiting to be built into a frame.
       if (event.type === 'node/event' && event.event.type === 'tasks') {
         const key = snapshotKey(event)!
@@ -2078,7 +2201,7 @@ export class RemoteAccess {
         client.close(4401, 'Pairing expired')
         return
       }
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; reachProgress?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -2150,7 +2273,7 @@ export class RemoteAccess {
           send({ id, error: 'Unlock this computer’s key before linking.' })
           return
         }
-        void nodes.ownedRequest(ownedMethod, values, caller.account !== undefined)
+        void nodes.ownedRequest(ownedMethod, values, caller.account !== undefined, { id: peer, name: caller.name })
           .then(result => send({ id, result: result ?? null }), (error: unknown) => {
             this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
             send({ id, error: error instanceof Error ? error.message : String(error) })
@@ -2202,8 +2325,13 @@ export class RemoteAccess {
       if (peer === undefined) this.usedDevice(deviceId)
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       const invoke = () => timed(`remote.call.${method}`, () => handler(...values))
+      const progress = message.reachProgress === true ? () => send({ reachWaiting: id }) : undefined
       Promise.resolve()
-        .then(() => reachSignal === undefined ? invoke() : this.linkCallSignal.run(reachSignal, invoke))
+        .then(() => {
+          if (reachSignal !== undefined) return this.linkCallContext.run({ signal: reachSignal, progress }, invoke)
+          if (method === 'nodes.call' && (progress !== undefined || mcpDevice)) return linkedReachProgress.run(progress ?? false, invoke)
+          return invoke()
+        })
         .then(result => {
           if (peer === undefined) return result
           if (client.readyState !== client.OPEN) return undefined

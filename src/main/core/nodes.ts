@@ -18,6 +18,8 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
+import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
@@ -31,6 +33,7 @@ import { computerName } from './computer'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
+import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
 import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
@@ -72,6 +75,10 @@ export interface NodesConfig {
   linksReady?: Promise<void> | undefined
   /** Reconnect pauses, for tests. */
   link?: LinkOptions
+  /** How often the links between the person's own computers are checked; 15 seconds unless a test says. */
+  ownedCheckMs?: number
+  /** False: those links are checked only when asked, never by themselves. For tests that need one order of events. */
+  ownedChecks?: false
 }
 
 /** The port PerkOS Runtime serves other devices on. */
@@ -99,9 +106,9 @@ interface PendingSendBack {
 const sendBackPayload = (taskId: string, note: string, asking: Asking): string => tokenHash(JSON.stringify([taskId, note, asking]))
 /**
  * Events that belong to the other computer's own window, never forwarded from it. A computer on an older version
- * still sends what its terminals print: it stops here.
+ * still sends what its terminals print: it stops here, and so do the privacy labels it sent before it stopped.
  */
-const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit'])
+const NOT_FORWARDED = new Set(['nodes', 'node/event', 'node/reset', 'remote', 'terminal/data', 'terminal/exit', 'knowledge/privacy'])
 
 /** Why a link made by the account was closed. */
 export type LinkClosed = 'taken-out' | 'signed-out' | 'peer-ended'
@@ -187,6 +194,32 @@ export function nodeAddress(address: string): string {
 /** Words for an error from a call. */
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
+/**
+ * The addresses this computer may dial for another of the person's computers: each on this network or on the private
+ * network the links use. A name counts only when every address it has does, and it is dialed at the first of them.
+ * @param candidates - addresses as the asking computer gave them.
+ * @returns the ones to try, without repeats.
+ */
+async function nearbyAddresses(candidates: unknown[]): Promise<string[]> {
+  const found = await Promise.all(candidates.map(async candidate => {
+    let url: URL
+    try {
+      url = new URL(nodeAddress(typeof candidate === 'string' ? candidate : ''))
+    } catch {
+      return undefined
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, '')
+    if (isIP(host) !== 0) return nearby(host) ? url.origin : undefined
+    // Silent: a name that does not resolve is not dialed, like one that leads outside.
+    const resolved = await lookup(host, { all: true }).catch(() => [])
+    const first = resolved[0]
+    if (first === undefined || !resolved.every(each => nearby(each.address))) return undefined
+    url.hostname = first.family === 6 ? `[${first.address}]` : first.address
+    return url.origin
+  }))
+  return [...new Set(found.filter((address): address is string => address !== undefined))]
+}
+
 /** What a computer answers when it lets this one in. */
 interface Admitted { permission?: LinkPermission; token?: unknown; key?: unknown; node?: { id?: unknown; name?: unknown }; error?: unknown }
 
@@ -220,16 +253,26 @@ export interface OwnedPeer {
 }
 
 export const OWNED_REQUEST = 'link/owned-request'
-export const OWNED_METHODS = ['nodes.ownedPeers', 'nodes.grantOwned', 'nodes.acceptOwned', 'nodes.dropOwned'] as const
+export const OWNED_METHODS = ['nodes.ownedPeers', 'nodes.grantOwned', 'nodes.acceptOwned', 'nodes.dropOwned', 'nodes.ownedAnswered'] as const
 type OwnedMethod = typeof OWNED_METHODS[number]
 export type OwnedCall = (method: OwnedMethod, args: unknown[]) => Promise<unknown>
-type OwnedOptions = { automatic?: true; certificate?: unknown; tlsPort?: number }
+/** `probe`: only ask whether the person here approved the computer, before the other one grants anything. */
+type OwnedOptions = { automatic?: true; certificate?: unknown; tlsPort?: number; probe?: true }
+/** How long the computers wait for a person before introducing a pair again, unless the person's answer comes first. */
+const INTRODUCTION_BACKOFF_MS = 600_000
+/**
+ * What a computer says in its `nodes.ownedPeers` report when it asks its person before linking a computer another one
+ * introduces. An older computer says nothing: it is never asked to let one in, and it is not asked before it dials.
+ */
+export const OWNED_INTRODUCTIONS = 1
+const pairOf = (left: string, right: string): string => [left, right].sort((a, b) => a.localeCompare(b)).join('/')
 type ComputerName = { id: string; name: string }
 type OwnedPair = { computers: [ComputerName, ComputerName]; unconfirmed?: true }
 interface OwnedReport {
   peers: ComputerName[]
   urls: string[]
   port?: number
+  introductions?: number
 }
 type OwnedRequest = { type: typeof OWNED_REQUEST; id: string; method: OwnedMethod; args: unknown[] }
 
@@ -240,8 +283,12 @@ export const ownedListeners = new WeakMap<Context, {
   urls(): string[]
   port(): number | undefined
   call(id: string): OwnedCall | undefined
-  grant(args: unknown[], automatic?: OwnedOptions, accountRequired?: boolean): Promise<unknown>
+  grant(args: unknown[], automatic: OwnedOptions | undefined, accountRequired: boolean, from: ComputerName): Promise<unknown>
   drop(id: unknown, grant: unknown): boolean
+  /** Ask the person at this window about a computer `from` introduces; throws until they approved it. */
+  introduce(from: ComputerName, newcomer: ComputerName & { key: PublicJwk }, permission: LinkPermission, address: string): void
+  /** Forget the person's answer about that computer: its link here ended. */
+  forget(key: PublicJwk | undefined): void
 }>()
 
 /** The fixed "One of my computers" grant, when a payload is exactly that and nothing was added. */
@@ -408,6 +455,8 @@ export class Nodes extends Service {
   private repairOwned = false
   private readonly pairingOwned = new Set<string>()
   private readonly waitingOwned = new Set<string>()
+  /** Pairs waiting for a person's answer, and until when they are not introduced again. */
+  private readonly introductionWaits = new Map<string, number>()
   private readonly ownedReports = new Map<string, OwnedReport>()
   private missingOwnedLinks: OwnedPair[] = []
 
@@ -465,7 +514,7 @@ export class Nodes extends Service {
         void this.deliverLinkEnds()
         retry = setInterval(() => void this.deliverLinkEnds(), this.config.link?.retryMaxMs ?? 15_000).unref()
       }
-      const check = setInterval(() => this.checkOwnedLinks(), 15_000).unref()
+      const check = setInterval(() => this.checkOwnedLinks(), this.config.ownedCheckMs ?? 15_000).unref()
       if (this.config.linksReady === undefined) start()
       else void this.config.linksReady.then(start)
       return () => {
@@ -712,8 +761,12 @@ export class Nodes extends Service {
   }
 
   /** On startup and reconnect, check the pairs that can be introduced over this computer's own links. */
-  checkOwnedLinks(repair = false): void {
-    if (!this.ownedActive) return
+  /**
+   * @param repair - also introduce the missing pairs not tried yet.
+   * @param asked - someone asked for this check: it runs even when the checks do not run by themselves.
+   */
+  checkOwnedLinks(repair = false, asked = false): void {
+    if (!this.ownedActive || (this.config.ownedChecks === false && !asked)) return
     this.repairOwned ||= repair
     if (this.ownedRunning) {
       this.ownedAgain = true
@@ -730,7 +783,7 @@ export class Nodes extends Service {
         this.ownedRunning = false
         if (this.ownedAgain) {
           this.ownedAgain = false
-          this.checkOwnedLinks()
+          this.checkOwnedLinks(false, true)
         }
       })
     }, 400).unref()
@@ -787,11 +840,18 @@ export class Nodes extends Service {
     }
     const missingDirect = new Set(missing.flatMap(({ computers: [left, right] }) =>
       direct.has(left.id) && direct.has(right.id) ? [`${left.id}/${right.id}`] : []))
-    for (const id of this.waitingOwned) if (!missingDirect.has(id)) this.waitingOwned.delete(id)
+    for (const id of this.waitingOwned) {
+      if (missingDirect.has(id)) continue
+      this.waitingOwned.delete(id)
+      this.introductionWaits.delete(id)
+    }
     for (const { computers: [left, right] } of missing) {
       const pair = `${left.id}/${right.id}`
       if (!missingDirect.has(pair) || (!repair && !this.waitingOwned.has(pair))) continue
       this.waitingOwned.add(pair)
+      // Asked already: nothing more until the person answers, or the wait is over.
+      if ((this.introductionWaits.get(pair) ?? 0) > Date.now()) continue
+      this.introductionWaits.delete(pair)
       const a = direct.get(left.id)
       const b = direct.get(right.id)
       const callA = calls.get(left.id)
@@ -807,10 +867,20 @@ export class Nodes extends Service {
       for (const { joiner, host, dial, admit, addresses } of directions) {
         if (addresses.length === 0 || !this.ownedActive) continue
         try {
-          await this.makeOwnedLink(joiner, host, dial, admit, { addresses, account: a.byAccount || b.byAccount })
+          await this.makeOwnedLink(joiner, host, dial, admit, { addresses, account: a.byAccount || b.byAccount,
+            reports: { joiner: joiner === a ? reportA : reportB, host: host === a ? reportA : reportB } })
           this.waitingOwned.delete(pair)
+          this.introductionWaits.delete(pair)
           break
         } catch (error) {
+          // Declined at either computer: the pair is not introduced again until a repair asks once more.
+          if (error instanceof IntroductionDeclined) {
+            this.waitingOwned.delete(pair)
+            this.introductionWaits.delete(pair)
+            break
+          }
+          // The other direction still runs: it asks the other computer's person, so both can answer at once.
+          if (error instanceof IntroductionWaits) this.introductionWaits.set(pair, Date.now() + INTRODUCTION_BACKOFF_MS)
           this.ctx.get('log')?.write('info', 'node.check-failed', { data: { left: joiner.id, right: host.id, reason: reasonOf(error) } })
         }
       }
@@ -833,21 +903,31 @@ export class Nodes extends Service {
     return peer.deviceId
   }
 
-  /** Only the fixed pairing operations can travel in either direction on an own-computer socket. */
-  async ownedRequest(method: OwnedMethod, args: unknown[], accountRequired: boolean): Promise<unknown> {
+  /**
+   * Only the fixed pairing operations can travel in either direction on an own-computer socket.
+   * @param from - the linked computer that asks: letting a third computer in, or dialing one, waits for the person
+   *   here to approve it once, and the journal names this computer.
+   */
+  async ownedRequest(method: OwnedMethod, args: unknown[], accountRequired: boolean, from: ComputerName): Promise<unknown> {
     const listener = ownedListeners.get(this.ctx.root)
     if (method === 'nodes.ownedPeers') {
       if (args[0] === true) return (await this.ctx.get('account')?.linking(true))?.certificate
       return { peers: this.ownedPeers().map(({ id, name }) => ({ id, name })),
-        urls: listener?.urls() ?? [], port: listener?.port() }
+        urls: listener?.urls() ?? [], port: listener?.port(), introductions: OWNED_INTRODUCTIONS }
     }
     if (method === 'nodes.dropOwned') return listener?.drop(args[0], args[1])
+    if (method === 'nodes.ownedAnswered') {
+      // The person at that computer answered about this one: introduce the pair again now.
+      if (typeof args[0] === 'string' && this.introductionWaits.delete(pairOf(from.id, args[0]))) this.checkOwnedLinks()
+      return true
+    }
     const options = args[method === 'nodes.grantOwned' ? 3 : 5] as OwnedOptions | undefined
+    if (method === 'nodes.acceptOwned' && options?.probe === true) return this.probeOwnedLink(args[0], args[1], args[2], from)
     if (method === 'nodes.grantOwned') {
       if (listener === undefined) throw new Error('Turn on access in Settings, Devices first.')
-      return listener.grant(args, options, accountRequired)
+      return listener.grant(args, options, accountRequired, from)
     }
-    return this.acceptOwnedLink(args[0], args[1], args[2], args[3], args[4], options, accountRequired)
+    return this.acceptOwnedLink(args[0], args[1], args[2], args[3], args[4], options, accountRequired, from)
   }
 
   /** Start linking and return the number to read at the sharing computer. */
@@ -1076,7 +1156,7 @@ export class Nodes extends Service {
   }
 
   private async makeOwnedLink(joiner: OwnedPeer, host: OwnedPeer, joinerCall: OwnedCall, hostCall: OwnedCall,
-    automatic?: { addresses: string[]; account: boolean }): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
+    automatic?: { addresses: string[]; account: boolean; reports: { joiner: OwnedReport; host: OwnedReport } }): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
     const pair = [joiner.id, host.id].sort().join('/')
     if (this.pairingOwned.has(pair)) throw new Error('These computers are already being linked.')
     this.pairingOwned.add(pair)
@@ -1086,19 +1166,34 @@ export class Nodes extends Service {
       if (automatic?.account === true && (typeof joinerCertificate !== 'string' || typeof hostCertificate !== 'string')) {
         throw new Error('Both computers must still belong to the same PerkOS Cloud account.')
       }
+      // What each says it does; the manual path asks now. A computer that cannot answer is not linked this way.
+      const reports = automatic?.reports ?? {
+        joiner: await joinerCall('nodes.ownedPeers', []) as OwnedReport | undefined,
+        host: await hostCall('nodes.ownedPeers', []) as OwnedReport | undefined,
+      }
+      // An older host would let the joiner in without asking its person.
+      if (reports.host?.introductions !== OWNED_INTRODUCTIONS) throw new Error(`Update ${host.name}, then link again.`)
+      // The joiner's person answers first: the host lets nothing in that the joiner would then refuse. An older joiner
+      // asks no one before it dials; the host's person still decides.
+      if (reports.joiner?.introductions === OWNED_INTRODUCTIONS) {
+        await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, { id: host.id, name: host.name }, host.key, null, null, { probe: true }])
+          .catch((error: unknown) => { throw introductionError(error) })
+      }
       const hostOptions = automatic === undefined ? [] : [{ automatic: true, certificate: joinerCertificate }]
-      const granted = await hostCall('nodes.grantOwned', [joiner.id, joiner.name, joiner.key, ...hostOptions]) as
+      const granted = await hostCall('nodes.grantOwned', [joiner.id, joiner.name, joiner.key, ...hostOptions])
+        .catch((error: unknown) => { throw introductionError(error) }) as
         { token?: unknown; permission?: unknown; node?: unknown; key?: unknown; deviceId?: unknown; tlsPort?: unknown } | undefined
       try {
         const permission = ownLinkPermission(granted?.permission)
         if (permission === undefined || typeof granted?.token !== 'string') throw new Error(LINK_GUEST)
-        if (automatic !== undefined) {
-          const key = publicJwk(granted.key)
-          if (host.key === undefined || key === undefined || thumbprintOf(key) !== thumbprintOf(host.key)
-            || (granted.node as { id?: unknown } | undefined)?.id !== host.id || !validTlsPort(granted.tlsPort)) throw new Error(KEY_CHANGED)
-        }
-        const options = automatic === undefined ? [] : [{ automatic: true, certificate: hostCertificate, tlsPort: granted.tlsPort }]
-        await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, granted.node, granted.key, granted.token, permission, ...options])
+        // The joiner dials the encrypted port from its first connection.
+        if (!validTlsPort(granted.tlsPort)) throw new Error(`${host.name} runs an older PerkOS Runtime. Update it, then link again.`)
+        const key = publicJwk(granted.key)
+        if (host.key === undefined || key === undefined || thumbprintOf(key) !== thumbprintOf(host.key)
+          || (granted.node as { id?: unknown } | undefined)?.id !== host.id) throw new Error(KEY_CHANGED)
+        const options = { ...(automatic === undefined ? {} : { automatic: true, certificate: hostCertificate }), tlsPort: granted.tlsPort }
+        await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, granted.node, granted.key, granted.token, permission, options])
+          .catch((error: unknown) => { throw introductionError(error) })
         this.checkOwnedLinks()
         return { computers: [{ id: joiner.id, name: joiner.name }, { id: host.id, name: host.name }], permission }
       } catch (error) {
@@ -1130,6 +1225,40 @@ export class Nodes extends Service {
   }
 
   /**
+   * Whether the person here approved linking with a computer another of their computers introduces, asked before
+   * that computer lets this one in. Nothing is dialed and nothing is kept.
+   * @throws while the person has not answered, once they declined, or when no address may be dialed.
+   */
+  private async probeOwnedLink(url: unknown, host: unknown, key: unknown, from: ComputerName): Promise<{ approved: true }> {
+    const offered = publicJwk(key)
+    const named = typeof host === 'object' && host !== null ? host as { id?: unknown; name?: unknown } : undefined
+    const id = named?.id
+    if (offered === undefined || typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id) || id === this.identity.id) {
+      throw new Error('That computer is not one this link can name.')
+    }
+    const name = typeof named?.name === 'string' && cleanComputerName(named.name) !== '' ? cleanComputerName(named.name) : 'A computer'
+    const candidates = await nearbyAddresses(Array.isArray(url) ? url.slice(0, 16) : [url])
+    if (candidates.length === 0) throw new Error(`${name} is not on this network or the private network your computers use. Nothing was dialed.`)
+    const listener = ownedListeners.get(this.ctx.root)
+    if (listener === undefined) throw new Error(`Open PerkOS Runtime on this computer to approve linking to ${name}.`)
+    const permission: LinkPermission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: Date.now(), givenBy: cleanComputerName(from.name) || 'A linked computer' }
+    listener.introduce(from, { id, name, key: offered }, permission, candidates[0]!)
+    return { approved: true }
+  }
+
+  /**
+   * The person here answered about a computer `asker` introduced: tell `asker`, so it links the pair now or stops.
+   * Best effort: without the word, it tries again when its wait is over.
+   */
+  introductionAnswered(asker: string, newcomer: string): void {
+    const peer = this.ownedPeers().find(each => each.id === asker)
+    const call = peer === undefined ? undefined : this.ownedCall(peer)
+    void call?.('nodes.ownedAnswered', [newcomer]).catch((error: unknown) => {
+      this.ctx.get('log')?.write('debug', 'node.check-failed', { msg: 'Could not tell a computer about an answer.', data: { reason: reasonOf(error) } })
+    })
+  }
+
+  /**
    * Keep a link another of this person's computers asked this one to open: its token, its key, and connect.
    * The grant has to be the fixed "One of my computers" permission. This computer shows the join and journals it.
    * @param url - the computer to dial, as this computer's introducer already reaches it.
@@ -1140,7 +1269,7 @@ export class Nodes extends Service {
    * @returns the new link, as `list` shows it.
    */
   async acceptOwnedLink(url: unknown, host: unknown, key: unknown, token: unknown, permission: unknown,
-    options?: OwnedOptions, accountRequired = false): Promise<NodeView> {
+    options?: OwnedOptions, accountRequired = false, from?: ComputerName): Promise<NodeView> {
     const offered = publicJwk(key)
     if (offered === undefined) throw new Error('That computer has no key yet. Link it again from this computer.')
     const named = typeof host === 'object' && host !== null ? host as { id?: unknown; name?: unknown } : undefined
@@ -1153,20 +1282,24 @@ export class Nodes extends Service {
     const name = typeof named?.name === 'string' && cleanComputerName(named.name) !== '' ? cleanComputerName(named.name) : 'A computer'
     const automatic = options?.automatic === true
     const tlsPort = options?.tlsPort
+    // Encrypted from the first connection, and only to this network or the private network the links use.
+    if (!validTlsPort(tlsPort)) throw new Error('The encrypted link address is missing.')
+    const candidates = await nearbyAddresses(Array.isArray(url) ? url.slice(0, 16) : [url])
+    if (candidates.length === 0) throw new Error(`${name} is not on this network or the private network your computers use. Nothing was dialed.`)
+    const linked = (): boolean => this.hasOutgoingLink(id) || ownedListeners.get(this.ctx.root)?.has(id) === true
+    if (automatic && linked()) throw new Error('These computers already have a link.')
+    if (from !== undefined) {
+      const listener = ownedListeners.get(this.ctx.root)
+      if (listener === undefined) throw new Error(`Open PerkOS Runtime on this computer to approve linking to ${name}.`)
+      listener.introduce(from, { id, name, key: offered }, grant, candidates[0]!)
+    }
     const accountId = automatic && (accountRequired || options.certificate !== undefined)
       ? await this.ownedAccountId(id, offered, options.certificate) : undefined
-    let address: string
-    if (automatic) {
-      if (!validTlsPort(tlsPort) || !Array.isArray(url)) throw new Error('The encrypted link address is missing.')
-      address = await Promise.any(url.slice(0, 16).map(async candidate => {
-        const address = nodeAddress(typeof candidate === 'string' ? candidate : '')
-        if (await discoverTls(address, offered) !== tlsPort) throw new Error('The encrypted link address changed.')
-        return address
-      })).catch((cause: unknown) => { throw new Error(`Could not reach ${name} on its encrypted link address.`, { cause }) })
-      if (this.hasOutgoingLink(id) || ownedListeners.get(this.ctx.root)?.has(id)) throw new Error('These computers already have a link.')
-    } else {
-      address = nodeAddress(typeof url === 'string' ? url : '')
-    }
+    const address = await Promise.any(candidates.map(async address => {
+      if (await discoverTls(address, offered) !== tlsPort) throw new Error('The encrypted link address changed.')
+      return address
+    })).catch((cause: unknown) => { throw new Error(`Could not reach ${name} on its encrypted link address.`, { cause }) })
+    if (automatic && linked()) throw new Error('These computers already have a link.')
     const before = this.linked().find(each => each.id === id)
     if (before?.key !== undefined && !this.sameKey(id, before.key, offered)) {
       this.refuseKey(id)
@@ -1186,9 +1319,9 @@ export class Nodes extends Service {
         id, name, url: address, grant: grantId(tokenHash(token)), linkedAt: before?.linkedAt ?? Date.now(),
         ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }),
         share: before?.share, joinNotices: before?.joinNotices, permission: grant, key: offered,
-        ...(automatic || before?.tlsRequired === true ? { tlsRequired: true as const } : {}),
+        tlsRequired: true,
         ...(accountId === undefined ? {} : { account: { deviceId: accountId, checkedAt: Date.now() } }),
-        tlsPort: automatic ? tlsPort : before?.tlsPort, encrypted: before?.encrypted,
+        tlsPort, encrypted: before?.encrypted,
       }])
     } finally {
       this.adopting.delete(id)
@@ -1200,7 +1333,8 @@ export class Nodes extends Service {
     this.connect(id, address, token)
     this.changed()
     this.ctx.get('log')?.write('info', 'link.approved', {
-      data: { id, fingerprint: nodeFingerprint(offered), approvedBy: this.ctx.get('profile')?.get().name ?? 'This computer’s person' },
+      data: { id, fingerprint: nodeFingerprint(offered), approvedBy: this.ctx.get('profile')?.get().name ?? 'This computer’s person',
+        ...(from === undefined ? {} : { askedBy: { id: from.id, name: cleanComputerName(from.name) || 'A linked computer' } }) },
     })
     this.ctx.emit('link/joined', { type: 'link/joined', id, name })
     const view = this.list().find(each => each.id === id)
@@ -1264,6 +1398,8 @@ export class Nodes extends Service {
   }
 
   private removeLink(nodeId: string): void {
+    // Linking it again for another computer asks the person here again.
+    ownedListeners.get(this.ctx.root)?.forget(this.linked().find(each => each.id === nodeId)?.key)
     for (const item of this.taskCalls(nodeId)) {
       if (item.error === undefined) this.finishTaskCall(nodeId, item, 'The link to that computer was closed.')
     }
@@ -1911,7 +2047,7 @@ export class Nodes extends Service {
           })
         })
       }
-      void this.ownedRequest(event.method, event.args, node.account !== undefined)
+      void this.ownedRequest(event.method, event.args, node.account !== undefined, { id: nodeId, name: node.name })
         .then(result => reply(result), (error: unknown) => reply(undefined, reasonOf(error)))
       return
     }

@@ -15,7 +15,9 @@
  * person decides. A later write that saw the current value settles it.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { accessSync, constants, statfsSync, statSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { nextOwnerCounter, staleTaskWrite, TASK_LEASE } from '../../shared/routing'
@@ -23,6 +25,7 @@ import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
 import { timed } from './perf'
+import { systemTempRoot } from './run-temp'
 import type { BoardChange } from './board-queue'
 
 declare module '@deepseek-ai/cordis' {
@@ -63,6 +66,12 @@ export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'> & 
   opId?: string
 }
 export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
+/** A change kept out of the state because its author may not write that field. */
+export type RefusedChange = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
+const refusedChange = ({ entity, entityId, field, node }: OpMetadata): RefusedChange => ({ entity, entityId, field, node })
+interface RefusedTotal { entity: string; field: string; author: string; count: number; entityIds: string[] }
+/** Most entity ids one journal line of refused changes names. */
+const REFUSED_IDS = 10
 interface ChangedTimes {
   entity: string
   field?: string
@@ -82,6 +91,56 @@ const COMPACT_CHUNK = 5_000
 const VACUUM_PAGES = 2_048
 /** Largest file rewritten in one go to switch it to incremental vacuum; a larger one keeps reusing its free pages. */
 const VACUUM_LIMIT_BYTES = 512 * 1024 * 1024
+/** Least room left on the database's disk after a full rewrite: this much, or 5% of the disk if that is more. */
+const VACUUM_MARGIN_BYTES = 256 * 1024 * 1024
+const VACUUM_MARGIN_SHARE = 0.05
+
+/** Free and total bytes of the disk a folder is on. */
+export interface DiskSpace { freeBytes: number; totalBytes: number }
+
+/** The disk a folder is on, or undefined when it cannot be read. Linux counts blocks in `frsize` units. */
+function diskSpace(folder: string): DiskSpace | undefined {
+  try {
+    const volume = statfsSync(folder)
+    const block = volume.frsize || volume.bsize
+    return { freeBytes: volume.bavail * block, totalBytes: volume.blocks * block }
+  } catch {
+    // Silent: unknown free space skips the rewrite, which is what the caller is told.
+    return undefined
+  }
+}
+
+/** Bytes the database file and its write-ahead log take on disk; a missing log counts as empty. */
+function fileBytes(file: string): number {
+  return [file, `${file}-wal`].reduce((sum, path) => {
+    try {
+      return sum + statSync(path).size
+    } catch {
+      // Silent: the log is absent after a clean close.
+      return sum
+    }
+  }, 0)
+}
+
+/**
+ * The folder SQLite writes a rewrite's temporary copy to with `temp_store = FILE`: on Unix the first usable of
+ * SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp, /tmp and the current folder. It can be another disk, or memory.
+ */
+export function sqliteTempFolder(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (process.platform === 'win32') return systemTempRoot()
+  for (const folder of [env.SQLITE_TMPDIR, env.TMPDIR, '/var/tmp', '/usr/tmp', '/tmp', '.']) {
+    if (!folder) continue
+    try {
+      if (!statSync(folder).isDirectory()) continue
+      accessSync(folder, constants.W_OK | constants.X_OK)
+      return resolve(folder)
+    } catch {
+      // Silent: SQLite also passes over a folder it cannot use.
+      continue
+    }
+  }
+  return undefined
+}
 export const CHECKPOINT_SYNC = 'checkpoint-v1'
 
 /**
@@ -108,7 +167,7 @@ const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
-  'untrustedMarker', 'unauthorizedField',
+  'untrustedMarker', 'notShared', 'unauthorizedField',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -120,7 +179,7 @@ export interface ApplyReport {
   known: number
   /** A prerequisite change is missing; these come again in a later sync. */
   waiting: number
-  /** Invalid, unauthorized, or out of date. */
+  /** Unauthorized, malformed, unauthenticated, claiming to come from this node, or out of date. */
   refused: number
   refusedBy?: RefusalCounts
   conflicts: number
@@ -259,7 +318,12 @@ export function cleanVector(value: unknown): Vector {
 
 export const TASK_OWNERSHIP = 'ownership'
 
-/** Writers of protected fields in a project's shared log. */
+/**
+ * Writers of protected fields in a project's shared log. The task's copies of the verdict (`reviewApproval`,
+ * `approvedHead`, `reviewedBy`, `reviewedOn`, `reviewedAt`, `mergeApproval`, `dispatchState`) are not listed:
+ * the merger computer clears them when the merged work no longer matches the review, and the router clears
+ * `reviewApproval`, `approvedHead` and `dispatchState` when it moves a task.
+ */
 const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
@@ -273,8 +337,10 @@ const FIELD_WRITERS = {
   ]),
 }
 
-/** Assignment also clears these values when moving a build to a different computer. */
+/** Assignment also clears these values when moving a build to a different computer or agent. */
 const ASSIGNMENT_RESETS = new Set(['attempt', 'diffBase', 'diffStart', 'error', 'pr', 'worktree', TASK_LEASE])
+/** Most fields one task write looks back over for its assignment. */
+const ONE_WRITE = 128
 
 interface TaskEpoch {
   counter: number
@@ -310,6 +376,9 @@ export class OpLog {
   private readonly insertSignature?: StatementSync
   private readonly insertRefusal?: StatementSync
   private readonly hasRefusals: boolean
+  private readonly refusedRequest?: StatementSync
+  private readonly firstCreated: StatementSync
+  private readonly authorChange: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
@@ -362,6 +431,10 @@ export class OpLog {
       this.insertRefusal = database.prepare('INSERT OR IGNORE INTO op_refusals VALUES (?, ?)')
     }
     this.hasRefusals = !readOnly || database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_refusals' AND type = 'table'").get() !== undefined
+    if (this.hasRefusals) {
+      this.refusedRequest = database.prepare(`SELECT 1 FROM op_refusals r JOIN ${this.historyTable} o ON o.id = r.op
+        WHERE r.scope = ? AND o.entity = 'review' AND o.entity_id = ? AND o.field IN ('taskId', 'nodeId') LIMIT 1`)
+    }
     const signature = signed ? ', proof.signature' : ''
     const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
     // Filter before LIMIT so relayed legacy history cannot fill a push page.
@@ -403,6 +476,11 @@ export class OpLog {
     this.operation = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE id = ? AND value IS NOT NULL AND ${this.accepted('o')}`)
     this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
       AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq`)
+    // The task's first change, which a later change written over it cannot replace. Tasks from before
+    // creation times were shared have no `createdAt`.
+    this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
+      AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
+    this.authorChange = database.prepare(`SELECT entity, entity_id, field, lamport FROM ${this.historyTable} WHERE scope = ? AND node = ? AND seq = ?`)
     if (this.hasCheckpoints || this.hasRefusals) {
       this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
     }
@@ -541,10 +619,43 @@ export class OpLog {
     return cutoff === undefined || op.seq <= (Object.hasOwn(cutoff, op.node) ? cutoff[op.node]! : 0)
   }
 
+  /**
+   * The computer a task's claim names or, for a task nobody claimed, the one that made its first change. A later
+   * rewrite of `createdAt` does not name it: any linked computer may write that.
+   */
   private taskOwner(scope: string, id: string): string | undefined {
-    const owner = this.current(scope, 'task', id, 'ownerNode')
-    const node: unknown = owner && JSON.parse(owner.value)
-    return isName(node) ? node : this.creatorOf(scope, 'task', id)
+    return this.ownership(scope, id)?.claim.ownerNode ?? this.taskCreator(scope, id)
+  }
+
+  /**
+   * Builds from before ownership claims write a task's work without a claim, and move a task with a plain
+   * `ownerNode` change, which stays shown over an earlier claim. Such a write is taken from the computer the
+   * claim names (or the creator), and from the one a plain move gave the task to.
+   */
+  private writesWithoutClaim(scope: string, id: string, node: string): boolean {
+    if (this.taskOwner(scope, id) === node) return true
+    const shown = this.current(scope, 'task', id, 'ownerNode')
+    if (shown === undefined || taskWrite(shown.op) || JSON.parse(shown.value) !== node) return false
+    // A claim shows its owner under its own id; only a plain `ownerNode` change is a move by an earlier build.
+    return (this.operation.get(shown.op) as OpRow | undefined)?.field === 'ownerNode'
+  }
+
+  private taskCreator(scope: string, id: string): string | undefined {
+    return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
+  }
+
+  /**
+   * Whether `op` belongs to a write by its author that first changed the task's agent or computer, after
+   * that author saw the value `op` clears: the changes of one write have consecutive sequence numbers.
+   */
+  private clearsAfterAssignment(op: OpMetadata): boolean {
+    const previous = this.current(op.scope, op.entity, op.entityId, op.field)
+    for (let seq = op.seq - 1; seq > 0 && seq >= op.seq - ONE_WRITE; seq--) {
+      const row = this.authorChange.get(op.scope, op.node, seq) as Pick<OpRow, 'entity' | 'entity_id' | 'field' | 'lamport'> | undefined
+      if (row?.entity !== op.entity || row.entity_id !== op.entityId) return false
+      if (row.field === 'agentId' || row.field === 'ownerNode') return previous === undefined || previous.lamport < row.lamport
+    }
+    return false
   }
 
   private fieldWriter(op: OpMetadata, json: string): 'allowed' | 'refused' | 'waiting' {
@@ -552,18 +663,25 @@ export class OpLog {
     if (!scope.startsWith('project:')) return 'allowed'
     if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
       const write = taskWrite(op.id)
-      const row = write && this.operation.get(write.claimId) as OpRow | undefined
+      if (!write) {
+        if (this.writesWithoutClaim(scope, entityId, node)) return 'allowed'
+        return json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op) ? 'allowed' : 'refused'
+      }
+      const row = this.operation.get(write.claimId) as OpRow | undefined
       const claim = row?.scope === scope && row.entity === 'task' && row.entity_id === entityId && row.field === TASK_OWNERSHIP
         ? readTaskOwnership(JSON.parse(row.value)) : undefined
-      if (write && claim?.counter !== write.counter) return 'refused'
-      const owner = claim ? claim.ownerNode ?? this.creatorOf(scope, 'task', entityId) : this.taskOwner(scope, entityId)
+      if (claim?.counter !== write.counter) return 'refused'
+      const owner = claim.ownerNode ?? this.taskCreator(scope, entityId)
       if (owner === node) return 'allowed'
+      // A first claim saw no earlier claim and records no vector.
       if (row?.node === node && claim && json === 'null' && ASSIGNMENT_RESETS.has(field)
-        && sequence(claim.seen, node) + 1 === row.seq) {
+        && (row.base === null || sequence(claim.seen, node) + 1 === row.seq)) {
         // The assignment may clear the previous owner's values before the new owner writes them.
         const previous = this.current(scope, entity, entityId, field)
         if (previous === undefined || previous.lamport < row.lamport) return 'allowed'
       }
+      // Giving the task to another agent on the same computer makes no new claim, but clears the same values.
+      if (json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op)) return 'allowed'
       return 'refused'
     }
     if (entity !== 'review') return 'allowed'
@@ -576,7 +694,7 @@ export class OpLog {
       }
       const taskId: unknown = JSON.parse(json)
       if (!isName(taskId) || (request && (request.value !== json || request.node !== node))) return 'refused'
-      if (node === this.taskOwner(scope, taskId)) return 'allowed'
+      if (this.writesWithoutClaim(scope, taskId, node)) return 'allowed'
       // A request accepted before a handoff still belongs to the task's former owner.
       for (const { ownerNode, cutoff } of this.taskEpochs(scope, taskId).values()) {
         if (ownerNode === node && cutoff !== undefined && op.seq <= sequence(cutoff, node)) return 'allowed'
@@ -584,7 +702,8 @@ export class OpLog {
       return 'refused'
     }
     const assigned = this.current(scope, entity, entityId, 'nodeId')
-    if (!request || !assigned) return 'waiting'
+    // A request refused here never arrives again: its verdict is refused rather than kept waiting.
+    if (!request || !assigned) return this.refusedRequest?.get(scope, entityId) === undefined ? 'waiting' : 'refused'
     const reviewer: unknown = assigned.node === request.node
       ? JSON.parse(assigned.value) : this.authored(scope, entity, entityId, request.node, 'summary').nodeId
     return reviewer === node ? 'allowed' : 'refused'
@@ -916,29 +1035,62 @@ export class OpLog {
    * vacuum, which takes one full rewrite; afterwards it frees a few pages at a time, yielding between steps.
    * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
    * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
-   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long.
-   * @returns how long the full rewrite took, when it ran, or the size of a file it skipped.
+   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long. Nor is
+   * one whose disk lacks room for twice its size plus a margin (256 MB or 5% of the disk, whichever is more),
+   * nor one whose size is not free in SQLite's temporary folder, nor one where either cannot be read.
+   * @param options.diskSpace - free and total space of the disk a folder is on; read with statfs when absent.
+   * @param options.tempFolder - where SQLite puts the temporary copy; found as SQLite finds it when absent.
+   * @returns how long the full rewrite took, when it ran, the size of a file it skipped and why (with
+   *   `tempFolder` when the room was missing there), or `stopped` when the computer got busy before the
+   *   free pages were all given back. A pass that ran to its end checkpoints the write-ahead log and says
+   *   how many bytes the file and its log shrank by; one the computer interrupted skips the checkpoint, which
+   *   can wait on other connections, and reports no `freedBytes`.
    */
-  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number } = {}):
-    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number }> {
+  async reclaim(options: {
+    rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number
+    diskSpace?: (folder: string) => DiskSpace | undefined; tempFolder?: string
+  } = {}): Promise<{
+    vacuumMs?: number; freedBytes?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; neededBytes?: number
+    tempFolder?: string; stopped?: true
+  }> {
     const rest = options.rest ?? pause
     const idle = options.idle ?? (() => true)
-    if (!idle()) return {}
+    if (!idle()) return { stopped: true }
     const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
+    const file = this.database.location() || undefined
+    const before = file === undefined ? 0 : fileBytes(file)
+    // In WAL mode the file only shrinks once a checkpoint copies the log back and truncates both.
+    const giveBack = <T extends object>(outcome: T): T & { freedBytes?: number } => {
+      this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      return file === undefined ? outcome : { ...outcome, freedBytes: Math.max(0, before - fileBytes(file)) }
+    }
     if (pragma('auto_vacuum') !== 2) {
+      if (file === undefined) return {}
       const bytes = pragma('page_count') * pragma('page_size')
       const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
       if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
-      const store = pragma('temp_store')
-      const started = performance.now()
-      this.database.exec('PRAGMA temp_store = FILE')
-      try {
-        this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
-        this.database.exec('VACUUM')
-      } finally {
-        this.database.exec(`PRAGMA temp_store = ${Number.isInteger(store) ? store : 0}`)
+      const space = options.diskSpace ?? diskSpace
+      // Beside the file the rewrite needs room for a copy of it and for the write-ahead log that grows as it copies.
+      const disk = space(dirname(file))
+      const neededBytes = 2 * bytes + Math.max(VACUUM_MARGIN_BYTES, Math.ceil((disk?.totalBytes ?? 0) * VACUUM_MARGIN_SHARE))
+      if (disk === undefined || disk.freeBytes < neededBytes) return { skippedBytes: bytes, freeBytes: disk?.freeBytes ?? 0, neededBytes }
+      // With temp_store = FILE the temporary copy goes to SQLite's temporary folder, which can be another disk.
+      const tempFolder = options.tempFolder ?? sqliteTempFolder()
+      const temp = tempFolder === undefined ? undefined : space(tempFolder)
+      if (tempFolder === undefined || temp === undefined || temp.freeBytes < bytes) {
+        return { skippedBytes: bytes, freeBytes: temp?.freeBytes ?? 0, neededBytes: bytes, ...(tempFolder === undefined ? {} : { tempFolder }) }
       }
-      return { vacuumMs: Math.round(performance.now() - started) }
+      // The rewrite holds the main thread, up to the busy timeout while another connection writes: ask once more.
+      if (!idle()) return { stopped: true }
+      // Changing temp_store drops the connection's temporary tables, including the knowledge search index.
+      const started = performance.now()
+      {
+        using rewrite = new DatabaseSync(file, { timeout: pragma('busy_timeout') })
+        rewrite.exec('PRAGMA temp_store = FILE; PRAGMA auto_vacuum = INCREMENTAL; VACUUM')
+      }
+      // Read the rewritten header so the live connection sees the new auto_vacuum mode.
+      pragma('main.schema_version')
+      return giveBack({ vacuumMs: Math.round(performance.now() - started) })
     }
     let left = pragma('freelist_count')
     while (left > 0) {
@@ -947,9 +1099,10 @@ export class OpLog {
       if (after >= left) break
       left = after
       await rest()
-      if (!idle()) break
+      // Busy: no checkpoint, which could hold the main thread; SQLite's own checkpoints catch up later.
+      if (!idle()) return after > 0 ? { stopped: true } : {}
     }
-    return {}
+    return giveBack({})
   }
 
   /**
@@ -1123,9 +1276,11 @@ export class OpLog {
    * @param recovering - the original ids and sequences eligible for startup recovery.
    * @param sender - the sending computer's authenticated link id, when syncing over a link.
    * @param markers - set for a checkpoint batch: who may vouch for its value-less markers.
+   * @param unauthorized - collects the changes refused because their author may not write the field.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string, markers?: MarkerSource): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string,
+    markers?: MarkerSource, unauthorized?: RefusedChange[]): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const refuse = (reason: RefusalReason, count = 1) => {
@@ -1177,6 +1332,7 @@ export class OpLog {
             this.insertRefusal!.run(op.id, scope)
             this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
             refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
           } else this.fill(op, json, report, touched)
           continue
         }
@@ -1234,6 +1390,7 @@ export class OpLog {
           if (writer === 'refused') {
             this.insertRefusal!.run(op.id, scope)
             refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
             return
           }
           if (write) {
@@ -1332,6 +1489,8 @@ export class Oplog extends Service {
   private readonly changedTimes = new Map<string, Map<string, ChangedTimes>>()
   private pendingWrites?: Map<string, ChangedField[]>
   private readonly kept = new Map<string, Map<string, unknown>>()
+  /** Open sync passes by scope and sender, with what they refused so far. */
+  private readonly passes = new Map<string, { depth: number; refused: Map<string, RefusedTotal> }>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
@@ -1525,14 +1684,21 @@ export class Oplog extends Service {
     }, dryRun, { idle })
     if (!dryRun && moved > 0) {
       try {
-        const { vacuumMs, skippedBytes, limitBytes } = await this.log.reclaim({ idle })
+        const { vacuumMs, freedBytes, skippedBytes, limitBytes, freeBytes, neededBytes, tempFolder } = await this.log.reclaim({ idle })
+        const mb = (bytes: number): number => Math.round(bytes / 1024 / 1024)
         if (vacuumMs !== undefined) {
-          this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
+          this.ctx.get('log')?.write('info', 'oplog.vacuumed', {
+            msg: `Gave ${mb(freedBytes ?? 0)} MB of compacted changes back to the disk in ${vacuumMs} ms`,
+            data: { durationMs: vacuumMs, ...(freedBytes === undefined ? {} : { freedBytes }) },
+          })
         }
         if (skippedBytes !== undefined) {
-          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', {
-            msg: `Kept the database file as it is: at ${Math.round(skippedBytes / 1024 / 1024)} MB, rewriting it would take too long; SQLite reuses the freed space`,
+          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', limitBytes !== undefined ? {
+            msg: `Kept the database file as it is: at ${mb(skippedBytes)} MB, rewriting it would take too long; SQLite reuses the freed space`,
             data: { bytes: skippedBytes, limitBytes },
+          } : {
+            msg: `Kept the database file as it is: rewriting its ${mb(skippedBytes)} MB needs ${mb(neededBytes ?? 0)} MB free ${tempFolder === undefined ? 'on its disk' : `in the temporary folder ${tempFolder}`}, and ${mb(freeBytes ?? 0)} MB is free; SQLite reuses the freed space`,
+            data: { bytes: skippedBytes, freeBytes, neededBytes, ...(tempFolder === undefined ? {} : { tempFolder }) },
           })
         }
       } catch (error) {
@@ -1541,6 +1707,15 @@ export class Oplog extends Service {
       }
     }
     return moved
+  }
+
+  /**
+   * Give free pages back to the disk even when no compaction moved anything: the housekeeping's weekly pass.
+   * Same limits as after a compaction: no full rewrite of a large file or on a full disk, and small steps that
+   * stop once `idle` says the computer is busy. Errors reach the caller.
+   */
+  reclaim(idle: () => boolean): ReturnType<OpLog['reclaim']> {
+    return this.log.reclaim({ idle })
   }
 
   unsignedComputers(): Array<{ id: string; name: string }> {
@@ -1553,8 +1728,9 @@ export class Oplog extends Service {
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[], sender?: string, markers?: MarkerSource): ApplyReport {
     const touched: ChangedField[] = []
-    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers)
-    this.journalRefusedFields(scope, report, sender)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
+    this.refused(scope, unauthorized, sender)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
@@ -1565,19 +1741,58 @@ export class Oplog extends Service {
    */
   recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
     checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
-    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers)
-    this.journalRefusedFields(scope, report, checkpoint?.sender)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers, unauthorized)
+    this.refused(scope, unauthorized, checkpoint?.sender)
     return report
   }
 
-  private journalRefusedFields(scope: string, report: ApplyReport, sender?: string): void {
-    const refused = report.refusedBy?.unauthorizedField
-    if (!refused) return
-    this.ctx.get('log')?.write('warn', 'sync.finished', {
-      projectId: scope.slice('project:'.length),
-      msg: 'Refused shared fields written by a computer without permission.',
-      data: { kind: 'oplog', peerNodeId: sender, pulled: report.applied, refused, refusedBy: { unauthorizedField: refused } },
-    })
+  /**
+   * Run one sync pass of `scope` with `sender`, which may apply several pages: the changes refused in all of
+   * them are journaled together at the end, one line per author and field.
+   */
+  async syncPass<T>(scope: string, sender: string, run: () => Promise<T>): Promise<T> {
+    const key = `${scope}\0${sender}`
+    let pass = this.passes.get(key)
+    if (pass === undefined) this.passes.set(key, pass = { depth: 0, refused: new Map() })
+    pass.depth += 1
+    try {
+      return await run()
+    } finally {
+      pass.depth -= 1
+      if (pass.depth === 0) {
+        this.passes.delete(key)
+        this.journalRefused(scope, pass.refused, sender)
+      }
+    }
+  }
+
+  private refused(scope: string, changes: readonly RefusedChange[], sender?: string): void {
+    if (changes.length === 0) return
+    const pass = sender === undefined ? undefined : this.passes.get(`${scope}\0${sender}`)
+    const refused = pass?.refused ?? new Map<string, RefusedTotal>()
+    for (const { entity, entityId, field, node } of changes) {
+      const key = JSON.stringify([node, entity, field])
+      const total = refused.get(key) ?? { entity, field, author: node, count: 0, entityIds: [] }
+      total.count += 1
+      if (total.entityIds.length < REFUSED_IDS && !total.entityIds.includes(entityId)) total.entityIds.push(entityId)
+      refused.set(key, total)
+    }
+    // Outside a sync pass, such as a page another computer pushed, the page is the pass.
+    if (pass === undefined) this.journalRefused(scope, refused, sender)
+  }
+
+  /** One line per author and field; the sync pass journals the totals. */
+  private journalRefused(scope: string, refused: ReadonlyMap<string, RefusedTotal>, sender?: string): void {
+    const log = this.ctx.get('log')
+    const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
+    for (const { entity, field, author, count, entityIds } of refused.values()) {
+      log?.write('warn', 'sync.refused_change', {
+        ...(projectId === undefined ? {} : { projectId }),
+        msg: `Kept ${count === 1 ? 'a change' : `${count} changes`} to ${field} of ${entity} out of the shared data: ${author} may not write it.`,
+        data: { entity, field, author, count, entityIds, ...(sender === undefined ? {} : { peerNodeId: sender }) },
+      })
+    }
   }
 
   deferRollback(ops: readonly RollbackOp[]): void {
