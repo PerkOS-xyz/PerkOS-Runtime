@@ -37,6 +37,25 @@ it('reads several missing files asked for at once', () => {
   expect(missingAllowedFiles(repeated, folder, ['shared.ts'])).toEqual(['src/work.ts'])
 })
 
+it('reads a notice with an extra reason key', () => {
+  const answer = JSON.stringify({ action: 'missing_allowed_file', file: 'tests/caller.test.ts', reason: 'It covers shared.ts.' })
+  expect(readMissingFileRequest(answer, folder, [])).toEqual({ added: ['tests/caller.test.ts'] })
+})
+
+it('checks all paths when a notice includes both file and files', () => {
+  const request = (file: string, files: unknown) => readMissingFileRequest(
+    JSON.stringify({ action: 'missing_allowed_file', file, files }), folder, [],
+  )
+  expect(request('src/work.ts', ['tests/caller.test.ts', 'src/work.ts']))
+    .toEqual({ added: ['src/work.ts', 'tests/caller.test.ts'] })
+  expect(request('../outside.ts', ['tests/caller.test.ts']))
+    .toEqual({ error: expect.stringContaining('invalid file path') })
+  expect(request('src/work.ts', 'tests/caller.test.ts'))
+    .toEqual({ error: expect.stringContaining('(invalid path)') })
+  const files = Array.from({ length: MOST_SCOPE_FILES }, (_, index) => `src/file-${index}.ts`)
+  expect(request('src/work.ts', files)).toEqual({ error: expect.stringContaining(`more than ${MOST_SCOPE_FILES} files`) })
+})
+
 it.each([
   JSON.stringify({ action: 'missing_allowed_file', file: '.perkos/proof/shots.json' }),
   JSON.stringify({ action: 'missing_allowed_file', files: ['.perkos/proof/shots/01-TASK-1.json', '.perkos/proof/shots/inherited/group.json'] }),

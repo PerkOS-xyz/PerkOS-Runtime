@@ -298,9 +298,10 @@ export function readMissingFilePaths(answer: string): unknown[] | undefined {
   if (reply === undefined) {
     asked = proseScopePaths(answer)
   } else {
-    if (typeof reply !== 'object' || reply === null || !('action' in reply) || reply.action !== 'missing_allowed_file'
-      || ('file' in reply && 'files' in reply)) return
-    asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
+    if (typeof reply !== 'object' || reply === null || !('action' in reply) || reply.action !== 'missing_allowed_file') return
+    const files = 'files' in reply ? reply.files : []
+    // An invalid list in a combined request must fail validation with the rest of the paths.
+    asked = 'file' in reply ? [reply.file, ...(Array.isArray(files) ? files : [undefined])] : files
   }
   if (!Array.isArray(asked)) return
   const paths = asked.filter(path => !isShotManifestPath(path))
