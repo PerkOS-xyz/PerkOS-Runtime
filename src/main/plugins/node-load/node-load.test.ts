@@ -1,7 +1,9 @@
 import { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
-import { freemem, totalmem } from 'node:os'
+import { freemem, tmpdir, totalmem } from 'node:os'
+import { join } from 'node:path'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
 import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
@@ -43,18 +45,63 @@ it('reads available disk space for the data volume and refreshes it every 30 sec
   vi.setSystemTime(0)
   const ctx = new Context()
   const readDisk = vi.mocked(statfs).mockResolvedValueOnce({
-    type: 0, bsize: 8192, frsize: 4096, blocks: 1000, bfree: 500, bavail: 250, files: 0, ffree: 0,
+    type: 0, bsize: 8192, frsize: 4096, blocks: 250e6, bfree: 150e6, bavail: 125e6, files: 0, ffree: 0,
   }).mockRejectedValueOnce(new Error('Volume unavailable'))
   await ctx.plugin(NodeLoadSampler, { dataDir: '/app-data', appLoad: undefined })
   try {
     await vi.advanceTimersByTimeAsync(28_000)
     expect(readDisk).toHaveBeenCalledExactlyOnceWith('/app-data')
-    expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBe(250 * 4096)
+    expect(ctx.nodeLoad.read().latest).toMatchObject({ diskFreeBytes: 125e6 * 4096, diskTotalBytes: 250e6 * 4096 })
     await vi.advanceTimersByTimeAsync(4000)
     expect(readDisk).toHaveBeenCalledTimes(2)
     expect(ctx.nodeLoad.read().latest?.diskFreeBytes).toBeUndefined()
   } finally {
     await ctx.fiber.dispose()
+  }
+})
+
+it('cleans immediately at the warning and holds merge checks only at the hard limit', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const folder = mkdtempSync(join(tmpdir(), 'perkos-disk-test-'))
+  for (const key of ['TMPDIR', 'TMP', 'TEMP']) vi.stubEnv(key, folder)
+  const ctx = new Context()
+  const disk = (bavail: number) => ({ type: 0, bsize: 1e6, frsize: 1e6, blocks: 200_000, bfree: bavail, bavail, files: 0, ffree: 0 })
+  vi.mocked(statfs).mockReset().mockResolvedValueOnce(disk(22_000)).mockResolvedValueOnce(disk(8_000))
+    .mockRejectedValueOnce(new Error('Volume unavailable')).mockResolvedValue(disk(18_000))
+  const tidyForDisk = vi.fn(async () => 0)
+  const publishVersion = vi.fn()
+  const mergeHold = vi.spyOn(checkLine, 'holdMergesForDisk')
+  ctx.provide('nodes', { publishVersion })
+  ctx.provide('work', {
+    tidyForDisk, builderSlots: () => 1, getBuilderLimit: () => 'auto',
+    load: () => ({ agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 }),
+  })
+  await ctx.plugin(NodeLoadSampler, { dataDir: folder, appLoad: undefined })
+  try {
+    await ctx.nodeLoad.diskReady
+    expect(tidyForDisk).toHaveBeenCalledOnce()
+    expect(ctx.nodeLoad.diskLow).toBe(true)
+    expect(ctx.nodeLoad.diskHold).toBeUndefined()
+    expect(mergeHold).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(ctx.nodeLoad.diskHold).toContain('8.0 GB free (4.0%)')
+    expect(mergeHold).toHaveBeenLastCalledWith(true)
+    expect(publishVersion).toHaveBeenCalledOnce()
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(ctx.nodeLoad.diskHold).toContain('8.0 GB')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(ctx.nodeLoad.diskLow).toBe(true)
+    expect(ctx.nodeLoad.diskHold).toBeUndefined()
+    expect(mergeHold).toHaveBeenLastCalledWith(false)
+    expect(publishVersion).toHaveBeenCalledTimes(2)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.mocked(statfs).mockReset()
+    vi.unstubAllEnvs()
+    rmSync(folder, { recursive: true, force: true })
   }
 })
 
