@@ -230,7 +230,7 @@ class FreeRuntime implements BotRuntime {
       return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Settings, under Models. Most take a minute and no card.', models: [], defaultModel: '' }
     }
     const defaultClass = routeClass(first.free)
-    const busy = attempts.every(attempt => routeClass(attempt.free) !== defaultClass || this.resting(attempt.free.id))
+    const busy = attempts.every(attempt => this.resting(attempt.free.id))
     const names = attempts.map(attempt => attempt.free.label).join(', ')
     const cooling = attempts.filter(attempt => this.resting(attempt.free.id)).map(attempt => ({
       label: attempt.free.label,
@@ -242,7 +242,7 @@ class FreeRuntime implements BotRuntime {
       routeClass: defaultClass,
       ...(cooling.length === 0 ? {} : { cooling }),
       state: busy ? 'busy' : 'ready',
-      detail: busy ? 'All providers for the default route are resting.' : `Answers come from ${names}, not this computer.`,
+      detail: busy ? 'All providers are resting.' : `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
       defaultModel: `${first.free.id}/${first.model}`,
       modelCatalog: (await Promise.all(attempts.map(async attempt => {

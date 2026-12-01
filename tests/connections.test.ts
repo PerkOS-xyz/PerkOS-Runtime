@@ -7,7 +7,10 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Bot, ConnectionView } from '../src/shared/contract'
 import { isTrustedRoute, modelRouteClass } from '../src/shared/model-choice'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
 import { Connections } from '../src/main/core/connections'
+import { Orgs } from '../src/main/core/orgs'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes, setTrustedRoute } from '../src/main/core/runtimes'
 import { type SecretBox, Secrets } from '../src/main/core/secrets'
@@ -200,21 +203,35 @@ describe('connections', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('reports a resting default route while a provider in another class is available', async () => {
-    const busy = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
-    const keyless = await fakeProvider({ models: ['good-model'] })
-    const ctx = await core([provider('busy', busy, true), provider('keyless', keyless, false)])
+  it('picks an explicit Kilo model and streams its answer while Groq is resting', async () => {
+    const groq = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
+    const kilo = await fakeProvider({ models: ['good-model'], reply: 'Kilo is ready' })
+    const ctx = await core([provider('groq', groq, true), provider('kilo', kilo, false)])
     try {
-      await ctx.connections.connect('busy', 'k1')
-      await ctx.connections.connect('keyless')
-      const runtime = ctx.runtimes.get('free')!
-      expect(await runtime.status()).toMatchObject({ state: 'ready', defaultModel: 'busy/good-model' })
-      await expect(answer(ctx, '')).rejects.toThrow('BUSY is busy right now.')
-      expect(await runtime.status()).toMatchObject({
-        state: 'busy', routeClass: 'paid-api', defaultModel: 'busy/good-model',
-        cooling: [{ label: 'BUSY', reason: 'busy (rate limited)' }],
+      await ctx.plugin(Orgs, { dataDir: dir })
+      await ctx.plugin(Bots, { dataDir: dir })
+      await ctx.plugin(Chats, { dataDir: dir })
+      await ctx.connections.connect('groq', 'k1')
+      await ctx.connections.connect('kilo')
+      await expect(answer(ctx, 'groq/good-model')).rejects.toThrow('GROQ is busy right now.')
+
+      const agent = { ...bot, model: 'kilo/good-model' }
+      const picked = await ctx.chats.pick(agent)
+      expect(picked).toMatchObject({
+        model: agent.model,
+        status: {
+          state: 'ready', routeClass: 'paid-api', defaultModel: 'groq/good-model',
+          cooling: [{ label: 'GROQ', reason: 'busy (rate limited)' }],
+        },
       })
-      await expect(answer(ctx, 'keyless/good-model')).resolves.toContainEqual({ type: 'route', route: 'free-keyless', routeClass: 'free' })
+      if ('error' in picked) throw new Error(picked.error)
+      let reply = ''
+      for await (const chunk of picked.runtime.chat({
+        bot: agent, model: picked.model, messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal,
+      })) {
+        if (chunk.type === 'text') reply += chunk.delta
+      }
+      expect(reply.trim()).toBe('Kilo is ready')
     } finally { await ctx.fiber.dispose() }
   })
 
