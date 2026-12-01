@@ -21,12 +21,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -173,6 +173,7 @@ interface Device {
    * A token copied from it is of no use on another machine.
    */
   key?: PublicJwk
+  encryptionKey?: EncryptionPublicJwk
   tlsRequired?: true
   encrypted?: true
 }
@@ -1503,6 +1504,15 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
+  private learnEncryptionKey(deviceId: string, offered: unknown): void {
+    const encryptionKey = encryptionPublicJwk(offered)
+    if (encryptionKey === undefined) return
+    const devices = this.devices()
+    if (devices.some(device => device.id === deviceId && device.encryptionKey?.x !== encryptionKey.x)) {
+      writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? { ...device, encryptionKey } : device))
+    }
+  }
+
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, tls: boolean, address?: string): void {
     const bootstrapStarted = performance.now()
     const watched = client as WatchedSocket
@@ -1750,7 +1760,9 @@ export class RemoteAccess {
     if (journal !== undefined) {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
-        enqueuePayload({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version, queuedCalls: true } })
+        const nodes = this.ctx.get('nodes')
+        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
+          encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
       } else journal.connect()
     }
@@ -1834,7 +1846,7 @@ export class RemoteAccess {
     else startBoards(undefined, peer !== undefined)
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -1850,7 +1862,9 @@ export class RemoteAccess {
       }
       const ack = message.peerLinkAck
       if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
+        if (handshakeTimer !== undefined && tls && key !== undefined) this.learnEncryptionKey(deviceId, ack.encryptionKey)
         clearTimeout(handshakeTimer)
+        handshakeTimer = undefined
         journal.connect(linkHandshake(ack.version, ack.at, startedAt, performance.now() - started))
         return
       }

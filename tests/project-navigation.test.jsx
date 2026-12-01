@@ -61,6 +61,7 @@ vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsA
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */
 const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
+const fullAccessDisclosure = 'With Full access this agent can read any file of this user on this computer, your notes included.'
 
 let root
 let boardRenders = 0
@@ -733,6 +734,26 @@ it('opens an agent of another business from Home on that agent, before the core 
   expect(container.querySelector('.stage h1').textContent).toBe('Mia')
 })
 
+it('shows the file and note disclosure when chat access changes to Full and hides it on Ask first', async () => {
+  team = [agent('mia', 'Mia', { runtime: 'test', orgId: 'perkos' })]
+  thinksWith = thinksWith.map(runtime => ({ ...runtime, label: 'Test runtime', where: 'On this computer', tools: true }))
+  await start()
+  window.perkos.chats.folder.mockResolvedValue('/work')
+  window.perkos.chats.setAccess = vi.fn(async () => {})
+  await act(async () => container.querySelector('[data-home-chat="mia"]').click())
+  const accessSwitch = container.querySelector('.stage .access-switch')
+  const [ask, full] = accessSwitch.querySelectorAll('button')
+  expect(ask.getAttribute('aria-pressed')).toBe('true')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
+  await act(async () => full.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'full')
+  expect(full.getAttribute('aria-pressed')).toBe('true')
+  expect(accessSwitch.nextElementSibling.textContent).toBe(fullAccessDisclosure)
+  await act(async () => ask.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'ask')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
+})
+
 it.each([false, true])('keeps the agent chat microphone idle and shows the default Live preference on desktop (paired: %s)', async onDevice => {
   const actual = await vi.importActual('../src/renderer/src/chat/Conversation')
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
@@ -1082,6 +1103,23 @@ it('applies the open project palette, restores the global palette on exit, and f
     delete window.runtimeLifecycle
     delete theme.theme
   }
+})
+
+it('explains Ask first and Full access in This computer settings', async () => {
+  const { SettingsView: RealSettingsView } = await vi.importActual('../src/renderer/src/settings/SettingsView')
+  let go
+  vi.stubGlobal('runtimeLifecycle', { onGo: listener => { go = listener; return () => {} } })
+  await SettingsView.withImplementation(RealSettingsView, async () => {
+    await start()
+    window.perkos.nodes.builderLimit = async () => 'auto'
+    window.perkos.router = { takes: async () => true }
+    await act(async () => go('settings'))
+    const sections = container.querySelector('nav[aria-label="Settings sections"]')
+    await act(async () => [...sections.querySelectorAll('button')].find(button => button.textContent === 'This computer').click())
+    const accessLevels = container.querySelector('section[aria-labelledby="access-levels-title"]')
+    expect(accessLevels.textContent).toContain('Ask first')
+    expect(accessLevels.textContent).toContain(fullAccessDisclosure)
+  })
 })
 
 it('opens the same Themes page from the settings menu and Settings list', async () => {
