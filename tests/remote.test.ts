@@ -8,6 +8,7 @@ import { Coordinator } from '../src/coordinator/client'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
+import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
 import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -37,7 +38,7 @@ import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
-import { createApi } from '../src/main/api'
+import { COORDINATOR_CANNOT_APPROVE, createApi, VIEW_ONLY } from '../src/main/api'
 import { confirmReach, type ReachMessage } from '../src/main/reach-confirm'
 import type {} from '../src/main/core/terminals'
 
@@ -309,8 +310,9 @@ describe('remote access', () => {
     const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: 'Build the menu.' })
     const peer = legacyComputer(dataDir, 'Studio', 'studio')
     await remote.enable()
-    const connect = async (token: string) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
+    const connect = async (token: string, useTicket = false) => {
+      const credentials = useTicket ? `ticket=${await ticketFor(token)}` : `token=${token}`
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?${credentials}`)
       await new Promise(resolve => socket.once('open', resolve))
       let nextCall = 0
       const call = (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
@@ -333,6 +335,85 @@ describe('remote access', () => {
     remote.confirmReachAtWindow = confirm
     return { peer, call, socket, connect, confirm, decisions, project, bot }
   }
+
+  it('requires local authority to approve a sensitive merge from a linked computer', async () => {
+    const { peer, call, project, bot } = await reachFixture()
+    ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: bot.id, name: bot.name })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Change dependencies' })
+    const pr = 'https://github.com/example/repo/pull/1'
+    const head = 'a'.repeat(40)
+    ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', pr, approvedHead: head })
+    const blocked = { id: 'merge', head, pr, summary: '', state: 'blocked' as const,
+      reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' }
+    const reset = () => ctx.projects.recordMerge(task, { ...blocked, sensitiveApprovals: [] })
+    reset()
+    const work: Work = Object.assign(Object.create(Work.prototype), { ctx, runs: new Map(), mergeBusy: new Set(), prepareMerge: vi.fn() })
+    ctx.provide('work', work)
+    const approval = 'sensitive:merge:package.json'
+    const args = [task.id, approval, true] as const
+    const approvals = () => ctx.projects.mergeRequest(project.id, task.id)?.sensitiveApprovals
+
+    // The pre-upgrade link already has a grant saved on this computer.
+    expect(await call('tasks.windowMergeDecision', [...args], AT_THE_WINDOW)).toHaveProperty('result')
+    expect(approvals()).toEqual(['package.json'])
+
+    reset()
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
+    expect(await call('tasks.windowMergeDecision', [...args], AT_THE_WINDOW)).toHaveProperty('error')
+    expect(approvals()).toEqual([])
+
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const linked = createApi(ctx, { ...host, local: false, peer: 'studio', asking: AT_THE_WINDOW })
+    expect(() => linked.handlers['tasks.windowMergeDecision']!(...args)).toThrow('not allowed to approve')
+    await work.mergeDecision(...args, { kind: 'computer', nodeId: 'studio', for: AT_THE_WINDOW.for })
+    expect(approvals()).toEqual([])
+
+    const window = createApi(ctx, { ...host, local: true })
+    await window.handlers['tasks.mergeDecision']!(...args)
+    expect(approvals()).toEqual(['package.json'])
+
+    reset()
+    remote.setLinkPermission(peer.deviceId, { agents: [bot.id], projects: [project.id], may: ['see state', 'approve and merge'] })
+    expect(await call('tasks.windowMergeDecision', [...args], AT_THE_WINDOW)).toHaveProperty('result')
+    expect(approvals()).toEqual(['package.json'])
+  })
+
+  it('lets a paired device approve publication only with the Act permission', async () => {
+    const { connect, project } = await reachFixture()
+    ctx.oplog.write(`project:${project.id}`, 'project', project.id, {
+      boardColumnsEnabled: true,
+      desk: { descriptor: { columns: [
+        { id: 'build', label: 'Build', kind: 'build', seat: 'builder' },
+        { id: 'review', label: 'Review', kind: 'review', seat: 'reviewer' },
+        { id: 'approve', label: 'Approve', kind: 'approve' },
+        { id: 'done', label: 'Done', kind: 'done' },
+      ] } },
+    })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Publish the menu' })
+    const ship = vi.fn(() => ({ ...task, status: 'Done' }))
+    const work: Work = Object.assign(Object.create(Work.prototype), {
+      ctx, runs: new Map(), retryingPullRequests: new Set(), shipping: new Map(),
+      finishTaskEditing: () => undefined, ship,
+    })
+    ctx.provide('work', work)
+    const { token, deviceId } = await (await pairWith(remote.pair().pairing!.code)).json() as { token: string; deviceId: string }
+
+    for (const [scope, error] of [['view', VIEW_ONLY], ['coordinate', COORDINATOR_CANNOT_APPROVE]] as const) {
+      remote.setScope(deviceId, scope)
+      const { call, socket } = await connect(token, true)
+      try {
+        expect(await call('tasks.approve', [task.id], AT_THE_WINDOW)).toHaveProperty('error', error)
+      } finally { socket.terminate() }
+    }
+    expect(ship).not.toHaveBeenCalled()
+
+    remote.setScope(deviceId, 'act')
+    const { call, socket } = await connect(token, true)
+    try {
+      expect(await call('tasks.approve', [task.id])).toMatchObject({ result: { id: task.id, status: 'Done' } })
+      expect(ship).toHaveBeenCalledOnce()
+    } finally { socket.terminate() }
+  })
 
   it('waits for the affected window to approve reach changes unless that link has its switch on', async () => {
     const { peer, call, confirm, decisions, project, bot } = await reachFixture()

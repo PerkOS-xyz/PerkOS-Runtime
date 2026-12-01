@@ -163,8 +163,11 @@ const REVIEWER: Initiator = { kind: 'reviewer' }
 
 const TRAIN_SEND_BACK = /^Merge train (?:conflict in|checks failed in) /
 
-function personDirected(by: Initiator | undefined): boolean {
-  return by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
+/** Approval authority is assigned by the receiving API from its own device permissions. */
+export type ApprovalInitiator = Initiator & { approvalGranted?: true }
+
+function personDirected(by: ApprovalInitiator | undefined): boolean {
+  return by?.approvalGranted === true || (by?.kind === 'person' && by.device === undefined)
 }
 
 function manualStart(by: Initiator | undefined): boolean {
@@ -3421,7 +3424,7 @@ export class Work extends Service {
    * @param by - who accepts it, for the journal; the reviewer agent when `reviewer` is true.
    * @returns the task.
    */
-  async approve(taskId: string, reviewer = false, by: Initiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
+  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3489,7 +3492,7 @@ export class Work extends Service {
 
   private readonly retryingPullRequests = new Set<string>()
 
-  async retryPullRequest(taskId: string, token: string, by: Initiator): Promise<void> {
+  async retryPullRequest(taskId: string, token: string, by: ApprovalInitiator): Promise<void> {
     const task = this.ctx.projects.task(taskId)
     const computer = this.ctx.nodes.self().name
     if (!task?.worktree || !this.ctx.projects.owns(task) || pullRequestFailure(task)?.token !== token) {
@@ -3758,7 +3761,7 @@ export class Work extends Service {
    * The window and host merge loop share this path. No agent tool exposes it.
    * @param by - who decides, for the journal.
    */
-  async mergeDecision(taskId: string, requestId: string, accept: boolean, by?: Initiator): Promise<void> {
+  async mergeDecision(taskId: string, requestId: string, accept: boolean, by?: ApprovalInitiator): Promise<void> {
     if (accept) this.requireDiskSpace()
     const task = this.ctx.projects.task(taskId)
     if (accept && requestId === taskId && task && canRetryOwnerMerge(task)) {
@@ -3772,7 +3775,7 @@ export class Work extends Service {
     return this.acceptMerge(taskId, requestId, accept, false, by)
   }
 
-  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: Initiator | undefined = automatic ? { kind: 'sparky' } : undefined, sensitivePath?: string): Promise<void> {
+  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: ApprovalInitiator | undefined = automatic ? { kind: 'sparky' } : undefined, sensitivePath?: string): Promise<void> {
     if (accept && (this.braked() || this.diskHold !== undefined)) return
     if (this.gone()) return
     if (accept && !this.workFolderReady()) {

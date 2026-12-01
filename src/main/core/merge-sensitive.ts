@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Project } from '../../shared/contract'
 import { git } from './git'
 
-export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
+export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'] as const
 
 function workflowPath(path: string): boolean {
   return path.toLowerCase().startsWith('.github/workflows/')
@@ -11,7 +11,7 @@ function workflowPath(path: string): boolean {
 
 export function sensitiveMergePath(project: Project, path: string): boolean {
   const lower = path.toLowerCase()
-  return workflowPath(path) || ['perkos.json', 'package.json', ...(project.mergeSensitivePaths ?? DEFAULT_SENSITIVE_PATHS)]
+  return workflowPath(path) || [...DEFAULT_SENSITIVE_PATHS, ...(project.mergeSensitivePaths ?? [])]
     .some(glob => matchesGlob(lower, glob.toLowerCase()))
 }
 
