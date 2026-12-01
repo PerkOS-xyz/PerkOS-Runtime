@@ -81,6 +81,26 @@ function request(host: ApiHost = peer) {
   return createApi(ctx, host).handlers['router.handover']!(task.id, target, why)
 }
 
+it('keeps the saved routing policy through takeover and hand-back, and ignores an obsolete hand-back', () => {
+  const original = { nodeId: peer.peer!, name: 'Router', moves: true, settings: { mergerBuilds: 'never' as const } }
+  ctx.projects.setRouter(projectId, original)
+  const self = ctx.nodes.self()
+  ctx.projects.takeOverRouter(projectId, original.nodeId, { nodeId: self.id, name: self.name })
+  const takeover = ctx.projects.routerTakeover(projectId)!
+  const temporary = { ...original, nodeId: self.id, name: self.name }
+  expect(ctx.projects.router(projectId)).toEqual(temporary)
+
+  ctx.projects.handBackRouter(projectId, takeover.id)
+  expect(ctx.projects.router(projectId)).toEqual(original)
+  expect(ctx.projects.routerTakeover(projectId)).toBeUndefined()
+  expect(ctx.projects.routerHandback(projectId)).toEqual({ id: takeover.id, formerNodeId: self.id, formerName: self.name })
+
+  ctx.projects.setRouter(projectId, temporary)
+  ctx.projects.handBackRouter(projectId, takeover.id)
+  expect(ctx.projects.router(projectId)).toEqual(temporary)
+  expect(ctx.projects.routerHandback(projectId)).toBeUndefined()
+})
+
 it('refuses an incompatible destination and accepts it under Full access', async () => {
   ctx.oplog.write('global', 'node', target.ownerNode, {
     agents: [{ id: target.agentId, name: target.agentName, role: 'developer', runtime: 'fake', accessLevels: ['full'] }],

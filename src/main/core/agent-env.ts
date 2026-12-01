@@ -37,8 +37,11 @@ const NUMBER_SETTING = /(^|_)(TOKENS?|KEYS?|TTL(_MS)?)(_|$)/i
  */
 const PROXY_NAME = /^((https?|all|ftp|no)_proxy|npm_config_(https?_)?proxy)$/i
 
-/** Git reads these three together: with one of them gone it refuses to run. They go as a group. */
-const GIT_CONFIG_GROUP = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/i
+/** Git settings that can carry app-specific config or redirect commands to another repository. */
+const GIT_OVERRIDES = new Set([
+  'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
+])
 
 /**
  * A value that carries a secret inside an address, whatever the variable is called: a user and a password
@@ -67,7 +70,6 @@ const KEY_IN_PATH = /^https?:\/\/[^\s?#]*\/(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*
  */
 export function holdsSecret(name: string, value: string | undefined): boolean {
   if (PLAIN_NAME.test(name) || PROXY_NAME.test(name)) return false
-  if (GIT_CONFIG_GROUP.test(name)) return true
   if (value !== undefined && /^\d{1,12}$/.test(value.trim()) && NUMBER_SETTING.test(name) && !/PASS|SECRET|PIN/i.test(name)) return false
   if (SECRET_NAME.test(name)) return true
   return value !== undefined && (SECRET_ADDRESS.test(value) || KEY_IN_PATH.test(value.trim()) || looksSecret(value))
@@ -81,7 +83,10 @@ export function holdsSecret(name: string, value: string | undefined): boolean {
  */
 export function withheldFrom(source: NodeJS.ProcessEnv = process.env, keep: readonly string[] = []): string[] {
   const kept = new Set(keep.map(name => name.toUpperCase()))
-  return Object.keys(source).filter(name => !kept.has(name.toUpperCase()) && holdsSecret(name, source[name])).sort()
+  return Object.keys(source).filter(name => {
+    const upper = name.toUpperCase()
+    return !kept.has(upper) && (GIT_OVERRIDES.has(upper) || /^GIT_CONFIG_(KEY|VALUE)_/.test(upper) || holdsSecret(name, source[name]))
+  }).sort()
 }
 
 /**
@@ -98,7 +103,7 @@ export function withheldNote(source: NodeJS.ProcessEnv = process.env): { msg: st
   const shown = names.slice(0, 100)
   const more = names.length > shown.length ? ` The first ${shown.length} are named.` : ''
   return {
-    msg: `Kept from project commands and from what agents run: ${names.length} variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.${more}`,
+    msg: `Kept from project commands and agents: ${names.length} inherited environment variables with credentials or Git settings. Subscription agents still receive their own sign-in variables.${more}`,
     names: shown,
   }
 }
@@ -110,13 +115,13 @@ export function withheldNote(source: NodeJS.ProcessEnv = process.env): { msg: st
  * (from a terminal, a service file, an update that restarted it) is not the agent's to read. What an agent is
  * meant to use reaches it by reference: a local address with a key of its own for that turn, never the value.
  * GitHub is one of those: the person's token is removed and gh is pointed at an empty folder.
+ * Inherited Git config and repository overrides are also removed so Git runs in the project's own context.
  *
  * It goes without the app's own build mode too (see `projectEnvironment`): an app that runs from its built files
  * must not make a project install or test itself as a production build.
  *
  * @param source - the environment to start from.
- * @param keep - secret-looking names that go through all the same: a vendor program's own sign-in, which that
- * program needs and which is its to use.
+ * @param keep - names the caller explicitly preserves, such as a vendor program's own sign-in.
  * @returns the environment, the names that were kept from it, and a disposer for the temporary folder.
  */
 export function agentEnvironment(source: NodeJS.ProcessEnv = process.env, keep: readonly string[] = []): { env: NodeJS.ProcessEnv; withheld: string[]; dispose(): void } {

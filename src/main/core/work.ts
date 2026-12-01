@@ -232,6 +232,7 @@ interface Run {
   manual?: boolean
   moved?: boolean
   retryBuild?: true
+  restart?: { by?: StartInitiator }
   preflightInBacklog?: boolean
   connectionFailure?: string
   wait?: ReadyWait
@@ -241,6 +242,15 @@ type UpdateRestart = { report: UpdateRelaunch; pending: string[] }
 
 type PickedRuntime = Awaited<ReturnType<Context['chats']['pick']>> & { effortOverride?: string }
 type BuildFolder = { path: string; worktree?: string; mainCommit?: string; commitSecretLocations?: string }
+
+function readBuildChecks(folder: string, projectRoot: string | undefined, base: string | undefined, signal: AbortSignal): Promise<Check[]> {
+  if (base === undefined) return readChecks(folder, projectRoot)
+  return readChecks(folder, undefined, async name => {
+    const file = await git(folder, ['show', base + ':' + name], undefined, signal)
+    signal.throwIfAborted()
+    return file.code === 0 ? file.stdout : undefined
+  })
+}
 type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
@@ -866,7 +876,9 @@ export class Work extends Service {
   }
 
   /** Reclaim finished and abandoned task worktrees on this computer. */
-  tidy(now = Date.now(), noGrace = this.ctx.get('nodeLoad')?.diskLow === true): Promise<number> {
+  tidy(now = Date.now(), noGrace = this.ctx.get('nodeLoad')?.diskLow === true, dryRun = false): Promise<number> {
+    // A dry run only counts what the pass would remove: it writes nothing to the board.
+    if (dryRun) return this.tidyWorktrees(now, noGrace, true)
     return this.tidying ??= this.ctx.projects.batchBoardChanges(() => this.tidyWorktrees(now, noGrace)).finally(() => { this.tidying = undefined })
   }
 
@@ -900,7 +912,7 @@ export class Work extends Service {
     return this.tidy(Date.now(), true)
   }
 
-  private async tidyWorktrees(now: number, noGrace: boolean): Promise<number> {
+  private async tidyWorktrees(now: number, noGrace: boolean, dryRun = false): Promise<number> {
     if (this.gone() || this.braked()) return 0
     let removed = 0
     const localRoot = (root: string): boolean => {
@@ -968,9 +980,10 @@ export class Work extends Service {
           if (checkout !== undefined) {
             const result = await removePublishedWorktree({ repoPath, worktreePath: checkout, current, mergedHead,
               expectedBranch: owned ? task.branch : undefined,
-              pushRepo: task?.pushRepo ?? (typeof saved?.pushRepo === 'string' ? saved.pushRepo : undefined), kept })
+              pushRepo: task?.pushRepo ?? (typeof saved?.pushRepo === 'string' ? saved.pushRepo : undefined), kept, dryRun })
             if (!result) continue
             removed += 1
+            if (dryRun) continue
             removedFolder = true
             this.tidyReasons.delete(path)
             this.ctx.get('log')?.write('info', 'task.tidied', { ...fields, msg: 'Removed a task folder', data: { path: reportedPath, bytes: result.bytes } })
@@ -980,7 +993,7 @@ export class Work extends Service {
             && (task?.worktree === undefined || !lstatSync(task.worktree, { throwIfNoEntry: false }))
           const branchCurrent = (): boolean => current() && noCheckout()
           if (kind === 'merged' && task?.branch && branchCurrent()) {
-            const branch = await removeMergedTaskBranch(repoPath, task.branch, mergedHead, branchCurrent)
+            const branch = await removeMergedTaskBranch(repoPath, task.branch, mergedHead, branchCurrent, dryRun)
             if (branch === 'removed') {
               this.tidyReasons.delete(path)
               this.ctx.get('log')?.write('info', 'task.tidied', { ...fields, msg: 'Removed a merged task branch', data: { branch: task.branch, bytes: 0 } })
@@ -1004,7 +1017,7 @@ export class Work extends Service {
         }
       }
     }
-    this.ctx.projects.writePass(writes)
+    if (!dryRun) this.ctx.projects.writePass(writes)
     return removed
   }
 
@@ -2468,11 +2481,16 @@ export class Work extends Service {
       if (task.waitNotice !== reason) this.ctx.projects.record(taskId, { waitNotice: reason })
       throw new Error(reason)
     }
-    const queued = this.runs.get(taskId)
-    if (queued !== undefined) {
-      if (queued.state.state === 'queued' && by !== undefined && manualStart(by)) {
-        queued.by = by
-        queued.manual = true
+    const previous = this.runs.get(taskId)
+    // Send-back clears dispatch while the previous builder can still be unwinding.
+    const needsBuild = (task.dispatchState === undefined && (task.status === 'In progress' || task.status === 'Review'
+      || (task.status === 'Backlog' && task.feedback !== undefined)))
+      || (previous?.restart !== undefined && task.status === 'Backlog' && task.dispatchState === 'held')
+    if (previous !== undefined && (!needsBuild || previous.review)) {
+      if (previous.controller.signal.aborted && previous.restart === undefined) throw new Error('Wait for the previous run to stop.')
+      if (previous.state.state === 'queued' && by !== undefined && manualStart(by)) {
+        previous.by = by
+        previous.manual = true
         this.ctx.projects.record(taskId, { startedBy: initiatorText(by), ...buildKnowledgeChange(task, by) })
         this.next()
       }
@@ -2532,7 +2550,7 @@ export class Work extends Service {
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
     const defer = this.ctx.nodes.updater?.holdingStarts === true
-    const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
+    const preflightInBacklog = previous?.state.state !== 'working' && task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
       && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
     if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
       this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.', ...buildKnowledgeChange(task, by, resumed) }, by)
@@ -2543,8 +2561,17 @@ export class Work extends Service {
       this.deferred.delete(taskId)
     }
     if (!preflightInBacklog || defer) this.recordQueuedBuild(task, by, resumed, defer)
+    if (defer) this.noteReady(task, 'updating')
+    if (previous?.state.state === 'working') {
+      // The old run still owns its workspace until it unwinds.
+      previous.restart = { by }
+      previous.controller.abort()
+      this.note()
+      this.push(true)
+      return 'build'
+    }
     if (defer) {
-      this.noteReady(task, 'updating')
+      if (previous !== undefined) this.removeRun(taskId)
       this.note()
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId, by, msg: 'Starts after the update' })
       return 'build'
@@ -2733,7 +2760,10 @@ export class Work extends Service {
     }
     this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject?.code, projectId: run.state.projectId, agentId: run.state.agentId, by })
     if (run.state.state === 'working') {
-      if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
+      if (subject !== undefined && run.restart !== undefined && subject.dispatchState === 'queued') {
+        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
+        this.push(true)
+      } else if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
       run.controller.abort()
       return
     }
@@ -6405,7 +6435,7 @@ export class Work extends Service {
       let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
         buildFolder = await this.prepareBuild(task, run)
-        if (buildFolder === undefined || run.lostOwnership) return
+        if (buildFolder === undefined || run.lostOwnership || run.restart !== undefined) return
         if (run.preflightInBacklog) {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
@@ -6458,7 +6488,7 @@ export class Work extends Service {
       const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
-      if (this.gone() || run.lostOwnership) return
+      if (this.gone() || run.lostOwnership || run.restart !== undefined) return
       const ready = picked !== undefined && !('error' in picked) ? picked : undefined
       if (agent && task && attempt && ready?.runtime.id === 'codex' && usesAutomaticCodexEffort(agent)) {
         const levels = modelEffortLevels(ready.status, ready.model)
@@ -6506,18 +6536,20 @@ export class Work extends Service {
           this.ctx.projects.record(current.id, { waitNotice: null })
         }
       }
-      if (run.retryBuild) {
+      if (run.retryBuild || run.restart !== undefined) {
         const task = this.ctx.projects.task(run.state.taskId)
         if (task?.status === 'In progress' && task.dispatchState === 'queued' && this.ctx.projects.owns(task)) {
-          try { this.startTask(task.id, run.by, true) } catch (error) {
-            this.logStartRefused(task.id, error)
-            this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', error: String(error) })
+          const by = run.restart ? run.restart.by : run.by
+          try { this.startTask(task.id, by, true) } catch (error) {
+            this.logStartRefused(task.id, error, by)
+            const reason = this.braking ?? (error instanceof Error ? error.message : String(error))
+            this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', error: reason })
           }
         }
       }
       if (review === undefined && began) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
-      if (run.pausedForUpdate) this.resumeDeferred()
+      if (run.pausedForUpdate || run.restart !== undefined) this.resumeDeferred()
       if (run.connectionFailure !== undefined && !run.controller.signal.aborted) {
         const retry = this.ctx.projects.task(run.state.taskId)
         if (retry?.status === 'In progress' && retry.dispatchState === 'queued' && retry.connectionRetry !== undefined && this.ctx.projects.owns(retry)) {
@@ -6553,7 +6585,7 @@ export class Work extends Service {
     const projectCheckout = this.ctx.projects.readyFolder(projectId)
     const current = (): Task | undefined => {
       const latest = this.ctx.projects.task(id)
-      if (!this.gone() && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
+      if (!this.gone() && run.restart === undefined && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
         && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
         && latest.status === task.status && latest.dispatchState === task.dispatchState
         && this.ctx.projects.project(projectId)?.folder === folder) return latest
@@ -6874,7 +6906,7 @@ export class Work extends Service {
       const folder = worktree ?? path
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
-      const checks = await readChecks(folder, checkout.path).catch(() => [])
+      const checks = await readBuildChecks(folder, checkout.path, mainCommit, run.controller.signal).catch(() => [])
       const workspace = { ...buildWorkspace(project, folder, taskId, checks),
         ...(run.projectOnlyKnowledge ? { knowledgeProject: project.id } : {}) }
       try {
@@ -7000,7 +7032,7 @@ export class Work extends Service {
       }
       await seatTools?.dispose()
       seatTools = undefined
-      if (this.gone()) return
+      if (this.gone() || run.restart !== undefined) return
       if (refusedEdit) {
         run.controller.signal.throwIfAborted()
         const current = this.ctx.projects.task(taskId)
@@ -7149,7 +7181,7 @@ export class Work extends Service {
       const checked = await this.check(run, folder, project, checkFields, {
         taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
         attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
-      }, worktree !== undefined)
+      }, worktree !== undefined, mainCommit)
       if (this.gone()) return
       const proof = [...merge, ...checked]
       if (proposal === undefined) {
@@ -7182,6 +7214,7 @@ export class Work extends Service {
         }
       }
       // The agent's own step: it hands the work in.
+      if (run.restart !== undefined) return
       const ready = this.ctx.projects.task(taskId)
       if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
@@ -7207,6 +7240,7 @@ export class Work extends Service {
         else postReviewEscalation(this.ctx, reviewed, sizeNotice, 'Review the change size')
       }
     } catch (error) {
+      if (run.restart !== undefined) return
       if ((!seatTools?.signal.aborted || run.controller.signal.aborted) && !/returned an empty answer/.test(String(error))) onFailure()
       if (this.gone()) return
       const stopped = run.controller.signal.aborted
@@ -7353,7 +7387,7 @@ export class Work extends Service {
         current()
         const checks = await readChecks(folder, project.folder)
         const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual',
-          expectedTree: tree, workers, signal, checkMinutes: project.checkMinutes, onFinished: checkJournal(log, fields) })
+          expectedTree: tree, workers, signal, checkMinutes: project.checkMinutes, computer: this.ctx.nodes.self().name, onFinished: checkJournal(log, fields) })
         if (await reviewedTree(folder) !== tree) throw new Error('Files changed during checks. Run them again.')
         current()
         const commands = new Set(checks.map(check => check.command))
@@ -7379,7 +7413,7 @@ export class Work extends Service {
     return { chars: characters, lines, files: stats.stdout.split('\n').filter(Boolean).length }
   }
 
-  private async moveBuildSuite(run: Run, task: Task, folder: string, tree: string, check: Check, minutes: number): Promise<TaskProof | undefined> {
+  private async moveBuildSuite(run: Run, task: Task, folder: string, base: string, tree: string, check: Check, minutes: number): Promise<TaskProof | undefined> {
     const runId = task.attempt?.runId
     if (!runId || !task.pushRepo || task.worktree !== folder) return undefined
     const signal = run.controller.signal
@@ -7393,8 +7427,6 @@ export class Work extends Service {
         (typeof busy === 'number' && time * 1.5 < minutes * 60_000 * (1 - busy / 100)))) return report
     })
     if (!computer) return undefined
-    const base = await gitDefaultComparisonBase(folder, signal)
-    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) return undefined
     const patch = await git(folder, ['diff', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
       '--no-color', '--ignore-submodules=none', '--submodule=short', base, tree, '--'], undefined, signal)
     if (patch.code !== 0 || patch.stdout.includes('\uFFFD') || Buffer.byteLength(patch.stdout) > MAX_PROOF_PATCH_BYTES) return undefined
@@ -7416,12 +7448,15 @@ export class Work extends Service {
    * Run the project's checks on a task's worktree, showing each on its card.
    * A check list that cannot be read is a failed check, not lost work.
    */
-  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun, repository: boolean): Promise<TaskProof[]> {
+  private async check(run: Run, worktree: string, project: Project, fields: LogFields, captureRun: ProofCaptureRun, repository: boolean, base?: string): Promise<TaskProof[]> {
+    const signal = run.controller.signal
     // An empty check pass need not wait behind a runtime update that is waiting for this build to finish.
     // Silent: runChecks reports an unreadable check list during the normal check pass.
-    const checks = await readChecks(worktree, project.folder).catch(() => undefined)
-    if (checks?.length === 0 && !await hasShotScript(worktree)) return []
-    const onFinished = checkJournal(this.ctx.get('log'), fields)
+    const read = () => readBuildChecks(worktree, project.folder, base, signal)
+    const configured = await read().catch(() => undefined)
+    if (configured?.length === 0 && !await hasShotScript(worktree)) return []
+    const log = this.ctx.get('log')
+    const onFinished = checkJournal(log, fields)
     try {
       return await checkLine.run({
         code: fields.taskCode ?? run.state.taskId, kind: 'build', signal: run.controller.signal,
@@ -7434,15 +7469,13 @@ export class Work extends Service {
         const tree = repository ? await reviewedTree(worktree).catch(() => undefined) : undefined
         let suiteFailed = false
         try {
-          const projectRoot = project.folder
-          const checks = await readChecks(worktree, projectRoot)
+          const checks = (base === undefined ? undefined : configured) ?? await read()
           const testCommand = checks.find(check => check.label === 'Tests')?.command
           const baseline = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
-          const timing = testCommand === undefined ? undefined : await recentSuiteTimes(this.ctx.get('log'), project.id, testCommand)
+          const timing = testCommand === undefined ? undefined : await recentSuiteTimes(log, project.id, testCommand)
           const suiteMinutes = buildSuiteMinutes(Math.max(timing?.typicalMs ?? 0, timing?.stoppedMs ?? 0), baseline)
           const preferPeer = timing?.stoppedMs !== undefined || (timing?.typicalMs ?? 0) > baseline * 60_000
           const task = this.ctx.projects.task(run.state.taskId)
-          const signal = run.controller.signal
           const onLocalFinished: typeof onFinished = (check, duration, output, files, startLoad, outsideTest, metrics) => {
             if (files) suiteFailed = true
             onFinished(check, duration, output, files, startLoad, outsideTest, metrics)
@@ -7455,7 +7488,7 @@ export class Work extends Service {
             checkMinutes: project.checkMinutes,
             workers,
             onFinished: onLocalFinished,
-            ...(projectRoot === undefined ? {} : { projectRoot }),
+            ...(base === undefined ? {} : { base }),
             full: (project.access ?? 'ask') === 'full',
             signal,
             computer: this.ctx.nodes.self().name,
@@ -7467,18 +7500,23 @@ export class Work extends Service {
           proof = await runChecks({
             ...local, checks, suiteMinutes,
             peerSuite: async (check, stopped) => {
-              if ((stopped || preferPeer) && task && tree) {
-                const remote = await this.moveBuildSuite(run, task, worktree, tree, check, baseline).catch(error => {
+              if ((stopped || preferPeer) && task && tree && base) {
+                const remote = await this.moveBuildSuite(run, task, worktree, base, tree, check, baseline).catch(error => {
                   signal.throwIfAborted()
                   this.caught('work.step', 'work.ts moveBuildSuite', undefined, { taskId: task.id })(error)
                 })
-                if (remote) return remote
+                if (remote) {
+                  log?.write('info', 'check.finished', { ...fields, data: {
+                    phase: 'work', kind: 'build', label: check.label, command: check.command, status: remote.status,
+                    tree, computer: remote.computer, proofSource: 'peer',
+                  } })
+                  return [remote]
+                }
               }
               if (stopped && suiteMinutes < MAX_CHECK_MINUTES) {
-                const [retry] = await runChecks({
+                return runChecks({
                   ...local, checks: [check], fresh: true, suiteMinutes: buildSuiteMinutes(suiteMinutes * 60_000, baseline),
                 })
-                return retry
               }
             },
           })
@@ -7489,7 +7527,6 @@ export class Work extends Service {
         // Silent: a tree that cannot be read again counts as changed, so the proof stays unpinned.
         const stable = tree !== undefined && !suiteFailed && proof.length > 0 && proof.every(check => check.status === 'passed')
           && await reviewedTree(worktree).catch(() => undefined) === tree
-        const log = this.ctx.get('log')
         const captures = await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(log, fields, { phase: 'proof' }),
           retry => log?.write('info', 'capture.retried', { ...fields, data: { ...retry, attemptId: captureRun.attemptId } }))
         return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...captures]
@@ -7605,7 +7642,12 @@ export class Work extends Service {
     const journal = trims.length ? await this.promptTrimJournal(journalFields, trims) : undefined
     signal.throwIfAborted()
     journal?.()
-    this.ctx.get('knowledge')?.journal(fitted.filter((_text, i) => i > 0 && ['Knowledge', 'Project rules'].includes(context?.[i - 1]?.name ?? '')).join(separator), journalFields, workspace?.knowledgeProject)
+    const isKnowledge = (index: number): boolean => {
+      const name = context?.[index]?.name
+      return name === 'Knowledge' || name === 'Project rules'
+    }
+    const knowledge = this.ctx.get('knowledge')
+    knowledge?.journal(fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator), journalFields, workspace?.knowledgeProject)
     prompt = fitted.slice(1).join(separator)
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
@@ -7618,6 +7660,7 @@ export class Work extends Service {
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',
         text: prompt,
+        sessionText: fitted.slice(1).map((text, index) => isKnowledge(index) ? knowledge?.sessionNotes(text, workspace.knowledgeProject) ?? '' : text).join(separator),
         earlier: '',
         signal,
         seatTools,
@@ -7741,7 +7784,7 @@ export class Work extends Service {
   }
 }
 
-const CHECK_PROOF_INSTRUCTIONS = 'The proof is the app’s own run of the checks, so do not send a task back only because the builder’s own logs or screenshots are missing when the app’s checks cover it, and send back for a defect, a failing own test, or a missing part of the task. When the diff covers the requested change, missing evidence for optional claims in the builder’s summary is not a reason to send it back. Judge the final submission, including any extra files it still contains, without treating removal of an unwanted file from an earlier attempt as a new defect.'
+const CHECK_PROOF_INSTRUCTIONS = 'The proof records the checks PerkOS ran here or on a linked computer, so do not send a task back only because the builder’s own logs or screenshots are missing when the proof covers it, and send back for a defect, a failing own test, or a missing part of the task. When the diff covers the requested change, missing evidence for optional claims in the builder’s summary is not a reason to send it back. Judge the final submission, including any extra files it still contains, without treating removal of an unwanted file from an earlier attempt as a new defect.'
 
 const GIT_ONLY_REVIEW = 'Review verdict ignored because it only requested app-managed Git steps.'
 
@@ -8001,7 +8044,7 @@ export const OLD_LOOK_VERDICT = 'Reviewer returned an invalid verdict: it asked 
 /** What only the person decides; a look at the app is approved and shown to the person after the merge. */
 export const DECISIONS_ARE_THE_PERSONS = 'Ask the person only for a decision that only a person can make and that the task does not already settle: spending money, a security boundary (secrets, access, what other computers, devices or agents may do), product direction (two acceptable behaviors the task does not choose between), or deleting the person\'s data. Then put DECISION: money, DECISION: security, DECISION: direction or DECISION: data on the line just above VERDICT: ask the person. A look at the running app, a click path, a reading after a restart or a screenshot of the wrong view is not a decision. If the change is right, approve it, and put what to look at in a block that starts with LOOK: just above VERDICT: approve. The app attaches the proof screenshots and shows the look to the person after the merge.'
 const SEND_BACK_REASON_RULE = `For send back, put one line just above the verdict: REASON: ${Object.keys(REVIEW_REASON_LABELS).join(' | ')}. Use comma-separated categories if several apply, main one first. Before the REASON line, add VERDICT JSON: followed by a JSON object with optional reasonKind (${Object.keys(reasonKinds).join(' | ')}) and failedChecks (an array of failing check names).`
-export const PROOF_IS_THE_APPS = 'A passing proof is the app\'s own run. If the result gives other test totals, go by the proof and do not send back for that alone.'
+export const PROOF_IS_THE_APPS = 'The proof records which computer ran each check. If the result gives other test totals, go by the proof and do not send back for that alone.'
 const EMPTY_CHANGE_REVIEW = 'The builder changed no file. If its result says the task needs something it was not given (a file outside the named ones, a decision, access), do not approve: answer that the task needs the person and quote what is missing. Approve an empty change only when the task itself allows finishing with no change.'
 const EMPTY_CHANGE_VERDICT = 'For a missing prerequisite on this empty change, quote what is missing in the note, then end with VERDICT: ask the person without a DECISION line.'
 const SCOPE_REVIEW = 'The app lists paths outside the board’s allowed files in scopeChanges. If the change is otherwise ready to approve and every listed file is needed for what the task asks, explain why each is needed on one SCOPE: line before any LOOK: block and VERDICT: approve. If any listed file is unrelated or its need is unclear, name it and explain why, then end with DECISION: scope and VERDICT: ask the person. For defects or failed own tests, send back as usual.'
