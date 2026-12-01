@@ -335,9 +335,9 @@ it('uses the merger as a fallback by default and excludes it with never', () => 
   expect(routeMoves(never).moves).toEqual([])
 })
 
-it.each(['last', 'never'] as const)('moves work off a merger with room under %s when another computer can build', mergerBuilds => {
+it('moves work off a merger set to never build when another computer can build', () => {
   const args = input({
-    project: { id: 'p', merger: { nodeId: 'owner' } }, settings: { mergerBuilds },
+    project: { id: 'p', merger: { nodeId: 'owner' } }, settings: { mergerBuilds: 'never' },
     statuses: { owner: status('owner'), dest: status('dest') },
   })
   expect(routeMoves(args).moves[0]?.to.nodeId).toBe('dest')
@@ -421,13 +421,16 @@ it('moves to a stronger computer even when the original builder can start', () =
     .toMatchObject([{ taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity', text: 'studio had more builder capacity than owner.' }])
 })
 
-it('keeps an owner at capacity 10 against capacity 12 and moves at capacity 15', () => {
+it.each(['any', 'last'] as const)('keeps a capacity-10 owner against 12 and moves at 15 and 16 with merger builds set to %s', mergerBuilds => {
   const owner = status('owner', { limit: 1, builderLoad: { cores: 10, load: 0 } })
-  const plan = input({ statuses: { owner, mini: { ...mini, targetLimit: 1 } } })
+  const plan = input({ project: { id: 'p', merger: { nodeId: 'owner' } }, settings: { mergerBuilds },
+    statuses: { owner, mini: { ...mini, targetLimit: 1 } } })
   expect(routeMoves(plan)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'owner can start it' }] })
-  const stronger = { ...mini, targetLimit: 1, builderLoad: { cores: 15, load: 0 } }
-  expect(routeMoves({ ...plan, statuses: { owner, mini: stronger } }).moves)
-    .toMatchObject([{ to: { nodeId: 'mini' }, rule: 'capacity' }])
+  for (const cores of [15, 16]) {
+    const stronger = { ...mini, targetLimit: 1, builderLoad: { cores, load: 0 } }
+    expect(routeMoves({ ...plan, statuses: { owner, mini: stronger } }).moves)
+      .toMatchObject([{ to: { nodeId: 'mini' }, rule: 'capacity' }])
+  }
 })
 
 it('compares capacity when the owner has a free replacement for an incompatible builder', () => {
@@ -445,22 +448,27 @@ it('compares capacity when the owner has a free replacement for an incompatible 
   ])
 })
 
-it.each<[string, Partial<RouterStatus>]>([
-  ['load hold', { hold: { kind: 'load', cores: 14, load: 30 } }],
-  ['pressure hold', { hold: { kind: 'pressure' } }],
-  ['merge hold', { hold: { kind: 'merge' } }],
-  ['installation hold', { hold: { kind: 'installing' } }],
-  ['load above one per core without a hold', { builderLoad: { cores: 14, load: 15 } }],
-  ['15% free memory', { memory: { freePercent: 15, swapUsedPercent: 0, at: now } }],
-  ['81% swap', { memory: { freePercent: 60, swapUsedPercent: 81, at: now } }],
-])('gives the fourteen-core computer zero move capacity with %s', (_reason, patch) => {
+it.each<[string, Partial<RouterStatus>, string]>([
+  ['load hold', { hold: { kind: 'load', cores: 14, load: 30 }, limit: 0 }, 'held'],
+  ['pressure hold', { hold: { kind: 'pressure' } }, 'held'],
+  ['merge hold', { hold: { kind: 'merge' } }, 'held'],
+  ['installation hold', { hold: { kind: 'installing' }, updating: true }, 'held'],
+  ['load at 1.2 per core without a hold', { builderLoad: { cores: 14, load: 1.2 * 14 } }, 'held'],
+  ['15% free memory', { memory: { freePercent: 15, swapUsedPercent: 0, at: now } }, 'memory'],
+  ['81% swap', { memory: { freePercent: 60, swapUsedPercent: 81, at: now } }, 'memory'],
+])('gives the fourteen-core computer zero move and placement capacity with %s', (_reason, patch, rule) => {
   const blocked = { ...studio, targetLimit: 15, ...patch }
   const weak = status('weak', { limit: 1, builderLoad: { cores: 8, load: 0 } })
   const plan = input({ statuses: { owner: omarchy, studio: blocked } })
   expect(routeMoves(plan).moves).toEqual([])
-  expect(whyNot('studio', plan)).toBe('no free slot')
+  expect(whyNot('studio', plan)).toBe(patch.updating ? 'updating' : 'no free slot')
   expect(routeMoves({ ...plan, statuses: { ...plan.statuses, weak } }).moves)
-    .toMatchObject([{ to: { nodeId: 'weak' } }])
+    .toMatchObject([{ to: { nodeId: 'weak' }, rule, text: expect.stringContaining('studio ') }])
+  const placement = { ...plan, board: [task('new', { agentId: undefined, placement: { at: now }, parents: ['parent'] }),
+    task('parent', { ownerNode: 'studio' })], statuses: { studio: blocked } }
+  expect(placeNew(placement)).toEqual([])
+  expect(placeNew({ ...placement, statuses: { ...placement.statuses, weak } }))
+    .toMatchObject([{ to: { nodeId: 'weak' }, reason: 'capacity' }])
 })
 
 it('excludes a held parent computer from placement even when all healthy computers are full', () => {
@@ -507,6 +515,8 @@ it.each([{ freePercent: 60, swapUsedPercent: 80 }, { freePercent: 20, swapUsedPe
     const b = { ...studio, nodeId: 'b', memory: { freePercent: 60, swapUsedPercent: 0, at: now } }
     expect(routeMoves(input({ statuses: { owner: omarchy, a, b } })).moves)
       .toMatchObject([{ to: { nodeId: 'b' }, rule: 'capacity' }])
+    expect(routeMoves(input({ statuses: { owner: omarchy, a } })).moves)
+      .toMatchObject([{ to: { nodeId: 'a' } }])
   },
 )
 
