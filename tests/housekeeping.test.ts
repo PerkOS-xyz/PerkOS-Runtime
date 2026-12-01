@@ -139,7 +139,7 @@ describe('housekeeping with the real task folder pass', () => {
     ctx.projects.removeTask(clean.id)
     ctx.projects.removeTask(dirty.id)
     const state = { now: Date.now() + 30 * DAY }
-    const { housekeeping } = make({ tidy: (now, dryRun) => ctx.work.tidy(now, dryRun), repos: () => [], expiredProofImages: () => [] }, state)
+    const { housekeeping } = make({ tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun), repos: () => [], expiredProofImages: () => [] }, state)
     const first = await housekeeping.run()
     expect(first).toMatchObject({ dryRun: true, tasks: 1 })
     expect(existsSync(clean.worktree!)).toBe(true)
