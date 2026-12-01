@@ -1,5 +1,5 @@
 import { computerUpdateLine, forcedStartLine } from '../../../shared/build-version'
-import type { Bot, NodeView, RuntimeStatus } from '../../../shared/contract'
+import type { Bot, EncryptionKeyChange, NodeView, RuntimeStatus } from '../../../shared/contract'
 
 /** What shows of one linked computer: its agents and models, live while it is online and as last saved while it is not. */
 export interface NodeTeam {
@@ -35,4 +35,10 @@ export function encryptionLine(link: { name: string; encrypted?: boolean }): str
   if (link.encrypted === true) return 'Encrypted connection'
   if (link.encrypted === false) return `Not encrypted yet: update ${link.name}`
   return 'Encryption pending'
+}
+
+/** The one-line notice for a linked computer whose encryption key was replaced, or undefined when it never was. */
+export function encryptionKeyChangedLine(link: { encryptionKeyChanged?: EncryptionKeyChange }): string | undefined {
+  const change = link.encryptionKeyChanged
+  return change === undefined ? undefined : `Encryption key changed on ${new Date(change.at).toLocaleString()}: ${change.from} to ${change.to}`
 }

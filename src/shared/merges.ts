@@ -1,6 +1,6 @@
 import type { Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
 
 export function mergeElapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1_000))
@@ -15,7 +15,7 @@ export function mergeTurnWaitNotice(holder?: string): string {
 export function formatMergeTurnWait(notice: string | undefined, wait: Task['mergeTurnWait'], now: number): string | undefined {
   if (!wait) return notice
   const waiting = `${MERGE_TURN_WAITING} for ${mergeElapsed(now - wait.since)}`
-  if (notice === MERGE_TURN_COOLING || notice?.startsWith(MERGE_TURN_LOW_DISK)) {
+  if (notice === MERGE_TURN_COOLING || notice === MERGE_TURN_MEMORY || notice?.startsWith(MERGE_TURN_LOW_DISK)) {
     return waiting + notice.slice(MERGE_TURN_WAITING.length)
   }
   if (notice !== mergeTurnWaitNotice(wait.holder)) return notice

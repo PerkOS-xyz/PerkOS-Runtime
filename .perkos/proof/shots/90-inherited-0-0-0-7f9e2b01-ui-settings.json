@@ -1,0 +1,34 @@
+[
+  {
+    "size": "1440x900",
+    "view": "settings"
+  },
+  {
+    "size": "1440x900",
+    "view": "settings-computer"
+  },
+  {
+    "size": "1440x900",
+    "view": "settings-models"
+  },
+  {
+    "size": "1024x700",
+    "view": "settings-voice"
+  },
+  {
+    "size": "1024x700",
+    "view": "devices"
+  },
+  {
+    "size": "1440x900",
+    "view": "themes-stellar"
+  },
+  {
+    "size": "1024x700",
+    "view": "account"
+  },
+  {
+    "size": "1024x700",
+    "view": "health"
+  }
+]

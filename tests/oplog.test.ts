@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
-import { OpLog, Oplog } from '../src/main/core/oplog'
+import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog } from '../src/main/core/oplog'
 import { NodeKey } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -24,6 +24,30 @@ function log(node: string, identity?: ConstructorParameters<typeof OpLog>[3]): O
 
 const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
 
+const scope = 'global'
+const DAY = 24 * 60 * 60_000
+
+/** Run `write` as if it were `days` days before `now`. */
+function daysAgo<T>(days: number, now: number, write: () => T): T {
+  vi.setSystemTime(now - days * DAY)
+  try { return write() } finally { vi.useRealTimers() }
+}
+
+/** Logs that sign their changes and know each other's keys. */
+function signedLogs<const Name extends string>(names: readonly Name[]): Record<Name, OpLog> {
+  const keys = new Map(names.map(name => [name, key()]))
+  const links = () => new Map([...keys].map(([name, each]) => [name, { key: each.jwk }]))
+  return Object.fromEntries(names.map(name => [name, log(name, { localKey: () => keys.get(name), links })])) as Record<Name, OpLog>
+}
+
+/** One read with checkpoints, as a sync does: `to` takes a page of what `from` has. */
+function pull(from: OpLog, to: OpLog, markers: MarkerSource = 'own', limit = MAX_BATCH): ApplyReport {
+  const batch = from.syncBatch(scope, to.vector(scope), limit)
+  return Array.isArray(batch)
+    ? to.apply(scope, batch, undefined, undefined, from.node)
+    : to.apply(scope, batch.checkpoint, undefined, undefined, from.node, markers)
+}
+
 /** Each side takes what the other has, as a sync does. */
 function swap(a: OpLog, b: OpLog, scope = 'global'): void {
   b.apply(scope, a.since(scope, b.vector(scope)))
@@ -35,6 +59,265 @@ afterEach(() => {
 })
 
 describe('the database', () => {
+  it('moves only the old changes acknowledged by every link into the checkpoint', async () => {
+    using database = openDatabase(':memory:')
+    const writer = new OpLog(database, 'writer', transactor(database))
+    const scope = 'global'
+    const now = Date.now()
+    const day = 24 * 60 * 60_000
+    const peers = () => ['laptop', 'studio']
+    vi.setSystemTime(now - 31 * day)
+    const first = writer.write(scope, 'setting', 'theme', { value: 'old' })[0]!
+    const current = writer.write(scope, 'setting', 'theme', { value: 'current' })[0]!
+    const pending = writer.write(scope, 'setting', 'theme', { size: 1 })[0]!
+    vi.setSystemTime(now - 30 * day)
+    const recent = writer.write(scope, 'setting', 'other', { value: 2 })[0]!
+    vi.useRealTimers()
+
+    writer.acknowledge(scope, 'studio', writer.vector(scope))
+    expect(await writer.compact(now, peers)).toBe(0)
+    writer.acknowledge(scope, 'laptop', { writer: current.seq })
+    expect(await writer.compact(now, peers, true)).toBe(2)
+    const liveIds = () => writer.since(scope, {}).map(op => op.id)
+    expect(liveIds()).toEqual([first.id, current.id, pending.id, recent.id])
+    expect(await writer.compact(now, peers)).toBe(2)
+    expect(liveIds()).toEqual([pending.id, recent.id])
+    expect(writer.get(scope, 'setting', 'theme')).toEqual({ value: 'current', size: 1 })
+    expect(writer.changedAt(scope, 'setting', 'value').get('theme')).toBe(current.at)
+    expect(writer.vector(scope)).toEqual({ writer: recent.seq })
+    expect(await writer.compact(now, peers)).toBe(0)
+
+    const peer = log('laptop')
+    const firstPage = writer.syncBatch(scope, {}, 1)
+    expect(firstPage).toMatchObject({ checkpoint: [{ id: first.id, compacted: true }] })
+    if (Array.isArray(firstPage)) throw new Error('Expected a checkpoint.')
+    const [marker] = firstPage.checkpoint
+    expect(marker).not.toHaveProperty('value')
+    expect(peer.apply(scope, [marker])).toMatchObject({ applied: 0, refusedBy: { malformed: 1 } })
+    expect(peer.apply(scope, [{ ...marker, seq: 2 }], undefined, undefined, 'writer', 'author')).toMatchObject({ applied: 0, waiting: 1 })
+    // Only this person's own computers and the project's lender may vouch for another author's numbers.
+    expect(peer.apply(scope, [marker], undefined, undefined, 'studio', 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 1 } })
+    expect(peer.vector(scope)).toEqual({})
+    const borrower = log('borrower')
+    expect(borrower.apply(scope, [marker], undefined, undefined, 'studio', 'lender')).toMatchObject({ applied: 1, refused: 0 })
+    expect(borrower.vector(scope)).toEqual({ writer: first.seq })
+    const catchUp = (limit: number) => {
+      const batch = writer.syncBatch(scope, peer.vector(scope), limit)
+      return Array.isArray(batch) ? peer.apply(scope, batch) : peer.apply(scope, batch.checkpoint, undefined, undefined, 'writer', 'author')
+    }
+    expect(catchUp(1)).toMatchObject({ applied: 1 })
+    expect(peer.get(scope, 'setting', 'theme')).toBeUndefined()
+    expect(catchUp(10)).toMatchObject({ applied: 3, refused: 0, conflicts: 0 })
+    expect(peer.list(scope, 'setting')).toEqual(writer.list(scope, 'setting'))
+    const edit = peer.write(scope, 'setting', 'theme', { value: 'after catch-up' })
+    expect(edit[0]).toMatchObject({ base: current.id, lamport: recent.lamport + 1 })
+    expect(writer.apply(scope, edit)).toMatchObject({ applied: 1, conflicts: 0 })
+  })
+
+  it('keeps the unsigned-author notice and filters unproved relay payloads after compaction', async () => {
+    const writer = log('legacy')
+    const relay = log('relay')
+    const scope = 'global'
+    writer.write(scope, 'setting', 'legacy', { value: 'from the author' })
+    relay.apply(scope, writer.since(scope, {}), undefined, undefined, 'legacy')
+    expect(relay.lastChangeUnsigned('legacy')).toBe(true)
+    const later = Date.now() + 31 * 24 * 60 * 60_000
+    expect(await relay.compact(later, () => [])).toBe(1)
+    expect(relay.lastChangeUnsigned('legacy')).toBe(true)
+    expect(relay.syncBatch(scope, {}, 1, true)).toEqual([])
+    expect(relay.syncBatch(scope, {}, 1, false)).toMatchObject({
+      checkpoint: [{ node: 'legacy', value: 'from the author' }],
+    })
+  })
+
+  it('keeps one conflict on every computer when the same field changed on both sides while one was away', async () => {
+    const { home, laptop, fresh } = signedLogs(['home', 'laptop', 'fresh'])
+    const now = Date.now()
+    const first = daysAgo(41, now, () => home.write(scope, 'note', 'shared', { text: 'First' })[0]!)
+    daysAgo(41, now, () => pull(home, laptop))
+    home.acknowledge(scope, 'laptop', laptop.vector(scope))
+    const homeEdit = daysAgo(39, now, () => home.write(scope, 'note', 'shared', { text: 'Home edit' })[0]!)
+    const laptopEdit = daysAgo(38, now, () => laptop.write(scope, 'note', 'shared', { text: 'Laptop edit' })[0]!)
+    expect(laptopEdit.base).toBe(first.id)
+    // The laptop is away: only the change it already has can move.
+    expect(await home.compact(now, () => ['laptop'])).toBe(1)
+    expect(home.since(scope, {}).map(op => op.id)).toEqual([homeEdit.id])
+
+    expect(pull(home, laptop)).toMatchObject({ applied: 1, refused: 0, conflicts: 1 })
+    expect(pull(laptop, home)).toMatchObject({ applied: 1, refused: 0, conflicts: 1 })
+    const view = (each: OpLog) => each.conflicts(scope).map(({ id, kept, other }) => ({ id, kept, other }))
+    expect(view(home)).toEqual([expect.objectContaining({ kept: { op: laptopEdit.id, value: 'Laptop edit' } })])
+    expect(view(laptop)).toEqual(view(home))
+    expect(laptop.get(scope, 'note', 'shared')).toEqual(home.get(scope, 'note', 'shared'))
+
+    // Both values of the conflict outlive the next compaction, and a new computer gets the same conflict.
+    home.acknowledge(scope, 'laptop', laptop.vector(scope))
+    expect(await home.compact(now + 31 * DAY, () => ['laptop'])).toBe(2)
+    expect(home.since(scope, {})).toEqual([])
+    expect(view(home)).toHaveLength(1)
+    for (let page = 0; page < 5 && pull(home, fresh, 'own', 1).applied > 0; page++);
+    expect(fresh.vector(scope)).toEqual(home.vector(scope))
+    expect(fresh.get(scope, 'note', 'shared')).toEqual(home.get(scope, 'note', 'shared'))
+    expect(view(fresh)).toEqual(view(home))
+  })
+
+  it('catches up a returning computer on a third computer’s compacted changes, and a full copy fills a marker', async () => {
+    const { author, hub, returning, fresh } = signedLogs(['author', 'hub', 'returning', 'fresh'])
+    const now = Date.now()
+    const [one, two, three] = daysAgo(40, now, () => ['One', 'Two', 'Three'].map(text => author.write(scope, 'note', 'shared', { text })[0]!)) as [Op, Op, Op]
+    daysAgo(40, now, () => {
+      pull(author, hub)
+      pull(hub, returning, 'own', 1)
+    })
+    expect(returning.get(scope, 'note', 'shared')).toEqual({ text: 'One' })
+    // While the returning computer was unlinked, the hub compacted the author's changes.
+    hub.acknowledge(scope, 'author', hub.vector(scope))
+    expect(await hub.compact(now, () => ['author'])).toBe(3)
+    expect(hub.syncBatch(scope, returning.vector(scope))).toEqual({ checkpoint: [
+      { ...two, value: undefined, signature: undefined, compacted: true },
+      three,
+    ].map(op => JSON.parse(JSON.stringify(op))) })
+    // A computer that is neither this person's own nor the project's lender may not vouch for another author.
+    const guest = log('guest')
+    expect(pull(hub, guest, 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 2 } })
+    expect(guest.vector(scope)).toEqual({})
+
+    expect(pull(hub, returning)).toMatchObject({ applied: 2, refused: 0, conflicts: 0 })
+    expect(returning.vector(scope)).toEqual(hub.vector(scope))
+    expect(returning.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
+    // The author still has the full change: its value comes back without showing over the newer one.
+    expect(returning.apply(scope, author.since(scope, {}), undefined, undefined, 'author')).toMatchObject({ applied: 1, known: 2, conflicts: 0 })
+    expect(returning.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
+    expect(returning.history(scope, 'note', 'text').map(each => each.value)).toEqual(['One', 'Two', 'Three'])
+
+    // A full change that arrives before the one replacing it shows until that one arrives.
+    expect(pull(hub, fresh, 'own', 2)).toMatchObject({ applied: 2 })
+    expect(fresh.get(scope, 'note', 'shared')).toBeUndefined()
+    expect(fresh.apply(scope, author.since(scope, { author: one.seq }, 1), undefined, undefined, 'author')).toMatchObject({ applied: 1, known: 0 })
+    expect(fresh.get(scope, 'note', 'shared')).toEqual({ text: 'Two' })
+    expect(pull(hub, fresh)).toMatchObject({ applied: 1, conflicts: 0 })
+    expect(fresh.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
+    expect(fresh.conflicts(scope)).toEqual([])
+  })
+
+  it('catches up a lent project from its lender’s markers about the lender’s other computer, and refuses them from a guest', async () => {
+    const hostKey = key()
+    const otherKey = key()
+    const borrowerKey = key()
+    const guestKey = key()
+    // Node ids are key thumbprints, as on real computers: a signed change proves its author without a link.
+    const linked = (own: NodeKey, links: readonly NodeKey[]) =>
+      log(own.thumbprint, { localKey: () => own, links: () => new Map(links.map(each => [each.thumbprint, { key: each.jwk }])) })
+    const host = linked(hostKey, [otherKey, borrowerKey])
+    const other = linked(otherKey, [hostKey])
+    const now = Date.now()
+    const fromOther = daysAgo(40, now, () => {
+      const written = ['One', 'Two', 'Three'].map(text => other.write(scope, 'note', 'from-other', { text })[0]!)
+      pull(other, host)
+      for (const text of ['A', 'B']) host.write(scope, 'note', 'from-host', { text })
+      return written
+    })
+    host.acknowledge(scope, other.node, host.vector(scope))
+    expect(await host.compact(now, () => [other.node])).toBe(5)
+    expect(host.since(scope, {})).toEqual([])
+    const batch = host.syncBatch(scope, {})
+    if (Array.isArray(batch)) throw new Error('Expected a checkpoint.')
+    const markers = batch.checkpoint.filter(op => 'compacted' in op)
+    expect(markers.map(op => op.node)).toEqual([other.node, other.node, host.node])
+
+    // The host lent the project to the borrower, which saved it as the project's lender when it adopted it.
+    const borrower = linked(borrowerKey, [hostKey])
+    for (let page = 0; page < 10 && pull(host, borrower, 'lender', 2).applied > 0; page++);
+    expect(borrower.vector(scope)).toEqual(host.vector(scope))
+    expect(borrower.list(scope, 'note')).toEqual(host.list(scope, 'note'))
+    // Its next write continues the host's history and lands there without a conflict.
+    const edit = borrower.write(scope, 'note', 'from-other', { text: 'Borrower edit' })
+    expect(host.apply(scope, edit, undefined, undefined, borrower.node)).toMatchObject({ applied: 1, conflicts: 0 })
+
+    // A guest of a computer, or a link that did not lend it the project, vouches for no other author.
+    const reader = linked(key(), [hostKey, guestKey])
+    // It takes the host's own changes; the other computer's three markers are refused.
+    expect(pull(host, reader, 'author')).toMatchObject({ applied: 2, refusedBy: { untrustedMarker: 3 } })
+    expect(reader.vector(scope)[other.node]).toBeUndefined()
+    // Nor can it forge one: at the author's next number, or with a real id and other details.
+    const [one, two] = fromOther as [Op, Op]
+    const forge = (op: Op, fields: Partial<Op>) => {
+      const { value: _, signature: __, ...rest } = { ...op, ...fields }
+      return { ...rest, compacted: true }
+    }
+    const forged = [forge(one, { id: 'forged' }), forge(one, { at: new Date(0).toISOString() }), forge(two, { lamport: two.lamport + 100 })]
+    expect(reader.apply(scope, forged, undefined, undefined, guestKey.thumbprint, 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 3 } })
+    expect(reader.vector(scope)[other.node]).toBeUndefined()
+    // The author's real changes still land afterwards.
+    expect(reader.apply(scope, other.since(scope, {}), undefined, undefined, other.node)).toMatchObject({ applied: 3, refused: 0 })
+    expect(reader.get(scope, 'note', 'from-other')).toEqual({ text: 'Three' })
+  })
+
+  it('compacts in chunks, and a stop between chunks loses nothing', async () => {
+    const writer = log('writer')
+    const now = Date.now()
+    const ops = daysAgo(40, now, () => [1, 2, 3, 4, 5].map(size => writer.write(scope, 'setting', 'theme', { size })[0]!))
+    const shown = writer.get(scope, 'setting', 'theme')
+    const everything = () => {
+      const batch = writer.syncBatch(scope, {})
+      return Array.isArray(batch) ? batch : batch.checkpoint
+    }
+    const crash = vi.fn(async () => { throw new Error('The app quit between chunks.') })
+    await expect(writer.compact(now, () => [], false, { chunk: 2, rest: crash })).rejects.toThrow('quit')
+    expect(crash).toHaveBeenCalledTimes(1)
+    expect(writer.since(scope, {})).toHaveLength(3)
+    expect(everything().map(op => op.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(writer.get(scope, 'setting', 'theme')).toEqual(shown)
+
+    expect(await writer.compact(now, () => [], false, { chunk: 2 })).toBe(3)
+    expect(writer.since(scope, {})).toEqual([])
+    expect(everything().map(op => op.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(everything().at(-1)).toMatchObject({ id: ops[4]!.id, value: 5 })
+    const peer = log('peer')
+    expect(peer.apply(scope, everything(), undefined, undefined, 'writer', 'author')).toMatchObject({ applied: 5, refused: 0 })
+    expect(peer.get(scope, 'setting', 'theme')).toEqual(shown)
+    expect(peer.vector(scope)).toEqual(writer.vector(scope))
+  })
+
+  it('switches an existing database to incremental vacuum once, then frees pages in steps', async () => {
+    const file = join(tempDir(), 'perkos.db')
+    const seed = new DatabaseSync(file)
+    seed.exec('CREATE TABLE seed (x)')
+    seed.close()
+    using database = openDatabase(file)
+    const writer = new OpLog(database, 'writer', transactor(database))
+    const pragma = (name: string) => Number(Object.values(database.prepare(`PRAGMA ${name}`).get()!)[0])
+    expect(pragma('auto_vacuum')).toBe(0)
+    const fill = (round: number) => daysAgo(40, Date.now(), () => {
+      for (let index = 0; index < 100; index++) writer.write(scope, 'setting', 'theme', { notes: `${round}-${index}-${'x'.repeat(4000)}` })
+    })
+    fill(1)
+    // Nothing moves, and the file is not rewritten, while the computer is busy.
+    expect(await writer.compact(Date.now(), () => [], false, { idle: () => false })).toBe(0)
+    let chunks = 0
+    expect(await writer.compact(Date.now(), () => [], false, { chunk: 30, idle: () => chunks++ < 1 })).toBe(30)
+    expect(await writer.compact(Date.now(), () => [])).toBe(70)
+    expect(pragma('freelist_count')).toBeGreaterThan(0)
+    expect(await writer.reclaim({ idle: () => false })).toEqual({})
+    expect(pragma('auto_vacuum')).toBe(0)
+    // A file above the limit is not rewritten: it keeps reusing its free pages.
+    const size = pragma('page_count') * pragma('page_size')
+    expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
+    expect(pragma('temp_store')).toBe(2)
+    expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
+    expect(pragma('temp_store')).toBe(2)
+    expect(pragma('auto_vacuum')).toBe(2)
+    expect(pragma('freelist_count')).toBe(0)
+    fill(2)
+    expect(await writer.compact(Date.now(), () => [])).toBe(100)
+    expect(pragma('freelist_count')).toBeGreaterThan(0)
+    await writer.reclaim()
+    expect(pragma('freelist_count')).toBe(0)
+    expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
+  })
+
   it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {
     const file = join(tempDir(), 'perkos.db')
     const writable = openDatabase(file)

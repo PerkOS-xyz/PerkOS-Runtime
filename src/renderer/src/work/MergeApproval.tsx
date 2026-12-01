@@ -5,13 +5,15 @@ import { canRetryMergeCard, formatMergeTurnWait, mergeCardState, mergeFailureOut
 import { isMergeBaseMoved, isMergeTurnWaiting, MERGE_BASE_MOVED } from '../../../shared/review-exits'
 
 export function useMergeTurnClock(active: boolean): number {
-  const [, tick] = useState(0)
+  const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!active) return
-    const timer = setInterval(() => tick(value => value + 1), 1_000)
+    // The clock may have stopped long ago: start from the current time, not the last tick.
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
     return () => clearInterval(timer)
   }, [active])
-  return Date.now()
+  return now
 }
 
 /** `named` adds the task's code, for places such as the chat's tray where the card is not around it. */

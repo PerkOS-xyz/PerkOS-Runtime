@@ -134,6 +134,7 @@ export function isMergeBaseMoved(reason: string | undefined): boolean {
 
 export const MERGE_TURN_WAITING = 'Waiting for the project merge turn'
 export const MERGE_TURN_COOLING = MERGE_TURN_WAITING + ' while a computer cools.'
+export const MERGE_TURN_MEMORY = MERGE_TURN_WAITING + ' while memory pressure passes.'
 export const MERGE_TURN_LOW_DISK = MERGE_TURN_WAITING + ' due to low disk space.'
 export const MERGE_TURN_WAIT_MINUTES = 5
 export const MERGE_TURN_RETRY_MS = 2 * 60_000

@@ -20,7 +20,7 @@
  * here carry a `perkos-id`, so renaming or moving one keeps it the same note.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
@@ -50,8 +50,9 @@ export interface KnowledgeConfig {
 
 export const GLOBAL_SCOPE = 'global'
 const INDEX = '_index.md'
+const TRASH = '.trash'
 /** Folders that are never knowledge: editors' settings (Obsidian plugins keep tokens there), trash, repositories. */
-const SKIPPED = new Set(['.obsidian', '.trash', '.git', 'node_modules'])
+const SKIPPED = new Set(['.obsidian', TRASH, '.git', 'node_modules'])
 /** Notes with no category, at the top of their scope's folder. */
 const PLAIN = 'Notes'
 /** Work the person approved lands here. */
@@ -170,6 +171,42 @@ function writeText(path: string, text: string): void {
   renameSync(temporary, path)
 }
 
+/** The scope a folder's `_index.md` names, if it has one. */
+function scopeIn(folder: string): string | undefined {
+  const index = join(folder, INDEX)
+  if (!existsSync(index)) return undefined
+  try {
+    return parseNote(readFileSync(index, 'utf8')).fields.get('perkos-scope')
+  } catch {
+    return undefined
+  }
+}
+
+/** Scope folders relative to the vault, up to two levels down. */
+function* scopeFolders(dir: string, folder = '', depth = 0): Generator<[string, string]> {
+  const path = join(dir, folder)
+  if (folder !== '') {
+    const scope = scopeIn(path)
+    if (scope !== undefined) yield [scope, folder]
+  }
+  if (depth >= 2) return
+  let entries
+  try {
+    entries = readdirSync(path, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory() && !entry.name.startsWith('.') && !SKIPPED.has(entry.name)) yield* scopeFolders(dir, join(folder, entry.name), depth + 1)
+  }
+}
+
+/** The vault-wide trash and any trash kept directly inside a scope's folder. */
+export function* knowledgeTrashFolders(dir: string): Generator<string> {
+  yield join(dir, TRASH)
+  for (const [, folder] of scopeFolders(dir)) yield join(dir, folder, TRASH)
+}
+
 export class Knowledge extends Service {
   static readonly inject = ['projects', 'orgs']
 
@@ -250,36 +287,8 @@ export class Knowledge extends Service {
   /** Each scope's folder, by the `perkos-scope` its `_index.md` names, up to two levels down. */
   private located(): Map<string, string> {
     const found = new Map<string, string>()
-    if (!existsSync(this.dir)) return found
-    const visit = (folder: string, depth: number): void => {
-      if (folder !== '') {
-        const scope = this.scopeIn(folder)
-        if (scope !== undefined && !found.has(scope)) found.set(scope, folder)
-      }
-      if (depth >= 2) return
-      let entries
-      try {
-        entries = readdirSync(join(this.dir, folder), { withFileTypes: true })
-      } catch {
-        return
-      }
-      for (const entry of entries) {
-        if (entry.isDirectory() && !entry.name.startsWith('.') && !SKIPPED.has(entry.name)) visit(folder === '' ? entry.name : join(folder, entry.name), depth + 1)
-      }
-    }
-    visit('', 0)
+    for (const [scope, folder] of scopeFolders(this.dir)) if (!found.has(scope)) found.set(scope, folder)
     return found
-  }
-
-  /** @returns the scope a folder's `_index.md` names, if it has one. */
-  private scopeIn(folder: string): string | undefined {
-    const index = join(this.dir, folder, INDEX)
-    if (!existsSync(index)) return undefined
-    try {
-      return parseNote(readFileSync(index, 'utf8')).fields.get('perkos-scope')
-    } catch {
-      return undefined
-    }
   }
 
   private projectOf(scopeId: string): Project | undefined {
@@ -380,7 +389,7 @@ export class Knowledge extends Service {
         if (entry.name.startsWith('.') || SKIPPED.has(entry.name)) continue
         const path = join(current, entry.name)
         if (entry.isDirectory()) {
-          if (this.scopeIn(path) === undefined) visit(path)
+          if (scopeIn(join(this.dir, path)) === undefined) visit(path)
         } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md') && !(current === folder && entry.name === INDEX)) {
           const nested = relative(folder, current)
           found.push({ path, category: nested === '' ? PLAIN : categoryOf(nested.split(sep)[0]) })
@@ -646,10 +655,14 @@ export class Knowledge extends Service {
   }
 
   private trash(path: string): void {
-    let target = join(this.dir, '.trash', path)
-    if (existsSync(target)) target = target.replace(/\.md$/i, ` ${Date.now()}.md`)
+    const source = join(this.dir, path)
+    const deletedAt = new Date()
+    let target = join(this.dir, TRASH, path)
+    if (existsSync(target)) target = target.replace(/\.md$/i, ` ${deletedAt.getTime()}.md`)
     mkdirSync(dirname(target), { recursive: true })
-    renameSync(join(this.dir, path), target)
+    // Rename preserves mtime. Start the undo window when the note goes into the trash.
+    utimesSync(source, deletedAt, deletedAt)
+    renameSync(source, target)
   }
 
   /** Only an unchanged file with recorded provenance can be offered for removal. */
@@ -689,21 +702,23 @@ export class Knowledge extends Service {
     }
     for (const [scopeId, copies] of byScope) {
       const reviews = this.reviews(scopeId)
+      const remaining = new Set(copies)
       for (const { entry } of copies) reviews.set(entry.id, { ...reviews.get(entry.id), discarded: entry })
       writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
       try {
-        for (const { entry, file, changedAt } of copies) {
+        for (const note of copies) {
+          const { entry, file, changedAt } = note
           const path = join(this.dir, file)
           if (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs !== changedAt || hashOf(readFileSync(path, 'utf8')) !== entry.hash) {
-            const review = reviews.get(entry.id)!
-            delete review.discarded
-            delete review.received
+            delete reviews.get(entry.id)!.received
             continue
           }
           rmSync(path, { force: true })
+          remaining.delete(note)
           reviews.set(entry.id, { discarded: entry })
         }
       } finally {
+        for (const { entry } of remaining) delete reviews.get(entry.id)!.discarded
         writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
         this.ctx.emit('knowledge/changed', scopeId)
       }
@@ -849,7 +864,7 @@ export class Knowledge extends Service {
       if (path === undefined) throw new Error(`A synced note has a path that leaves its folder: ${change.path}`)
       for (let parent = dirname(join(folder, path)); parent !== folder; parent = dirname(parent)) {
         const info = lstatSync(join(this.dir, parent), { throwIfNoEntry: false })
-        if (info !== undefined && (!info.isDirectory() || this.scopeIn(parent) !== undefined)) throw new Error('A synced note must stay in its own knowledge scope.')
+        if (info !== undefined && (!info.isDirectory() || scopeIn(join(this.dir, parent)) !== undefined)) throw new Error('A synced note must stay in its own knowledge scope.')
       }
       if (!/^[\w-]{1,80}$/.test(change.id) || parseNote(change.content).fields.get('perkos-id') !== change.id) throw new Error('A synced note must match its note id.')
       const review = reviews.get(change.id)

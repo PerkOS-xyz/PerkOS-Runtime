@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -14,9 +15,12 @@ import { projectWorktreeRoots } from '../src/main/core/git'
 import { Log } from '../src/main/core/log'
 import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { createApi } from '../src/main/api'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData } from './shared-data'
+
+vi.mock(import('node:fs/promises'), { spy: true })
 
 let dataDir: string
 beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'perkos-tidy-')) })
@@ -233,26 +237,126 @@ it('measures the app’s task folders, SQLite files, backups and temporary copie
   const [worktrees, legacy] = projectWorktreeRoots(data, 'project')
   const backups = join(data, 'backups')
   const copy = join(root, 'perkos-merge-peer-ABC123')
-  for (const dir of [worktrees, legacy, backups, copy]) mkdirSync(dir, { recursive: true })
+  const extraCopy = join(root, 'perkos-agent-gh-ABC123')
+  const task = join(worktrees, 'task')
+  const oldTask = join(legacy, 'old-task')
+  for (const dir of [task, oldTask, backups, copy, extraCopy]) mkdirSync(dir, { recursive: true })
   const bytes = Buffer.alloc(4096, 1)
   const empty = await readDiskUsage(data, root)
-  writeFileSync(join(worktrees, 'task'), bytes)
-  writeFileSync(join(legacy, 'old-task'), bytes)
+  writeFileSync(join(task, 'file'), bytes)
+  writeFileSync(join(oldTask, 'file'), bytes)
   writeFileSync(join(data, 'perkos.db'), bytes)
   writeFileSync(join(data, 'perkos.db-wal'), bytes)
   writeFileSync(join(backups, 'snapshot.db'), bytes)
   writeFileSync(join(copy, 'checkout'), bytes)
+  writeFileSync(join(extraCopy, 'checkout'), bytes)
   const usage = await readDiskUsage(data, root)
+  expect(usage.worktrees).toBe(2)
   expect(usage.worktreesBytes - empty.worktreesBytes).toBeGreaterThanOrEqual(8192)
   expect(usage.databaseBytes).toBeGreaterThanOrEqual(8192)
   expect(usage.backupsBytes).toBeGreaterThanOrEqual(4096)
-  expect(usage.temporaryBytes).toBeGreaterThanOrEqual(4096)
+  expect(usage.temporaryBytes - empty.temporaryBytes).toBeGreaterThanOrEqual(8192)
 
-  linkSync(join(worktrees, 'task'), join(legacy, 'same-file'))
+  linkSync(join(task, 'file'), join(oldTask, 'same-file'))
   writeFileSync(join(root, 'other-program'), Buffer.alloc(1024 ** 2, 1))
   const alias = join(dataDir, 'alias')
   symlinkSync(data, alias, 'junction')
   expect(await readDiskUsage(alias, root)).toEqual(usage)
+})
+
+it('skips other users’ temporary folders and measures what it can read', async () => {
+  const data = join(dataDir, 'app')
+  const root = join(dataDir, 'tmp')
+  const copy = join(root, 'perkos-owned')
+  const foreign = join(root, 'perkos-foreign')
+  const unreadable = join(root, 'perkos-unreadable')
+  const bytes = Buffer.alloc(4096, 1)
+  mkdirSync(data)
+  // The usage reads the data folder by its real path, which differs where the temporary folder is behind a link.
+  const wal = join(realpathSync(data), 'perkos.db-wal')
+  mkdirSync(copy, { recursive: true })
+  writeFileSync(join(data, 'perkos.db'), bytes)
+  writeFileSync(join(copy, 'checkout'), bytes)
+  const readable = await readDiskUsage(data, root)
+
+  const uid = process.getuid?.()
+  if (uid !== undefined) {
+    mkdirSync(foreign)
+    writeFileSync(join(foreign, 'checkout'), bytes)
+  }
+  mkdirSync(unreadable)
+  writeFileSync(join(unreadable, 'checkout'), bytes)
+  writeFileSync(wal, bytes)
+  const { lstat, readdir } = await vi.importActual<typeof fsPromises>('node:fs/promises')
+  const dir = await lstat(unreadable)
+  const stat = vi.mocked(fsPromises.lstat).mockImplementation(async (path, options) => {
+    if (path === wal) throw Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+    const entry = await lstat(path, options)
+    if (path === foreign && uid !== undefined) entry.uid = uid + 1
+    return entry
+  })
+  const list = vi.mocked(fsPromises.readdir).mockImplementation(async (path, options) => {
+    if (path === unreadable) throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' })
+    return readdir(path, options)
+  })
+  try {
+    expect(await readDiskUsage(data, root)).toEqual({
+      ...readable, temporaryBytes: readable.temporaryBytes + (dir.blocks === undefined ? dir.size : dir.blocks * 512),
+    })
+    expect(list).not.toHaveBeenCalledWith(foreign)
+  } finally {
+    stat.mockReset()
+    list.mockReset()
+  }
+})
+
+it('counts everything in the work folder\'s temporary folder and only the app\'s own folders elsewhere', async () => {
+  const data = join(dataDir, 'app')
+  const other = join(dataDir, 'tmp')
+  const work = join(dataDir, 'work', '.perkos-tmp')
+  for (const path of [data, join(other, 'other-program'), join(work, 'vitest-run')]) mkdirSync(path, { recursive: true })
+  const bytes = Buffer.alloc(4096, 1)
+  const before = await readDiskUsage(data, [other, work])
+  writeFileSync(join(other, 'other-program', 'cache'), bytes)
+  writeFileSync(join(work, 'vitest-run', 'cache'), bytes)
+  writeFileSync(join(work, 'npm.log'), bytes)
+  const after = await readDiskUsage(data, [other, work])
+  expect(after.temporaryBytes - before.temporaryBytes).toBeGreaterThanOrEqual(8192)
+  expect(after.temporaryBytes - before.temporaryBytes).toBeLessThan(12288)
+})
+
+it('counts task folders at the chosen and previous locations with available disks', async () => {
+  const data = join(dataDir, 'app')
+  mkdirSync(data)
+  const workFolder = new WorkFolder(data)
+  const tmp = join(dataDir, 'scratch')
+  const makeTask = (root: string) => {
+    const task = join(root, 'project', 'task')
+    mkdirSync(task, { recursive: true })
+    writeFileSync(join(task, 'file'), Buffer.alloc(4096, 1))
+  }
+  makeTask(workFolder.worktreeRoots[0]!)
+  makeTask(join(data, 'worktrees'))
+  const old = join(dataDir, 'old')
+  const missing = join(dataDir, 'missing')
+  const chosen = join(dataDir, 'chosen')
+  for (const path of [old, missing, chosen]) {
+    mkdirSync(path)
+    workFolder.select(path)
+    makeTask(workFolder.worktreeRoots[0]!)
+  }
+  const before = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(before.worktrees).toBe(5)
+
+  rmSync(join(missing, '.perkos-work-folder'))
+  const withChosen = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(withChosen.worktrees).toBe(4)
+  expect(before.worktreesBytes - withChosen.worktreesBytes).toBeGreaterThanOrEqual(4096)
+
+  rmSync(join(chosen, '.perkos-work-folder'))
+  const withoutChosen = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(withoutChosen.worktrees).toBe(3)
+  expect(withChosen.worktreesBytes - withoutChosen.worktreesBytes).toBeGreaterThanOrEqual(4096)
 })
 
 it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {

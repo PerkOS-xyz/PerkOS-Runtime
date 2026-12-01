@@ -1,8 +1,8 @@
-import { copyFile, lstat, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { copyFile, lstat, readFile, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import { tmpdir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Command } from '../../../shared/plugin-api'
+import { makeTempOrSystem, workTempRoot } from '../../core/run-temp'
 import { runArgv } from '../../core/shell'
 import { findCli } from '../../core/cli'
 import { allowList, matchesAllow } from '../runtime-subscriptions/vendors'
@@ -52,7 +52,7 @@ export class SeatToolScope implements SeatTools {
     const info = await lstat(source)
     if (!info.isFile() || this.skillBytes + info.size > 24 * 1024) throw new Error(`Invalid plugin skill file ${file}.`)
     this.signal.throwIfAborted()
-    this.directory ??= await mkdtemp(join(tmpdir(), 'perkos-seat-'))
+    this.directory ??= await makeTempOrSystem('perkos-seat-')
     const destination = join(this.directory, `skill-${this.skills.length + 1}.md`)
     await copyFile(source, destination)
     this.skillBytes += info.size
@@ -90,7 +90,11 @@ export async function pluginArgv(ctx: Context, folder: string, access: 'ask' | '
   if (access === 'full') return argv as [string, ...string[]]
   const sandbox = await ctx.get('engine')?.sandbox()
   if (!sandbox) throw new Error('The seat’s command sandbox is unavailable.')
-  const wrapped = await sandbox.confine(argv, { workspaceRoot: folder, mode: access === 'ask' ? 'workspace-write' : 'read-only' }, signal)
+  // The command's TMPDIR is the work folder's temporary folder (see `agentEnvironment`): the sandbox grants it as it
+  // grants the system's. On Windows the sandbox gives the command a temporary folder of its own.
+  const temp = access === 'ask' && process.platform !== 'win32' ? workTempRoot() : undefined
+  const wrapped = await sandbox.confine(argv, { workspaceRoot: folder, mode: access === 'ask' ? 'workspace-write' : 'read-only',
+    ...(temp === undefined ? {} : { additionalWritableRoots: [temp] }) }, signal)
   if (wrapped.enforcement !== 'full' || !wrapped.argv.length) throw new Error('The seat’s command sandbox cannot enforce its folder permissions.')
   return wrapped.argv as [string, ...string[]]
 }
