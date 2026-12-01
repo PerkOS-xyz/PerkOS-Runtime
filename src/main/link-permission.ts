@@ -147,6 +147,12 @@ export function fullShare(permission: LinkPermission): boolean {
     && permissionEnd(permission) === undefined
 }
 
+/** Raw log changes can change assignments, approvals and settings in one batch. */
+export function allowsOplogPush(ctx: Context, permission: LinkPermission | undefined, scope: unknown): boolean {
+  return permission !== undefined && fullShare(permission)
+    && !localOnly(ctx, typeof scope === 'string' ? scopeProject(scope) : undefined)
+}
+
 export function guestGrant(ctx: Context, peer: string | undefined): LinkPermission | undefined {
   const permission = peer === undefined ? undefined : linkGrants.get(ctx.root)?.(peer)
   return permission !== undefined && !fullShare(permission) ? permission : undefined
@@ -236,6 +242,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
   const may = (each: LinkAction) => permission.may.includes(each)
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
+  if (method === 'oplog.apply') return allow(ended === undefined && allowsOplogPush(ctx, permission, args[0]))
   if (ended !== undefined || !may(action)) return allow(false)
   if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
   if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
@@ -293,7 +300,6 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     return method === 'runtimes.list' ? allow(true, () => []) : allow(false)
   }
   if (unscoped.has(method)) return allow(true)
-  // Raw sync writes can change assignments, approvals and settings in one batch. Only a full grant can apply them.
   if (!(VIEW_CALLS.has(method) || byMethod.has(method) || PERSON_APPROVALS.has(method))) return allow(false)
   if (method === 'tasks.create' || method === 'tasks.update') {
     const status = field(method === 'tasks.create' ? first : second, 'status')
