@@ -1237,6 +1237,8 @@ describe('who asks, said with each call to a linked computer', () => {
     expect(home.ctx.chats.history(builder.id)).toEqual([])
     // Reading is for all of them, and the person at the window does what a computer does.
     expect(await laptop.ctx.nodes.call(nodeId, 'bots.list', [], LOOKING)).toHaveLength(home.ctx.bots.list().length)
+    // Its own instructions for a new agent wait for the person at this computer's window.
+    home.remote!.confirmReachAtWindow = async () => true
     await laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], AT_THE_WINDOW)
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
       .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
