@@ -624,7 +624,7 @@ it('starts cleanup from the local window and displays the reported space freed',
   expect(button.disabled).toBe(true)
   done = true
   cleanupStatus.mockRejectedValueOnce(new Error('Cleanup status timed out.'))
-  await act(async () => vi.advanceTimersByTimeAsync(2000))
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(disk.querySelector('[role="alert"]').textContent).toBe('Cleanup status timed out.')
   await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(disk.querySelector('[role="status"]').textContent).toBe('200 MB freed.')

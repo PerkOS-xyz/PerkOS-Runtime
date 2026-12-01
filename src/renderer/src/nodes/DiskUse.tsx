@@ -48,8 +48,8 @@ export function DiskUse({ store, node, fixture }: {
         if (!active) return
         setResult(next ?? null)
         setStatusError('')
-        if (next?.status === 'running') timer = setTimeout(() => void read(), 2000)
-        else if (id !== undefined) timer = setTimeout(() => void read(), 10_000)
+        // Recurring reads stay ten seconds apart, also while a cleanup runs.
+        if (next?.status === 'running' || id !== undefined) timer = setTimeout(() => void read(), 10_000)
       } catch (failure) {
         if (!active) return
         const message = failure instanceof Error ? failure.message : String(failure)
