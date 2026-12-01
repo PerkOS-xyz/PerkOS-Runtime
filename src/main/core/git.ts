@@ -1812,6 +1812,7 @@ export async function gitOpenPullRequest(folder: string, title: string, body: st
 
 /** Per repository, the tail of the git steps that must not overlap (fetch, worktree add/remove). */
 const queues = new Map<string, Promise<unknown>>()
+const WORK_FOLDER_LOCK = 'PerkOS work folder'
 
 function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
   const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
@@ -1978,6 +1979,7 @@ export async function worktreeAdd(options: {
       if (workFolder) workFolder.prepareCheckout(parent)
       else await mkdir(parent, { recursive: true })
     }
+    const lockArgs = (): string[] => statSync(parent).dev === statSync(options.dataDir).dev ? [] : ['--lock', '--reason', WORK_FOLDER_LOCK]
     if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
     for (const path of [dirname(parent), parent, canonical]) verifyWorktreePath(path)
     const retained = lstatSync(canonical, { throwIfNoEntry: false }) !== undefined
@@ -2052,7 +2054,7 @@ export async function worktreeAdd(options: {
       }
       await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd(), workFolder)
       await prepareParent()
-      const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
+      const added = await git(repoPath, ['worktree', 'add', ...lockArgs(), '--', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not recreate the worktree on its branch.').message)
       return { worktreePath, branch, baseRef, startCommit, retained }
     }
@@ -2085,7 +2087,7 @@ export async function worktreeAdd(options: {
     }
     await prepareParent()
     options.recover?.throwIfAborted()
-    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
+    const added = await git(repoPath, ['worktree', 'add', ...lockArgs(), '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
     if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not create the worktree.').message)
     return { worktreePath, branch, baseRef, startCommit, retained }
   }))
@@ -2146,19 +2148,23 @@ async function moveLegacyWorktree(repo: string, legacy: string, chosen: string, 
   return moved.code === 0 ? target : undefined
 }
 
-/** Release the missing checkout's registration only if it has no staged work or open merge. */
-async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string, workFolder?: WorkFolder): Promise<void> {
+/** Read the registration backlinks even when the linked checkouts cannot be reached. */
+export function registeredWorktrees(common: string): { admin: string; path: string }[] {
   const registry = join(common, 'worktrees')
-  if (!existsSync(registry)) return
-  const matching = readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
+  if (lstatSync(registry, { throwIfNoEntry: false }) === undefined) return []
+  return readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
     if (!entry.isDirectory()) return []
     const admin = join(registry, entry.name)
     const back = join(admin, 'gitdir')
     if (!lstatSync(back, { throwIfNoEntry: false })?.isFile()) return []
     const backlink = resolve(admin, readFileSync(back, 'utf8').replace(/\r?\n$/, ''))
-    const path = paths.find(candidate => join(candidate, '.git') === backlink)
-    return path === undefined ? [] : [{ admin, path }]
+    return basename(backlink) === '.git' ? [{ admin, path: dirname(backlink) }] : []
   })
+}
+
+/** Release the missing checkout's registration only if it has no staged work or open merge. */
+async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string, workFolder?: WorkFolder): Promise<void> {
+  const matching = registeredWorktrees(common).filter(({ path }) => paths.includes(path))
   const registration = matching[0]
   if (!registration) return
   const { admin, path } = registration
@@ -2183,8 +2189,67 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
   }
   if (lstatSync(path, { throwIfNoEntry: false })) throw new WorktreeRecoveryError('The task folder reappeared during recovery.')
   workFolder?.assertAvailable(path)
-  const removed = await git(repoPath, ['worktree', 'remove', '--', path])
+  const removed = await removeTaskWorktree(repoPath, path, admin)
   if (removed.code !== 0) throw new WorktreeRecoveryError(failure(removed, 'Git could not release the missing task checkout.').message)
+}
+
+/** Whether the registration carries the lock the app puts on checkouts on another disk. */
+export function lockedByApp(admin: string): boolean {
+  const lock = join(admin, 'locked')
+  return lstatSync(lock, { throwIfNoEntry: false })?.isFile() === true && readFileSync(lock, 'utf8').trimEnd() === WORK_FOLDER_LOCK
+}
+
+/** Lock a checkout on another disk so no prune drops its registration while that disk is unplugged. */
+export async function lockTaskWorktree(repoPath: string, path: string, admin: string, current: () => boolean): Promise<boolean> {
+  return serialized(repoPath, async () => {
+    if (!current() || lstatSync(join(admin, 'locked'), { throwIfNoEntry: false }) !== undefined) return false
+    return (await git(repoPath, ['worktree', 'lock', '--reason', WORK_FOLDER_LOCK, '--', path])).code === 0
+  })
+}
+
+/**
+ * Release the app-locked registration of a checkout whose folder was deleted while its disk is plugged in,
+ * so its branch is no longer seen as in use. A record with staged work or an open merge stays.
+ */
+export async function releaseDeletedTaskCheckout(repoPath: string, path: string, admin: string, rootAvailable: () => boolean, current: () => boolean): Promise<boolean> {
+  return serialized(repoPath, async () => {
+    const missing = (): boolean => current() && rootAvailable() && lstatSync(path, { throwIfNoEntry: false }) === undefined
+    if (!missing() || !lockedByApp(admin)) return false
+    if (lstatSync(join(admin, 'MERGE_HEAD'), { throwIfNoEntry: false }) || lstatSync(join(admin, 'index.lock'), { throwIfNoEntry: false })) return false
+    const head = join(admin, 'HEAD')
+    if (!lstatSync(head, { throwIfNoEntry: false })?.isFile()) return false
+    const pointer = readFileSync(head, 'utf8').trimEnd()
+    const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', (pointer.startsWith('ref: ') ? pointer.slice(5) : pointer) + '^{commit}'])
+    if (tip.code !== 0) return false
+    const index = join(admin, 'index')
+    const entry = lstatSync(index, { throwIfNoEntry: false })
+    if (entry) {
+      if (!entry.isFile()) return false
+      const staged = await gitWith(repoPath, ['diff', '--cached', '--quiet', '--ignore-submodules=none', tip.stdout.trim(), '--'], { config: { GIT_INDEX_FILE: index } })
+      if (staged.code !== 0) return false
+    }
+    if (!missing()) return false
+    return (await removeTaskWorktree(repoPath, path, admin)).code === 0
+  })
+}
+
+async function removeTaskWorktree(repo: string, path: string, admin?: string): Promise<Run> {
+  const lock = admin === undefined ? undefined : join(admin, 'locked')
+  const appLock = admin !== undefined && lockedByApp(admin)
+  if (appLock) {
+    const unlocked = await git(repo, ['worktree', 'unlock', '--', path])
+    if (unlocked.code !== 0) throw failure(unlocked, 'Git could not unlock the task worktree.')
+  }
+  let removed: Run | undefined
+  try {
+    removed = await git(repo, ['worktree', 'remove', '--', path])
+    return removed
+  } finally {
+    if (appLock && lock !== undefined && removed?.code !== 0 && lstatSync(dirname(lock), { throwIfNoEntry: false })?.isDirectory()) {
+      const relocked = await git(repo, ['worktree', 'lock', '--reason', WORK_FOLDER_LOCK, '--', path])
+      if (relocked.code !== 0) throw failure(relocked, 'Git could not restore the lock on the task worktree.')
+    }
+  }
 }
 
 /**
@@ -2196,14 +2261,18 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
   ensureFolder(repoPath)
   return serialized(repoPath, async () => {
     if (beforeRemove && !await beforeRemove()) return false
-    const removed = await git(repoPath, ['worktree', 'remove', '--', worktreePath])
+    const path = existsSync(worktreePath) ? realpathSync(worktreePath) : undefined
+    const checkout = gitLayout(path)
+    const project = gitLayout(topOf(repoPath))
+    const admin = path && checkout && project && checkout.common === project.common
+      && dirname(checkout.gitDir) === join(project.common, 'worktrees') && tieOf(path) === 'own' ? checkout.gitDir : undefined
+    const removed = await removeTaskWorktree(repoPath, worktreePath, admin)
     if (beforeRemove) {
       if (removed.code !== 0) throw failure(removed, 'Git could not remove the worktree.')
       return true
     }
-    // A folder already gone is fine; prune below clears git's record of it.
+    // Git removes the registration for this checkout even if its folder is already gone.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
-    await git(repoPath, ['worktree', 'prune'])
     if (deleteBranch && branch !== undefined && branch !== '') {
       const deleted = await git(repoPath, ['branch', '-D', '--', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')

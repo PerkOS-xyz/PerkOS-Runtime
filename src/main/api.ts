@@ -43,7 +43,7 @@ import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
-import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
@@ -2244,7 +2244,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'nodes.unlink': async nodeId => {
       linksHere()
       const id = text(nodeId, 'computer')
-      if (await ctx.nodes.unlink(id)) return ctx.knowledgeSync.unlinkCleanup(id)
+      if (!await ctx.nodes.unlink(id)) return undefined
+      try {
+        return ctx.knowledgeSync.unlinkCleanup(id)
+      } catch (error) {
+        ctx.get('log')?.error('sync.knowledge', 'api.ts nodes.unlink cleanup', error, { extra: { computer: id } })
+        const offer: NodeUnlinkCleanup & { unavailable: true } = { notes: [], syncHistory: false, revision: '', unavailable: true }
+        return offer
+      }
     },
     'nodes.cleanUnlinkedKnowledge': (nodeId, revision) => {
       linksHere()

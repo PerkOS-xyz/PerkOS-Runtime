@@ -15,6 +15,7 @@ import { Work, reviewSource } from '../src/main/core/work'
 import { Repair } from '../src/main/core/repair'
 import { checkLine } from '../src/main/core/check-line'
 import { Coordinator } from '../src/main/core/coordinator'
+import type { MergeTurnHolder, MergeTurnStore } from '../src/main/core/merge-turn'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import type { PullRequests } from '../src/main/core/ship'
 import * as gitModule from '../src/main/core/git'
@@ -59,6 +60,63 @@ beforeAll(() => {
   } finally { vi.unstubAllEnvs() }
 })
 afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
+
+it('writes the reviewer merge wait once across polls and once more when the holder changes', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-merge-wait-writes-'))
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for a turn', status: 'Review' })
+  const since = Date.now()
+  const approved = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'reviewer',
+    pushRepo: 'a/b', mergeApproval: { at: since } })
+  const scope = `project:${project.id}`
+  const vector = ctx.oplog.vector(scope)
+  const ops = (field: string) => ctx!.oplog.since(scope, vector)
+    .filter(op => op.entity === 'task' && op.entityId === task.id && op.field === field).map(op => op.value)
+  let observed: ((holder: MergeTurnHolder) => void) | undefined
+  let takeTurn!: (turn: Awaited<ReturnType<MergeTurnStore['take']>>) => void
+  const store: MergeTurnStore = {
+    take: async (_expiresAt, _signal, onHolder) => {
+      observed = onHolder
+      onHolder?.({ code: 'TASK-868', startedAt: since - 60_000 })
+      return new Promise(resolve => { takeTurn = resolve })
+    },
+    release: async () => {},
+  }
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx, mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
+    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), workFinished: vi.fn(),
+    mergeTurnStore: () => store, mergeCheckComputer: async () => ({ id: ctx!.nodes.self().id, name: 'Here', cpuBusy: 0 }),
+    recentMergeCheckTime: async () => undefined,
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+  // Move the display clock through ten minutes of polls while the monotonic wait budget is still open.
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+  vi.setSystemTime(since)
+  const merged = work.inMergeLine(approved, options => options.runAttempt!(async () => 'merged', () => {}, options.waitingToRetry))
+  try {
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(ops('reviewNotice')).toEqual(['Waiting for the project merge turn (held by TASK-868).'])
+    expect(ops('mergeTurnWait')).toEqual([{ since, holder: 'TASK-868', holderSince: since - 60_000 }])
+    observed?.({ code: 'TASK-869', startedAt: since + 600_000 })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(ops('reviewNotice')).toEqual([
+      'Waiting for the project merge turn (held by TASK-868).', 'Waiting for the project merge turn (held by TASK-869).',
+    ])
+    expect(ops('mergeTurnWait')).toEqual([
+      { since, holder: 'TASK-868', holderSince: since - 60_000 }, { since, holder: 'TASK-869', holderSince: since + 600_000 },
+    ])
+  } finally {
+    takeTurn({ lease: { version: 'held', expiresAt: Date.now() + 60_000 } })
+    await merged
+  }
+  expect(ctx.projects.task(task.id)?.mergeTurnWait).toBeUndefined()
+  expect(ops('mergeTurnWait').at(-1)).toBeNull()
+})
 
 it.each([
   { change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' },
@@ -177,7 +235,10 @@ it.each([
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
     release(); await busy
     if (change === 'unreadable turn' || change === 'update') {
-      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
+      await expect.poll(() => ctx!.projects.task(task.id), mergeWait).toMatchObject({
+        reviewNotice: expect.stringContaining(MERGE_TURN_WAITING + ' (held by '),
+        mergeTurnWait: { since: expect.any(Number), holder: expect.any(String) },
+      })
       expect(existsSync(checking)).toBe(true)
       expect(ctx.projects.task(task.id)?.status).toBe('Review')
       expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())

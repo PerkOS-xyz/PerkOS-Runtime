@@ -131,6 +131,7 @@ async function main(): Promise<void> {
   // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
   const housekeeping = new Housekeeping({
     dataDir,
+    workFolder: ctx.work.workFolder,
     // A live chat, Sparky or seat turn counts too: its programs write their temporary files in the work folder.
     busy: () => ctx.work.computerBusy() || ctx.chats.answeringIn(() => true),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),

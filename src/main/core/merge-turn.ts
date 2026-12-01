@@ -1,6 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import type { Task } from '../../shared/contract'
+import { mergeElapsed, mergeTurnWaitNotice } from '../../shared/merges'
 import { MAX_CHECK_MINUTES } from '../../shared/review'
-import { MERGE_TURN_OVERRUN, MERGE_TURN_STOP, MERGE_TURN_STOP_ACTION, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
+import { MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_OVERRUN, MERGE_TURN_STOP, MERGE_TURN_STOP_ACTION, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES, MERGE_TURN_WAITING } from '../../shared/review-exits'
 import { untilStopped } from './merge-check-computer'
 import type { CheckSlot } from './check-line'
 
@@ -8,10 +10,10 @@ export const MERGE_TURN_WAIT_MS = MERGE_TURN_WAIT_MINUTES * 60_000
 export const MERGE_TURN_POLL_MS = 5_000
 export const MERGE_TURN_LEASE_MS = (MAX_CHECK_MINUTES + 10) * 60_000
 export const MERGE_TURN_LOCAL = 'The shared merge turn is unavailable. Continuing in this computer’s project merge queue.'
-export const MERGE_COOLING_NOTICE = `${MERGE_TURN_WAITING} while a computer cools.`
-export const MERGE_MEMORY_NOTICE = `${MERGE_TURN_WAITING} while memory pressure passes.`
+export const MERGE_COOLING_NOTICE = MERGE_TURN_COOLING
+export const MERGE_MEMORY_NOTICE = MERGE_TURN_MEMORY
 export const MERGE_CHECK_LINE_NOTICE = `${MERGE_TURN_WAITING} for a free check line`
-export const MERGE_DISK_NOTICE = `${MERGE_TURN_WAITING} due to low disk space.`
+export const MERGE_DISK_NOTICE = MERGE_TURN_LOW_DISK
 const MERGE_TURN_DEFERRED = `${MERGE_TURN_WAITING} again after releasing it.`
 const MERGE_TURN_IDLE_MS = 5 * 60_000
 const STORE_FAILURE_LIMIT = 3
@@ -41,11 +43,11 @@ export function isMergeTurnDeferred(notice: string | undefined): boolean {
 
 export class MergeTurnOverrun extends MergeTurnWaitExpired {
   constructor(private readonly computer: string, private readonly durationMs: number) {
-    super(`${MERGE_TURN_OVERRUN}${computer} exceeded the project merge turn limit after ${elapsed(durationMs)}. The merge will try again.`)
+    super(`${MERGE_TURN_OVERRUN}${computer} exceeded the project merge turn limit after ${mergeElapsed(durationMs)}. The merge will try again.`)
   }
 
   stoppedNotice(): string {
-    return `${MERGE_TURN_STOP}${this.computer}. The last try ran for ${elapsed(this.durationMs)}. ${MERGE_TURN_STOP_ACTION}`
+    return `${MERGE_TURN_STOP}${this.computer}. The last try ran for ${mergeElapsed(this.durationMs)}. ${MERGE_TURN_STOP_ACTION}`
   }
 }
 
@@ -68,14 +70,11 @@ export interface MergeTurnBudget {
   holdsEnded?: () => void
 }
 
-function elapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1_000))
-  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
-}
+export type MergeTurnNotice = (notice: string, wait?: NonNullable<Task['mergeTurnWait']>) => void
 
-export function mergeTurnWaiting(startedAt: number, holder: string | MergeTurnHolder): string {
-  const held = typeof holder === 'string' ? holder : holder && `${holder.code} for ${elapsed(Date.now() - holder.startedAt)}`
-  return `${MERGE_TURN_WAITING} for ${elapsed(performance.now() - startedAt)} (held by ${held}).`
+export function mergeTurnWaiting(since: number, holder: string | MergeTurnHolder): [string, NonNullable<Task['mergeTurnWait']>] {
+  const wait = typeof holder === 'string' ? { since, holder } : { since, holder: holder.code, holderSince: holder.startedAt }
+  return [mergeTurnWaitNotice(wait.holder), wait]
 }
 
 export interface MergeTurnLease {
@@ -103,11 +102,12 @@ type TurnEvent = 'merge.turn_taken' | 'merge.turn_released' | 'merge.turn_expire
 
 export async function withMergeTurn<T>(
   store: MergeTurnStore | undefined, stop: AbortSignal, validate: () => void,
-  waiting: (notice: string) => void, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
+  waiting: MergeTurnNotice, journal: (event: TurnEvent, lease: MergeTurnLease) => void,
   run: (turn?: MergeTurn) => Promise<T>,
-  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), canTake = () => true, prepare, acquired, released, waitingHolder, probing, storeError }: {
+  { pollMs = MERGE_TURN_POLL_MS, startedAt = performance.now(), since = Date.now(), canTake = () => true, prepare, acquired, released, waitingHolder, probing, storeError }: {
     pollMs?: number
     startedAt?: number
+    since?: number
     canTake?: () => boolean
     prepare?: (signal: AbortSignal) => Promise<MergeTurnBudget | undefined>
     acquired?: (startedAt: number, expiresAt: number) => void
@@ -128,7 +128,7 @@ export async function withMergeTurn<T>(
   let holder: string | MergeTurnHolder | undefined
   const showWaiting = () => {
     const current = holder ?? waitingHolder?.()
-    if (current) waiting(mergeTurnWaiting(waitStarted, current))
+    if (current) waiting(...mergeTurnWaiting(since, current))
   }
   let failures = 0
   for (;;) {
@@ -153,7 +153,7 @@ export async function withMergeTurn<T>(
         holder = current
       }
       const blocked = budget?.holdReason?.()
-      if (blocked) waiting(blocked)
+      if (blocked) waiting(blocked, { since })
       if (!blocked && canTake() && (!prepare || budget)) {
         if (store) {
           probing?.()
@@ -255,6 +255,7 @@ export async function withMergeTurn<T>(
                 throw overrun
               }
               waitStarted = performance.now()
+              since = Date.now()
               cutoffWait = AbortSignal.timeout(MERGE_TURN_WAIT_MS)
               continue
             }

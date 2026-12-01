@@ -24,7 +24,7 @@ import { buildContext, contextSize, journalTrim, modelWindow, type ContextPart, 
 import { postReviewEscalation, readRethink } from './coordinator'
 import { recordSizeRepair } from './repair'
 import { checkLine, type CheckSlot } from './check-line'
-import { isMergeTurnDeferred, MERGE_CHECK_LINE_NOTICE, MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_MEMORY_NOTICE, MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnHolder, type MergeTurnStore, type RunReservedMergeCheck } from './merge-turn'
+import { isMergeTurnDeferred, MERGE_CHECK_LINE_NOTICE, MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_MEMORY_NOTICE, MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnHolder, type MergeTurnNotice, type MergeTurnStore, type RunReservedMergeCheck } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
 import { waitingForTask } from '../../shared/tasks'
@@ -552,6 +552,7 @@ const REVIEW_COPY_WAIT_MS = 60_000
 const MERGE_OFFLINE_GRACE_MS = 5 * 60_000
 const REVIEWER_PEER_WAIT_MS = 10 * 60_000
 const mergeTurnRetries = (notice: string | undefined) => isMergeTurnRetry(notice) || isMergeTurnDeferred(notice)
+type MergeLineOptions = Omit<MergeOptions, 'waitingToRetry'> & { waitingToRetry?: MergeTurnNotice }
 const UNTOUCHED_RETRY_SUFFIX = '. Retrying in 10 minutes.'
 const BROKEN_MAIN_NOTICE = 'merge-untouched-tests'
 const TASK_OWNERSHIP_LOST = new Error('This computer lost the task.')
@@ -1837,7 +1838,7 @@ export class Work extends Service {
   }
 
   /** Run a merge in approval order using the board shared by the computers. */
-  private inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>, saveOutput?: (output: string) => void, fields = mergeJournal(task)): Promise<T> {
+  private inMergeLine<T>(task: Task, job: (options: MergeLineOptions) => Promise<T>, saveOutput?: (output: string) => void, fields = mergeJournal(task)): Promise<T> {
     const controller = new AbortController()
     // A task can have more than one merge under way: Stop and disposal reach every one of them.
     const controllers = this.mergeCheckStops.get(task.id) ?? new Set<AbortController>()
@@ -1950,9 +1951,10 @@ export class Work extends Service {
     } : undefined
     const reviewerChecks = checkOnMerger ? 'builder' : checkWithPeer
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
-      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string, whenIdle = false, finishOnly = false,
+      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: MergeTurnNotice, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string, whenIdle = false, finishOnly = false,
     ): Promise<Result> => {
       const startedAt = performance.now()
+      const since = Date.now()
       const taskCode = task.code ?? task.id
       const approvedAt = task.mergeApproval?.at ?? task.reviewedAt
       const earlier = () => approvedAt === undefined ? undefined : this.earlierMerge(task, approvedAt, remotePullRequestEnded)
@@ -1961,7 +1963,10 @@ export class Work extends Service {
         const active = this.mergeLineHolder.get(task.projectId)
         if (active) return active
         const first = earlier()
-        if (first) return first.code ?? first.id
+        if (first) {
+          const code = first.code ?? first.id
+          return first.mergeTurn && first.mergeTurn.expiresAt > Date.now() ? { code, startedAt: first.mergeTurn.startedAt } : code
+        }
         const project = this.ctx.projects.project(task.projectId)
         const self = this.ctx.nodes.self()
         const owner = task.approvalBy === 'reviewer' && task.mergeRequest?.state !== 'merging' ? task.ownerNode : undefined
@@ -1974,11 +1979,38 @@ export class Work extends Service {
       let lastNotice: string | undefined
       let capacityWait: string | undefined
       const unavailable = new Set<string>()
-      const showWaiting = (notice: string) => {
+      // The free-space figure changes all the time: keep this attempt's first text so the notice is written once.
+      let diskNotice: string | undefined
+      const pressure = (): string | undefined => {
+        const notice = this.mergePressure()
+        diskNotice = notice?.startsWith(MERGE_DISK_NOTICE) ? diskNotice ?? notice : undefined
+        return diskNotice ?? notice
+      }
+      let lastWait: Task['mergeTurnWait']
+      const sameWait = (wait: Task['mergeTurnWait']) => wait?.since === lastWait?.since
+        && wait?.holder === lastWait?.holder && wait?.holderSince === lastWait?.holderSince
+      const clearWait = () => {
+        if (!lastWait || this.gone() || controller.signal.reason === TASK_OWNERSHIP_LOST) return
+        const current = this.ctx.projects.task(task.id)
+        if (current?.mergeTurnWait && sameWait(current.mergeTurnWait)) {
+          this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, { mergeTurnWait: null })
+        }
+        lastWait = undefined
+      }
+      const showWaiting: MergeTurnNotice = (notice, wait) => {
+        if (controller.signal.aborted) return
         park()
-        if (notice !== lastNotice) {
+        if (wait?.holder !== undefined && wait.holderSince === undefined
+          && lastWait?.holder === wait.holder && lastWait.since === wait.since) wait = lastWait
+        if (notice !== lastNotice || !sameWait(wait)) {
           lastNotice = notice
-          waiting?.(notice)
+          if (wait) {
+            waiting?.(notice, wait)
+            lastWait = wait
+          } else {
+            clearWait()
+            waiting?.(notice)
+          }
         }
         this.mergeWaitNotifications.get(task.id)?.()
       }
@@ -2004,6 +2036,7 @@ export class Work extends Service {
           validateStart()
         }
         const runChecks = (turn?: MergeTurn) => {
+          clearWait()
           unpark()
           const signal = turn?.signal ?? controller.signal
           return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode, signal }, () => run(turn))
@@ -2012,10 +2045,12 @@ export class Work extends Service {
         let localHolder: MergeTurnHolder | undefined
         try {
           const self = this.ctx.nodes.self()
-          return await withMergeTurn(store, controller.signal, validate, notice =>
-            showWaiting(capacityWait ?? (computer === undefined ? this.mergePressure() : undefined) ?? notice),
+          return await withMergeTurn(store, controller.signal, validate, (notice, wait) => {
+            const hold = capacityWait ?? (computer === undefined ? pressure() : undefined)
+            showWaiting(hold ?? notice, hold ? { since } : wait)
+          },
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, mergeAttemptId, data: { ...data } }), runChecks, {
-              startedAt, probing: park,
+              startedAt, since, probing: park,
               acquired: (started, expiresAt) => {
                 if (controller.signal.reason === TASK_OWNERSHIP_LOST) return
                 localHolder = { code: taskCode, startedAt: started }
@@ -2046,12 +2081,12 @@ export class Work extends Service {
                 const local = !computer || computer.id === self.id
                 capacityWait = undefined
                 if (!checkedFirst) {
-                  capacityWait = local ? this.mergePressure() : undefined
+                  capacityWait = local ? pressure() : undefined
                   if (!capacityWait && local && (checkLine.running >= checkLine.slots() || (whenIdle && (checkLine.running || checkLine.depth)))) {
                     capacityWait = this.mergeCheckWait()
                   }
                   if (capacityWait) {
-                    showWaiting(capacityWait)
+                    showWaiting(capacityWait, { since })
                     return undefined
                   }
                 }
@@ -2065,13 +2100,13 @@ export class Work extends Service {
                 if (checkedFirst) return local ? { ...budget, runCheck: this.mergeCheckNow(taskCode, whenIdle, controller.signal) } : budget
                 if (local) {
                   const reservation = await this.reserveMergeCheck(taskCode, signal, whenIdle)
-                  capacityWait = this.mergePressure() ?? (!reservation ? this.mergeCheckWait() : undefined)
+                  capacityWait = pressure() ?? (!reservation ? this.mergeCheckWait() : undefined)
                   if (!reservation || capacityWait) {
                     reservation?.releaseCheckSlot()
-                    showWaiting(capacityWait ?? this.mergeCheckWait())
+                    showWaiting(capacityWait ?? this.mergeCheckWait(), { since })
                     return undefined
                   }
-                  return { ...budget, ...reservation, holdReason: () => this.mergePressure() }
+                  return { ...budget, ...reservation, holdReason: pressure }
                 }
                 const peer = computer!
                 // A linked computer on an earlier version cannot reserve: its check starts when the turn sends it, as before.
@@ -2106,7 +2141,7 @@ export class Work extends Service {
                 cancel()
                 unavailable.add(peer.id)
                 capacityWait = `${MERGE_CHECK_LINE_NOTICE} on ${peer.name}.`
-                showWaiting(capacityWait)
+                showWaiting(capacityWait, { since })
                 return undefined
               },
               canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
@@ -2126,12 +2161,12 @@ export class Work extends Service {
           }
         }
       }
-      if (approvedAt !== undefined) return start()
+      if (approvedAt !== undefined) return start().finally(clearWait)
       let stopQueueWait = () => {}
       let result: Promise<never> | undefined
       if (previous) {
         park()
-        const showQueue = () => showWaiting(mergeTurnWaiting(startedAt, waitingHolder()))
+        const showQueue = () => showWaiting(...mergeTurnWaiting(since, waitingHolder()))
         showQueue()
         const ticker = setInterval(showQueue, MERGE_TURN_POLL_MS)
         ticker.unref()
@@ -2154,7 +2189,10 @@ export class Work extends Service {
       }
       const tail = attempt.then(complete, complete)
       this.mergeLine.set(task.projectId, tail)
-      return result ? Promise.race<Result>([attempt, result]).finally(() => stopQueueWait()) : attempt
+      return (result ? Promise.race<Result>([attempt, result]) : attempt).finally(() => {
+        stopQueueWait()
+        clearWait()
+      })
     }
     const start = async (): Promise<T> => {
       if (this.gone()) throw new Error('Work stopped.')
@@ -2300,12 +2338,13 @@ export class Work extends Service {
               if (turn) throw new MergeTurnDeferred(pressure)
               if (!held) {
                 held = true
+                const wait = { since: Date.now() }
                 const current = this.ctx.projects.task(task.id)
                 if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
                   && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
-                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: pressure }, fields.by)
+                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: pressure }, fields.by, undefined, wait)
                 } else {
-                  this.noteMerge(task.id, pressure)
+                  this.noteMerge(task.id, pressure, wait)
                 }
                 park()
                 this.mergeWaitNotifications.get(task.id)?.()
@@ -2375,7 +2414,7 @@ export class Work extends Service {
   }
 
   /** What a merge reports while waiting, running checks, or retrying. */
-  private mergeOptions(task: Task, controller: AbortController, about = mergeJournal(task), saveOutput?: (output: string) => void): MergeOptions {
+  private mergeOptions(task: Task, controller: AbortController, about = mergeJournal(task), saveOutput?: (output: string) => void): MergeLineOptions {
     const checkout = task.worktree && this.ctx.projects.owns(task) ? task.worktree : undefined
     const showNotice = (reviewNotice: string): void => {
       if (!controller.signal.aborted) this.noteMerge(task.id, reviewNotice)
@@ -2388,12 +2427,12 @@ export class Work extends Service {
         waiting: code => showNotice(this.workFolderReady(checkout) ? `Waiting for checks on ${code}` : WORK_FOLDER_WAIT),
         ready: () => showNotice('Running merge checks'),
       },
-      waitingToRetry: notice => {
+      waitingToRetry: (notice, wait) => {
         // The lease has already been released. Let the board scheduler retry this task.
         if (UNTOUCHED_FAILURES.test(notice) && notice.endsWith(UNTOUCHED_RETRY_SUFFIX)) {
           throw new UntouchedMergeRetry(notice.slice(0, -UNTOUCHED_RETRY_SUFFIX.length))
         }
-        showNotice(notice)
+        if (!controller.signal.aborted) this.noteMerge(task.id, notice, wait)
       },
       retried: (reason, attempt) => {
         if (!this.gone()) this.ctx.get('log')?.write('info', 'merge.retried', { ...about, msg: reason, data: { attempt } })
@@ -2471,12 +2510,14 @@ export class Work extends Service {
    * Show a merge's progress on its own task. A merge parked in the check line can start after this computer has
    * stopped (its projects are gone): the notice is then dropped instead of failing the merge.
    */
-  private noteMerge(taskId: string, reviewNotice: string): void {
+  private noteMerge(taskId: string, reviewNotice: string, mergeTurnWait?: Task['mergeTurnWait']): void {
     if (this.disposed) return
     try {
       const current = this.ctx.projects.task(taskId)
-      if (current !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(taskId, { reviewNotice })
-    } catch { /* the projects service has stopped */ }
+      if (current !== undefined && this.ctx.projects.owns(current)) {
+        this.ctx.projects.record(taskId, { reviewNotice, ...(mergeTurnWait === undefined ? {} : { mergeTurnWait }) })
+      }
+    } catch { /* Silent: the projects service has stopped. */ }
   }
 
   private available(): void {
@@ -3632,10 +3673,10 @@ export class Work extends Service {
           ...((request.tries ?? 0) > 0 ? { idle: true } : {}),
           attemptFinished: history.attemptFinished,
           checksMerged: passed => { checksPassed = passed },
-          waitingToRetry: reason => {
+          waitingToRetry: (reason: string, wait?: Task['mergeTurnWait']) => {
             const card = activeApproval()?.mergeRequest
             if (card && this.ctx.projects.merger(task.projectId)?.nodeId === this.ctx.nodes.self().id) {
-              this.ctx.projects.recordMerge(task, { ...card, reason, mergeCheckReuse, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by)
+              this.ctx.projects.recordMerge(task, { ...card, reason, mergeCheckReuse, ...(mergeCheckOutput ? { mergeCheckOutput } : {}) }, by, undefined, wait)
             }
             options.waitingToRetry?.(reason)
           },

@@ -7,7 +7,7 @@ import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 import { journalTempNotRemoved } from './perf'
-import type { WorkFolder } from './work-folder'
+import { WorkFolder } from './work-folder'
 
 /*
  * Where the app's temporary folders go. This module is the one place that reads the system's temporary folder:
@@ -318,8 +318,12 @@ export async function readDiskUsage(dataDir: string, roots: string | readonly st
     return bytes
   }
   const data = await realpath(dataDir)
-  // Match projectWorktreeRoots, including the sibling location for new task folders.
-  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`)) + await size(join(data, 'worktrees'))
+  const workFolder = new WorkFolder(data)
+  let worktreesBytes = 0
+  for (const path of workFolder.worktreeRoots) {
+    if (workFolder.worktreeRootAvailable(path)) worktreesBytes += await size(path)
+  }
+  worktreesBytes += await size(join(data, 'worktrees'))
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
   let temporaryBytes = await size(join(data, 'host-git'))

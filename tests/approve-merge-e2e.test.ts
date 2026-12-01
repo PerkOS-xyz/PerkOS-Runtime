@@ -410,9 +410,10 @@ console.log(JSON.stringify(value));
   if (waitsForTurn) {
     const current = () => ctx!.projects.task(task.id)
     const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)
-    await expect.poll(current, { timeout: 30_000 }).toMatchObject({ status: 'Review', mergeRequest: {
-      state: 'merging', reason: expect.stringMatching(/^Waiting for the project merge turn for \d+s \(held by TASK-343 for (?:\d+m )?\d+s\)\.$/),
-    } })
+    await expect.poll(current, { timeout: 30_000 }).toMatchObject({
+      status: 'Review', mergeRequest: { state: 'merging', reason: 'Waiting for the project merge turn (held by TASK-343).' },
+      mergeTurnWait: { since: expect.any(Number), holder: 'TASK-343', holderSince: expect.any(Number) },
+    })
     expect(ctx.work.computerBusy()).toBe(false)
     expect((await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })).entries).toEqual([])
     expect((await ctx.log.query({ eventPrefix: 'check.finished', taskId: task.id })).entries)
@@ -425,6 +426,7 @@ console.log(JSON.stringify(value));
     } finally { clock.mockRestore() }
     await manual
     expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+    expect(current()?.mergeTurnWait).toBeUndefined()
     expect((await ctx.log.query({ eventPrefix: 'merge.blocked', taskId: task.id })).entries).toEqual([])
     const attempts = await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })
     expect(attempts.entries).toMatchObject([{ data: { outcome: 'stopped', permanent: false, retryAt: expect.any(Number) } }])

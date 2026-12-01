@@ -639,16 +639,22 @@ describe('idle source updates', () => {
     expect(f.updater.status.updateError).toContain('last build line')
     expect(f.relaunch).not.toHaveBeenCalled()
   })
-  it('leaves no temporary folder behind when the build fails', async () => {
+  it('leaves no temporary folder behind when the build fails and keeps records of checkouts on an unplugged disk', async () => {
     const f = await setup(true)
+    const disk = f.root + '-unplugged-disk'
+    const unplugged = join(disk, 'checkout')
+    await f.git('worktree', 'add', '--detach', unplugged, f.old)
+    await rm(disk, { recursive: true })
     f.fail()
     await f.updater.check()
     const build = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')
     expect(build).toBeDefined()
     expect(existsSync(dirname(build![0]))).toBe(false)
-    expect(await f.git('worktree', 'list', '--porcelain')).not.toContain('perkos-update-')
+    const records = await f.git('worktree', 'list', '--porcelain')
+    expect(records).not.toContain('perkos-update-')
+    expect(records).toContain(unplugged)
   })
-  it('forgets the temporary checkout even when git cannot remove it', async () => {
+  it('removes the temporary folder even when git cannot remove the checkout, leaving its record to housekeeping', async () => {
     const f = await setup(true)
     f.fail()
     const real = f.run.getMockImplementation()!
@@ -660,7 +666,7 @@ describe('idle source updates', () => {
     const build = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')
     expect(build).toBeDefined()
     expect(existsSync(dirname(build![0]))).toBe(false)
-    expect(await f.git('worktree', 'list', '--porcelain')).not.toContain('perkos-update-')
+    expect(f.run.mock.calls.some(([, command, args]) => command === 'git' && args[0] === 'worktree' && args[1] === 'prune')).toBe(false)
   })
   it.each([false, true])('activates a successful build once, installing only for lock changes (%s)', async changed => {
     const f = await setup(changed)
