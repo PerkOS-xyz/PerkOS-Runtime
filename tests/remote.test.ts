@@ -284,9 +284,9 @@ describe('remote access', () => {
     } finally { socket.close() }
   })
 
-  const chunkedPeer = async (token: string, receive?: (event: CoreEvent) => void): Promise<WebSocket> => {
+  const queuePeer = async (token: string, chunks: boolean, receive?: (event: CoreEvent) => void): Promise<WebSocket> => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, {
-      headers: { [LINK_EVENT_CHUNKS]: '1' },
+      headers: chunks ? { [LINK_EVENT_CHUNKS]: '1' } : {},
     })
     let pending = ''
     const hello = new Promise<void>((resolve, reject) => {
@@ -324,11 +324,32 @@ describe('remote access', () => {
     }, board)
   }
 
-  it('keeps only the newest queued full board per node and project for a peer that is not reading', async () => {
+  it('sends a cached relayed board to a new peer even when it is absent from replay', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    const cached = { nodeId: 'mini', event: {
+      type: 'tasks', projectId: 'shared', version: BOARD_VERSION, epoch: 'relay', revision: 1, tasks: [],
+    } } as const satisfies { nodeId: string; event: BoardSnapshot }
+    const snapshots = vi.spyOn(ctx.nodes, 'boardSnapshots').mockImplementation(function* () { yield cached })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: CoreEvent[] = []
+    const socket = await queuePeer(token, true, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards).toEqual([{ type: 'node/event', ...cached }]))
+    } finally {
+      snapshots.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  it.each([true, false])('keeps only the newest queued full board per node and project (chunks: %s)', async chunks => {
     await remote.enable()
     const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
     const boards: Array<[string, string, number | undefined]> = []
-    const socket = await chunkedPeer(token, event => {
+    const socket = await queuePeer(token, chunks, event => {
       if (event.type === 'node/event' && event.event.type === 'tasks') {
         boards.push([event.nodeId, event.event.projectId, event.event.revision])
       }
@@ -355,11 +376,11 @@ describe('remote access', () => {
     } finally { socket.terminate() }
   })
 
-  it('disconnects a slow peer whose distinct queued boards exceed the byte cap and logs the queue size', async () => {
+  it.each([true, false])('disconnects a slow peer at the byte cap and logs the queue size (chunks: %s)', async chunks => {
     await ctx.plugin(Log, { dataDir })
     await remote.enable()
     const { token, deviceId } = legacyComputer(dataDir, 'Laptop', 'laptop')
-    const socket = await chunkedPeer(token)
+    const socket = await queuePeer(token, chunks)
     try {
       socket.pause()
       const result = 'x'.repeat(1024 * 1024)
@@ -370,10 +391,9 @@ describe('remote access', () => {
         const { entries } = await ctx.log.query({ eventPrefix: 'link.queue_full' })
         expect(entries).toHaveLength(1)
         const data = entries[0]!.data as Record<string, unknown>
-        expect(data).toMatchObject({ bytes: expect.any(Number), entries: expect.any(Number) })
-        expect(data.bytes).toBeGreaterThan(32_000_000)
+        expect(data).toMatchObject({ deviceId, peerNodeId: 'laptop', bytes: expect.any(Number), entries: expect.any(Number) })
+        expect(data.bytes).toBeGreaterThan(32 * 1024 * 1024)
         expect(data.entries).toBeGreaterThan(0)
-        expect(Object.values(data).some(value => value === deviceId || value === 'laptop')).toBe(true)
       })
     } finally { socket.terminate() }
   })
