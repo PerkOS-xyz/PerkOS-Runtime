@@ -24,7 +24,7 @@ const work = [{ agentId: bot.id, state: 'working' }]
 const onEdit = vi.fn()
 const onChat = vi.fn()
 const noop = () => {}
-let container, root, call
+let container, root, call, remoteTrustedRoutes
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -35,10 +35,16 @@ beforeEach(() => {
     return []
   })
   const facts = (done, firstApproved) => ({ activity: { at: Date.now(), today: { done, reviews: 0, failures: [] }, week: { codex: { done, firstApproved } } } })
+  remoteTrustedRoutes = vi.fn(async () => ['local', 'own-vendor'])
   vi.stubGlobal('perkos', {
     stats: { get: async () => facts(6, 3) },
+    runtimes: { trustedRoutes: vi.fn(async () => ['local', 'own-vendor']) },
     nodes: {
-      call: (id, method, ...args) => method === 'stats.get' ? Promise.resolve(facts(4, 2)) : call(id, method, ...args),
+      call: (id, method, ...args) => {
+        if (method === 'stats.get') return Promise.resolve(facts(4, 2))
+        if (method === 'runtimes.trustedRoutes') return remoteTrustedRoutes(id)
+        return call(id, method, ...args)
+      },
       self: async () => ({ id: 'local' }),
     },
     onEvent: () => noop,
@@ -65,6 +71,127 @@ function Page({ page, paired, nodes, localTeam = local }) {
 const render = (page, paired = false, computers = nodes) => act(async () => root.render(<Page page={page} paired={paired} nodes={computers} />))
 const section = name => container.querySelector(`section[aria-label="${name}"]`)
 const button = (within, label) => [...within.querySelectorAll('button')].find(item => item.textContent.trim() === label)
+const notePolicy = name => section(name).querySelector('.agent-week').textContent
+
+it.each([
+  ['local', ['local', 'own-vendor'], 'Open, Trusted, and Private notes', 'local model'],
+  ['own-vendor', ['local', 'own-vendor'], 'Open and Trusted notes', 'own vendor CLI'],
+  ['free', ['local', 'own-vendor'], 'Open notes', 'free provider'],
+  ['local', [], 'Open and Private notes', 'local model'],
+  ['free', ['free'], 'Open and Trusted notes', 'free provider'],
+  ['paid-api', [], 'Open notes', 'Paid API'],
+  [undefined, ['local', 'own-vendor'], 'unavailable', 'unknown'],
+])('shows the configured note policy and reported class for the %s route', async (routeClass, trusted, policy, report) => {
+  window.perkos.runtimes.trustedRoutes.mockResolvedValue(trusted)
+  const localTeam = { ...local, runtimes: [{ ...runtime, routeClass }] }
+  await act(async () => root.render(<Page page="agents" nodes={[]} localTeam={localTeam} />))
+  expect(notePolicy('This computer')).toBe(`Note policy: ${policy} · Reported route: ${report}`)
+})
+
+it.each([
+  ['community/model', 'Open and Trusted notes · Reported route: free provider'],
+  ['missing/model', 'unavailable · Reported route: unknown'],
+  ['community', 'unavailable · Reported route: unknown'],
+])('uses the reported provider for %s without assuming its default', async (model, line) => {
+  const status = { ...runtime, id: 'free', routeClass: 'paid-api', providerRouteClasses: { community: 'free' } }
+  const localTeam = { ...local, agents: [{ ...bot, runtime: 'free', model }], runtimes: [status] }
+  window.perkos.runtimes.trustedRoutes.mockResolvedValue(['free'])
+  await act(async () => root.render(<Page page="agents" nodes={[]} localTeam={localTeam} />))
+  expect(notePolicy('This computer')).toBe(`Note policy: ${line}`)
+})
+
+it.each([
+  ['', 'Open, Trusted, and Private notes · Reported route: local model'],
+  ['actual:cloud', 'Open and Trusted notes · Reported route: own vendor CLI'],
+  ['unclassified', 'unavailable · Reported route: unknown'],
+])('uses the advertised Ollama class for model %j', async (model, line) => {
+  const status = { ...runtime, id: 'ollama', routeClass: 'local', modelRouteClasses: { 'actual:cloud': 'own-vendor' } }
+  const localTeam = { ...local, agents: [{ ...bot, runtime: 'ollama', model, routeClass: 'local' }], runtimes: [status] }
+  await act(async () => root.render(<Page page="agents" nodes={[]} localTeam={localTeam} />))
+  expect(notePolicy('This computer')).toBe(`Note policy: ${line}`)
+})
+
+it('keeps the route reported by older Ollama nodes without inferring their model’s note policy', async () => {
+  const linked = { studio: {
+    bots: [{ ...bot, runtime: 'ollama', model: 'example:cloud' }],
+    runtimes: [{ ...runtime, id: 'ollama', routeClass: 'local' }],
+  } }
+  await act(async () => root.render(<AgentsView local={local} nodes={[studio]} teams={linked} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(notePolicy(studio.name)).toBe('Note policy: unavailable · Reported route: local model')
+})
+
+it('shows a reported agent route when the remote runtime omits route metadata', async () => {
+  const linked = { studio: { ...teams.studio, bots: [{ ...bot, routeClass: 'own-vendor' }] } }
+  await act(async () => root.render(<AgentsView local={local} nodes={[studio]} teams={linked} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(notePolicy(studio.name)).toBe('Note policy: unavailable · Reported route: own vendor CLI')
+})
+
+it.each([
+  ['rejects', () => Promise.reject(new Error('Unknown method'))],
+  ['returns no result', async () => undefined],
+  ['returns an invalid route list', async () => ['invalid']],
+])('leaves remote policy unavailable when the RPC %s', async (_behavior, rpc) => {
+  const runtimes = [{ ...runtime, routeClass: 'own-vendor' }]
+  const localTeam = { ...local, runtimes }
+  const linked = { studio: { ...teams.studio, runtimes } }
+  remoteTrustedRoutes.mockImplementation(rpc)
+  await act(async () => root.render(<AgentsView local={localTeam} nodes={[studio]} teams={linked} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(notePolicy('This computer')).toBe('Note policy: Open and Trusted notes · Reported route: own vendor CLI')
+  expect(notePolicy(studio.name)).toBe('Note policy: unavailable · Reported route: own vendor CLI')
+})
+
+it('uses each linked computer’s trust setting and leaves offline settings unavailable', async () => {
+  const localTeam = { ...local, runtimes: [{ ...runtime, routeClass: 'own-vendor' }] }
+  const linked = {
+    studio: { ...teams.studio, runtimes: [{ ...runtime, routeClass: 'own-vendor' }] },
+    mini: { ...teams.mini, bots: [{ ...teams.mini.bots[0], routeClass: 'own-vendor' }], runtimes: [] },
+  }
+  remoteTrustedRoutes.mockResolvedValue([])
+  await act(async () => root.render(<AgentsView local={localTeam} nodes={nodes} teams={linked} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  expect(notePolicy('This computer')).toBe('Note policy: Open and Trusted notes · Reported route: own vendor CLI')
+  expect(notePolicy(studio.name)).toBe('Note policy: Open notes · Reported route: own vendor CLI')
+  expect(notePolicy(mini.name)).toBe('Note policy: unavailable · Reported route: own vendor CLI')
+  expect(remoteTrustedRoutes.mock.calls).toEqual([[studio.id]])
+
+  remoteTrustedRoutes.mockResolvedValue(['own-vendor'])
+  await act(async () => vi.advanceTimersByTimeAsync(30_000))
+  expect(notePolicy(studio.name)).toBe('Note policy: Open and Trusted notes · Reported route: own vendor CLI')
+})
+
+it.each(['offline render', 'batched offline update'])('waits for fresh trust settings after reconnecting with a %s and ignores the old answer', async transition => {
+  const runtimes = [{ ...runtime, routeClass: 'own-vendor' }]
+  const localTeam = { ...local, runtimes }
+  const linked = { studio: { ...teams.studio, runtimes }, mini: { ...teams.mini, runtimes } }
+  const onlineMini = { ...mini, state: 'online' }
+  const oldPoll = Promise.withResolvers()
+  const reconnect = Promise.withResolvers()
+  let studioPolicy = Promise.resolve(['own-vendor'])
+  remoteTrustedRoutes.mockImplementation(id => id === studio.id ? studioPolicy : Promise.resolve(['own-vendor']))
+  const show = node => act(async () => root.render(<AgentsView local={localTeam} nodes={[node, onlineMini]} teams={linked} activity={{}} onEdit={onEdit} onChat={onChat} onNew={noop} />))
+  const trusted = 'Note policy: Open and Trusted notes · Reported route: own vendor CLI'
+  const unavailable = 'Note policy: unavailable · Reported route: own vendor CLI'
+
+  await show(studio)
+  expect(notePolicy(studio.name)).toBe(trusted)
+  studioPolicy = oldPoll.promise
+  await act(async () => vi.advanceTimersByTimeAsync(30_000))
+  expect(notePolicy(studio.name)).toBe(trusted)
+
+  if (transition === 'offline render') {
+    await show({ ...studio, state: 'offline' })
+    expect(notePolicy(studio.name)).toBe(unavailable)
+  }
+  studioPolicy = reconnect.promise
+  await show(transition === 'offline render' ? studio : { ...studio, lastSeenAt: 1 })
+  expect(notePolicy(studio.name)).toBe(unavailable)
+  expect(notePolicy('This computer')).toBe(trusted)
+  expect(notePolicy(mini.name)).toBe(trusted)
+
+  await act(async () => oldPoll.resolve(['own-vendor']))
+  expect(notePolicy(studio.name)).toBe(unavailable)
+  await act(async () => reconnect.resolve([]))
+  expect(notePolicy(studio.name)).toBe('Note policy: Open notes · Reported route: own vendor CLI')
+})
 
 it('groups the computers and shows each agent’s activity and counts from its own computer', async () => {
   await render('agents')

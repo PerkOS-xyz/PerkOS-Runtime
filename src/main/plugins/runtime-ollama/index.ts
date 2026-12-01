@@ -11,7 +11,7 @@ import { launchCli } from '../../core/perf'
 import { existsSync } from 'node:fs'
 import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import type { RouteClass, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import type { BotRuntime, RuntimeChatRequest, RuntimeChunk, EngineRoute } from '../../core/runtime'
 import { field } from '../../core/json'
 import { ndjson } from './ndjson'
@@ -29,6 +29,42 @@ export const RECOMMENDED_MODEL = { id: 'qwen3.5:4b', label: 'Qwen3.5 4B', size: 
 const PROBE_TIMEOUT_MS = 1_500
 const POLL_MS = 15_000
 const CONTEXT_CAP = 32768
+
+/** Ollama accepts both the source suffix and its legacy tag spelling. */
+function cloudModel(model: string): boolean {
+  return /:(?:cloud|[^/:]+-cloud)$/i.test(model.trim())
+}
+
+function modelKey(model: string): string {
+  return model.replace(/:latest$/i, '')
+}
+
+function remoteModel(metadata: unknown): boolean | undefined {
+  const fields = [field(metadata, 'remote_model'), field(metadata, 'remote_host')]
+  if (fields.some(value => typeof value === 'string' && value.trim() !== '')) return true
+  return fields.every(value => value === undefined || typeof value === 'string') ? false : undefined
+}
+
+function isLoopback(baseUrl: string): boolean {
+  const hostname = URL.parse(baseUrl)?.hostname ?? ''
+  return hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+}
+
+interface AdvertisedModel {
+  name: string
+  digest: unknown
+  remote: boolean | undefined
+}
+
+interface ModelDetails {
+  window: number
+  remote: boolean | undefined
+}
+
+interface ModelProbe {
+  result: Promise<ModelDetails>
+  remote?: boolean
+}
 
 export class PromptContextSizeError extends Error {
   constructor(model: string, window: number) {
@@ -59,71 +95,99 @@ export function findOllama(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
 
 class OllamaRuntime implements BotRuntime {
   readonly id = 'ollama'
-  readonly routeClass = 'local' as const
   readonly chatOnly = true
   private pull: { percent?: number; label: string } | undefined
   private starting = false
-  private readonly contexts = new Map<string, Promise<number>>()
+  private readonly details = new Map<string, ModelProbe>()
+  private advertised: Map<string, AdvertisedModel> | undefined
+  private readonly loopback: boolean
 
-  constructor(private readonly baseUrl: string, private readonly onChange: () => void, private readonly log: (message: string) => void) {}
+  constructor(private readonly baseUrl: string, private readonly onChange: () => void, private readonly log: (message: string) => void) {
+    this.loopback = isLoopback(baseUrl)
+  }
 
   private async get(path: string): Promise<unknown> {
-    const response = await fetch(`${this.baseUrl}${path}`, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) })
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      redirect: this.loopback ? 'error' : 'follow',
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    })
     if (!response.ok) throw new Error(`Ollama answered ${path} with HTTP ${response.status}`)
     return response.json() as Promise<unknown>
   }
 
-  private async models(): Promise<string[] | undefined> {
+  private async models(): Promise<AdvertisedModel[] | undefined> {
     // Silent: a refused connection means the server is not running, which the models screen shows.
     const tags = await this.get('/api/tags').catch(() => undefined)
-    if (tags === undefined) return undefined
     const list = field(tags, 'models')
-    return Array.isArray(list) ? list.map(model => field(model, 'name')).filter((n): n is string => typeof n === 'string') : []
+    const models = Array.isArray(list) ? list.flatMap(row => {
+      const name = field(row, 'name') ?? field(row, 'model')
+      return typeof name === 'string' && name !== '' ? [{ name, digest: field(row, 'digest'), remote: remoteModel(row) }] : []
+    }) : []
+    const advertised = new Map(models.map(model => [modelKey(model.name), model]))
+    for (const key of this.details.keys()) {
+      const next = advertised.get(key)
+      const previous = this.advertised?.get(key)
+      // A missing digest cannot establish that /api/show still describes this tag.
+      if (this.advertised !== undefined
+        && (typeof next?.digest !== 'string' || next.digest === '' || next.digest !== previous?.digest || next.remote !== previous.remote)) this.details.delete(key)
+    }
+    this.advertised = advertised
+    return tags === undefined ? undefined : models
   }
 
   /**
    * The model's real window, read from Ollama and cached per model, including concurrent lookups.
    * Not named contextWindow: that is the runtime's own synchronous answer, which Ollama cannot give.
    */
-  private async windowOf(model: string): Promise<number> {
-    let pending = this.contexts.get(model)
-    if (pending === undefined) {
-      pending = this.readContextWindow(model).catch(error => {
-        this.contexts.delete(model)
+  private detailsOf(model: string): ModelProbe {
+    const key = modelKey(model)
+    const existing = this.details.get(key)
+    if (existing !== undefined) return existing
+    const probe: ModelProbe = {
+      result: this.readModelDetails(model).then(details => {
+        probe.remote = details.remote
+        return details
+      }).catch(error => {
+        if (this.details.get(key) === probe) this.details.delete(key)
         throw error
-      })
-      this.contexts.set(model, pending)
+      }),
     }
-    return pending
+    this.details.set(key, probe)
+    return probe
   }
 
-  private async readContextWindow(model: string): Promise<number> {
+  private async readModelDetails(model: string): Promise<ModelDetails> {
     const response = await fetch(`${this.baseUrl}/api/show`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model }),
+      redirect: this.loopback ? 'error' : 'follow',
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     })
     if (!response.ok) throw new Error(`Ollama could not read the context window for ${model} (HTTP ${response.status}).`)
-    const info = field(await response.json(), 'model_info')
+    const metadata = await response.json()
+    const info = field(metadata, 'model_info')
     const lengths = Object.entries(info ?? {}).filter(([key, value]) => key.endsWith('.context_length') && typeof value === 'number' && Number.isSafeInteger(value) && value > 0).map(([, value]) => value as number)
     if (lengths.length === 0) throw new Error(`Ollama did not report a context length for ${model}. Update Ollama or reinstall the model.`)
-    return Math.min(...lengths)
+    return { window: Math.min(CONTEXT_CAP, ...lengths), remote: remoteModel(metadata) }
   }
 
-  /** The window a chat really gets: what callers size prompts and review diffs for. */
-  private async usable(model: string): Promise<number> {
-    return Math.min(CONTEXT_CAP, await this.windowOf(model))
+  private modelClass(model: string): RouteClass | undefined {
+    // A cloud tag rules out local inference without identifying a trusted destination.
+    if (cloudModel(model)) return undefined
+    const key = modelKey(model)
+    return this.loopback && this.advertised?.get(key)?.remote === false && this.details.get(key)?.remote === false ? 'local' : undefined
   }
 
   async route(model: string): Promise<EngineRoute> {
-    return { id: this.id, routeClass: this.routeClass, label: 'Ollama', baseURL: `${this.baseUrl}/v1`, apiKey: 'ollama', model, contextWindow: await this.usable(model), maxTokens: 1024 }
+    const { window } = await this.detailsOf(model).result
+    return { id: this.id, routeClass: this.modelClass(model), label: 'Ollama', baseURL: `${this.baseUrl}/v1`, apiKey: 'ollama', model, contextWindow: window, maxTokens: 1024 }
   }
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Ollama', where: 'On this computer', local: true, routeClass: this.routeClass, defaultModel: '', models: [] as string[] }
-    const models = await this.models()
-    if (models === undefined) {
+    const base = { id: this.id, label: 'Ollama', where: 'On this computer', local: true, defaultModel: '', models: [] as string[] }
+    const advertised = await this.models()
+    if (advertised === undefined) {
       const binary = findOllama()
       if (binary === undefined) {
         return {
@@ -140,18 +204,28 @@ class OllamaRuntime implements BotRuntime {
         actions: this.starting ? [] : [{ id: 'start', label: 'Start Ollama', primary: true }],
       }
     }
+    const models = advertised.map(model => model.name)
     const defaultModel = models.includes(RECOMMENDED_MODEL.id) ? RECOMMENDED_MODEL.id : (models[0] ?? '')
+    if (this.loopback && !cloudModel(defaultModel) && this.advertised?.get(modelKey(defaultModel))?.remote === false) {
+      // Silent: an unavailable probe leaves the default route unclassified. Other tags are verified when selected.
+      await this.detailsOf(defaultModel).result.catch(() => undefined)
+    }
+    const modelRouteClasses = Object.fromEntries(models.flatMap(model => {
+      const routeClass = this.modelClass(model)
+      return routeClass === undefined ? [] : [[model, routeClass], [modelKey(model), routeClass]]
+    }))
+    const ready = { ...base, models, defaultModel, routeClass: this.modelClass(defaultModel), modelRouteClasses }
     const actions: RuntimeAction[] = []
     if (this.pull === undefined && !models.includes(RECOMMENDED_MODEL.id)) {
       actions.push({ id: 'pull', label: `Download ${RECOMMENDED_MODEL.label} (${RECOMMENDED_MODEL.size})`, primary: models.length === 0 })
     }
     if (this.pull !== undefined) {
-      return { ...base, models, defaultModel, state: 'busy', detail: `Downloading ${RECOMMENDED_MODEL.label}…`, actions, progress: this.pull }
+      return { ...ready, state: 'busy', detail: `Downloading ${RECOMMENDED_MODEL.label}…`, actions, progress: this.pull }
     }
     if (models.length === 0) {
-      return { ...base, models, defaultModel, state: 'needs-setup', detail: 'Ollama is running but has no models yet.', actions }
+      return { ...ready, state: 'needs-setup', detail: 'Ollama is running but has no models yet.', actions }
     }
-    return { ...base, models, defaultModel, state: 'ready', detail: `Ollama is running with ${models.length} model${models.length === 1 ? '' : 's'}.`, actions }
+    return { ...ready, state: 'ready', detail: `Ollama is running with ${models.length} model${models.length === 1 ? '' : 's'}.`, actions }
   }
 
   async act(actionId: string): Promise<void> {
@@ -210,7 +284,7 @@ class OllamaRuntime implements BotRuntime {
       ...(request.bot.instructions === '' ? [] : [{ role: 'system', content: request.bot.instructions }]),
       ...request.messages.map(message => ({ role: message.role, content: message.content })),
     ]
-    const numCtx = await this.usable(request.model)
+    const { window: numCtx } = await this.detailsOf(request.model).result
     // UTF-8 bytes are a conservative token bound for byte-fallback tokenizers.
     // Include message framing, template overhead and room for the answer.
     // Never discard history to make a request fit.
@@ -223,6 +297,7 @@ class OllamaRuntime implements BotRuntime {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: request.model, messages, stream: true, think: false, options: { num_ctx: numCtx } }),
+      redirect: this.loopback ? 'error' : 'follow',
       signal: request.signal,
     }).catch((error: unknown) => {
       if (request.signal.aborted) throw error

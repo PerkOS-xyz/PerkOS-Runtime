@@ -35,6 +35,10 @@ export interface EngineTurn {
   folder: string
   runtime: BotRuntime
   model: string
+  /** The initial route, when the chat used it to decide its prompt permissions. */
+  route?: EngineRoute
+  /** Global note policy that must match before an own-chat session can continue. */
+  knowledgePolicy?: string
   effort?: string
   /** Who the agent is and how it works, as the start of its system prompt. */
   persona: string
@@ -70,12 +74,13 @@ export function isBusy(outcome: { message: string; code?: string }): boolean {
 interface Stored {
   sessionId: string
   folder: string
+  knowledgePolicy?: string
 }
 
 export class Engine extends Service {
   private kernel: Promise<DshKernel> | undefined
   private readonly file: string
-  private readonly live = new Map<string, { agent: Agent; folder: string }>()
+  private readonly live = new Map<string, Omit<Stored, 'sessionId'> & { agent: Agent }>()
   private readonly waiting = new Map<string, (allow: boolean) => void>()
 
   constructor(ctx: Context, private readonly config: EngineConfig) {
@@ -130,21 +135,23 @@ export class Engine extends Service {
       const effort = modelEffort({ defaultModel: route.model, modelCatalog: [{ slug: route.model, displayName: route.label, contextWindow: route.contextWindow, effortLevels: route.effortLevels }] }, route.model, turn.effort)
       return { ...route, effort }
     }
-    let route = withEffort(await runtime.route(turn.model))
+    let route = withEffort(turn.route ?? await runtime.route(turn.model))
     const kernel = await this.start(turn.onStatus)
 
     const stored = this.stored()[turn.chatId]
     let current = this.live.get(turn.chatId)
-    if (current !== undefined && current.folder !== turn.folder) {
+    if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== turn.knowledgePolicy)) {
+      this.live.delete(turn.chatId)
       await kernel.close(current.agent)
       current = undefined
     }
-    const known = stored?.folder === turn.folder ? stored.sessionId : undefined
+    const known = stored?.folder === turn.folder && stored.knowledgePolicy === turn.knowledgePolicy ? stored.sessionId : undefined
     const agent = current?.agent ?? await kernel.open(known, turn.folder, route)
-    this.live.set(turn.chatId, { agent, folder: turn.folder })
+    const continuation = { folder: turn.folder, knowledgePolicy: turn.knowledgePolicy }
+    this.live.set(turn.chatId, { agent, ...continuation })
     const sessionId = String(agent.session.id)
     const fresh = sessionId !== known
-    if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, folder: turn.folder } })
+    if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, ...continuation } })
     const earlier = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n` : ''
     let text = earlier + turn.text
     let sessionText = turn.sessionText === undefined ? undefined : earlier + turn.sessionText

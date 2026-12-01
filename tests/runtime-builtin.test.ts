@@ -208,6 +208,7 @@ describe('local fallback', () => {
     await ctx.plugin(Chats, { dataDir: dir })
     const status = (id: string, state: RuntimeStatus['state'], models: string[]): RuntimeStatus => ({
       id, label: id === 'ollama' ? 'Ollama' : 'Built-in model', where: 'On this computer', local: true, state, detail: `${id} ${state}`, models, defaultModel: models[0] ?? '', actions: [],
+      routeClass: 'local',
     })
     const fake = (id: string, state: RuntimeStatus['state'], models: string[]): BotRuntime => ({
       id,

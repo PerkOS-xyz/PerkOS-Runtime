@@ -6,11 +6,11 @@
  * Readers ask `privacyFilter` once per request and test each note with the predicate it returns: the labels and
  * the trusted routes are read from disk once, not per note.
  */
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, RouteClass } from '../../shared/contract'
+import { DEFAULT_KNOWLEDGE_PRIVACY, labelAllows, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass } from '../../shared/contract'
 import { isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
-import { isTrustedRoute } from '../../shared/model-choice'
 import { field } from './json'
 import { trustedRoutes } from './runtimes'
 import { writeJson } from './store'
@@ -60,13 +60,6 @@ export function saveKnowledgePrivacy(dataDir: string, target: KnowledgePrivacyTa
   return next
 }
 
-/** @returns whether a note with this label may go to a model on this route class. */
-export function labelAllows(label: KnowledgePrivacyLabel, routeClass: RouteClass | undefined, trusted: readonly RouteClass[]): boolean {
-  if (label === 'private') return routeClass === 'local'
-  if (label === 'trusted') return isTrustedRoute(routeClass, trusted)
-  return true
-}
-
 /**
  * Read the labels and the trusted routes once.
  * @param dataDir - this computer's data folder.
@@ -79,4 +72,22 @@ export function privacyFilter(dataDir: string, routeClass: RouteClass | undefine
   // Losing the labels must not send notes the person labelled off this computer: `noteLabel` makes them Private.
   const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
   return note => labelAllows(noteLabel(privacy, note, orgOf(note.scopeId)), routeClass, trusted)
+}
+
+/** A single policy snapshot for the automatic Global brief and any reply or session derived from it. */
+export function globalChatPrivacy(dataDir: string, routeClass: RouteClass | undefined): {
+  canRead: (note: PrivacyNote) => boolean
+  revision: string
+} {
+  const privacy = readKnowledgePrivacy(dataDir)
+  const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
+  const canRead = (note: PrivacyNote): boolean => labelAllows(noteLabel(privacy, note), routeClass, trusted)
+  const scopeLabel = privacy.unreadable ? 'private' : privacy.scopes['global'] ?? DEFAULT_KNOWLEDGE_PRIVACY
+  const defaultAllowed = labelAllows(scopeLabel, routeClass, trusted)
+  const exceptions = defaultAllowed
+    ? Object.keys(privacy.notes).filter(id => !canRead({ scopeId: 'global', id })).sort()
+    : []
+  // Use policy metadata only. Include labels of moved or missing notes so earlier material stays covered.
+  const revision = createHash('sha256').update(JSON.stringify([1, defaultAllowed, exceptions])).digest('hex')
+  return { canRead, revision }
 }
