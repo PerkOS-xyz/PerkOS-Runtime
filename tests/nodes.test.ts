@@ -1026,10 +1026,10 @@ describe('linked computers', () => {
     laptop.ctx.nodes.send(nodeId, 'agent', 'unsent', AT_THE_WINDOW)
     const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     laptop.ctx.nodes.confirmDiscardOutbox = confirm
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(false)
     expect(laptop.ctx.nodes.list()[0]?.queued).toHaveLength(1)
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(true)
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(true)
     expect(confirm.mock.calls).toEqual([['Test Mac', 1, false], ['Test Mac', 1, false]])
     expect(laptop.ctx.nodes.list()).toEqual([])
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(false)

@@ -2117,11 +2117,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': async (nodeId, removeNotes) => {
+    'nodes.unlink': async nodeId => {
       linksHere()
       const id = text(nodeId, 'computer')
-      await ctx.nodes.unlink(id)
-      if (removeNotes === true && !ctx.nodes.hasOutgoingLink(id)) ctx.knowledge.removeFrom(id)
+      if (await ctx.nodes.unlink(id)) return ctx.knowledgeSync.unlinkCleanup(id)
+    },
+    'nodes.cleanUnlinkedKnowledge': (nodeId, revision) => {
+      linksHere()
+      return ctx.knowledgeSync.unlinkCleanup(text(nodeId, 'computer'), text(revision, 'cleanup revision'))
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === 'projects.adopt' && Array.isArray(args)) {

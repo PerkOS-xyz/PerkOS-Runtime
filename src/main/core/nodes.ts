@@ -988,20 +988,21 @@ export class Nodes extends Service {
     return this.list().find(each => each.id === id) as NodeView
   }
 
-  /** End this grant locally before trying to tell the other computer. */
-  async unlink(nodeId: string): Promise<void> {
+  /** End this grant locally before trying to tell the other computer. Returns false if the link was left alone. */
+  async unlink(nodeId: string): Promise<boolean> {
     const node = this.find(nodeId)
     const ref = `node/${nodeId}`
     const token = node.grant === undefined ? await this.ctx.secrets.get(ref) : undefined
     const grant = node.grant ?? (token === undefined ? undefined : grantId(tokenHash(token)))
     const messages = this.outbox(nodeId).length
-    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return
+    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return false
     const current = this.linked().find(each => each.id === nodeId)
-    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return
+    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return false
     const note = grant === undefined || this.key === undefined ? undefined
       : this.linkEnds.keep(this.key, { from: this.identity.id, to: nodeId, grant }, { url: node.url, key: current.key })
     this.removeLink(nodeId)
     if (note !== undefined) await this.deliverLinkEnds(note.proof)
+    return true
   }
 
   /**
