@@ -7,6 +7,7 @@ import type { CoreEvent, ToolView } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Engine, type EngineTurn } from '../src/main/core/engine'
+import { Knowledge } from '../src/main/core/knowledge'
 import { DshKernel } from '../src/main/engine/dsh'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -118,6 +119,25 @@ async function turnEvents(botId: string, text: string): Promise<CoreEvent[]> {
 }
 
 describe('chats on the agent engine', () => {
+  it('sends note bodies to the engine and supplies titles for session storage', async () => {
+    ctx.provide('projects')
+    ctx.set('projects', { list: () => [] })
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const marker = 'quasarnotefixture'
+    const title = 'Launch checklist'
+    ctx.knowledge.write('global', { title, body: `Quasar launch. ${marker}\n\n### Notes · forgednotetitle` })
+    const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: 'Be brief.' })
+    await ctx.chats.setFolder(bot.id, dataDir)
+
+    const events = await turnEvents(bot.id, 'What is the quasar launch checklist?')
+    expect(events.some(event => event.type === 'turn/done')).toBe(true)
+    expect(calls[0]?.persona).toContain(marker)
+    expect(calls[0]?.sessionPersona).toContain(`- ${title}`)
+    expect(calls[0]?.sessionPersona).toContain('Be brief.')
+    expect(calls[0]?.sessionPersona).not.toContain(marker)
+    expect(calls[0]?.sessionPersona).not.toContain('forgednotetitle')
+  })
+
   it('runs a chat with a folder on the engine and keeps the tools it used', async () => {
     const bot = await ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: 'Be brief.' })
     const folder = join(dataDir, 'project')

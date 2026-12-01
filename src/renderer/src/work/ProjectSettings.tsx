@@ -100,7 +100,7 @@ function equal(field: Field, a: Values[Field], b: Values[Field]): boolean {
 }
 
 function Setting({ label, hint, changed, error, children }: {
-  label: string; hint?: string; changed?: boolean; error?: string | undefined; children: (id: string) => ReactNode
+  label: string; hint?: ReactNode; changed?: boolean; error?: string | undefined; children: (id: string) => ReactNode
 }) {
   const id = useId()
   return <div className="project-setting">
@@ -475,7 +475,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         }}>{project.repository ? 'Use this checkout’s origin' : 'Share this checkout’s origin'}</button>}
         {repositoryMessage && <p role="status">{repositoryMessage}</p>}
       </div>}</Setting>}
-      {(values.folder !== null || changed('access')) && <Setting {...feedback('access')} hint={onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}>{id =>
+      {(values.folder !== null || changed('access')) && <Setting {...feedback('access')} hint={<>
+        {onDevice ? 'Ask first limits commands. Full access allows any command on the computer. Change it there.' : 'Ask first limits commands. Full access allows any command on this computer.'}
+        {values.access === 'full' && <><br />With Full access this agent can read any file of this user on this computer, your notes included.</>}
+      </>}>{id =>
         <select id={id} aria-describedby={id + '-hint'} value={values.access} disabled={disabled} onChange={event => edit('access', event.target.value as Values['access'])}><option value="ask">Ask first</option><option value="full">Full access</option></select>
       }</Setting>}
       {((values.folder !== null && values.access === 'ask') || changed('allow')) && <Setting {...feedback('allow')} hint="Each allowed command may run with any arguments on every project computer.">{() =>

@@ -193,3 +193,18 @@ it('suppresses events for the on-screen project', () => {
   send({ ...milestone, projectId: 'current' })
   expect(notice()).toBeNull()
 })
+
+it('shows the kinds of personal data in a saved note as a local notice', () => {
+  const event = {
+    type: 'knowledge/personal', scopeId: 'project:current', noteId: 'contact',
+    found: ['email address', 'phone number'], at: 100,
+  }
+  send({ type: 'node/event', nodeId: 'linked', event })
+  expect(notice()).toBeNull()
+  send(event)
+  expect(notice().textContent).toBe('Note saved with personal data (email address and phone number).')
+  act(() => notice().querySelector('[aria-label="Dismiss notice"]').click())
+  tick(300)
+  expect(notice()).toBeNull()
+  expect(onOpen).not.toHaveBeenCalled()
+})

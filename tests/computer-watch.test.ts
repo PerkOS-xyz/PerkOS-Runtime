@@ -12,7 +12,7 @@ import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { AppMemoryWatch, computerProblems } from '../src/shared/computer-watch'
+import { AppMemoryWatch, computerProblems, diskLevel } from '../src/shared/computer-watch'
 import type { NodeLoadSample, NodeView, Task } from '../src/shared/contract'
 import { sharedData } from './shared-data'
 
@@ -62,19 +62,19 @@ it('shows one update failure notice for this computer even when it is behind', (
 
 function diskSample(diskFreeBytes: number, at = now): NodeLoadSample {
   return {
-    at, diskFreeBytes, cores: 12, cpuBusy: 0, loadAverage: [0, 0, 0], memoryUsedBytes: 0, memoryFreePercent: 100,
+    at, diskFreeBytes, diskTotalBytes: 200e9, cores: 12, cpuBusy: 0, loadAverage: [0, 0, 0], memoryUsedBytes: 0, memoryFreePercent: 100,
     work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 },
   }
 }
 
-it('reports the latest disk reading only when it is below 5 GB', () => {
-  const samples = { self: [diskSample(5_000_000_000)], other: [diskSample(6_000_000_000, now - 2000), diskSample(4_200_000_000)] }
-  expect(computerProblems(self, [node], [], samples, now)).toEqual([expect.objectContaining({
-    kind: 'low-disk', nodeId: node.id,
-    text: 'Studio has 4.2 GB of free disk space. An update needs more free space.',
-  })])
-  samples.other.push(diskSample(6_000_000_000, now + 2000))
-  expect(computerProblems(self, [node], [], samples, now + 2000)).toEqual([])
+it.each([
+  [30, 200, undefined], [29, 100, 'warning'], [35, 250, 'warning'],
+  [10, 200, 'warning'], [9, 50, 'critical'], [22, 500, 'critical'],
+  [22, undefined, 'warning'], [9, undefined, 'critical'],
+])('uses either available bytes or percentage at %s of %s GB', (free, total, level) => {
+  expect(diskLevel({
+    diskFreeBytes: free * 1e9, ...(total === undefined ? {} : { diskTotalBytes: total * 1e9 }),
+  })).toBe(level)
 })
 
 const minuteMs = 60_000
@@ -172,31 +172,31 @@ it('keeps peer warnings open on a project without peer-owned work until recovery
     const low = diskSample(4_200_000_000)
     const load = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ latest: low, series: [low] })
     await ctx.health.watchComputers(now)
-    expect(open().map(message => message.text)).toEqual(expect.arrayContaining([
-      expect.stringContaining('Studio failed: HTTP 401'), expect.stringContaining('Studio has 4.2 GB'),
-    ]))
-    expect(open()).toHaveLength(2)
-    const diskNotice = open().find(message => message.text.includes('4.2 GB'))!.id
+    expect(open()).toMatchObject([{ text: expect.stringContaining('Studio failed: HTTP 401') }])
+    expect(ctx.health.diskAlerts()).toMatchObject([{ nodeId: peer.id, level: 'critical', text: expect.stringContaining('4.2 GB free') }])
 
     const lower = diskSample(3_700_000_000, now + 60_000)
     load.mockResolvedValue({ latest: lower, series: [low, lower] })
     await ctx.health.watchComputers(now + 60_000)
-    expect(open()).toHaveLength(2)
-    expect(open()).toContainEqual(expect.objectContaining({ id: diskNotice, text: expect.stringContaining('3.7 GB') }))
+    expect(open()).toHaveLength(1)
+    expect(ctx.health.diskAlerts()).toMatchObject([{ nodeId: peer.id, text: expect.stringContaining('3.7 GB') }])
 
     nodes.mockReturnValue([{ ...peer, state: 'offline' }])
     await ctx.health.watchComputers(now + 120_000)
-    expect(open()).toHaveLength(2)
-    expect((await ctx.health.report(Date.now() + 3 * 60 * 60_000)).problems.map(problem => problem.over)).toEqual([false, false])
+    expect(open()).toHaveLength(1)
+    const report = await ctx.health.report(Date.now() + 3 * 60 * 60_000)
+    expect(report.problems.map(problem => problem.over)).toEqual([false])
+    expect(report.computers).toContainEqual(expect.objectContaining({ nodeId: peer.id, disk: expect.objectContaining({ level: 'critical' }) }))
 
     nodes.mockReturnValue([{ ...node, state: 'online' }])
     await ctx.health.watchComputers(now + 180_000)
-    expect(open().map(message => message.id)).toEqual([diskNotice])
+    expect(open()).toEqual([])
+    expect(ctx.health.diskAlerts()).toHaveLength(1)
 
-    const free = diskSample(6_000_000_000, now + 240_000)
+    const free = diskSample(40_000_000_000, now + 240_000)
     load.mockResolvedValue({ latest: free, series: [lower, free] })
     await ctx.health.watchComputers(now + 240_000)
-    expect(open()).toEqual([])
+    expect(ctx.health.diskAlerts()).toEqual([])
   } finally {
     await ctx.fiber.dispose()
     rmSync(dataDir, { recursive: true, force: true })

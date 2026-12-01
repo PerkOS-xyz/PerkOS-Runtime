@@ -79,27 +79,54 @@ it('knows a secret by what the value is, under any name', () => {
   expect(holdsSecret('EMPTY', undefined)).toBe(false)
 })
 
-it('lets the way to the network through, password and all, and takes git\'s three settings variables as one', () => {
+it('lets the way to the network through, password and all', () => {
   // Without its proxy the program of a turn has no network at all.
   for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'npm_config_proxy', 'npm_config_https_proxy']) expect(holdsSecret(name, 'http://cafe:two-tables@proxy.example.com:8080'), name).toBe(false)
   // An address of packages with a password is not the way to the network: it is a sign-in.
   expect(holdsSecret('PIP_INDEX_URL', 'https://cafe:two-tables@pkgs.example.com/simple')).toBe(true)
   expect(holdsSecret('npm_config_registry', 'https://cafe:two-tables@pkgs.example.com/')).toBe(true)
-  // Git refuses to run with one of the three gone, and the value is where a token would sit: all three go.
-  const source = { PATH: '/usr/bin', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraheader', GIT_CONFIG_VALUE_0: 'Authorization: Basic abc' }
-  expect(withheldFrom(source)).toEqual(['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0'])
+})
+
+it('withholds inherited Git config and repository overrides, with an exception for names in keep', () => {
+  const git = {
+    GIT_CONFIG_PARAMETERS: "'safe.bareRepository=explicit'",
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraheader', GIT_CONFIG_VALUE_0: 'Authorization: Basic abc',
+    GIT_CONFIG_KEY_EXTRA: 'custom.key', GIT_CONFIG_VALUE_EXTRA: 'custom-value',
+    GIT_CONFIG: '/app/config', GIT_CONFIG_GLOBAL: '/app/global', GIT_CONFIG_SYSTEM: '/app/system', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_DIR: '/app/repo', GIT_WORK_TREE: '/app/worktree', GIT_INDEX_FILE: '/app/index', GIT_OBJECT_DIRECTORY: '/app/objects',
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: '/app/alternate', GIT_COMMON_DIR: '/app/common', GIT_NAMESPACE: 'app-namespace',
+  }
+  const source = { ...git, PATH: '/usr/bin', GIT_AUTHOR_NAME: 'PerkOS' }
+  const names = Object.keys(git).sort()
+  const isolated = agentEnvironment(source)
+  try {
+    expect(isolated.withheld).toEqual(names)
+    for (const name of names) expect(isolated.env, name).not.toHaveProperty(name)
+    expect(isolated.env).toMatchObject({ PATH: '/usr/bin', GIT_AUTHOR_NAME: 'PerkOS' })
+    expect(source).toMatchObject(git)
+  } finally { isolated.dispose() }
+
+  const kept = agentEnvironment(source, ['git_config_parameters'])
+  try {
+    expect(kept.env.GIT_CONFIG_PARAMETERS).toBe(git.GIT_CONFIG_PARAMETERS)
+    expect(kept.withheld).toEqual(names.filter(name => name !== 'GIT_CONFIG_PARAMETERS'))
+  } finally { kept.dispose() }
+
+  const note = withheldNote(source)
+  expect(note?.names).toEqual(names)
+  expect(JSON.stringify(note)).not.toMatch(/safe\.bareRepository|Basic abc|\/app\/|app-namespace/)
 })
 
 it('says once what it keeps from them, by name, with how many, and never a value', async () => {
   expect(withheldNote({ PATH: '/usr/bin', HOME: '/home/cafe' })).toBeUndefined()
   const note = withheldNote({ PATH: '/usr/bin', NPM_TOKEN: 'npm-value', DATABASE_URL: 'postgres://cafe:two-tables@db.example.com/menu' })
   expect(note?.names).toEqual(['DATABASE_URL', 'NPM_TOKEN'])
-  expect(note?.msg).toBe("Kept from project commands and from what agents run: 2 variables of the app's environment that hold secrets. A subscription's own sign-in, when it is one of them, still goes to that subscription's turns.")
+  expect(note?.msg).toBe('Kept from project commands and agents: 2 inherited environment variables with credentials or Git settings. Subscription agents still receive their own sign-in variables.')
   expect(JSON.stringify(note)).not.toMatch(/npm-value|two-tables/)
   // More than the journal keeps of a list: the sentence has them all counted and says how many are named.
   const many = withheldNote(Object.fromEntries(Array.from({ length: 130 }, (_, index) => [`SERVICE_${index}_TOKEN`, 'x'])))
   expect(many?.names).toHaveLength(100)
-  expect(many?.msg).toContain('130 variables')
+  expect(many?.msg).toContain('130 inherited environment variables')
   expect(many?.msg).toContain('The first 100 are named.')
   // What the journal's own cleaning leaves of it: the names, whole.
   const { redact } = await import('../src/main/core/log')
@@ -214,6 +241,26 @@ it('never hands a project command a GitHub token, also when its caller passes on
     execFileSync('git', ['init', '-q', dir], { stdio: 'pipe' })
     execFileSync('git', ['-C', dir, 'config', 'alias.show-token', '!printf "%s" "${NPM_TOKEN:-none}"'], { stdio: 'pipe' })
     expect((await git(dir, ['show-token'])).stdout).toBe('none')
+  } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('lets project commands read a bare Git repository with Git settings in the app environment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-shell-bare-'))
+  const env = { GIT_CONFIG_GLOBAL: join(dir, 'empty.gitconfig'), GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' }
+  const parameters = "'safe.bareRepository=explicit'"
+  try {
+    writeFileSync(env.GIT_CONFIG_GLOBAL, '')
+    expect(await runShell({ command: 'git init --bare --quiet remote.git', cwd: dir, env })).toMatchObject({ code: 0 })
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', parameters)
+    const check = { command: 'git rev-parse --is-bare-repository', cwd: join(dir, 'remote.git'), env }
+    const inherited = await runShell(check)
+    expect(inherited.code, inherited.output).toBe(0)
+    expect(inherited.output.trim()).toBe('true')
+
+    const explicit = await runShell({ ...check, env: { ...env, GIT_CONFIG_PARAMETERS: parameters } })
+    expect(explicit.code).not.toBe(0)
+    expect(explicit.output).toContain('cannot use bare repository')
+    expect(process.env.GIT_CONFIG_PARAMETERS).toBe(parameters)
   } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) }
 })
 
