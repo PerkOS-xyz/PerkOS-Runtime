@@ -28,7 +28,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { contextSize } from '../src/main/core/context-budget'
 import { AutoUpdate } from '../src/main/core/auto-update'
-import { cannotRunCommands } from '../src/shared/command-status'
+import { cannotRunCommands, COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
@@ -1406,7 +1406,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+it('keeps the agent out of manual starts in the project that refused a command until a command runs', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -1415,7 +1415,7 @@ it('keeps the agent out of builds across projects and manual starts until a comm
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
     ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
@@ -1446,6 +1446,7 @@ it('keeps the normal build path for runtimes without both command outcomes', asy
 
 it.each([[true, true], [true, false], [false, true]])('handles a marked backlog assignment (replacement: %s, auto-run: %s)', async (hasReplacement, autoRun) => {
   const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
   try {
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Scheduler)
@@ -1453,19 +1454,79 @@ it.each([[true, true], [true, false], [false, true]])('handles a marked backlog 
     const queued = task('Already waiting')
     const replacement = hasReplacement ? ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' }) : undefined
     if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
     ctx.bots.observeCommand(scout, 'denied', queued.projectId)
     ctx.projects.setAutoRun(queued.projectId, autoRun)
     await ctx.scheduler.look()
     await until(() => {
       const current = ctx.projects.task(queued.id)
-      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.dispatchState === 'failed'
+      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.waitNotice?.includes('Permission to run commands was denied.') === true
     })
     await ctx.scheduler.look()
     const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
-    expect(entries.map(entry => entry.event)).toEqual([replacement ? 'repair.build_commands_moved' : 'repair.build_commands_asked'])
+    expect(entries.map(entry => entry.event)).toEqual(replacement ? ['repair.build_commands_moved'] : [])
     expect(ctx.projects.task(queued.id)?.agentId).toBe(replacement?.id ?? scout)
-    if (!replacement) expect(ctx.projects.task(queued.id)?.commandBlockId).toBeDefined()
-  } finally { await ctx.fiber.dispose() }
+    if (!replacement) {
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(retry).toHaveBeenCalledTimes(1)
+      vi.setSystemTime(Date.now() + 1_000)
+      ctx.bots.observeCommand(scout, 'denied', queued.projectId)
+      await ctx.scheduler.look()
+      await ctx.scheduler.look()
+      expect(retry).toHaveBeenCalledTimes(2)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it.each([['sparky', false], ['person', false], ['sparky', true]] as const)('handles a queued start by %s when its builder refuses commands (bound: %s)', async (kind, bound) => {
+  const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await ctx.plugin(Scheduler)
+    const queued = bound ? (() => {
+      const { task } = planningTask(ctx)
+      const running = { state: 'running' as const, attemptId: 'plan', revision: ctx.projects.planningRevision(task), request: task.prompt }
+      ctx.projects.recordTaskPlanning(task.id, undefined, running)
+      return ctx.projects.recordTaskPlanning(task.id, running, { ...running, state: 'accepted', brief })
+    })() : setup(ctx).task('Already queued')
+    const record = vi.spyOn(ctx.projects, 'recordBuild')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.work.setBuilderLimit(0)
+    ctx.projects.setAutoRun(queued.projectId, true)
+    ctx.work.start(queued.id, { kind })
+    const current = ctx.projects.task(queued.id)!
+    expect(current.dispatchState).toBe('queued')
+    const builder = ctx.bots.get(current.agentId!)!
+    const refusedAt = Date.now()
+    ctx.bots.observeCommand(builder.id, 'denied', queued.projectId)
+    await until(() => ctx.projects.task(queued.id)?.status === 'Backlog'
+      && ctx.projects.task(queued.id)?.dispatchState !== 'command_retry')
+    expect(record).toHaveBeenCalledWith(queued.id, expect.objectContaining({ dispatchState: 'command_retry' }), expect.anything())
+
+    ctx.work.setBuilderLimit(1)
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    if (kind === 'sparky') {
+      expect(ctx.projects.task(queued.id)).toMatchObject({
+        status: 'Backlog', waitNotice: expect.stringContaining(`${builder.name}: Permission to run commands was denied.`),
+      })
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(ctx.projects.task(queued.id)?.error).toBeUndefined()
+    }
+    vi.setSystemTime(refusedAt + COMMAND_REFUSAL_MS)
+    await ctx.scheduler.look()
+    if (kind === 'sparky') {
+      await until(() => ctx.projects.task(queued.id)?.status === 'Review')
+    } else {
+      expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.' })
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
 })
 
 it('keeps tasks with a branch, pull request, review history, or a pin out of remote command retries', async () => {

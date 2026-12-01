@@ -413,7 +413,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
   const chosen = { ownerNode, agentId }
   const agent = agentOf(crews, chosen)
-  const builderAccess = buildAccessNotice(agent)
+  const builderAccess = buildAccessNotice(agent, projectId)
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
   // A computer without an agent: Sparky there picks one when the task starts.

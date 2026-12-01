@@ -1,4 +1,4 @@
-import { cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice, cannotRunCommands, COMMAND_REFUSAL_MS } from '../../shared/command-status'
 import type { Log } from './log'
 /**
  * The `scheduler` service: on a board that runs on its own, this computer
@@ -19,7 +19,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { buildPreference, NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
-import { localRuntimeAccess } from './runtime'
+import { localRuntimeAccess, projectBuilders } from './runtime'
 import { buildAgentExclusion, buildNodeExclusion, BUILD_NODE_EXCLUDED, neverStarted, OWNER_SILENCE_MS } from '../../shared/routing'
 import { waitingFor, waitingForTask } from '../../shared/tasks'
 
@@ -279,7 +279,7 @@ export class Scheduler extends Service {
       const use = sample && Date.now() - sample.at < 60_000 ? sample.cpuBusy : 100 * capacity.running / Math.max(1, capacity.cores)
       const sparky = sparkyOf(bots)
       const remote = roster.find(node => node.nodeId === computer.id)
-      return bots.filter(bot => !cannotRunCommands(bot) && (!commandRetry || bot.commandOutcome === 'ran')
+      return bots.filter(bot => !cannotRunCommands(bot, project.id) && (!commandRetry || bot.commandOutcome === 'ran')
         && bot.id !== sparky?.id && bot.role.trim().toLowerCase() !== 'reviewer'
         && (local ? localRuntimeAccess(this.ctx, bot.runtime).includes(access)
           : supportsRemoteAccess(project, remote, bot.runtime, remote?.agents.find(agent => agent.id === bot.id && agent.runtime === bot.runtime)?.accessLevels))
@@ -340,6 +340,16 @@ export class Scheduler extends Service {
     await this.ctx.work.reviewBeforeDispatch().catch(() => undefined)
     const updating = await this.ctx.nodes.updater?.beforeWork()
     if (this.disposed) return []
+    if (!updating) {
+      const now = Date.now()
+      this.ctx.work.expireCommandReplacementAttempts(now)
+      for (const bot of this.ctx.bots.list()) {
+        for (const refusedAt of Object.values(bot.commandDeniedUntil ?? {})) {
+          const expires = refusedAt + COMMAND_REFUSAL_MS
+          if (expires > now) this.wakeAt(expires)
+        }
+      }
+    }
     return this.ctx.projects.batchBoardChanges(() => this.dispatchReady(updating))
   }
 
@@ -347,6 +357,10 @@ export class Scheduler extends Service {
     const recovery = this.recovery
     const refreshed = new Set(recovery?.refreshed)
     const boards = this.ctx.projects.boardSnapshot()
+    if (!updating) {
+      const retryAt = this.ctx.work.retryFailedAccessChecks(Date.now(), boards)
+      if (retryAt !== undefined) this.wakeAt(retryAt)
+    }
     const notices = new Map<string, { task: Task; waitNotice: string | null }>()
     const writes: PassWrite[] = []
     const taskKey = (task: Task): string => `${task.projectId}/${task.id}`
@@ -367,7 +381,7 @@ export class Scheduler extends Service {
       const occupied = capacity.limit - free
       const waitNotice = disk ?? `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
       const previous = notice(task)
-      if (previous !== waitNotice && (previous === undefined || bound || disk !== undefined)) {
+      if (previous !== waitNotice && (previous === undefined || bound || disk !== undefined || previous.startsWith('Waiting for a builder. '))) {
         wait(task, waitNotice)
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
@@ -474,8 +488,10 @@ export class Scheduler extends Service {
           || (waiting.get(task.id)?.length ?? 0) > 0 || (retry && this.ctx.work.states().some(run => run.taskId === task.id))) continue
         if (buildAgentExclusion(project, self, task.agentId) !== undefined) continue
         const agent = this.ctx.bots.get(task.agentId ?? '')
-        if (agent !== undefined && cannotRunCommands(agent)) {
-          await this.ctx.work.retryWithoutCommands(task, agent, project)
+        if (agent !== undefined && cannotRunCommands(agent, project.id)) {
+          if (project.autoRun !== true || !this.ctx.work.commandReplacementTried(task, agent)) {
+            await this.ctx.work.retryWithoutCommands(task, agent, project)
+          }
           continue
         }
         if (!retry || !slotAvailable(task)) continue
@@ -522,6 +538,7 @@ export class Scheduler extends Service {
         continue
       }
       const taken = new Set<string>()
+      const team = !bound && ready.length > 0 ? projectBuilders(this.ctx, project) : undefined
       for (const task of ready) {
         if (this.disposed || this.ctx.nodes.updater?.holdingStarts || held()) break
         if (bound) {
@@ -556,17 +573,34 @@ export class Scheduler extends Service {
             continue
           }
           const assigned = this.ctx.work.assignedAgent(current, project)
+          const accessWait = hasSlot && team?.accessWait !== undefined
+            && !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id)) ? team.accessWait : undefined
+          const assignedBot = this.ctx.bots.get(assigned ?? '')
+          const blocked = buildAccessNotice(assignedBot, project.id)
+          if (assignedBot !== undefined && blocked !== undefined) {
+            if (hasSlot) {
+              const reason = accessWait ?? `Waiting for a builder. ${assignedBot.name}: ${blocked}`
+              if (notice(task) !== reason) wait(task, reason)
+            }
+            continue
+          }
+          if (assigned === undefined && accessWait !== undefined) {
+            if (notice(task) !== accessWait) wait(task, accessWait)
+            continue
+          }
           if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', findParent)
-          if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
+          if (!hasSlot && assigned === undefined && (this.ctx.get('router') !== undefined || team?.accessWait !== undefined)) continue
           const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true, undefined, { task, project }) : current
           const agentId = assigned ?? picked.agentId
           if (this.disposed || this.ctx.nodes.updater?.holdingStarts || held()) break
           if (accessNotice !== undefined && picked.agentId === current.agentId) continue
           // One task at a time per agent: the next one starts when it is free.
           const agent = this.ctx.bots.get(agentId ?? '')
-          if (cannotRunCommands(agent)) continue
+          if (cannotRunCommands(agent, project.id)) continue
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
-            if (hasSlot && notice(picked) !== undefined && notice(picked) !== NO_BUILDER
+            if (accessWait !== undefined) {
+              if (notice(picked) !== accessWait) wait(picked, accessWait)
+            } else if (hasSlot && notice(picked) !== undefined && notice(picked) !== NO_BUILDER
               && notice(picked) !== NO_ACCESS_BUILDER) wait(picked, null)
             this.ctx.work.noteReady(task, 'no-free-agent', findParent)
             if (agentId === undefined) continue
