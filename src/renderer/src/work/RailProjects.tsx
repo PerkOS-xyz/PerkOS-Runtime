@@ -11,6 +11,7 @@ import type { Crew } from './crews'
 import { projectComputers } from '../../../shared/project-computers'
 import { ProjectComputers, computerCounts, teamTotals } from './ProjectComputers'
 import { railProjects } from './rail-projects'
+import { BOARD_POLL_MS } from './activity-store'
 
 /** How many threads a row shows before "Show more". */
 const THREADS_SHOWN = 5
@@ -396,7 +397,7 @@ function CheckoutSetup({ projectId, chip: { nodeId, name, offline, folderReady, 
       }
     }
     void read()
-    const timer = setInterval(() => void read(), 1500)
+    const timer = setInterval(() => void read(), BOARD_POLL_MS)
     return () => { current = false; clearInterval(timer) }
   }, [canSetUp, nodeId, offline, projectId])
 

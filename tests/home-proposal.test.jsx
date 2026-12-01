@@ -386,16 +386,26 @@ it('shows each reported reason beside the computer’s builder count', async () 
   ]))
 })
 
-it('hides the idle-builder notice when refreshed workload has no idle reason', async () => {
+it('refreshes builder workload on its timer even when the board summary changes repeatedly', async () => {
+  vi.useFakeTimers()
   const idleNotice = 'Nothing is ready to build. 2 tasks wait for another task, and 1 task waits for you. PerkOS is reserved for merges and merge checks.'
   const workload = vi.fn()
     .mockResolvedValueOnce({ computers: [], idleNotice })
     .mockResolvedValueOnce({ computers: [] })
   window.perkos.home = { workload }
-  await home([], undefined, { summary })
-  expect(container.querySelector('.home-dashboard .builder-idle-notice')?.textContent).toBe(idleNotice)
-  await home([], undefined, { summary: { ...summary } })
-  expect(container.querySelector('.builder-idle-notice')).toBeNull()
+  try {
+    await home([], undefined, { summary })
+    expect(container.querySelector('.home-dashboard .builder-idle-notice')?.textContent).toBe(idleNotice)
+    await act(async () => vi.advanceTimersByTimeAsync(5_000))
+    await home([], undefined, { summary: { ...summary } })
+    await act(async () => vi.advanceTimersByTimeAsync(9_999))
+    expect(workload).toHaveBeenCalledOnce()
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(workload).toHaveBeenCalledTimes(2)
+    expect(container.querySelector('.builder-idle-notice')).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('shows global totals, project focus and computer gauges at the load thresholds', async () => {

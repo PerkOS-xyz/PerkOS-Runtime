@@ -7,13 +7,15 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
+import type { BuilderLimit, ChatMessage, CoreEvent, EncryptionPublicJwk, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
-import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, type PublicJwk } from '../src/main/core/node-key'
-import { WRONG_COMPUTER } from '../src/main/core/link-tls'
+import { Housekeeping } from '../src/main/core/housekeeping'
+import { WorkFolder } from '../src/main/core/work-folder'
+import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, encryptionKeyFingerprint, encryptionPublicJwk, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
+import { discoverTls, tlsAddress, WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { grantId, LINK_ENDED, LINK_END_MS, LINK_END_PATH, LINK_GRANT, tokenHash } from '../src/main/core/link-ended'
 import { NodeLink } from '../src/main/core/node-link'
@@ -104,12 +106,12 @@ afterEach(async () => {
   }
 })
 
-function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown; tlsRequired?: true; tlsPort?: number; encrypted?: boolean }[] {
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; encryptionKey?: EncryptionPublicJwk; encryptionKeyUnsigned?: true; encryptionKeySigned?: true; proofRequired?: true; permission?: unknown; tlsRequired?: true; tlsPort?: number; encrypted?: boolean }[] {
   return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
 }
 
 function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
-  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, tlsRequired: _tls, tlsPort: _port, encrypted: _encrypted, ...rest }) => rest)
+  const legacy = records(machine, file).map(({ key: _key, encryptionKey: _encryptionKey, proofRequired: _proofRequired, tlsRequired: _tls, tlsPort: _port, encrypted: _encrypted, ...rest }) => rest)
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
@@ -155,24 +157,37 @@ it('reports a missing direct link between two own computers that cannot accept e
   expect(guest.remote!.status().devices).toEqual([])
 })
 
-it('creates one persistent key on the first run and journals only its fingerprint', async () => {
+it('keeps separate signing and encryption keys across restarts and journals only the signing fingerprint', async () => {
   const first = await computer()
   const key = first.ctx.nodes.key!
+  const encryption = (await nodeEncryptionKey(first.ctx.secrets, false))!
+  expect(encryption.privateKey.asymmetricKeyType).toBe('x25519')
+  expect(encryption.jwk).toEqual({ kty: 'OKP', crv: 'X25519', x: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) })
+  expect(encryption.jwk.x).not.toBe(key.jwk.x)
+  expect(first.ctx.nodes.encryptionKey).toEqual(encryption.jwk)
   expect(first.ctx.nodes.self().id).toBe(key.thumbprint)
   const fingerprint = first.ctx.nodes.self().fingerprint
   expect(fingerprint).toMatch(/^[0-9A-F]{4}(-[0-9A-F]{4}){3}$/)
   const secretsFile = join(first.dataDir, 'secrets.json')
   const stored = readFileSync(secretsFile, 'utf8')
-  expect(Object.keys(JSON.parse(stored))).toEqual(['account/node-key'])
+  expect(Object.keys(JSON.parse(stored))).toEqual(['account/node-key', 'account/node-encryption-key'])
   await first.ctx.fiber.dispose()
 
   const second = await computer({ dataDir: first.dataDir })
   expect(second.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(second.ctx.nodes.encryptionKey).toEqual(encryption.jwk)
   expect(second.ctx.nodes.self().id).toBe(key.thumbprint)
   expect(second.ctx.nodes.self().fingerprint).toBe(fingerprint)
   expect(readFileSync(secretsFile, 'utf8')).toBe(stored)
   const { entries } = await second.ctx.log.query({ eventPrefix: 'node.key_created' })
   expect(entries.map(entry => entry.data)).toEqual([{ fingerprint }])
+
+  second.ctx.secrets.delete('account/node-encryption-key')
+  await second.ctx.fiber.dispose()
+  const upgraded = await computer({ dataDir: first.dataDir })
+  expect(upgraded.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(upgraded.ctx.nodes.encryptionKey?.crv).toBe('X25519')
+  expect(upgraded.ctx.nodes.encryptionKey?.x).not.toBe(encryption.jwk.x)
 })
 
 it('exchanges an invitation without sending its code, waits without access, then saves the approved grant', async () => {
@@ -272,12 +287,14 @@ it('accepts decisions only at the inviting window and tells computers linked in 
   const ownWindow = createApi(home.ctx, {
     local: true, remote, pickFolder: async () => undefined, openExternal: async () => {},
   }).handlers
-  const pending = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  const securePort = await discoverTls(url, home.ctx.nodes.key!.jwk)
+  const pending = await joiner.ctx.nodes.link(remote.invite(tlsAddress(url, securePort!)).text, '')
   await outgoing.remote!.disable()
   await until(() => home.ctx.nodes.list()[0]?.state !== 'online')
-  for (const scope of ['act', 'coordinate']) {
-    const { token } = await (await fetch(url + '/pair', { method: 'POST',
-      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device', scope }) })).json() as { token: string }
+  for (const scope of ['act', 'coordinate'] as const) {
+    const { token, deviceId } = await (await fetch(url + '/pair', { method: 'POST',
+      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device' }) })).json() as { token: string; deviceId: string }
+    remote.setScope(deviceId, scope)
     const socket = new WebSocket(url.replace('http:', 'ws:') + '/ws', { headers: { authorization: 'Bearer ' + token } })
     try {
       await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
@@ -423,10 +440,21 @@ it('pins each public key at pairing and learns each missing key on a legacy link
   const journal = vi.spyOn(home.ctx.log, 'write')
   const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   await linkTo(laptop, home)
+  const exchangedEncryptionKeys = () => {
+    const outgoing = records(laptop, 'nodes.json')[0]?.encryptionKey
+    const incoming = records(home, 'devices.json')[0]?.encryptionKey
+    return outgoing !== undefined && incoming !== undefined
+  }
+  await until(exchangedEncryptionKeys)
   expect(learned()).toEqual([])
 
-  expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
-  expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
+  expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({
+    key: home.ctx.nodes.key!.jwk, encryptionKey: home.ctx.nodes.encryptionKey,
+  })])
+  expect(records(home, 'devices.json')).toEqual([expect.objectContaining({
+    key: laptop.ctx.nodes.key!.jwk, encryptionKey: laptop.ctx.nodes.encryptionKey,
+  })])
+  expect(home.ctx.nodes.encryptionKey).not.toEqual(laptop.ctx.nodes.encryptionKey)
   expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBe(home.ctx.nodes.self().fingerprint)
   expect(home.remote?.status().devices[0]?.fingerprint).toBe(laptop.ctx.nodes.self().fingerprint)
 
@@ -437,6 +465,7 @@ it('pins each public key at pairing and learns each missing key on a legacy link
   expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBeUndefined()
   await home.remote?.enable()
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  await until(exchangedEncryptionKeys)
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
@@ -455,6 +484,137 @@ it('pins each public key at pairing and learns each missing key on a legacy link
     const { entries } = await local.ctx.log.query({ eventPrefix: 'node.key_learned' })
     expect(entries.map(entry => entry.data)).toEqual([{ fingerprint: peer.ctx.nodes.self().fingerprint }])
   }
+})
+
+it.each(['home', 'laptop'] as const)('links over TLS when the %s omits its encryption key', async older => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const machine = older === 'home' ? home : laptop
+  machine.ctx.nodes.encryptionKey = undefined
+  const id = await linkTo(laptop, home)
+  await expect(laptop.ctx.nodes.call(id, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(home.ctx.bots.list())
+  expect(laptop.ctx.nodes.list()[0]?.encrypted).toBe(true)
+  const peer = older === 'home' ? laptop : home
+  expect(records(peer, older === 'home' ? 'nodes.json' : 'devices.json')[0]?.encryptionKey).toBeUndefined()
+})
+
+describe('a linked computer\'s encryption key', () => {
+  const newEncryptionKey = (): EncryptionPublicJwk => encryptionPublicJwk(generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }))!
+  const journaled = (machine: Computer, name: string) => (machine.ctx.log.write as unknown as { mock: { calls: unknown[][] } }).mock.calls
+    .filter(([, event]) => event === name)
+  const changes = (machine: Computer) => journaled(machine, 'node.encryption_key_changed')
+  const refusals = (machine: Computer) => journaled(machine, 'node.encryption_key_refused')
+  /** The id each computer saved the other under. */
+  const idOf = (machine: Computer, laptop: Computer, id: string) => machine === laptop ? id : laptop.ctx.nodes.self().id
+  const savedBy = (machine: Computer, older: 'home' | 'laptop') => records(machine, older === 'home' ? 'nodes.json' : 'devices.json')[0]
+  /** Link the laptop to home and wait until each computer saved the other's encryption key. */
+  async function linked() {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    vi.spyOn(home.ctx.log, 'write')
+    vi.spyOn(laptop.ctx.log, 'write')
+    const id = await linkTo(laptop, home)
+    await until(() => records(laptop, 'nodes.json')[0]?.encryptionKey !== undefined && records(home, 'devices.json')[0]?.encryptionKey !== undefined)
+    return { home, laptop, id }
+  }
+  async function reconnect(home: Computer, laptop: Computer, id: string): Promise<void> {
+    await home.remote?.disable()
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'offline')
+    await home.remote?.enable()
+    await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+    // The handshake comes before any reply on the link.
+    await laptop.ctx.nodes.call(id, 'bots.list', [], AT_THE_WINDOW)
+  }
+
+  it('journals a replaced key once with both fingerprints, and nothing for the first key', async () => {
+    const { home, laptop, id } = await linked()
+    expect(changes(home)).toEqual([])
+    expect(changes(laptop)).toEqual([])
+    expect(records(laptop, 'nodes.json')[0]).toMatchObject({ encryptionKeySigned: true })
+    expect(records(home, 'devices.json')[0]).toMatchObject({ encryptionKeySigned: true })
+    expect(records(laptop, 'nodes.json')[0]?.encryptionKeyUnsigned).toBeUndefined()
+    expect(records(home, 'devices.json')[0]?.encryptionKeyUnsigned).toBeUndefined()
+    expect(laptop.ctx.nodes.list()[0]?.encryptionKeyChanged).toBeUndefined()
+
+    const oldHome = home.ctx.nodes.encryptionKey!
+    const oldLaptop = laptop.ctx.nodes.encryptionKey!
+    home.ctx.nodes.encryptionKey = newEncryptionKey()
+    laptop.ctx.nodes.encryptionKey = newEncryptionKey()
+    await reconnect(home, laptop, id)
+    await until(() => records(laptop, 'nodes.json')[0]?.encryptionKey?.x === home.ctx.nodes.encryptionKey!.x
+      && records(home, 'devices.json')[0]?.encryptionKey?.x === laptop.ctx.nodes.encryptionKey!.x)
+    await reconnect(home, laptop, id)
+
+    const homeChange = { oldFingerprint: encryptionKeyFingerprint(oldHome), newFingerprint: encryptionKeyFingerprint(home.ctx.nodes.encryptionKey!) }
+    expect(changes(laptop)).toEqual([['warn', 'node.encryption_key_changed', { data: { nodeId: id, ...homeChange } }]])
+    expect(changes(home)).toEqual([['warn', 'node.encryption_key_changed', { data: { nodeId: laptop.ctx.nodes.self().id,
+      oldFingerprint: encryptionKeyFingerprint(oldLaptop), newFingerprint: encryptionKeyFingerprint(laptop.ctx.nodes.encryptionKey!) } }]])
+    expect(laptop.ctx.nodes.list()[0]?.encryptionKeyChanged).toEqual({ at: expect.any(Number), from: homeChange.oldFingerprint, to: homeChange.newFingerprint })
+  })
+
+  it.each(['home', 'laptop'] as const)('refuses a key from the %s whose signature does not check', async changed => {
+    const { home, laptop, id } = await linked()
+    const from = changed === 'home' ? home : laptop
+    const other = changed === 'home' ? laptop : home
+    const kept = from.ctx.nodes.encryptionKey!
+    const offered = newEncryptionKey()
+    from.ctx.nodes.encryptionKey = offered
+    // Signed, but by the wrong computer's key.
+    from.ctx.nodes.encryptionKeySignature = () => other.ctx.nodes.key!.sign(ENCRYPTION_KEY_PROOF, { x: offered.x })
+    await reconnect(home, laptop, id)
+    await until(() => refusals(other).length > 0)
+    // The same refused key on every reconnect is journaled once.
+    await reconnect(home, laptop, id)
+
+    expect(savedBy(other, changed)?.encryptionKey).toEqual(kept)
+    expect(changes(other)).toEqual([])
+    expect(refusals(other)).toEqual([['warn', 'node.encryption_key_refused', { data: { nodeId: idOf(other, laptop, id),
+      fingerprint: encryptionKeyFingerprint(offered), reason: 'bad-signature' } }]])
+  })
+
+  it.each(['home', 'laptop'] as const)('keeps a signed key when the %s later sends an unsigned one', async changed => {
+    const { home, laptop, id } = await linked()
+    const from = changed === 'home' ? home : laptop
+    const other = changed === 'home' ? laptop : home
+    const kept = from.ctx.nodes.encryptionKey!
+    expect(savedBy(other, changed)).toMatchObject({ encryptionKey: kept, encryptionKeySigned: true })
+    const offered = newEncryptionKey()
+    from.ctx.nodes.encryptionKey = offered
+    from.ctx.nodes.encryptionKeySignature = () => undefined
+    await reconnect(home, laptop, id)
+    await until(() => refusals(other).length > 0)
+
+    expect(savedBy(other, changed)).toMatchObject({ encryptionKey: kept, encryptionKeySigned: true })
+    expect(savedBy(other, changed)?.encryptionKeyUnsigned).toBeUndefined()
+    expect(changes(other)).toEqual([])
+    expect(refusals(other)).toEqual([['warn', 'node.encryption_key_refused', { data: { nodeId: idOf(other, laptop, id),
+      fingerprint: encryptionKeyFingerprint(offered), reason: 'unsigned-after-signed' } }]])
+
+    // The saved key itself sent unsigned changes nothing: it stays marked signed.
+    from.ctx.nodes.encryptionKey = kept
+    await reconnect(home, laptop, id)
+    expect(savedBy(other, changed)).toMatchObject({ encryptionKey: kept, encryptionKeySigned: true })
+    expect(savedBy(other, changed)?.encryptionKeyUnsigned).toBeUndefined()
+    expect(changes(other)).toEqual([])
+    expect(refusals(other)).toHaveLength(1)
+  })
+
+  it.each(['home', 'laptop'] as const)('saves an unsigned key from an older %s, marked unsigned, and keeps the link', async older => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const machine = older === 'home' ? home : laptop
+    const peer = older === 'home' ? laptop : home
+    machine.ctx.nodes.encryptionKeySignature = () => undefined
+    const id = await linkTo(laptop, home)
+    await until(() => savedBy(peer, older)?.encryptionKey !== undefined)
+
+    expect(savedBy(peer, older)).toMatchObject({ encryptionKey: machine.ctx.nodes.encryptionKey, encryptionKeyUnsigned: true })
+    const back = () => records(machine, older === 'home' ? 'devices.json' : 'nodes.json')[0]
+    await until(() => back()?.encryptionKey !== undefined)
+    expect(back()?.encryptionKeyUnsigned).toBeUndefined()
+    await expect(laptop.ctx.nodes.call(id, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(home.ctx.bots.list())
+    expect(laptop.ctx.nodes.list()[0]?.encrypted).toBe(true)
+  })
 })
 
 it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keeps the original pin', async changed => {
@@ -550,6 +710,7 @@ it('keeps a saved link to an older computer on HTTP and WebSocket', async () => 
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
     expect(laptop.ctx.nodes.list()[0]).toMatchObject({ encrypted: false, name: 'Old Mac' })
     await expect(laptop.ctx.nodes.call('old', 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([])
+    expect(records(laptop, 'nodes.json')[0]?.encryptionKey).toBeUndefined()
     expect(requests).toEqual([expect.stringMatching(/^\/link\/tls\?nonce=/), '/ticket', expect.stringContaining('ticket=old-ticket')])
     await laptop.ctx.fiber.dispose()
   } finally {
@@ -986,10 +1147,10 @@ describe('linked computers', () => {
     laptop.ctx.nodes.send(nodeId, 'agent', 'unsent', AT_THE_WINDOW)
     const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     laptop.ctx.nodes.confirmDiscardOutbox = confirm
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(false)
     expect(laptop.ctx.nodes.list()[0]?.queued).toHaveLength(1)
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(true)
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(true)
     expect(confirm.mock.calls).toEqual([['Test Mac', 1, false], ['Test Mac', 1, false]])
     expect(laptop.ctx.nodes.list()).toEqual([])
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(false)
@@ -1078,6 +1239,8 @@ describe('who asks, said with each call to a linked computer', () => {
     expect(home.ctx.chats.history(builder.id)).toEqual([])
     // Reading is for all of them, and the person at the window does what a computer does.
     expect(await laptop.ctx.nodes.call(nodeId, 'bots.list', [], LOOKING)).toHaveLength(home.ctx.bots.list().length)
+    // Its own instructions for a new agent wait for the person at this computer's window.
+    home.remote!.confirmReachAtWindow = async () => true
     await laptop.ctx.nodes.call(nodeId, 'bots.create', [draft], AT_THE_WINDOW)
     await expect(laptop.ctx.nodes.call(nodeId, 'bots.update', [builder.id, { name: 'Studio builder' }], AT_THE_WINDOW))
       .resolves.toMatchObject({ name: 'Studio builder', role: builder.role, runtime: builder.runtime })
@@ -1138,6 +1301,39 @@ describe('who asks, said with each call to a linked computer', () => {
     expect(await call(nodeId, 'nodes.load', [since])).toEqual({ latest, series: [latest] })
     expect(read).toHaveBeenLastCalledWith(since)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
+  })
+
+  it('refuses cleanup starts from linked computers and devices, and lets them read cleanup status', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const tidy = vi.fn(async () => 0)
+    const housekeeping = new Housekeeping({
+      dataDir: home.dataDir, workFolder: new WorkFolder(home.dataDir), temporaryFolder: home.dataDir, busy: () => false, repos: () => [],
+      expiredProofImages: () => [], keepBranch: () => false, tidy, log: () => {},
+    })
+    home.ctx.provide('housekeeping')
+    home.ctx.set('housekeeping', housekeeping)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    const linkCall = vi.spyOn(NodeLink.prototype, 'call')
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toBeUndefined()
+    const wire = linkCall.mock.contexts[linkCall.mock.calls.findIndex(([method]) => method === 'nodes.cleanupStatus')] as NodeLink
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('cannot be done through another computer')
+    for (const asking of [AT_THE_WINDOW, BY_ITSELF, PHONE]) {
+      await expect(wire.call('nodes.cleanUp', ['start'], asking)).rejects.toThrow('not allowed to clean up this computer')
+      const peer = createApi(home.ctx, { ...windowHost, local: false, peer: 'linked', asking }).handlers
+      expect(() => peer['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
+      expect(() => peer['nodes.call']!(nodeId, 'nodes.cleanUp', ['start'])).toThrow(NOT_FROM_A_DEVICE)
+    }
+    const phone = createApi(home.ctx, paired('Phone', 'act')).handlers
+    expect(() => phone['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
+    expect(tidy).not.toHaveBeenCalled()
+
+    const local = createApi(home.ctx, windowHost).handlers
+    expect(local['nodes.cleanUp']!('start')).toEqual({ status: 'running' })
+    await until(() => housekeeping.cleanupStatus()?.status === 'done')
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toMatchObject({ status: 'done', freedBytes: expect.any(Number) })
+    expect(tidy).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false)
   })
 
   it('says the window, the paired device with what it may do, or the app itself, as each one asks', async () => {

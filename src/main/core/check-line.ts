@@ -15,6 +15,8 @@ export interface CheckTurn {
   phase?: CheckPhase
   /** Deferred retries wait for all running and ordinary queued checks to finish. */
   whenIdle?: boolean
+  /** A disconnected work disk keeps the check queued until the computer can use it again. */
+  canStart?: () => boolean
   signal?: AbortSignal
   waiting?: (code: string) => void
   ready?: () => void
@@ -131,6 +133,10 @@ export class CheckLine {
   /** Change how many checks run at once: waiting checks take a slot this opens at once. */
   choose(setting: CheckSlotSetting): void {
     this.setting = setting
+    this.recheck()
+  }
+
+  recheck(): void {
     this.pump()
     this.tell()
   }
@@ -223,7 +229,8 @@ export class CheckLine {
       if (this.active.length >= slots) break
       const workers = this.workers(Math.max(1, this.machine.cores()), this.active)
       if (workers === 0) break
-      const mayStart = ({ turn }: Entry): boolean => turn.kind === 'merge' ? !this.holdMerges : !this.holdBuilders
+      const mayStart = ({ turn }: Entry): boolean => (turn.kind === 'merge' ? !this.holdMerges : !this.holdBuilders)
+        && turn.canStart?.() !== false
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge' && mayStart(entry))
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && mayStart(entry))
       if (index === -1) {

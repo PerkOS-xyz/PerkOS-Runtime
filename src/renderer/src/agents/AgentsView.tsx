@@ -1,6 +1,7 @@
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { CheckAccess } from './CheckAccess'
 import { agentModel, modelEffort } from '../../../shared/model'
+import { modelRouteClass, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { useState } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
 import type { Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
@@ -82,6 +83,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                 {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
                   const blocked = agentAccessBlock(agent.accessCheck)
                   const week = stats?.week[agent.id]
+                  const routeClass = runtime === undefined ? agent.routeClass : modelRouteClass(runtime, agent.model)
                   const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
                     <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
@@ -92,6 +94,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                             <span className="agent-card-name">{agent.name}</span>
                             <span className="agent-card-role">{agent.avatar === SPARKY_AVATAR ? 'Coordinator' : agent.role === '' ? 'Generalist' : agent.role}</span>
                             <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={offline ? 'unavailable' : runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
+                            <span className="agent-card-model">{routeClass === undefined ? 'Unknown route class' : ROUTE_CLASS_LABELS[routeClass]}</span>
                           </span>
                         </button>
                         <AgentDoing taskId={taskId} busy={busy} fallback={doing} />

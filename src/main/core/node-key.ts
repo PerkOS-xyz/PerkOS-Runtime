@@ -20,14 +20,12 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import { join } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
+import type { EncryptionPublicJwk } from '../../shared/contract'
 import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
 import { linkCertificate } from './link-certificate'
 import type { Log } from './log'
 import type { Secrets } from './secrets'
 import { readJson } from './store'
-
-/** Where the private half is kept in the keychain. */
-const KEY = 'account/node-key'
 
 const b64 = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url')
 
@@ -58,6 +56,61 @@ export function publicJwk(value: unknown): PublicJwk | undefined {
   if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || typeof y !== 'string' || d !== undefined) return undefined
   if (!/^[A-Za-z0-9_-]{43}$/.test(x) || !/^[A-Za-z0-9_-]{43}$/.test(y)) return undefined
   return { kty, crv, x, y }
+}
+
+export function encryptionPublicJwk(value: unknown): EncryptionPublicJwk | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { kty, crv, x, d } = value as Record<string, unknown>
+  if (kty !== 'OKP' || crv !== 'X25519' || typeof x !== 'string' || d !== undefined) return undefined
+  if (!/^[A-Za-z0-9_-]{43}$/.test(x) || Buffer.from(x, 'base64url').toString('base64url') !== x) return undefined
+  return { kty, crv, x }
+}
+
+/** What a computer signs its encryption key as, with its identity key, so the key can be checked on its own. */
+export const ENCRYPTION_KEY_PROOF = 'perkos-encryption-key'
+
+/** The first 64 bits of an encryption key's hash (RFC 7638), grouped like a computer's fingerprint. */
+export function encryptionKeyFingerprint({ crv, kty, x }: EncryptionPublicJwk): string {
+  const hex = createHash('sha256').update(JSON.stringify({ crv, kty, x })).digest().subarray(0, 8).toString('hex').toUpperCase()
+  return [hex.slice(0, 4), hex.slice(4, 8), hex.slice(8, 12), hex.slice(12)].join('-')
+}
+
+/**
+ * Why an offered encryption key was not taken: no identity key is pinned to check it with, its signature does not
+ * check, or it came unsigned for a computer whose saved key was signed.
+ */
+export type EncryptionKeyRefusal = 'no-pinned-key' | 'bad-signature' | 'unsigned-after-signed'
+
+/** An offered encryption key: taken (marked unsigned when it came with no signature), or refused with the reason. */
+export type OfferedEncryptionKey = { key: EncryptionPublicJwk; unsigned?: true; refused?: undefined } | { key: EncryptionPublicJwk; refused: EncryptionKeyRefusal }
+
+/**
+ * The encryption key another computer advertised on a pinned link.
+ * @param offered - the key it sent.
+ * @param signature - its signature over the key, made with its identity key; older computers send none.
+ * @param pinned - the identity key pinned for that computer.
+ * @returns the key, marked unsigned when it came with no signature, or refused with the reason when its signature
+ *   cannot be checked or does not check; undefined when it is no key.
+ */
+export function offeredEncryptionKey(offered: unknown, signature: unknown, pinned: PublicJwk | undefined): OfferedEncryptionKey | undefined {
+  const key = encryptionPublicJwk(offered)
+  if (key === undefined) return undefined
+  // An older computer sends the key alone: the pinned link it came on is then its only check.
+  if (signature == null) return { key, unsigned: true }
+  if (pinned === undefined) return { key, refused: 'no-pinned-key' }
+  return signedBy(signature, pinned, ENCRYPTION_KEY_PROOF)?.['x'] === key.x ? { key } : { key, refused: 'bad-signature' }
+}
+
+/**
+ * How a saved encryption key record takes a key that passed its signature check.
+ * Records saved before keys were signed carry neither marker and take any key, as before.
+ * @returns 'refuse' for an unsigned key that differs from a saved signed one, 'keep' when nothing changes, else 'save'.
+ */
+export function takeEncryptionKey(saved: { encryptionKey?: EncryptionPublicJwk; encryptionKeySigned?: true; encryptionKeyUnsigned?: true }, offered: EncryptionPublicJwk, unsigned: boolean): 'refuse' | 'keep' | 'save' {
+  const same = saved.encryptionKey?.x === offered.x
+  // A signed key is never downgraded: an unsigned copy of it changes nothing and an unsigned new key is refused.
+  if (unsigned && saved.encryptionKeySigned === true) return same ? 'keep' : 'refuse'
+  return same && (unsigned ? saved.encryptionKeyUnsigned === true : saved.encryptionKeySigned === true) ? 'keep' : 'save'
 }
 
 /** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
@@ -190,41 +243,62 @@ export class NodeKey {
  * @returns the key, or undefined when there is none and none was asked for, or the keychain cannot keep one.
  */
 export async function nodeKey(secrets: KeyStore, make: boolean, log?: Pick<Log, 'write'>): Promise<NodeKey | undefined> {
-  // Cordis can hand each caller a different proxy for the same keychain service.
-  const store = (secrets as KeyStore & { [symbols.original]?: KeyStore })[symbols.original] ?? secrets
-  const pending = creating.get(store)
-  if (pending !== undefined) return pending
-  if (!make) return readOrCreateKey(secrets, false)
-  const creation = readOrCreateKey(secrets, true, log)
-  creating.set(store, creation)
-  try {
-    return await creation
-  } finally {
-    creating.delete(store)
-  }
+  return signingKey(secrets, make, key => {
+    log?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(key.jwk) } })
+  })
 }
 
-type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
-const creating = new WeakMap<KeyStore, Promise<NodeKey | undefined>>()
+const signingKey = keyLoader('account/node-key', privateKey => new NodeKey(privateKey),
+  () => generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
 
-async function readOrCreateKey(secrets: KeyStore, make: boolean, log?: Pick<Log, 'write'>): Promise<NodeKey | undefined> {
-  const kept = await secrets.get(KEY)
-  if (kept !== undefined) {
+/** This computer's separate key for receiving encrypted data. Only its JWK is shared with peers. */
+export const nodeEncryptionKey = (secrets: KeyStore, make: boolean) => encryptionKey(secrets, make)
+
+const encryptionKey = keyLoader('account/node-encryption-key', privateKey => {
+  const jwk = encryptionPublicJwk(createPublicKey(privateKey).export({ format: 'jwk' }))
+  if (jwk === undefined) throw new Error('This is not an X25519 key.')
+  return { privateKey, jwk }
+}, () => generateKeyPairSync('x25519').privateKey)
+
+type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
+
+function keyLoader<T>(ref: string, fromPrivateKey: (key: KeyObject) => T, generate: () => KeyObject) {
+  const creating = new WeakMap<KeyStore, Promise<T | undefined>>()
+
+  async function readOrCreate(secrets: KeyStore, make: boolean, created?: (key: T) => void): Promise<T | undefined> {
+    const kept = await secrets.get(ref)
+    if (kept !== undefined) {
+      try {
+        return fromPrivateKey(createPrivateKey({ key: JSON.parse(kept), format: 'jwk' }))
+      } catch {
+        // Silent: an invalid stored key is replaced when a key is requested.
+      }
+    }
+    if (!make || (kept === undefined && secrets.has?.(ref) === true)) return undefined
+    const privateKey = generate()
     try {
-      return new NodeKey(createPrivateKey({ key: JSON.parse(kept), format: 'jwk' }))
+      await secrets.set(ref, JSON.stringify(privateKey.export({ format: 'jwk' })))
     } catch {
-      // Silent: an invalid stored key is replaced when a key is requested.
+      // Silent: only advertise keys that the keychain can keep.
+      return undefined
+    }
+    const key = fromPrivateKey(privateKey)
+    created?.(key)
+    return key
+  }
+
+  return async (secrets: KeyStore, make: boolean, created?: (key: T) => void): Promise<T | undefined> => {
+    // Cordis can hand each caller a different proxy for the same keychain service.
+    const store = (secrets as KeyStore & { [symbols.original]?: KeyStore })[symbols.original] ?? secrets
+    const pending = creating.get(store)
+    if (pending !== undefined) return pending
+    if (!make) return readOrCreate(secrets, false)
+    const creation = readOrCreate(secrets, true, created)
+    creating.set(store, creation)
+    try {
+      return await creation
+    } finally {
+      creating.delete(store)
     }
   }
-  if (!make || (kept === undefined && secrets.has?.(KEY) === true)) return undefined
-  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
-  try {
-    await secrets.set(KEY, JSON.stringify(privateKey.export({ format: 'jwk' })))
-  } catch {
-    // Silent: without keychain storage the key cannot establish a durable identity.
-    return undefined
-  }
-  const key = new NodeKey(privateKey)
-  log?.write('info', 'node.key_created', { data: { fingerprint: nodeFingerprint(key.jwk) } })
-  return key
 }

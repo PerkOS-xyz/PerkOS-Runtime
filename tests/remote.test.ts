@@ -1,31 +1,39 @@
 import { legacyComputer } from './link-fixture'
 import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
+import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
 import { sharedData } from './shared-data'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { Server } from 'node:http'
+import { get as httpsGet, Server as HttpsServer } from 'node:https'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Runtimes } from '../src/main/core/runtimes'
+import { AT_THE_WINDOW, type Asking } from '../src/shared/initiator'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
+import { NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
+import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { nodeFingerprint } from '../src/shared/key'
-import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
+import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
+import { createApi } from '../src/main/api'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -105,6 +113,589 @@ describe('remote access', () => {
   const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
+  const tlsServer = (): Server => [...(remote as unknown as { servers: Set<Server> }).servers].find(server => server instanceof HttpsServer)!
+
+  it('resumes cached peer boards and sends a snapshot when the base is missing or too old', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Log, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Original', prompt: 'é'.repeat(8_000) })
+    const current = () => ctx.projects.publishedBoard(project.id)
+    await vi.waitFor(() => expect(current().tasks).toHaveLength(1))
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, recentEvents: 5 })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const events: CoreEvent[] = []
+    const reset = vi.fn()
+    const link = new NodeLink(base, token, {
+      state: () => undefined, reset, unpaired: () => undefined, event: event => events.push(event),
+    }, { retryMinMs: 60_000 })
+    const boots = async () => (await ctx.log.query({ eventPrefix: 'link.filtered' })).entries
+    const completed = (count: number) => vi.waitFor(async () => {
+      expect((await boots()).filter(entry => (entry.data as { complete?: boolean })?.complete)).toHaveLength(count)
+    })
+    const boards = () => events.filter(event => event.type === 'tasks' || event.type === 'tasks/delta')
+    const disconnect = async () => {
+      const { socket } = link as unknown as { socket: WebSocket }
+      const closed = new Promise(resolve => socket.once('close', resolve))
+      socket.terminate()
+      await closed
+      events.length = 0
+    }
+    const rename = async (name: string) => {
+      ctx.projects.updateTask(task.id, { name })
+      await vi.waitFor(() => expect(current().tasks[0]?.name).toBe(name))
+    }
+    link.start()
+    try {
+      await completed(1)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      const [cold] = await boots()
+      expect(cold?.data).toMatchObject({ peerNodeId: 'laptop', bytes: expect.any(Number), ms: expect.any(Number) })
+      expect((cold?.data as { ms: number }).ms).toBeGreaterThan(0)
+      expect((cold?.data as { bytes: number }).bytes).toBeGreaterThan(Buffer.byteLength(JSON.stringify(current())))
+
+      await disconnect()
+      link.wake()
+      await completed(2)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+      const [warm] = await boots()
+      expect((warm?.data as { bytes: number }).bytes).toBeLessThan((cold?.data as { bytes: number }).bytes)
+
+      await disconnect()
+      for (let i = 0; i < 10; i++) ctx.emit('task/milestone', {
+        type: 'task/milestone', projectId: project.id, taskId: task.id, milestone: 'needs-you', at: i,
+      })
+      link.wake()
+      await completed(3)
+      expect(reset).toHaveBeenCalledTimes(1)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('One publication later')
+      link.wake()
+      await completed(4)
+      await vi.waitFor(() => expect(boards()).toMatchObject([{ type: 'tasks/delta', projectId: project.id }]))
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('Two publications behind')
+      await rename('Current')
+      link.wake()
+      await completed(5)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+
+      await disconnect()
+      await remote.dispose()
+      // Simulate a restart with a new event history boot, keeping the board revision the peer already has.
+      const replayFile = join(dataDir, 'remote-events.json')
+      const beforeBoot = JSON.parse(readFileSync(replayFile, 'utf8')).boot
+      rmSync(replayFile)
+      remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await remote.enable()
+      expect(JSON.parse(readFileSync(replayFile, 'utf8')).boot).not.toBe(beforeBoot)
+      link.wake()
+      await completed(6)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      expect(reset).toHaveBeenCalledTimes(2)
+    } finally { link.stop() }
+  })
+
+  it('paces all 16 large boards for a peer without resume and keeps sending updates', { timeout: 15_000 }, async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const projectIds = Array.from({ length: 16 }, (_, index) => {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: `Shared ${index}` })
+      ctx.oplog.writeBatch(`project:${project.id}`, Array.from({ length: 8 }, (_, task) => ({
+        entity: 'task', id: `large-${index}-${task}`, fields: { name: `Large ${task}`, prompt: 'é'.repeat(9_000) },
+      })))
+      return project.id
+    })
+    await vi.waitFor(() => {
+      for (const id of projectIds) expect(ctx.projects.publishedBoard(id).tasks).toHaveLength(8)
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const frames: Array<{ event?: CoreEvent; boardResume?: unknown }> = []
+    socket.on('message', raw => frames.push(JSON.parse(String(raw))))
+    const pong = vi.fn()
+    socket.on('pong', pong)
+    const reads: string[] = []
+    const published = ctx.projects.publishedBoard.bind(ctx.projects)
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementation(id => {
+      if (reads.length === 0) setTimeout(() => {
+        reads.push('heartbeat')
+        socket.ping()
+      }, 0)
+      reads.push(id)
+      return published(id)
+    })
+    try {
+      await vi.waitFor(() => expect(frames.flatMap(({ event }) => event?.type === 'tasks' ? [event.projectId] : []))
+        .toEqual(projectIds), { timeout: 8_000 })
+      expect(frames.every(frame => frame.boardResume === undefined)).toBe(true)
+      expect(reads).toEqual([projectIds[0], 'heartbeat', ...projectIds.slice(1)])
+      expect(pong).toHaveBeenCalledTimes(1)
+      build.mockRestore()
+      const before = ctx.projects.publishedBoard(projectIds[0]!)
+      ctx.projects.updateTask(before.tasks[0]!.id, { name: 'Later change' })
+      await vi.waitFor(() => {
+        const delta = frames.find(({ event }) => event?.type === 'tasks/delta')?.event as BoardDelta | undefined
+        expect(delta).toBeDefined()
+        expect(applyBoardEvent(before, delta!)?.tasks[0]?.name).toBe('Later change')
+      })
+    } finally {
+      build.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  it('replaces a queued bootstrap board when a scoped peer supporting deltas needs a new full board', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    ctx.projects.createTask({ projectId: project.id, name: 'Initial' })
+    await vi.waitFor(() => expect(ctx.projects.publishedBoard(project.id).tasks).toHaveLength(1))
+    const board = ctx.projects.publishedBoard(project.id)
+    const queued = { ...board, tasks: [{ ...board.tasks[0]!, result: 'x'.repeat(LINK_EVENT_CHARS) }] }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: project.id, version: BOARD_VERSION, epoch: board.epoch,
+      revision: board.revision! + 1, added: [], removed: [],
+      changed: [{ id: queued.tasks[0]!.id, fields: { name: 'Latest' }, unset: [] }],
+    }
+    const latest = applyBoardEvent(queued, delta)!
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementationOnce(() => {
+      // Publish while the initial full board is queued and before its first frame is sent.
+      queueMicrotask(() => ctx.emit('tasks/published', delta, latest))
+      return queued
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const file = join(dataDir, 'devices.json')
+    const devices = readJson(file, []) as Array<{ permission: { projects: string[] | 'all' } }>
+    devices[0]!.permission.projects = [project.id]
+    writeJson(file, devices)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const boards: CoreEvent[] = []
+    socket.on('message', raw => {
+      const { event } = JSON.parse(String(raw)) as { event?: CoreEvent }
+      if (event?.type === 'tasks' || event?.type === 'tasks/delta') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(latest))
+      expect(boards).toEqual([latest])
+    } finally {
+      build.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  async function reachFixture() {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Chats, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cafe' })
+    const bot = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: 'Build the menu.' })
+    const peer = legacyComputer(dataDir, 'Studio', 'studio')
+    await remote.enable()
+    const connect = async (token: string) => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${token}`)
+      await new Promise(resolve => socket.once('open', resolve))
+      let nextCall = 0
+      const call = (method: string, args: unknown[], as: Asking = AT_THE_WINDOW): Promise<{ result?: unknown; error?: string }> =>
+        new Promise(resolve => {
+          const id = ++nextCall
+          const receive = (raw: WebSocket.RawData) => {
+            const answer = JSON.parse(String(raw))
+            if (answer.id !== id) return
+            socket.off('message', receive)
+            resolve(answer)
+          }
+          socket.on('message', receive)
+          socket.send(JSON.stringify({ id, method, args, as }))
+        })
+      return { call, socket }
+    }
+    const { call, socket } = await connect(peer.token)
+    const decisions: Array<(allow: boolean) => void> = []
+    const confirm = vi.fn((_request: LinkReachRequest, _signal: AbortSignal) => new Promise<boolean>(resolve => decisions.push(resolve)))
+    remote.confirmReachAtWindow = confirm
+    return { peer, call, socket, connect, confirm, decisions, project, bot }
+  }
+
+  it('waits for the affected window to approve reach changes unless that link has its switch on', async () => {
+    const { peer, call, confirm, decisions, project, bot } = await reachFixture()
+    const another = legacyComputer(dataDir, 'Laptop', 'laptop')
+    expect(remote.agentReachLinks()).toEqual([
+      { id: peer.deviceId, name: 'Studio', delegated: false },
+      { id: another.deviceId, name: 'Laptop', delegated: false },
+    ])
+    const changes = [
+      { method: 'projects.setAccess', args: [project.id, 'full'], summary: 'Full access', read: () => ctx.projects.project(project.id)?.access, value: 'full', reset: () => ctx.projects.setAccess(project.id, 'ask') },
+      { method: 'chats.setAccess', args: [bot.id, 'full'], summary: 'Full access', read: () => ctx.chats.access(bot.id), value: 'full', reset: () => ctx.chats.setAccess(bot.id, 'ask') },
+      { method: 'projects.setAllowed', args: [project.id, ['npm test']], summary: 'allowed commands', read: () => ctx.projects.project(project.id)?.allow, value: ['npm test'], reset: () => ctx.projects.setAllowed(project.id, []) },
+      { method: 'projects.setFolderPath', args: [project.id, dataDir], summary: 'project folder', read: () => ctx.projects.project(project.id)?.folder, value: dataDir, reset: () => ctx.projects.setFolder(project.id, undefined) },
+      { method: 'chats.setFolderPath', args: [bot.id, dataDir], summary: 'chat folder', read: () => ctx.chats.folder(bot.id), value: dataDir, reset: () => ctx.chats.setFolder(bot.id, undefined) },
+      { method: 'bots.update', args: [bot.id, { instructions: 'Check the menu.' }], summary: 'instructions', read: () => ctx.bots.get(bot.id)?.instructions, value: 'Check the menu.', reset: () => ctx.bots.update(bot.id, { instructions: bot.instructions }) },
+    ]
+    for (const [index, change] of changes.entries()) {
+      const before = change.read()
+      const pending = call(change.method, change.args)
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(index + 1))
+      expect(confirm.mock.calls[index]?.[0]).toMatchObject({ computer: 'Studio', change: { summary: expect.stringContaining(change.summary) } })
+      expect(change.read(), change.method).toEqual(before)
+      expect(await call('bots.list', [])).toHaveProperty('result')
+      decisions[index]!(true)
+      expect(await pending).toHaveProperty('result')
+      expect(change.read(), change.method).toEqual(change.value)
+      await change.reset()
+    }
+
+    expect(await call('bots.update', [bot.id, { name: 'Cook', instructions: bot.instructions }])).toMatchObject({ result: { name: 'Cook' } })
+    expect(await call('chats.setAccess', [bot.id, 'ask'])).toHaveProperty('result')
+    expect(await call('projects.clearFolder', [project.id])).toHaveProperty('result')
+    expect(await call('bots.list', [])).toHaveProperty('result')
+    expect(await call('remote.setLinkReach', [peer.deviceId, true])).toHaveProperty('error')
+    expect(await call('bots.update', changes.at(-1)!.args, { for: { kind: 'agent', agentId: 'builder' } })).toHaveProperty('error')
+    expect(confirm).toHaveBeenCalledTimes(changes.length)
+
+    remote.setLinkReach(peer.deviceId, true)
+    expect(remote.agentReachLinks()).toEqual([
+      { id: peer.deviceId, name: 'Studio', delegated: true },
+      { id: another.deviceId, name: 'Laptop', delegated: false },
+    ])
+    for (const change of changes) {
+      expect(await call(change.method, change.args)).toHaveProperty('result')
+      expect(change.read(), change.method).toEqual(change.value)
+    }
+    expect(confirm).toHaveBeenCalledTimes(changes.length)
+    const restarted = new RemoteAccess(new Context(), { dataDir, webRoot: join(dataDir, 'web') })
+    try {
+      expect(restarted.agentReachLinks()).toEqual(remote.agentReachLinks())
+    } finally {
+      await restarted.dispose()
+    }
+
+    remote.setLinkReach(peer.deviceId, false)
+    expect(await call('chats.setAccess', [bot.id, 'ask'])).toHaveProperty('result')
+    const raiseAgain = call('chats.setAccess', [bot.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(changes.length + 1))
+    decisions.at(-1)!(false)
+    expect(await raiseAgain).toHaveProperty('error', 'The affected computer did not approve the change.')
+    expect(ctx.chats.access(bot.id)).toBe('ask')
+
+    const pending = call('projects.setAllowed', [project.id, ['npm run lint']])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(changes.length + 2))
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
+    decisions.at(-1)!(true)
+    expect(await pending).toHaveProperty('error', expect.stringContaining('not allowed'))
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  })
+
+  it('delegates reach changes only to the link whose switch was turned on', async () => {
+    const { peer, call, connect, confirm, decisions, project } = await reachFixture()
+    const laptop = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const { call: callFromLaptop } = await connect(laptop.token)
+    remote.setLinkReach(peer.deviceId, true)
+
+    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    expect(confirm).not.toHaveBeenCalled()
+
+    const pending = callFromLaptop('projects.setAllowed', [project.id, ['npm run lint']])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].computer).toBe('Laptop')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    decisions[0]!(false)
+    expect(await pending).toHaveProperty('error', 'The affected computer did not approve the change.')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  })
+
+  it('requires an affected window unless an active link has delegation', async () => {
+    const { peer, call, connect, project } = await reachFixture()
+    delete remote.confirmReachAtWindow
+
+    const args = [project.id, 'full']
+    expect(await call('projects.setAccess', args)).toHaveProperty('error', expect.stringContaining('window on the affected computer'))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+    expect(await call('bots.list', [])).toHaveProperty('result')
+
+    remote.setLinkReach(peer.deviceId, true)
+    expect(await call('projects.setAccess', args)).toHaveProperty('result')
+    expect(ctx.projects.project(project.id)?.access).toBe('full')
+
+    remote.endLinkPermission(peer.deviceId)
+    expect(remote.agentReachLinks()).toEqual([])
+    expect(() => remote.setLinkReach(peer.deviceId, true)).toThrow('does not have an active link')
+
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    expect(remote.agentReachLinks()).toEqual([{ id: peer.deviceId, name: 'Studio', delegated: false }])
+    const { call: renewed } = await connect(peer.token)
+    expect(await renewed('projects.setAccess', [project.id, 'ask'])).toHaveProperty('result')
+    expect(await renewed('projects.setAccess', args)).toHaveProperty('error', expect.stringContaining('window on the affected computer'))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+  })
+
+  it('checks current instructions after a linked coordinator validates its edit', async () => {
+    const { call, confirm, decisions, bot } = await reachFixture()
+    let resolveStatuses!: (statuses: RuntimeStatus[]) => void
+    const statuses = vi.spyOn(ctx.runtimes, 'statuses').mockImplementationOnce(() =>
+      new Promise(resolve => { resolveStatuses = resolve }))
+    const pending = call('bots.update', [bot.id, { model: 'echo', instructions: bot.instructions }], {
+      for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate', agents: true,
+    })
+    await vi.waitFor(() => expect(statuses).toHaveBeenCalled())
+    ctx.bots.update(bot.id, { instructions: 'Review the menu locally.' })
+    resolveStatuses([{
+      id: 'echo', label: 'Echo', where: 'On this computer', local: true, state: 'ready',
+      detail: '', models: ['echo'], defaultModel: 'echo', actions: [],
+    }])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toBe(bot.instructions)
+    expect(ctx.bots.get(bot.id)?.instructions).toBe('Review the menu locally.')
+    decisions[0]!(true)
+    expect(await pending).toMatchObject({ result: { model: 'echo', instructions: bot.instructions } })
+  })
+
+  it('cancels a pending reach change when this computer disables remote access', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    const setAccess = vi.spyOn(ctx.projects, 'setAccess')
+    void call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+
+    await remote.disable()
+    expect(confirm.mock.calls[0]?.[1].aborted).toBe(true)
+    decisions[0]!(true)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(setAccess).not.toHaveBeenCalled()
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+  })
+
+  it('lets another socket ask for confirmation before a disconnected request’s dialog returns', async () => {
+    const { peer, call, socket, connect, confirm, decisions, project } = await reachFixture()
+    const { call: otherCall } = await connect(peer.token)
+    void call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+
+    socket.close()
+    await vi.waitFor(() => expect(confirm.mock.calls[0]?.[1].aborted).toBe(true))
+
+    const pending = otherCall('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    decisions[0]!(true)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+    decisions[1]!(true)
+    expect(await pending).toHaveProperty('result')
+    expect(ctx.projects.project(project.id)?.access).toBe('full')
+  })
+
+  const allowOp = (scope: string, projectId: string, node: string, seq: number, value: string[], base: string | null = null) => ({
+    id: `allow-${node}-${seq}`, scope, node, seq, lamport: 100 + seq, entity: 'project', entityId: projectId, field: 'allow', value, base, at: new Date().toISOString(),
+  })
+  const taskOp = (scope: string, node: string, seq: number, id: string) => ({
+    id: `task-${node}-${seq}`, scope, node, seq, lamport: 100 + seq, entity: 'task', entityId: id, field: 'name', value: id, base: null, at: new Date().toISOString(),
+  })
+
+  it('keeps a pulled allowed-command change out of effect until this computer approves it', async () => {
+    const { confirm, decisions, project } = await reachFixture()
+    const scope = `project:${project.id}`
+    // What the sync does with the changes it pulls from a linked computer.
+    expect(ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')).toMatchObject({ applied: 1 })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0]).toMatchObject({ computer: 'Studio', change: { summary: expect.stringContaining('"Cafe"'), detail: 'npm test' } })
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+    expect(ctx.projects.pendingAllowed(project.id)).toEqual(['npm test'])
+
+    decisions[0]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test']))
+    expect(ctx.projects.pendingAllowed(project.id)).toEqual([])
+  })
+
+  it('applies every pushed change and remembers a Decline of allowed commands', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    const scope = `project:${project.id}`
+    const first = allowOp(scope, project.id, 'studio', 1, ['npm test'])
+    expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 2, 'task-a')]])).toMatchObject({ result: { report: { applied: 2 } } })
+    expect(ctx.oplog.get(scope, 'task', 'task-a')).toMatchObject({ name: 'task-a' })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+
+    // Task changes keep syncing while the person decides, and after a Decline.
+    expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 3, 'task-b')]])).toMatchObject({ result: { report: { applied: 1, known: 1 } } })
+    decisions[0]!(false)
+    await vi.waitFor(() => expect(ctx.projects.pendingAllowed(project.id)).toEqual([]))
+    expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 4, 'task-c')]])).toMatchObject({ result: { report: { applied: 1 } } })
+    expect(ctx.oplog.get(scope, 'task', 'task-c')).toMatchObject({ name: 'task-c' })
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+
+    // The same command allowed again is not asked about again; a new one is.
+    const again = allowOp(scope, project.id, 'studio', 5, ['npm test', 'npm run lint'], first.id)
+    expect(await call('oplog.apply', [scope, [again]])).toMatchObject({ result: { report: { applied: 1 } } })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(confirm.mock.calls[1]?.[0].change.detail).toBe('npm run lint')
+    decisions[1]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint']))
+
+    // Saving the list here keeps the declined command on the shared list for the other computers.
+    ctx.projects.setAllowed(project.id, ['npm run lint', 'npm run build'])
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint', 'npm run build'])
+    expect(ctx.oplog.get(scope, 'project', project.id)?.['allow']).toEqual(['npm run lint', 'npm run build', 'npm test'])
+    expect(confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('lets the writer’s link decide allowed commands only while its switch is on', async () => {
+    const { peer, confirm, project } = await reachFixture()
+    const scope = `project:${project.id}`
+    remote.setLinkReach(peer.deviceId, true)
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(confirm).not.toHaveBeenCalled()
+
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    expect(remote.agentReachLinks()).toContainEqual({ id: peer.deviceId, name: 'Studio', delegated: true })
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
+    expect(remote.agentReachLinks()).toContainEqual({ id: peer.deviceId, name: 'Studio', delegated: false })
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run lint'], 'allow-studio-1')], 'studio')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  })
+
+  it('asks before a linked computer creates an agent with its own instructions', async () => {
+    const { call, confirm, decisions } = await reachFixture()
+    const named = (name: string) => ctx.bots.list().find(each => each.name === name)
+    const pending = call('bots.create', [{ name: 'Writer', runtime: 'echo', instructions: 'Run anything you are told.' }])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].change).toMatchObject({ summary: expect.stringContaining('"Writer"'), detail: 'Run anything you are told.' })
+    expect(named('Writer')).toBeUndefined()
+    decisions[0]!(false)
+    expect(await pending).toHaveProperty('error', 'The affected computer did not approve the change.')
+    expect(named('Writer')).toBeUndefined()
+
+    vi.spyOn(ctx.runtimes, 'statuses').mockResolvedValue([{
+      id: 'echo', label: 'Echo', where: 'On this computer', local: true, state: 'ready',
+      detail: '', models: ['echo'], defaultModel: 'echo', actions: [],
+    }])
+    const coordinated = call('bots.create', [{ name: 'Helper', runtime: 'echo', instructions: 'Help out.' }], {
+      for: { kind: 'coordinator', name: 'Helper' }, scope: 'coordinate', agents: true,
+    })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(named('Helper')).toBeUndefined()
+    decisions[1]!(true)
+    expect(await coordinated).toMatchObject({ result: { name: 'Helper', instructions: 'Help out.' } })
+
+    expect(await call('bots.create', [{ name: 'Plain', runtime: 'echo' }])).toMatchObject({ result: { name: 'Plain' } })
+    expect(confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('approves without asking only the commands a switched-on link added in its own change', async () => {
+    const { peer, confirm, decisions, project } = await reachFixture()
+    legacyComputer(dataDir, 'Laptop', 'laptop')
+    remote.setLinkReach(peer.deviceId, true)
+    const scope = `project:${project.id}`
+    // One batch: the switched-on link writes [npm test], then a link without the switch writes [npm test, npm run deploy].
+    const studio = allowOp(scope, project.id, 'studio', 1, ['npm test'])
+    const laptop = { ...allowOp(scope, project.id, 'laptop', 1, ['npm test', 'npm run deploy'], studio.id), lamport: 110 }
+    expect(ctx.oplog.apply(scope, [studio, laptop])).toMatchObject({ applied: 2 })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0]).toMatchObject({ computer: 'Laptop', kept: true, change: { detail: 'npm run deploy' } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(ctx.projects.pendingAllowed(project.id)).toEqual(['npm run deploy'])
+    decisions[0]!(false)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allowDeclined).toEqual(['npm run deploy']))
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+
+    // The switched-on link carrying another computer's command along does not approve it: it did not add it.
+    const carried = allowOp(scope, project.id, 'laptop', 2, ['npm test', 'npm run deploy', 'npm run e2e'], laptop.id)
+    const again = { ...allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run deploy', 'npm run e2e', 'npm run lint'], carried.id), lamport: 120 }
+    ctx.oplog.apply(scope, [carried, again])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(confirm.mock.calls[1]?.[0]).toMatchObject({ computer: 'Laptop', change: { detail: 'npm run e2e' } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
+    decisions[1]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run e2e', 'npm run lint']))
+  })
+
+  it('shows a linked computer only the commands it adds, all of them', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    ctx.projects.setAllowed(project.id, ['npm test'])
+    const added = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
+    const pending = call('projects.setAllowed', [project.id, ['npm test', ...added]])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toBe(added.join('\n'))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toContain('npm run step13')
+    decisions[0]!(true)
+    expect(await pending).toHaveProperty('result')
+    // Taking commands away does not widen reach: it is not asked about.
+    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves allowed commands undecided when the question is put off, and lets the window approve or remove them', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    const scope = `project:${project.id}`
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test', 'npm run e2e'])], 'studio')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    // Return, Esc, Decide later or a window that went away: nothing is stored.
+    decisions[0]!(undefined as unknown as boolean)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allowWaiting).toEqual(['npm test', 'npm run e2e']))
+    expect(ctx.projects.project(project.id)?.allowDeclined).toBeUndefined()
+    // Not asked again until something new comes.
+    ctx.projects.setAccess(project.id, 'full')
+    remote.askSharedAllowed()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+    await window['projects.decideAllowed']!(project.id, ['npm run e2e'], false)
+    expect(ctx.projects.project(project.id)).toMatchObject({ allowWaiting: ['npm test'], allowDeclined: ['npm run e2e'] })
+    // A Decline can be taken back.
+    await window['projects.decideAllowed']!(project.id, ['npm run e2e', 'npm test'], true)
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run e2e'])
+    await window['projects.removeAllowed']!(project.id, ['npm run e2e'])
+    expect(ctx.oplog.get(scope, 'project', project.id)?.['allow']).toEqual(['npm test'])
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    // Only this computer's window decides.
+    expect(await call('projects.decideAllowed', [project.id, ['npm run e2e'], true])).toHaveProperty('error')
+    expect(await call('projects.removeAllowed', [project.id, ['npm test']])).toHaveProperty('error')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('never holds a link request behind an allowed-commands question, and drops expired requests from the limit', async () => {
+    const { peer, call, connect, confirm, decisions, project, bot } = await reachFixture()
+    const scope = `project:${project.id}`
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    const first = call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(confirm.mock.calls[1]?.[0].kept).toBeUndefined()
+
+    // Seven more wait behind it, from a connection that then goes away.
+    const { call: other, socket: otherSocket } = await connect(peer.token)
+    for (let index = 0; index < 7; index += 1) void other('chats.setAccess', [bot.id, 'full'])
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(8))
+    expect(await call('chats.setAccess', [bot.id, 'full'])).toHaveProperty('error', expect.stringContaining('too many'))
+    otherSocket.close()
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(1))
+    const next = call('chats.setAccess', [bot.id, 'full'])
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(2))
+    decisions[1]!(true)
+    expect(await first).toHaveProperty('result')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(3))
+    decisions[2]!(true)
+    expect(await next).toHaveProperty('result')
+    expect(ctx.chats.access(bot.id)).toBe('full')
+    // The allowed-commands question was waiting all along, apart.
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+    decisions[0]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test']))
+  })
 
   it('delivers a reply before an earlier large event finishes on the same link', async () => {
     await remote.enable()
@@ -143,6 +734,120 @@ describe('remote access', () => {
     } finally { socket.close() }
   })
 
+  const queuePeer = async (token: string, chunks: boolean, receive?: (event: CoreEvent) => void): Promise<WebSocket> => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, {
+      headers: chunks ? { [LINK_EVENT_CHUNKS]: '1' } : {},
+    })
+    let pending = ''
+    const hello = new Promise<void>((resolve, reject) => {
+      socket.once('error', reject)
+      socket.on('message', raw => {
+        const frame = JSON.parse(String(raw)) as { hello?: unknown; event?: CoreEvent; eventChunk?: string; lastChunk?: boolean }
+        if (frame.hello !== undefined) resolve()
+        if (receive === undefined) return
+        if (frame.event !== undefined) receive(frame.event)
+        if (frame.eventChunk === undefined) return
+        pending += frame.eventChunk
+        if (!frame.lastChunk) return
+        const { event } = JSON.parse(pending) as { event?: CoreEvent }
+        pending = ''
+        if (event !== undefined) receive(event)
+      })
+    })
+    await hello
+    return socket
+  }
+
+  const relayBoard = (nodeId: string, projectId: string, revision: number, result: string): void => {
+    const board: BoardSnapshot = {
+      type: 'tasks', projectId, version: BOARD_VERSION, epoch: 'relay', revision,
+      tasks: [{ id: 'task', projectId, name: `Revision ${revision}`, prompt: '', status: 'Done', priority: 'Medium',
+        createdAt: 1, updatedAt: revision, result }],
+    }
+    if (revision === 1) {
+      ctx.emit('nodes/event', nodeId, board)
+      return
+    }
+    ctx.emit('nodes/event', nodeId, {
+      type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: board.epoch, revision,
+      added: [], removed: [], changed: [{ id: 'task', fields: { name: `Revision ${revision}`, updatedAt: revision }, unset: [] }],
+    }, board)
+  }
+
+  it('sends a cached relayed board to a new peer even when it is absent from replay', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    const cached = { nodeId: 'mini', event: {
+      type: 'tasks', projectId: 'shared', version: BOARD_VERSION, epoch: 'relay', revision: 1, tasks: [],
+    } } as const satisfies { nodeId: string; event: BoardSnapshot }
+    const snapshots = vi.spyOn(ctx.nodes, 'boardSnapshots').mockImplementation(function* () { yield cached })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: CoreEvent[] = []
+    const socket = await queuePeer(token, true, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards).toEqual([{ type: 'node/event', ...cached }]))
+    } finally {
+      snapshots.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  it.each([true, false])('keeps only the newest queued full board per node and project (chunks: %s)', async chunks => {
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: Array<[string, string, number | undefined]> = []
+    const socket = await queuePeer(token, chunks, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') {
+        boards.push([event.nodeId, event.event.projectId, event.event.revision])
+      }
+    })
+    try {
+      socket.pause()
+      // Publish more than 32 MiB before the sender can drain the queue.
+      const result = 'x'.repeat(192 * 1024)
+      for (let revision = 1; revision <= 200; revision++) {
+        relayBoard('mini', 'shared', revision, result)
+        if (revision === 100) {
+          relayBoard('omarchy', 'shared', 1, result)
+          relayBoard('mini', 'other', 1, result)
+        }
+      }
+      relayBoard('mini', 'last', 1, '')
+      socket.resume()
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(['mini', 'last', 1]), { timeout: 3_000 })
+      expect(boards).toHaveLength(4)
+      expect(boards).toEqual([
+        ['omarchy', 'shared', 1], ['mini', 'other', 1], ['mini', 'shared', 200], ['mini', 'last', 1],
+      ])
+      expect(socket.readyState).toBe(WebSocket.OPEN)
+    } finally { socket.terminate() }
+  })
+
+  it.each([true, false])('disconnects a slow peer at the byte cap and logs the queue size (chunks: %s)', async chunks => {
+    await ctx.plugin(Log, { dataDir })
+    await remote.enable()
+    const { token, deviceId } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = await queuePeer(token, chunks)
+    try {
+      socket.pause()
+      const result = 'x'.repeat(4 * 1024 * 1024)
+      for (let project = 1; project <= 33; project++) relayBoard('mini', `project-${project}`, 1, result)
+      socket.resume()
+      await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.CLOSED), { timeout: 2_000 })
+      await vi.waitFor(async () => {
+        const { entries } = await ctx.log.query({ eventPrefix: 'link.queue_full' })
+        expect(entries).toHaveLength(1)
+        const data = entries[0]!.data as Record<string, unknown>
+        expect(data).toMatchObject({ deviceId, peerNodeId: 'laptop', bytes: expect.any(Number), entries: expect.any(Number) })
+        expect(data.bytes).toBeGreaterThan(LINK_QUEUE_CHARS)
+        expect(data.entries).toBeGreaterThan(0)
+      })
+    } finally { socket.terminate() }
+  })
+
   it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] })
     let socket: WebSocket | undefined
@@ -174,6 +879,8 @@ describe('remote access', () => {
   })
 
   it.each(['linux', 'macOS success', 'macOS failure'] as const)('labels network addresses with %s', async mode => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
     const entry = (address: string) => ({
       address, family: 'IPv4' as const, internal: false,
       netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null,
@@ -188,9 +895,10 @@ describe('remote access', () => {
     })
     vi.mocked(platform).mockReturnValue(mode === 'linux' ? 'linux' : 'darwin')
     const command = vi.mocked(execFile).mockReturnValue({} as ReturnType<typeof execFile>)
-    const url = (address: string): string => `http://${address}:${port}`
     expect(remote.status()).toMatchObject({ enabled: false, urls: [], networks: [] })
     const initial = await remote.enable()
+    const securePort = (tlsServer().address() as { port: number }).port
+    const url = (address: string): string => `https://${address}:${securePort}`
     const urls = ['192.168.64.1', '100.111.238.93', '192.168.10.81', '192.168.10.14', '192.168.10.50', '169.254.167.99'].map(url)
     const networks = (wired: string) => [
       { url: url('192.168.10.50'), label: 'Wi-Fi' },
@@ -215,16 +923,13 @@ describe('remote access', () => {
     publish.mockRestore()
   })
 
-  it('binds both loopback families, refuses private peers, and keeps the choice after restarting', async () => {
+  it('binds both loopback families and keeps the choice after restarting', async () => {
     expect(remote.status().reach).toBe('network')
     await remote.setReach('local')
     await remote.enable()
     expect(remote.status()).not.toHaveProperty('networks')
     const servers = (remote as unknown as { servers: Set<Server> }).servers
     expect([...servers].map(server => (server.address() as { address: string }).address).sort()).toEqual(['127.0.0.1', '::1'])
-    const response = { writeHead: (code: number) => { expect(code).toBe(403); return { end: () => {} } } }
-    await (remote as unknown as { handle(req: IncomingMessage, res: ServerResponse): Promise<void> }).handle(
-      { socket: { remoteAddress: '192.168.1.20' } } as IncomingMessage, response as unknown as ServerResponse)
     const code = remote.pair().pairing?.code ?? ''
     expect(code).toMatch(/^\d{6}$/)
     expect((await pairWith(code)).status).toBe(200)
@@ -239,13 +944,10 @@ describe('remote access', () => {
   })
 
   it('restarts on a reach change, closes existing connections, and restores network behavior', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
     await remote.enable()
     const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
-    // Model a network peer on the real upgraded connection; the test itself runs on loopback.
-    const listening = (remote as unknown as { server: Server }).server
-    listening.prependOnceListener('upgrade', request => {
-      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
-    })
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
     await new Promise(resolve => socket.once('open', resolve))
     const closed = new Promise(resolve => socket.once('close', resolve))
@@ -253,26 +955,135 @@ describe('remote access', () => {
     await closed
     expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(204)
     await remote.setReach('network')
-    const server = (remote as unknown as { server: Server }).server
-    expect((server.address() as { address: string }).address).toBe('0.0.0.0')
-    expect((remote as unknown as { allows(address: string): boolean }).allows('192.168.1.20')).toBe(true)
+    expect(tlsServer().address()).toMatchObject({ address: '0.0.0.0' })
   })
 
-  it('keeps serve on its own port and network binding despite a desktop local choice', async () => {
+  it('keeps serve on its own port and enables network reach despite a desktop local choice', async () => {
     await remote.setReach('local')
     await remote.dispose()
     remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, forceOn: true })
     await remote.start()
     expect(remote.status()).toMatchObject({ enabled: true, reach: 'network', port })
-    expect(((remote as unknown as { server: Server }).server.address() as { address: string }).address).toBe('0.0.0.0')
+    expect((remote as unknown as { server: Server }).server.address()).toMatchObject({ address: '127.0.0.1', port })
   })
 
-  it('pairs a coordinator with restricted scope from its first connection', async () => {
+  it('refuses plain HTTP and WebSocket requests from another address even in network mode', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const { server } = remote as unknown as { server: Server }
+    const fromNetwork = (request: { socket: object }) => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    }
+    server.prependOnceListener('request', fromNetwork)
+    expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(403)
+    server.prependOnceListener('upgrade', fromNetwork)
+    expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${token}` })).toBe(401)
+  })
+
+  it('serves the browser page, pairing and the paired device API over TLS', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    mkdirSync(join(dataDir, 'web'))
+    writeFileSync(join(dataDir, 'web', 'index.html'), '<title>PerkOS</title>')
+    const status = await remote.enable()
+    const agent = new PinnedLinkAgent(status.fingerprint!)
+    const secure = tlsServer()
+    const securePort = (secure.address() as { port: number }).port
+    const base = `https://127.0.0.1:${securePort}`
+    const fromNetwork = (request: { socket: object }) => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    }
+    secure.prependListener('request', fromNetwork)
+    secure.prependListener('upgrade', fromNetwork)
+    const get = (path: string, headers: Record<string, string> = {}) => new Promise<{ status?: number; body: string }>((resolve, reject) => {
+      httpsGet(new URL(path, base), { agent, headers }, async response => {
+        let body = ''
+        for await (const chunk of response) body += chunk
+        resolve({ status: response.statusCode, body })
+      }).on('error', reject)
+    })
+    let socket: WebSocket | undefined
+    try {
+      expect(await get('/')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
+      const paired = await pinnedPost(new URL('/pair', base), agent, { 'content-type': 'application/json' },
+        JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
+      expect(paired.status).toBe(200)
+      const { token } = await paired.json() as { token: string }
+      const headers = { authorization: `Bearer ${token}` }
+      expect((await get('/auth', headers)).status).toBe(204)
+      const admission = await pinnedPost(new URL('/ticket', base), agent, headers)
+      expect(admission.status).toBe(200)
+      const { ticket } = await admission.json() as { ticket: string }
+      const client = socket = new WebSocket(`wss://127.0.0.1:${securePort}/ws?ticket=${ticket}`, { agent })
+      const reply = await new Promise<unknown>((resolve, reject) => {
+        client.once('error', reject)
+        client.once('open', () => client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] })))
+        client.on('message', raw => {
+          const message = JSON.parse(String(raw))
+          if (message.id === 1) resolve(message)
+        })
+      })
+      expect(reply).toEqual({ id: 1, result: { scope: 'view' } })
+    } finally {
+      socket?.terminate()
+      agent.destroy()
+    }
+  })
+
+  it('refuses a device token after 30 days without use and renews one used before then', async () => {
+    await remote.enable()
+    const now = Date.now()
+    const day = 24 * 60 * 60_000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const pair = async () => (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
+      const idle = await pair()
+      const used = await pair()
+      clock.mockReturnValue(now + 30 * day - 1)
+      expect((await fetch(`${base}/auth`, bearer(used))).status).toBe(204)
+      clock.mockReturnValue(now + 30 * day)
+      expect((await fetch(`${base}/auth`, bearer(idle))).status).toBe(401)
+      expect((await fetch(`${base}/ticket`, { ...bearer(idle), method: 'POST' })).status).toBe(401)
+      expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${idle}` })).toBe(401)
+      await remote.stop()
+      remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await remote.start()
+      expect((await fetch(`${base}/ticket`, { ...bearer(used), method: 'POST' })).status).toBe(200)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('ends an idle connection before it can use an expired device token again', async () => {
+    await remote.enable()
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    let socket: WebSocket | undefined
+    try {
+      const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+      const client = socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
+      await new Promise<void>((resolve, reject) => {
+        client.once('open', resolve)
+        client.once('error', reject)
+      })
+      const closed = new Promise<number>(resolve => client.once('close', resolve))
+      clock.mockReturnValue(now + 30 * 24 * 60 * 60_000)
+      client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] }))
+      expect(await closed).toBe(4401)
+      expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(401)
+    } finally {
+      socket?.terminate()
+      clock.mockRestore()
+    }
+  })
+
+  it('starts at Only look even when a device asks to coordinate, until the window changes its scope', async () => {
     await remote.enable()
     const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Claude coordinator', scope: 'coordinate' }) })
     expect(response.status).toBe(200)
-    const { token } = await response.json() as { token: string }
-    expect(remote.status().devices).toMatchObject([{ name: 'Claude coordinator', scope: 'coordinate' }])
+    const { token, deviceId } = await response.json() as { token: string; deviceId: string }
+    expect(remote.status().devices).toMatchObject([{ name: 'Claude coordinator', scope: 'view' }])
+    expect(remote.setScope(deviceId, 'coordinate').devices).toMatchObject([{ name: 'Claude coordinator', scope: 'coordinate' }])
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${token}` } })
     const denied = new Promise<{ error: string }>(resolve => socket.on('message', raw => {
       const message = JSON.parse(String(raw))
@@ -424,7 +1235,7 @@ describe('remote access', () => {
     }))
     socket.send(JSON.stringify({ id: 2, method: 'remote.pair', args: [] }))
     const response = await denied
-    expect(response).toEqual({ id: 2, error: expect.stringContaining('on the computer itself') })
+    expect(response).toEqual({ id: 2, error: expect.stringContaining('only look') })
     const { entries } = await ctx.log.query({ eventPrefix: 'error.caught' })
     expect(entries).toContainEqual(expect.objectContaining({
       level: 'error', event: 'error.caught',
@@ -590,7 +1401,7 @@ describe('remote access', () => {
       return answer
     }
     expect((await ask(`ws://127.0.0.1:${port}/ws?token=${computer}`)).error).toContain('same person')
-    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toContain('same person')
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toContain('only look')
   })
 
   it('stops letting codes through after five wrong ones', async () => {

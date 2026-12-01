@@ -1,5 +1,5 @@
 import { NodeFingerprint } from './NodeFingerprint'
-import { encryptionLine } from './nodeLine'
+import { encryptionKeyChangedLine, encryptionLine } from './nodeLine'
 import { CommandStatus } from './CommandStatus'
 import { buildStatus, formatBuildVersion } from '../../../shared/build-version'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -584,6 +584,7 @@ export function NetworkPanel({ computer, merger, picked, canEdit, onAdd, onChat,
           <h2>{computer.name}{merger && <span className="netmap-pill">MERGER</span>}</h2>
           <p data-problem={computer.notice !== undefined}>{computer.notice ?? status}</p>
           {computer.node !== undefined && <p>{encryptionLine(computer.node)}</p>}
+          {computer.node?.encryptionKeyChanged !== undefined && <p>{encryptionKeyChangedLine(computer.node)}</p>}
         </div>
       </header>
       {chips.length > 0 && <ul className="netmap-facts" aria-label="Facts">{chips.map(chip => <li key={chip}>{chip}</li>)}</ul>}

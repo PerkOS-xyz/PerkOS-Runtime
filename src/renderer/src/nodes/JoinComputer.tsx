@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { AccountComputer, LinkWaiting } from '../../../shared/contract'
 
 const reason = (value: unknown): string => value instanceof Error ? value.message : String(value)
+const APPROVAL_POLL_MS = 1_500
 
 export function JoinComputer({ busy, setBusy, onLinked }: {
   busy: boolean; setBusy: (busy: boolean) => void; onLinked: (name: string) => void
@@ -40,7 +41,7 @@ export function JoinComputer({ busy, setBusy, onLinked }: {
       void window.perkos.nodes.finishLink(waiting.id).then(node => {
         if (!active) return
         if (node === undefined) {
-          timer = setTimeout(poll, 1500)
+          timer = setTimeout(poll, APPROVAL_POLL_MS)
           return
         }
         setWaiting(undefined)
@@ -57,7 +58,7 @@ export function JoinComputer({ busy, setBusy, onLinked }: {
         setError(reason(failure))
       })
     }
-    timer = setTimeout(poll, 1500)
+    timer = setTimeout(poll, APPROVAL_POLL_MS)
     return () => { active = false; clearTimeout(timer) }
   }, [waiting, onLinked, setBusy])
   const enteredCode = code.replace(/\D/g, '')
