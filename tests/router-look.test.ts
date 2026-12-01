@@ -442,7 +442,8 @@ it('journals a move once and leaves the board and shared log unchanged over ten 
   const write = vi.spyOn(ctx.oplog, 'write')
   await advance(300)
   expect(lines('router.would_move')).toMatchObject([{
-    taskId: waiting.id, data: { taskId: waiting.id, from: waiting.ownerNode,
+    taskId: waiting.id, msg: expect.stringContaining('Routing rule (only candidate).'),
+    data: { taskId: waiting.id, from: waiting.ownerNode,
       to: { nodeId: remote, agentId: 'free' }, rule: 'only candidate',
       text: expect.stringContaining('no free slot'), candidates: [{ nodeId: remote, agentId: 'free' }] },
   }])
@@ -454,6 +455,34 @@ it('journals a move once and leaves the board and shared log unchanged over ten 
   expect(ctx.projects.board(projectId)).toEqual(board)
   expect(ctx.oplog.vector(scope)).toEqual(vector)
   expect(write).not.toHaveBeenCalled()
+})
+
+it.each(['held', 'memory', 'capacity'] as const)('journals the %s rule on both sides of a handover', async rule => {
+  chooseRouter(true)
+  ctx.bots.create({ name: 'Owner builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  const read = ctx.router.status.bind(ctx.router)
+  vi.spyOn(ctx.router, 'status').mockImplementation(() => ({
+    ...read(), limit: 1, targetLimit: 1, working: 0, queued: 0, builderLoad: { load: 0, cores: 10 },
+    ...(rule === 'held' ? { limit: 0, hold: { kind: 'merge' } as const } : {}),
+    ...(rule === 'memory' ? { memory: { freePercent: 15, at: Date.now() } } : {}),
+  }))
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => ({
+    ...status(), builderLoad: { load: 0, cores: 16 },
+  }))
+  ctx.oplog.write('global', 'node', remote, {
+    name: status().name, agents: [{ ...status().builders[0]!, role: 'developer', accessLevels: ['ask', 'full'] }],
+  })
+  const waiting = task()
+
+  await advance(300)
+
+  expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(remote)
+  const detail = rule === 'held' ? 'was held. Waiting for room: merge checks have priority.' : rule === 'memory' ? '15% free memory' : 'more builder capacity'
+  for (const event of ['router.handed_over', 'router.moved']) {
+    const journal = lines(event)
+    expect(journal).toMatchObject([{ taskId: waiting.id, msg: expect.stringContaining(detail), data: { rule } }])
+    expect(journal[0]?.msg).toContain(`Routing rule (${rule}).`)
+  }
 })
 
 it('accepts status that arrives after a short main-thread pause', async () => {
@@ -700,7 +729,7 @@ it('hands over a previously run queued task and journals how many tasks it unblo
   expect(ctx.projects.task(waiting.id)?.attempt).toBeUndefined()
   expect(ctx.projects.task(blocker.id)).toMatchObject({ ownerNode: self.id, status: 'In progress', dispatchState: 'working' })
   expect(ctx.projects.task(child.id)?.ownerNode).toBe(self.id)
-  expect(lines('router.moved')).toMatchObject([{ taskId: waiting.id, data: { rule: 'chain',
+  expect(lines('router.moved')).toMatchObject([{ taskId: waiting.id, msg: expect.stringContaining('Routing rule (chain).'), data: { rule: 'chain',
     text: 'Busy builder on ' + self.name + ' was unavailable. 1 task waits on this task.' } }])
 })
 

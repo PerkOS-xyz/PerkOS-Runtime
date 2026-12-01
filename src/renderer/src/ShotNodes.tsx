@@ -101,6 +101,7 @@ if (shot.get('shot') === 'nodes') {
         return unlinkCleanup
       },
       updateNow: async () => {},
+      cleanupStatus: async () => shot.has('diskUse') ? { status: 'done', freedBytes: 7.4e9 } : null,
       updateAll: async () => [
         { id: 'here', name: 'MacBook Pro', answer: 'updating' },
         { id: 'studio', name: 'Linux workstation', answer: 'after-runs' },
@@ -109,7 +110,7 @@ if (shot.get('shot') === 'nodes') {
       ],
       call: async (_id: string, method: string) => method === 'nodes.builderStatus'
         ? { cores: 12, limit: 0, running: 0, queued: 0, setting: 'auto' }
-        : shotActivity(13, true),
+        : method === 'nodes.cleanupStatus' ? null : shotActivity(13, true),
     },
     onEvent: () => noop,
   } as unknown as PerkosApi
@@ -123,6 +124,14 @@ export function ShotNodes() {
     return () => window.removeEventListener('shot:unlink-studio', unlinked)
   }, [])
   const shown = shot.has('linkWaiting') ? [] : studioUnlinked ? nodes.filter(node => node.id !== 'studio') : nodes
+  const localLoad = history(now, 99, 88, 3)
+  const linkedLoad = history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 })
+  if (shot.has('diskUse')) {
+    Object.assign(localLoad.latest!, { diskFreeBytes: 86e9, diskTotalBytes: 500e9,
+      diskUsage: { worktrees: 24, worktreesBytes: 48e9, databaseBytes: 650e6, backupsBytes: 1.2e9, temporaryBytes: 4.8e9 } })
+    Object.assign(linkedLoad.latest!, { diskFreeBytes: 29e9, diskTotalBytes: 500e9,
+      diskUsage: { worktrees: 38, worktreesBytes: 63e9, databaseBytes: 920e6, backupsBytes: 2.1e9, temporaryBytes: 10.7e9 } })
+  }
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={shown.length} onlineNodeCount={shown.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={shown}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
@@ -132,8 +141,8 @@ export function ShotNodes() {
       teams={{ studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
       activity={{ studio: { ...activity, work: [], loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
-        local: history(now, 99, 88, 3),
-        linked: { studio: history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 }), mini: history(now - 90_000, 72, 69, 1) },
+        local: localLoad,
+        linked: { studio: linkedLoad, mini: history(now - 90_000, 72, 69, 1) },
       }}
       onChat={noop}
     />
