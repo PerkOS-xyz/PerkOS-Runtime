@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ModelSwitch } from '../src/renderer/src/chat/ModelSwitch'
 import { AgentsView } from '../src/renderer/src/agents/AgentsView'
 import { OnDevice } from '../src/renderer/src/remote/device'
-import { modelGroups, modelName, modelPlace, modelRouteClass, modelValue, readModelValue } from '../src/shared/model-choice'
+import { isTrustedRoute, modelGroups, modelName, modelPlace, modelRouteClass, modelValue, readModelValue, ROUTE_CLASSES } from '../src/shared/model-choice'
 
 const runtime = (id, label, more = {}) => ({ id, label, where: more.local === false ? 'Online, with your key' : 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['fast', 'careful'], defaultModel: 'fast', actions: [], ...more })
 const runtimes = [runtime('builtin', 'Built-in model'), runtime('ollama', 'Ollama', { state: 'needs-setup', models: [], defaultModel: '' }), runtime('free', 'Free models', { local: false, models: ['open-large'], defaultModel: 'open-large' }), runtime('codex', 'Codex', { local: false, models: [], defaultModel: '' })]
@@ -49,6 +49,12 @@ describe('the models an agent can think with', () => {
     })
     expect(modelRouteClass(free)).toBe('free')
     expect(modelRouteClass(free, 'keyed/a model')).toBe('paid-api')
+  })
+
+  it('trusts only known route classes selected on this computer', () => {
+    expect(isTrustedRoute(undefined, ROUTE_CLASSES)).toBe(false)
+    expect(isTrustedRoute('paid-api', ['local', 'paid-api'])).toBe(true)
+    expect(isTrustedRoute('free', ['local', 'paid-api'])).toBe(false)
   })
 })
 
