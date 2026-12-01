@@ -169,7 +169,7 @@ it('leaves a task with no board files unrestricted through review', async () => 
 it('does not use the requested tests as diff targets for one another', async () => {
   track({ [source]: 'export const setting = true\n' })
   const paths = ['tests/first.ts', 'tests/second.ts']
-  const { prompts, current, settled } = start([notice(...paths)], {
+  const { prompts, judge, current, questions, settled } = start([notice(...paths)], {
     files: [source],
     edit: folder => {
       mkdirSync(join(folder, 'tests'))
@@ -177,11 +177,12 @@ it('does not use the requested tests as diff targets for one another', async () 
       writeFileSync(join(folder, paths[1]!), "import './first'\n")
     },
   })
-  await settled('Review')
+  await settled('held')
   expect(prompts).toHaveLength(1)
   expect(current().files).toEqual([source])
   expect(current().notes).toBeUndefined()
-  expect(current().changeSize?.files).toBe(2)
+  expect(judge).toHaveBeenCalledTimes(1)
+  expect(questions()).toHaveLength(1)
 })
 
 it.each([false, true])('sends further tests to the scope check at the cumulative limit (edited: %s)', async edited => {
@@ -209,7 +210,9 @@ it.each([false, true])('sends further tests to the scope check at the cumulative
 it.each([
   { kind: 'a mixed request', paths: ['src/settings.spec.ts', 'src/other.ts'], consult: true },
   { kind: 'a test with no imports in scope', paths: ['src/settings.spec.ts', 'tests/unrelated.ts'], consult: true },
+  { kind: 'an unrelated test after an edit', paths: ['src/settings.spec.ts', 'tests/unrelated.ts'], consult: true, changed: true },
   { kind: 'a shell script under tests', paths: ['src/settings.spec.ts', 'tests/run.sh'], consult: true },
+  { kind: 'a test shell script after an edit', paths: ['src/settings.spec.ts', 'tests/run.sh'], consult: true, changed: true },
   { kind: 'a YAML file named like a test', paths: ['src/settings.spec.ts', 'src/config.test.yml'], consult: true },
   { kind: 'a protected test', paths: ['src/settings.spec.ts', 'tests/.env.test.ts'], consult: false },
   { kind: 'a protected non-code path after an edit', paths: ['src/settings.spec.ts', 'tests/.env.test.yml'], consult: false, changed: true },

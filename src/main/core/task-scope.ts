@@ -184,11 +184,11 @@ export function scopeExpansion(
 
 /** Read imports only for the requested tests. Each test must independently match the task. */
 export function requestedTestImports(asked: readonly unknown[], folder: string, files: readonly string[], project: Project):
-  { imports: Map<string, Set<string>> } | { error: string } | undefined {
+  { imports: Map<string, Set<string>> } | { error: string } | 'check' | undefined {
   if (!asked.every(path => typeof path === 'string' && requestedTest.test(path))) return
   const request = scopeExpansion(asked, folder, files, project)
   if ('error' in request) return request
-  if (!request.added.length || !asked.every(path => typeof path === 'string' && scopeSource.test(path))) return
+  if (!request.added.length || !asked.every(path => typeof path === 'string' && scopeSource.test(path))) return 'check'
   const root = resolve(folder)
   const resolvers = new Map<string, ScopeResolver>()
   const rootResolver = scopeResolver(root)
@@ -204,16 +204,16 @@ export function requestedTestImports(asked: readonly unknown[], folder: string, 
   }
   const imports = new Map<string, Set<string>>()
   for (const path of request.added) {
-    if (!scopePath(root, path, 'existing')) return
+    if (!scopePath(root, path, 'existing')) return 'check'
     const full = join(root, path)
     let code: string
     // Silent: without readable imports, leave the whole request to the existing check.
-    try { code = readFileSync(full, 'utf8') } catch { return undefined }
+    try { code = readFileSync(full, 'utf8') } catch { return 'check' }
     const dependencies = new Set<string>()
     moduleReferences(root, full, code, resolver(dirname(full)), (dependency, reExport) => {
       if (!reExport && dependency !== path) dependencies.add(dependency)
     })
-    if (!dependencies.size) return
+    if (!dependencies.size) return 'check'
     imports.set(path, dependencies)
   }
   return { imports }

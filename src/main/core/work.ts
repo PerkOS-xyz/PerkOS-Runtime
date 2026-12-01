@@ -4661,7 +4661,7 @@ export class Work extends Service {
     if (!task.files?.length) return
     const asked = readMissingFilePaths(answer)
     const request = asked && requestedTestImports(asked, folder, task.files, project)
-    if (request === undefined || 'error' in request) return request
+    if (request === undefined || request === 'check' || 'error' in request) return request
     const { imports } = request
     const targets = new Set(task.files)
     const covered = () => [...imports.values()].every(paths => [...paths].some(path => targets.has(path)))
@@ -4672,7 +4672,7 @@ export class Work extends Service {
         if (!imports.has(file.path)) targets.add(file.path)
       }
     }
-    if (!covered()) return
+    if (!covered()) return 'check'
     // The recorded notes carry the count across retries, restarts and manual scope edits.
     const prior = task.notes?.reduce((count, note) => count + Number(/^scope-tests:(\d+):/.exec(note.id)?.[1] ?? 0), 0) ?? 0
     return prior + imports.size > MOST_SCOPE_FILES ? 'check' : { added: [...imports.keys()] }
