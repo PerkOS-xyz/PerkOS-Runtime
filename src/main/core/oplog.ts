@@ -417,9 +417,10 @@ export class OpLog {
     this.operation = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE id = ? AND value IS NOT NULL AND ${this.accepted('o')}`)
     this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
       AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq`)
-    // The first creation time, not a later one written over it.
+    // The task's first change, which a later change written over it cannot replace. Tasks from before
+    // creation times were shared have no `createdAt`.
     this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
-      AND field = 'createdAt' AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
+      AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
     if (this.hasCheckpoints || this.hasRefusals) {
       this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
     }
@@ -559,8 +560,8 @@ export class OpLog {
   }
 
   /**
-   * The computer a task's claim names or, for a task nobody claimed, the one that created it. Neither a plain
-   * `ownerNode` change nor a later rewrite of `createdAt` can name it: any linked computer may write those.
+   * The computer a task's claim names or, for a task nobody claimed, the one that made its first change. Neither
+   * a plain `ownerNode` change nor a later rewrite of `createdAt` can name it: any linked computer may write those.
    */
   private taskOwner(scope: string, id: string): string | undefined {
     return this.ownership(scope, id)?.claim.ownerNode ?? this.taskCreator(scope, id)
