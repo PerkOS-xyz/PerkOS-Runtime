@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -132,13 +132,15 @@ describe('housekeeping', () => {
     for (const path of paths) {
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, 'Note body')
-      age(path, path === recent ? 2 : 31)
     }
     writeFileSync(join(project, '_index.md'), '---\nperkos-scope: project:site\n---\n')
     symlinkSync(dir, join(vault, '.trash', 'linked-folder'), 'dir')
 
     const report = join(data, 'housekeeping.json')
-    const state = { now: Date.now() }
+    const state = { now: Date.now() + 30 * DAY + 1_000 }
+    // Give the recent note a timestamp one day before the simulated preview.
+    const recentAt = new Date(state.now - DAY)
+    utimesSync(recent, recentAt, recentAt)
     if (existing) writeFileSync(report, JSON.stringify({ firstAt: state.now - 3 * DAY, lastAt: state.now - 2 * DAY }))
     const { housekeeping, log } = make({ repos: () => [] }, state)
     expect(await housekeeping.run()).toMatchObject({ dryRun: !existing, trashDryRun: true, trashFiles: 4 })
@@ -151,6 +153,24 @@ describe('housekeeping', () => {
     expect(await restarted.run()).toMatchObject({ dryRun: false, trashDryRun: false, trashFiles: 4 })
     for (const path of expired) expect(existsSync(path)).toBe(false)
     for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
+  })
+
+  it('keeps a newly trashed note whose contents were last edited 60 days ago', async () => {
+    const vault = join(data, 'knowledge')
+    const live = join(vault, 'Global', 'Old note.md')
+    const trashed = join(vault, '.trash', 'Global', 'Old note.md')
+    mkdirSync(dirname(live), { recursive: true })
+    mkdirSync(dirname(trashed), { recursive: true })
+    writeFileSync(live, 'Keep for undo')
+    age(live, 60)
+    renameSync(live, trashed)
+
+    const { housekeeping, state } = make({ repos: () => [] })
+    expect(statSync(trashed).mtimeMs).toBeLessThan(state.now - 59 * DAY)
+    await housekeeping.run()
+    state.now += DAY
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 0 })
+    expect(readFileSync(trashed, 'utf8')).toBe('Keep for undo')
   })
 
   it('starts the retention window when an old note is moved to trash', async () => {

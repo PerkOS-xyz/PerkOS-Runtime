@@ -125,9 +125,9 @@ export class Housekeeping {
         const path = join(folder, entry.name)
         if (entry.isDirectory()) await visit(path)
         if (!entry.isFile()) continue
-        // Older trash entries have only their mtime; new entries mark it at deletion.
+        // A rename into trash updates ctime even when it preserves mtime.
         const file = await lstat(path).catch(() => undefined)
-        if (!file?.isFile() || file.mtimeMs >= cutoff || !current()) continue
+        if (!file?.isFile() || Math.max(file.mtimeMs, file.ctimeMs) >= cutoff || !current()) continue
         if (dryRun || await unlink(path).then(() => true, () => false)) count += 1
       }
     }
