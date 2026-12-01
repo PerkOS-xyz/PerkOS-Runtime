@@ -2141,6 +2141,9 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .allowed-chip button:hover { color: var(--text); background: var(--white-06); }
 .allowed-add { font-size: 12px; }
 .allowed-form { display: inline-flex; align-items: center; gap: 6px; }
+.allowed-shared { flex-direction: column; align-items: flex-start; }
+.allowed-shared-row { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; max-width: 100%; }
+.allowed-shared-row code { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
 .allowed-form input { width: 150px; padding: 3px 8px; font-family: var(--font-mono); font-size: 11.5px; }
 .conflict-box { margin: 4px 0 14px; padding: 10px 12px 12px; border-radius: 12px; border: 1px dashed var(--ember-45); background: var(--ember-05); display: flex; flex-direction: column; gap: 8px; }
 .conflict-head { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: var(--ember-soft); }
@@ -3334,7 +3337,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .router-summary h2 { margin: 0; color: var(--text); font-size: 15px; }
 .router-hold { margin: 4px 0; color: var(--warn); }
 .computer-routing { flex: 1 0 100%; }
-.node-load {
+.node-load, .computer-disk {
   --cpu: var(--ember-soft);
   --memory: var(--ok);
   display: grid;
@@ -3347,7 +3350,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   color: var(--text-muted);
   font-size: 13px;
 }
-.computer-head > .node-load { flex: 1 0 100%; }
+.computer-head > :is(.node-load, .computer-disk) { flex: 1 0 100%; }
+.computer-disk-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.computer-disk strong { color: var(--text); }
 .node-load-gauges {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

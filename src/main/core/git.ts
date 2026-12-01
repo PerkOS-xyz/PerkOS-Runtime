@@ -8,14 +8,13 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GitFile, GitPullRequest, GitStatus, Task, TaskDiffFile, TaskDiffVersion } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { folderBytes, removeRunTemp, removeRunTempSync } from './run-temp'
+import { folderBytes, makeTempOrSystemSync, removeRunTemp, removeRunTempSync, tempEnvironment, tempRootOrSystem } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
@@ -132,7 +131,8 @@ function runOnce(op: string, binary: string, args: readonly string[], cwd: strin
       timeout: timeoutMs,
       maxBuffer,
       // Never stop to ask for a password in a terminal nobody sees. Nothing git or gh starts sees the app's build mode.
-      env: { ...projectEnvironment(env ?? process.env), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
+      // The host's own commands write their temporary files to the work folder too; an agent environment says so already.
+      env: { ...projectEnvironment(env ?? process.env), ...(env === undefined ? tempEnvironment() : {}), GIT_TERMINAL_PROMPT: '0', GH_PROMPT_DISABLED: '1', GIT_OPTIONAL_LOCKS: '0' },
     }, (error, stdout, stderr) => {
       const code = typeof error?.code === 'number' ? error.code : error === null ? 0 : null
       timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
@@ -389,7 +389,7 @@ async function configStamp(binary: string, top: string, env: NodeJS.ProcessEnv):
     const key = JSON.stringify([binary, fileStamp(binary), env.PATH, env.HOME, env.XDG_CONFIG_HOME, env.USERPROFILE])
     if (configFiles?.key !== key) {
       const paths = Promise.all(['GIT_CONFIG_SYSTEM', 'GIT_CONFIG_GLOBAL'].map(variable =>
-        run(binary, ['var', variable], tmpdir(), LOCAL_MS, env)
+        run(binary, ['var', variable], tempRootOrSystem(), LOCAL_MS, env)
       )).then(results => {
         if (results.some(result => result.code !== 0 || result.stderr !== '')) return undefined
         const paths = results.flatMap(result => result.stdout.split(/\r?\n/)).filter(Boolean)
@@ -479,7 +479,7 @@ export function setHostFolder(folder: string | undefined): void {
 }
 
 /** A new folder for one piece of the host's git work. */
-const hostTemp = (prefix: string): Promise<string> => mkdtemp(join(hostFolder ?? tmpdir(), prefix))
+const hostTemp = (prefix: string): Promise<string> => mkdtemp(join(hostFolder ?? tempRootOrSystem(), prefix))
 
 /**
  * Whether a part of the repository is a link, or has one inside. The host writes through these names, and git
@@ -1244,8 +1244,8 @@ export async function githubPullRequestAccess(): Promise<{ signIn: string; certi
   }
   const probeTimeoutMs = 15_000
   const [auth, api] = await Promise.all([
-    run(binary, ['auth', 'status', '--hostname', 'github.com'], tmpdir(), probeTimeoutMs),
-    run(binary, ['api', '--hostname', 'github.com', 'graphql', '-f', 'query={ viewer { login } }'], tmpdir(), probeTimeoutMs),
+    run(binary, ['auth', 'status', '--hostname', 'github.com'], tempRootOrSystem(), probeTimeoutMs),
+    run(binary, ['api', '--hostname', 'github.com', 'graphql', '-f', 'query={ viewer { login } }'], tempRootOrSystem(), probeTimeoutMs),
   ])
   const reachable = api.code === 0 || /HTTP [1-5]\d\d/.test(api.stderr)
   const rejected = /x509|certificate|OSStatus -26276/i.test(api.stderr + auth.stderr + auth.stdout)
@@ -1298,7 +1298,7 @@ export async function gitPullRequestAt(folder: string, ref: string): Promise<Git
 /** Read only the state of a GitHub PR, without relying on a local project checkout. */
 export async function gitHubPullRequestState(url: string): Promise<GitPullRequest['state'] | undefined> {
   if (!/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(url)) return undefined
-  const result = await run(ghBinary(), ['pr', 'view', url, '--json', 'state', '--jq', '.state'], tmpdir(), 8_000)
+  const result = await run(ghBinary(), ['pr', 'view', url, '--json', 'state', '--jq', '.state'], tempRootOrSystem(), 8_000)
   const state = result.stdout.trim()
   return result.code === 0 && (state === 'OPEN' || state === 'CLOSED' || state === 'MERGED') ? state : undefined
 }
@@ -1308,11 +1308,11 @@ export async function gitHubPullRequestState(url: string): Promise<GitPullReques
  */
 export async function gitFindPullRequest(_folder: string, destination: { github: string; branch: string }, state: 'open' | 'merged' = 'open'): Promise<GitPullRequest | undefined> {
   const binary = ghBinary()
-  const base = await run(binary, ['repo', 'view', destination.github, '--json', 'defaultBranchRef'], tmpdir(), NETWORK_MS)
+  const base = await run(binary, ['repo', 'view', destination.github, '--json', 'defaultBranchRef'], tempRootOrSystem(), NETWORK_MS)
   if (base.code !== 0) throw failure(base, 'GitHub could not read the default branch.')
   const branch = (JSON.parse(base.stdout) as { defaultBranchRef?: { name?: string } }).defaultBranchRef?.name
   if (!branch) throw new Error('GitHub did not return a default branch.')
-  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', state, '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tmpdir(), NETWORK_MS)
+  const result = await run(binary, ['pr', 'list', '--repo', destination.github, '--head', destination.branch, '--base', branch, '--state', state, '--json', 'number,url,state,title,headRefOid,headRefName,baseRefName,headRepository,headRepositoryOwner,isCrossRepository'], tempRootOrSystem(), NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub could not look up the task pull request.')
   const values = JSON.parse(result.stdout) as Array<{ state: string; headRefName: string; baseRefName: string; isCrossRepository: boolean; headRepository?: { name: string }; headRepositoryOwner?: { login: string } }>
   const expectedState = state.toUpperCase()
@@ -1327,11 +1327,11 @@ export async function gitClosePullRequest(repo: string, number: number, head: st
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request destination.')
   const binary = ghBinary()
   const target = [String(number), '--repo', repo]
-  const latest = await run(binary, ['pr', 'view', ...target, '--json', 'number,state,headRefOid,baseRefName'], tmpdir(), NETWORK_MS)
+  const latest = await run(binary, ['pr', 'view', ...target, '--json', 'number,state,headRefOid,baseRefName'], tempRootOrSystem(), NETWORK_MS)
   if (latest.code !== 0) throw failure(latest, 'GitHub could not check the empty pull request.')
   const pr = JSON.parse(latest.stdout) as { number: number; state: string; headRefOid: string; baseRefName: string }
   if (pr.state !== 'OPEN' || pr.number !== number || pr.headRefOid !== head || pr.baseRefName !== base) return false
-  const result = await run(binary, ['pr', 'close', ...target, '--comment', comment], tmpdir(), NETWORK_MS)
+  const result = await run(binary, ['pr', 'close', ...target, '--comment', comment], tempRootOrSystem(), NETWORK_MS)
   if (result.code !== 0) throw failure(result, 'GitHub could not close the empty pull request.')
   return true
 }
@@ -1812,6 +1812,7 @@ export async function gitOpenPullRequest(folder: string, title: string, body: st
 
 /** Per repository, the tail of the git steps that must not overlap (fetch, worktree add/remove). */
 const queues = new Map<string, Promise<unknown>>()
+const WORK_FOLDER_LOCK = 'PerkOS work folder'
 
 function serialized<T>(repoPath: string, task: () => Promise<T>): Promise<T> {
   const result = (queues.get(repoPath) ?? Promise.resolve()).then(task, task)
@@ -1876,7 +1877,7 @@ export function prepareAgentWorkspace(dataDir: string, kind: 'workspace' | 'scra
 export function agentWorkspaceBesideData(dataDir: string, kind: 'workspace' | 'scratch'): string {
   try { return prepareAgentWorkspace(dataDir, kind) }
   catch (error) {
-    const folder = realpathSync(mkdtempSync(join(tmpdir(), `perkos-${kind}-`)))
+    const folder = realpathSync(makeTempOrSystemSync(`perkos-${kind}-`))
     journalWarning('agent.workspace_fallback', {
       msg: `The agent ${kind} folder beside the data folder could not be used, so a temporary folder is used instead.`,
       data: { kind, folder, error: error instanceof Error ? error.message : String(error) },
@@ -1978,6 +1979,7 @@ export async function worktreeAdd(options: {
       if (workFolder) workFolder.prepareCheckout(parent)
       else await mkdir(parent, { recursive: true })
     }
+    const lockArgs = (): string[] => statSync(parent).dev === statSync(options.dataDir).dev ? [] : ['--lock', '--reason', WORK_FOLDER_LOCK]
     if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
     for (const path of [dirname(parent), parent, canonical]) verifyWorktreePath(path)
     const retained = lstatSync(canonical, { throwIfNoEntry: false }) !== undefined
@@ -2052,7 +2054,7 @@ export async function worktreeAdd(options: {
       }
       await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd(), workFolder)
       await prepareParent()
-      const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
+      const added = await git(repoPath, ['worktree', 'add', ...lockArgs(), '--', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not recreate the worktree on its branch.').message)
       return { worktreePath, branch, baseRef, startCommit, retained }
     }
@@ -2085,7 +2087,7 @@ export async function worktreeAdd(options: {
     }
     await prepareParent()
     options.recover?.throwIfAborted()
-    const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
+    const added = await git(repoPath, ['worktree', 'add', ...lockArgs(), '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
     if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not create the worktree.').message)
     return { worktreePath, branch, baseRef, startCommit, retained }
   }))
@@ -2146,19 +2148,23 @@ async function moveLegacyWorktree(repo: string, legacy: string, chosen: string, 
   return moved.code === 0 ? target : undefined
 }
 
-/** Release the missing checkout's registration only if it has no staged work or open merge. */
-async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string, workFolder?: WorkFolder): Promise<void> {
+/** Read the registration backlinks even when the linked checkouts cannot be reached. */
+export function registeredWorktrees(common: string): { admin: string; path: string }[] {
   const registry = join(common, 'worktrees')
-  if (!existsSync(registry)) return
-  const matching = readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
+  if (lstatSync(registry, { throwIfNoEntry: false }) === undefined) return []
+  return readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
     if (!entry.isDirectory()) return []
     const admin = join(registry, entry.name)
     const back = join(admin, 'gitdir')
     if (!lstatSync(back, { throwIfNoEntry: false })?.isFile()) return []
     const backlink = resolve(admin, readFileSync(back, 'utf8').replace(/\r?\n$/, ''))
-    const path = paths.find(candidate => join(candidate, '.git') === backlink)
-    return path === undefined ? [] : [{ admin, path }]
+    return basename(backlink) === '.git' ? [{ admin, path: dirname(backlink) }] : []
   })
+}
+
+/** Release the missing checkout's registration only if it has no staged work or open merge. */
+async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string, workFolder?: WorkFolder): Promise<void> {
+  const matching = registeredWorktrees(common).filter(({ path }) => paths.includes(path))
   const registration = matching[0]
   if (!registration) return
   const { admin, path } = registration
@@ -2183,8 +2189,67 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
   }
   if (lstatSync(path, { throwIfNoEntry: false })) throw new WorktreeRecoveryError('The task folder reappeared during recovery.')
   workFolder?.assertAvailable(path)
-  const removed = await git(repoPath, ['worktree', 'remove', '--', path])
+  const removed = await removeTaskWorktree(repoPath, path, admin)
   if (removed.code !== 0) throw new WorktreeRecoveryError(failure(removed, 'Git could not release the missing task checkout.').message)
+}
+
+/** Whether the registration carries the lock the app puts on checkouts on another disk. */
+export function lockedByApp(admin: string): boolean {
+  const lock = join(admin, 'locked')
+  return lstatSync(lock, { throwIfNoEntry: false })?.isFile() === true && readFileSync(lock, 'utf8').trimEnd() === WORK_FOLDER_LOCK
+}
+
+/** Lock a checkout on another disk so no prune drops its registration while that disk is unplugged. */
+export async function lockTaskWorktree(repoPath: string, path: string, admin: string, current: () => boolean): Promise<boolean> {
+  return serialized(repoPath, async () => {
+    if (!current() || lstatSync(join(admin, 'locked'), { throwIfNoEntry: false }) !== undefined) return false
+    return (await git(repoPath, ['worktree', 'lock', '--reason', WORK_FOLDER_LOCK, '--', path])).code === 0
+  })
+}
+
+/**
+ * Release the app-locked registration of a checkout whose folder was deleted while its disk is plugged in,
+ * so its branch is no longer seen as in use. A record with staged work or an open merge stays.
+ */
+export async function releaseDeletedTaskCheckout(repoPath: string, path: string, admin: string, rootAvailable: () => boolean, current: () => boolean): Promise<boolean> {
+  return serialized(repoPath, async () => {
+    const missing = (): boolean => current() && rootAvailable() && lstatSync(path, { throwIfNoEntry: false }) === undefined
+    if (!missing() || !lockedByApp(admin)) return false
+    if (lstatSync(join(admin, 'MERGE_HEAD'), { throwIfNoEntry: false }) || lstatSync(join(admin, 'index.lock'), { throwIfNoEntry: false })) return false
+    const head = join(admin, 'HEAD')
+    if (!lstatSync(head, { throwIfNoEntry: false })?.isFile()) return false
+    const pointer = readFileSync(head, 'utf8').trimEnd()
+    const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', (pointer.startsWith('ref: ') ? pointer.slice(5) : pointer) + '^{commit}'])
+    if (tip.code !== 0) return false
+    const index = join(admin, 'index')
+    const entry = lstatSync(index, { throwIfNoEntry: false })
+    if (entry) {
+      if (!entry.isFile()) return false
+      const staged = await gitWith(repoPath, ['diff', '--cached', '--quiet', '--ignore-submodules=none', tip.stdout.trim(), '--'], { config: { GIT_INDEX_FILE: index } })
+      if (staged.code !== 0) return false
+    }
+    if (!missing()) return false
+    return (await removeTaskWorktree(repoPath, path, admin)).code === 0
+  })
+}
+
+async function removeTaskWorktree(repo: string, path: string, admin?: string): Promise<Run> {
+  const lock = admin === undefined ? undefined : join(admin, 'locked')
+  const appLock = admin !== undefined && lockedByApp(admin)
+  if (appLock) {
+    const unlocked = await git(repo, ['worktree', 'unlock', '--', path])
+    if (unlocked.code !== 0) throw failure(unlocked, 'Git could not unlock the task worktree.')
+  }
+  let removed: Run | undefined
+  try {
+    removed = await git(repo, ['worktree', 'remove', '--', path])
+    return removed
+  } finally {
+    if (appLock && lock !== undefined && removed?.code !== 0 && lstatSync(dirname(lock), { throwIfNoEntry: false })?.isDirectory()) {
+      const relocked = await git(repo, ['worktree', 'lock', '--reason', WORK_FOLDER_LOCK, '--', path])
+      if (relocked.code !== 0) throw failure(relocked, 'Git could not restore the lock on the task worktree.')
+    }
+  }
 }
 
 /**
@@ -2196,14 +2261,18 @@ export async function worktreeRemove(options: { repoPath: string; worktreePath: 
   ensureFolder(repoPath)
   return serialized(repoPath, async () => {
     if (beforeRemove && !await beforeRemove()) return false
-    const removed = await git(repoPath, ['worktree', 'remove', '--', worktreePath])
+    const path = existsSync(worktreePath) ? realpathSync(worktreePath) : undefined
+    const checkout = gitLayout(path)
+    const project = gitLayout(topOf(repoPath))
+    const admin = path && checkout && project && checkout.common === project.common
+      && dirname(checkout.gitDir) === join(project.common, 'worktrees') && tieOf(path) === 'own' ? checkout.gitDir : undefined
+    const removed = await removeTaskWorktree(repoPath, worktreePath, admin)
     if (beforeRemove) {
       if (removed.code !== 0) throw failure(removed, 'Git could not remove the worktree.')
       return true
     }
-    // A folder already gone is fine; prune below clears git's record of it.
+    // Git removes the registration for this checkout even if its folder is already gone.
     if (removed.code !== 0 && statSync(worktreePath, { throwIfNoEntry: false }) !== undefined) throw failure(removed, 'Git could not remove the worktree.')
-    await git(repoPath, ['worktree', 'prune'])
     if (deleteBranch && branch !== undefined && branch !== '') {
       const deleted = await git(repoPath, ['branch', '-D', '--', branch])
       if (deleted.code !== 0) throw failure(deleted, 'Git could not delete the branch.')
@@ -2493,7 +2562,7 @@ export async function hostGithub(args: string[], runner?: (command: string[]) =>
   if (!operation) throw new Error('Unsupported host GitHub operation.')
   const result = await (runner
     ? retryNetwork('gh.api', () => runner(args), gitFields.getStore()?.signal)
-    : run(ghBinary(), args, tmpdir(), NETWORK_MS))
+    : run(ghBinary(), args, tempRootOrSystem(), NETWORK_MS))
   if (result.code !== 0) throw new Error('GitHub could not ' + operation + ': ' + failure(result, 'request failed').message)
   return result.stdout
 }

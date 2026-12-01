@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -28,7 +28,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { contextSize } from '../src/main/core/context-budget'
 import { AutoUpdate } from '../src/main/core/auto-update'
-import { cannotRunCommands } from '../src/shared/command-status'
+import { cannotRunCommands, COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
@@ -48,10 +48,8 @@ import { Desks } from '../src/main/plugins/desks'
 import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
-import { WORK_FOLDER_WAIT } from '../src/main/core/work-folder'
-import { currentRunTemp } from '../src/main/core/run-temp'
-import { Housekeeping } from '../src/main/core/housekeeping'
-import { DshKernel } from '../src/main/engine/dsh'
+import { WORK_FOLDER_WAIT, WORK_TMP, WorkFolderUnavailable } from '../src/main/core/work-folder'
+import { currentTaskStep, tempRoot } from '../src/main/core/run-temp'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -188,91 +186,143 @@ it('changes the work folder while idle and resumes a held build when its disk re
   }
 })
 
-it.each(['Done', 'deleted'] as const)('removes task temporaries when a task is %s', async end => {
+it.each(['Done', 'deleted'] as const)('removes a task’s temporary folders when the task is %s, the one a step uses once the step ends', async end => {
   const ctx = await core()
+  const disk = join(temp, 'Work disk')
+  mkdirSync(disk)
   try {
     const { task } = setup(ctx, false)
-    const item = task('Remove my temporary folder')
+    const item = task('Remove my temporary folders')
+    const open = ctx.work.workFolder.taskTmp(task('Still open').id)
     const previous = ctx.work.workFolder.taskTmp(item.id)
-    const disk = join(temp, 'Work disk')
-    mkdirSync(disk)
     ctx.work.setWorkFolder(disk)
     const selected = ctx.work.workFolder.taskTmp(item.id)
-    for (const folder of [previous, selected]) mkdirSync(join(folder, 'perkos-build-leftover'))
-    await ctx.work['withTaskTemp'](item.id, 'build', async () => {
+    expect(dirname(selected)).toBe(join(disk, WORK_TMP))
+    for (const folder of [previous, selected]) mkdirSync(join(folder, 'leftover'))
+    let step: string | undefined
+    await ctx.work['inTaskStep'](item.id, 'build', async () => {
+      step = tempRoot()
+      expect(dirname(step)).toBe(selected)
       if (end === 'Done') ctx.projects.record(item.id, { status: 'Done' })
       else ctx.projects.removeTask(item.id)
-      expect(existsSync(selected)).toBe(true)
+      // The earlier work folder's goes at once; the one the step uses waits for the step.
       expect(existsSync(previous)).toBe(false)
+      expect(existsSync(step)).toBe(true)
     })
-    expect(existsSync(selected)).toBe(false)
+    await until(() => !existsSync(selected))
+    expect(existsSync(open)).toBe(true)
+    await until(() => readdirSync(join(disk, WORK_TMP)).length === 0)
   } finally { await ctx.fiber.dispose() }
 })
 
-it('sweeps abandoned task temporaries from the work disk during daily housekeeping', async () => {
+it('waits for the work disk in a review, a merge check for another computer and planning instead of failing them', async () => {
   const ctx = await core()
+  const disk = join(temp, 'Work disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  let finish!: (passed: boolean) => void
+  const running = new Promise<boolean>(resolve => { finish = resolve })
   try {
-    const disk = join(temp, 'Work disk')
-    mkdirSync(disk)
     ctx.work.setWorkFolder(disk)
-    const { task } = setup(ctx, false)
-    const old = ctx.work.workFolder.taskTmp(task('Interrupted task').id)
-    const fresh = ctx.work.workFolder.taskTmp(task('Recent task').id)
-    const unrelated = join(disk, 'tmp', task('Unmarked directory').id)
-    mkdirSync(join(old, 'perkos-review-crash'))
-    mkdirSync(unrelated)
-    const day = 24 * 60 * 60_000
-    let now = Date.now()
-    const stale = new Date(now - 2 * day)
-    for (const folder of [old, unrelated]) utimesSync(folder, stale, stale)
-    const housekeeping = new Housekeeping({
-      dataDir, now: () => now, busy: () => false, repos: () => [], keepBranch: () => false,
-      expiredProofImages: () => [], log: () => {}, inUse: async () => false,
-      temporaryFolder: join(temp, 'system-tmp'), taskTempRoots: () => ctx.work.workFolder.taskTempRoots(),
-    })
-    expect(await housekeeping.run()).toMatchObject({ dryRun: true, tempFolders: 1 })
-    expect(existsSync(old)).toBe(true)
-    now += day
-    utimesSync(fresh, new Date(now), new Date(now))
-    expect(await housekeeping.run()).toMatchObject({ dryRun: false, tempFolders: 1 })
-    expect([old, fresh, unrelated].map(folder => existsSync(folder))).toEqual([false, true, true])
-  } finally { await ctx.fiber.dispose() }
-})
+    const { scout, task } = setup(ctx)
+    // A merge check for another computer that started before the disk went runs on, and is not reported failed.
+    const checked = task('Check while the disk goes')
+    const peer = 'other-computer'
+    ctx.projects.setMerger(checked.projectId, { nodeId: peer, agentId: scout, name: 'Merger' })
+    ctx.projects.record(checked.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: 'head', pushRepo: 'test/repo' })
+    const origin = vi.spyOn(gitOperations, 'git').mockResolvedValueOnce({ code: 0, stdout: 'https://github.com/test/repo.git', stderr: '' })
+    const check = vi.spyOn(mergeOperations, 'checkPeerMerge').mockReturnValueOnce(running)
+    const input = { base: 'base', head: 'head', tree: 'tree', full: false }
+    expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000, input)).toBe('running')
+    await until(() => check.mock.calls.length === 1)
+    origin.mockRestore()
+    check.mockRestore()
+    renameSync(disk, parked)
+    expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000)).toBe('running')
+    finish(true)
+    await until(() => ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000) === 'passed')
+    // A new one waits: this computer declines it until the disk is back, so the other computer checks elsewhere.
+    expect(ctx.work.peerMergeCheck(peer, checked.id, 'another check', Date.now() + 60_000, input)).toBeUndefined()
 
-it('gives a built-in builder command only its own work disk temporary directory', async () => {
-  const ctx = await core()
-  const kernel = await DshKernel.start(dataDir)
-  try {
-    const disk = join(temp, 'Builder disk')
-    mkdirSync(disk)
-    ctx.work.setWorkFolder(disk)
-    const item = setup(ctx, false).task('Run with a private temporary directory')
-    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
-    const agent = await kernel.open(undefined, dataDir, route)
-    let scratch: string | undefined
-    kernel.ctx.on('llm/stream', async function* () {
-      const policy = kernel.ctx.get('sandboxPolicy')!.resolve({ session: agent.session })
-      const spec = kernel.ctx.get('shell')!.resolve({ command: 'env', sandboxPolicy: policy })
-      scratch = spec.env?.TMPDIR
-      expect(dirname(scratch!)).toBe(join(disk, 'tmp', item.id))
-      expect(spec.env).toMatchObject({ TMP: scratch, TEMP: scratch, npm_config_cache: join(scratch!, 'npm-cache') })
-      expect(spec.sandboxPolicy?.additionalWritableRoots).toEqual([scratch])
-      expect(existsSync(scratch!)).toBe(true)
-      yield { type: 'block-start', index: 0, blockType: 'text' }
-      yield { type: 'text-delta', index: 0, text: 'Done.' }
-      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
-    })
-    const outcome = await ctx.work['withTaskTemp'](item.id, 'build', () => kernel.turn(agent, {
-      route, access: 'confined', text: 'Check the temporary directory.', persona: '',
-      signal: new AbortController().signal, onEvent: () => {}, ask: async () => false,
-    }))
-    expect(outcome).toEqual({ kind: 'completed' })
-    expect(existsSync(scratch!)).toBe(false)
+    // Planning asks the agent without a workspace: it needs no work disk.
+    const planner = ctx.bots.get(scout)!
+    const planned = task('Plan without the disk')
+    reply = async function* () { yield '{"steps":[]}' }
+    expect(await ctx.work['ask'](planner, 'Plan this.', new AbortController().signal, undefined, undefined, undefined, undefined, undefined,
+      planned.id, undefined, undefined, 'planning')).toBe('{"steps":[]}')
+
+    // Nothing was made where the disk was mounted.
+    expect(existsSync(disk)).toBe(false)
+
+    // A review of this computer's task waits for the disk, and goes on once it is back.
+    const reviewed = task('Review without the disk')
+    const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'fake', model: '', instructions: '' })
+    const self = ctx.nodes.self()
+    ctx.projects.setReview(reviewed.projectId, 'reviewer')
+    const current = ctx.projects.record(reviewed.id, { status: 'Review', reviewAttempt: 'unplugged-review' })
+    vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('Looks good.\nVERDICT: approve')
+    ctx.projects.createReview({ id: 'unplugged-review', projectId: reviewed.projectId, taskId: reviewed.id, round: 1,
+      agentId: reviewer.id, agentName: reviewer.name, nodeId: self.id, nodeName: self.name, source: reviewSource(current),
+      prompt: 'Review', state: 'queued', note: '', createdAt: Date.now() })
+    await ctx.work.reviewTasks()
+    await until(() => ctx.work.states().some(run => run.phase === 'review' && run.taskId === 'unplugged-review' && run.activity === WORK_FOLDER_WAIT))
+    const record = () => ctx.projects.reviews(reviewed.projectId).find(review => review.id === 'unplugged-review')
+    expect(record()?.state).toBe('queued')
+    expect(existsSync(disk)).toBe(false)
+    renameSync(parked, disk)
+    await until(() => record()?.state === 'approved')
+
   } finally {
-    await kernel.dispose()
+    finish(false)
     await ctx.fiber.dispose()
   }
+})
+
+it('starts a review pass outside the task step whose change set it going', async () => {
+  const ctx = await core()
+  try {
+    const { task } = setup(ctx, false)
+    const item = task('Working in a step')
+    const other = task('Changed by the step')
+    const seen: unknown[] = []
+    vi.spyOn(ctx.work as unknown as { reviewPass: () => Promise<void> }, 'reviewPass').mockImplementation(async () => { seen.push(currentTaskStep()) })
+    await ctx.work['inTaskStep'](item.id, 'build', async () => {
+      tempRoot()
+      ctx.projects.record(other.id, { result: 'Changed in the step' })
+      // As a board change, a finished step or a timer does: set going, not waited for.
+      void ctx.work.reviewTasks()
+      await until(() => seen.length > 0)
+    })
+    expect(seen.every(step => step === undefined)).toBe(true)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps a workflow approval while the work disk is missing, and checks it again once the disk is back', async () => {
+  const ctx = await core()
+  const disk = join(temp, 'Work disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  try {
+    ctx.work.setWorkFolder(disk)
+    const repo = join(temp, 'repo')
+    mkdirSync(repo)
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Reviewed work')
+    const { task, finishReview } = workflowSubmission(ctx)
+    ctx.projects.record(task.id, { worktree: repo, branch: 'main' })
+    const tree = await reviewedTree(repo)
+    ctx.projects.record(task.id, { reviewTree: tree })
+    expect((await finishReview()).reviewApproval).toMatchObject({ tree })
+    renameSync(disk, parked)
+    await expect(ctx.work['requireWorkflowReview'](ctx.projects.task(task.id)!)).rejects.toThrow(WorkFolderUnavailable)
+    expect(ctx.projects.task(task.id)!.reviewApproval).toMatchObject({ tree })
+    renameSync(parked, disk)
+    await expect(ctx.work['requireWorkflowReview'](ctx.projects.task(task.id)!)).resolves.toBeUndefined()
+    expect(ctx.projects.task(task.id)!.reviewApproval).toMatchObject({ tree })
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('writes the owner lease on start and renews it every minute until the task stops', async () => {
@@ -589,7 +639,7 @@ it('remembers that keep-awake is off after a restart with open work', async () =
   } finally { await restarted.fiber.dispose() }
 })
 
-it('keeps the computer awake and removes the work disk temporary folder after review', async () => {
+it('keeps the computer awake while a local reviewer works, and removes the review\'s temporary folder after it', async () => {
   const ctx = await core()
   const blocker = { start: vi.fn(() => 4), stop: vi.fn() }
   ctx.work.keepComputerAwake(blocker)
@@ -605,9 +655,9 @@ it('keeps the computer awake and removes the work disk temporary folder after re
     const self = ctx.nodes.self()
     ctx.projects.setReview(item.projectId, 'reviewer')
     const current = ctx.projects.record(item.id, { status: 'Review', reviewAttempt: 'awake-review' })
-    let scratch: string | undefined
+    let step: string | undefined
     const reviewAnswer = vi.spyOn(ctx.work, 'reviewAnswer').mockImplementation(() => {
-      scratch = currentRunTemp()?.path
+      step = tempRoot()
       return answer
     })
     ctx.projects.createReview({ id: 'awake-review', projectId: item.projectId, taskId: item.id, round: 1,
@@ -617,13 +667,15 @@ it('keeps the computer awake and removes the work disk temporary folder after re
     expect(blocker.start).not.toHaveBeenCalled()
     await ctx.work.reviewTasks()
     await until(() => reviewAnswer.mock.calls.length === 1)
-    expect(dirname(scratch!)).toBe(join(disk, 'tmp', item.id))
-    expect(existsSync(scratch!)).toBe(true)
+    expect(dirname(dirname(step!))).toBe(join(disk, WORK_TMP))
+    expect(basename(step!)).toMatch(/^r-/)
+    expect(existsSync(step!)).toBe(true)
     expect(blocker.start).toHaveBeenCalledExactlyOnceWith('prevent-app-suspension')
     expect(blocker.stop).not.toHaveBeenCalled()
     finish('Looks good.\nVERDICT: approve')
     await until(() => ctx.work.states().length === 0)
-    expect(existsSync(scratch!)).toBe(false)
+    await until(() => !existsSync(step!))
+    expect(existsSync(dirname(step!))).toBe(true)
     expect(blocker.stop).toHaveBeenCalledExactlyOnceWith(4)
   } finally {
     finish('Looks good.\nVERDICT: approve')
@@ -1131,7 +1183,7 @@ it('hands the last provider error to the person after three automatic retries', 
   }
 })
 
-it.each(['503', '429', 'ENOTEMPTY', 'work disk ENOTEMPTY'] as const)('retries a Codex %s after the wait and clears the previous run’s temporary folder', async failure => {
+it.each(['503', '429', 'ENOTEMPTY', 'step ENOTEMPTY'] as const)('retries a Codex %s after the wait and clears the previous run’s temporary folder', async failure => {
   const ctx = await core(undefined, undefined, { builderSpacingMs: 0, connectionRetryMs: [100] }, true)
   try {
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'codex', status: async () => ({ ...await fake.status(), id: 'codex' }) }))
@@ -1139,14 +1191,14 @@ it.each(['503', '429', 'ENOTEMPTY', 'work disk ENOTEMPTY'] as const)('retries a 
     ctx.bots.update(scout, { runtime: 'codex' })
     const item = task('Continue Codex work')
     const starts: number[] = []
-    let firstScratch: string | undefined
+    let firstStep: string | undefined
     reply = async function* ({ workspace }) {
       starts.push(Date.now())
       const root = join(workspace!.folder, '.perkos')
       const leftover = join(root, '.perkos-codex-tmp-stale')
       if (starts.length === 1) {
-        firstScratch = currentRunTemp()!.path
-        writeFileSync(join(firstScratch, 'scratch'), 'unfinished temporary work')
+        firstStep = tempRoot()
+        writeFileSync(join(firstStep, 'scratch'), 'unfinished temporary work')
         mkdirSync(leftover, { recursive: true })
         writeFileSync(join(leftover, 'scratch'), 'unfinished temporary work')
         writeFileSync(join(root, 'keep'), 'keep this')
@@ -1154,12 +1206,13 @@ it.each(['503', '429', 'ENOTEMPTY', 'work disk ENOTEMPTY'] as const)('retries a 
           '503': 'Reconnecting... 2/5 (unexpected status 503 Service Unavailable)',
           '429': 'HTTP 429 Too Many Requests',
           ENOTEMPTY: `ENOTEMPTY, Directory not empty: '${leftover}'`,
-          'work disk ENOTEMPTY': `ENOTEMPTY, Directory not empty: '${firstScratch}'`,
+          'step ENOTEMPTY': `ENOTEMPTY, Directory not empty: '${firstStep}'`,
         }
         throw new Error(reasons[failure])
       }
       expect(existsSync(leftover)).toBe(false)
-      expect(existsSync(firstScratch!)).toBe(false)
+      expect(existsSync(firstStep!)).toBe(false)
+      expect(dirname(tempRoot())).toBe(dirname(firstStep!))
       expect(readFileSync(join(root, 'keep'), 'utf8')).toBe('keep this')
       yield 'Finished the work.'
     }
@@ -1511,7 +1564,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+it('keeps the agent out of manual starts in the project that refused a command until a command runs', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -1520,7 +1573,7 @@ it('keeps the agent out of builds across projects and manual starts until a comm
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
     ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
@@ -1551,6 +1604,7 @@ it('keeps the normal build path for runtimes without both command outcomes', asy
 
 it.each([[true, true], [true, false], [false, true]])('handles a marked backlog assignment (replacement: %s, auto-run: %s)', async (hasReplacement, autoRun) => {
   const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
   try {
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Scheduler)
@@ -1558,19 +1612,96 @@ it.each([[true, true], [true, false], [false, true]])('handles a marked backlog 
     const queued = task('Already waiting')
     const replacement = hasReplacement ? ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' }) : undefined
     if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
     ctx.bots.observeCommand(scout, 'denied', queued.projectId)
     ctx.projects.setAutoRun(queued.projectId, autoRun)
     await ctx.scheduler.look()
     await until(() => {
       const current = ctx.projects.task(queued.id)
-      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.dispatchState === 'failed'
+      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.waitNotice?.includes('Permission to run commands was denied.') === true
     })
     await ctx.scheduler.look()
     const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
-    expect(entries.map(entry => entry.event)).toEqual([replacement ? 'repair.build_commands_moved' : 'repair.build_commands_asked'])
+    expect(entries.map(entry => entry.event)).toEqual(replacement ? ['repair.build_commands_moved'] : [])
     expect(ctx.projects.task(queued.id)?.agentId).toBe(replacement?.id ?? scout)
-    if (!replacement) expect(ctx.projects.task(queued.id)?.commandBlockId).toBeDefined()
+    if (!replacement) {
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(retry).toHaveBeenCalledTimes(1)
+      vi.setSystemTime(Date.now() + 1_000)
+      ctx.bots.observeCommand(scout, 'denied', queued.projectId)
+      await ctx.scheduler.look()
+      await ctx.scheduler.look()
+      expect(retry).toHaveBeenCalledTimes(2)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('looks for a replacement once per failed access check in an auto-run project', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Scheduler)
+    const { scout, task } = setup(ctx)
+    const queued = task('Waits for a builder')
+    ctx.bots.saveAccessCheck(scout, { at: Date.now(), folderReady: true, projectId: queued.projectId,
+      passed: { read: true, edit: false, run: true, commit: true, github: true } })
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.projects.setAutoRun(queued.projectId, true)
+    await ctx.scheduler.look()
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', agentId: scout })
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each([['sparky', false], ['person', false], ['sparky', true]] as const)('handles a queued start by %s when its builder refuses commands (bound: %s)', async (kind, bound) => {
+  const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await ctx.plugin(Scheduler)
+    const queued = bound ? (() => {
+      const { task } = planningTask(ctx)
+      const running = { state: 'running' as const, attemptId: 'plan', revision: ctx.projects.planningRevision(task), request: task.prompt }
+      ctx.projects.recordTaskPlanning(task.id, undefined, running)
+      return ctx.projects.recordTaskPlanning(task.id, running, { ...running, state: 'accepted', brief })
+    })() : setup(ctx).task('Already queued')
+    const record = vi.spyOn(ctx.projects, 'recordBuild')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.work.setBuilderLimit(0)
+    ctx.projects.setAutoRun(queued.projectId, true)
+    ctx.work.start(queued.id, { kind })
+    const current = ctx.projects.task(queued.id)!
+    expect(current.dispatchState).toBe('queued')
+    const builder = ctx.bots.get(current.agentId!)!
+    const refusedAt = Date.now()
+    ctx.bots.observeCommand(builder.id, 'denied', queued.projectId)
+    await until(() => ctx.projects.task(queued.id)?.status === 'Backlog'
+      && ctx.projects.task(queued.id)?.dispatchState !== 'command_retry')
+    expect(record).toHaveBeenCalledWith(queued.id, expect.objectContaining({ dispatchState: 'command_retry' }), expect.anything())
+
+    ctx.work.setBuilderLimit(1)
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    if (kind === 'sparky') {
+      expect(ctx.projects.task(queued.id)).toMatchObject({
+        status: 'Backlog', waitNotice: expect.stringContaining(`${builder.name}: Permission to run commands was denied.`),
+      })
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(ctx.projects.task(queued.id)?.error).toBeUndefined()
+    }
+    vi.setSystemTime(refusedAt + COMMAND_REFUSAL_MS)
+    await ctx.scheduler.look()
+    if (kind === 'sparky') {
+      await until(() => ctx.projects.task(queued.id)?.status === 'Review')
+    } else {
+      expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.' })
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
 })
 
 it('keeps tasks with a branch, pull request, review history, or a pin out of remote command retries', async () => {
@@ -1658,33 +1789,34 @@ case "$1" in
   *) exit 0 ;;
 esac
 set -e
-shift
-test "$1" = --add-dir
-test "$2" = "$TMPDIR"
+worktree=$(pwd -P)
 case "$TMPDIR" in
-  */tmp/*/perkos-build-*)
-    cat >/dev/null
-    printf 'task work' > change.txt
-    printf 'temporary work' > "$TMPDIR/scratch"
-    printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}'
-    exit 0
+  */.perkos/.perkos-codex-tmp-*)
+    if [ "$(cd "$TMPDIR/../.." && pwd -P)" = "$worktree" ]; then
+      cat >/dev/null
+      printf 'task work' > change.txt
+      printf 'temporary work' > "$TMPDIR/scratch"
+      printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}'
+      exit 0
+    fi
     ;;
 esac
-echo "Expected a Codex temporary folder on the work disk, got $TMPDIR" >&2
+echo "Expected a Codex temporary folder inside $worktree, got $TMPDIR" >&2
 exit 1
 `)
   chmodSync(cli, 0o755)
   const previousPath = process.env.PATH
   const { rm } = await vi.importActual<typeof fsPromises>('node:fs/promises')
+  let keepFailing = persistent
   let removedPath: string | undefined
   const remove = vi.mocked(fsPromises.rm).mockImplementation(async (path, options) => {
-    if (!basename(String(path)).startsWith('perkos-build-')) return rm(path, options)
+    if (!basename(String(path)).startsWith('.perkos-codex-tmp-')) return rm(path, options)
     removedPath = String(path)
     expect(readFileSync(join(removedPath, 'scratch'), 'utf8')).toBe('temporary work')
     expect(options).toMatchObject({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
     // Model the recursive remover's first ENOTEMPTY and its retry. A persistent failure exhausts that budget.
     for (let attempt = 0; attempt <= options!.maxRetries!; attempt++) {
-      if (attempt > 0 && !persistent) return rm(path, options)
+      if (attempt > 0 && !keepFailing) return rm(path, options)
     }
     throw Object.assign(new Error('Directory not empty'), { code: 'ENOTEMPTY' })
   })
@@ -1692,9 +1824,6 @@ exit 1
   ctx.effect(() => journalPerformance(ctx.log))
   process.env.PATH = [bin, previousPath].join(delimiter)
   try {
-    const disk = join(temp, 'Builder disk')
-    mkdirSync(disk)
-    ctx.work.setWorkFolder(disk)
     writeFileSync(join(dataDir, 'subscriptions.json'), JSON.stringify({ connected: ['codex'] }))
     await ctx.plugin(subscriptions, { dataDir, vendors: [{
       ...CODEX, binary: 'perkos-test-codex',
@@ -1712,15 +1841,21 @@ exit 1
     expect(current.status).toBe('Review')
     const { entries } = await ctx.log.query({ eventPrefix: 'run.finished', taskId: item.id })
     expect(entries).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ outcome: 'done' }) }))
-    expect(dirname(removedPath!)).toBe(join(disk, 'tmp', item.id))
+    expect(removedPath).toBeDefined()
     expect(existsSync(removedPath!)).toBe(persistent)
     const warnings = (await ctx.log.query({ eventPrefix: 'run.temp_not_removed' })).entries
     expect(warnings).toMatchObject(persistent ? [{ data: { path: removedPath, code: 'ENOTEMPTY' } }] : [])
     await gitOperations.gitRecordTaskWork(current.worktree!, current.branch!)
     expect(git(current.worktree!, 'ls-tree', '-r', '--name-only', 'HEAD')).toBe('.gitignore\nchange.txt')
     if (persistent) {
-      ctx.projects.record(item.id, { status: 'Done' })
-      expect(existsSync(dirname(removedPath!))).toBe(false)
+      const leftover = removedPath!
+      keepFailing = false
+      for await (const _ of ctx.runtimes.get('codex')!.chat({
+        bot: agent, model: '', signal: new AbortController().signal,
+        messages: [{ role: 'user', content: 'Continue', at: 0 }],
+        workspace: { folder: current.worktree!, access: 'ask' },
+      })) { /* Drain the real CLI and its cleanup. */ }
+      expect(existsSync(leftover)).toBe(false)
     }
   } finally {
     remove.mockReset()
@@ -3385,7 +3520,10 @@ describe('agents working their tasks', () => {
       const attempt = ctx.work['inMergeLine'](approved, options => options.runAttempt!(merge, () => {}, waiting))
       if (state === 'open') {
         await expect(attempt).rejects.toBe(stopped)
-        expect(waiting).toHaveBeenCalledWith(expect.stringContaining(`held by ${earlier.code ?? earlier.id}`))
+        const holder = earlier.code ?? earlier.id
+        expect(waiting).toHaveBeenCalledExactlyOnceWith(`Waiting for the project merge turn (held by ${holder}).`, {
+          since: expect.any(Number), holder,
+        })
         expect(merge).not.toHaveBeenCalled()
       } else {
         await expect(attempt).resolves.toBeUndefined()

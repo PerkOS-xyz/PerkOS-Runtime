@@ -1,7 +1,4 @@
-import { mkdtempSync } from 'node:fs'
-import { currentRunTemp, removeRunTempSync } from './run-temp'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { makeTempOrSystemSync, removeRunTempSync, tempEnvironment } from './run-temp'
 import { looksSecret } from './knowledge/note'
 import { projectEnvironment } from './project-env'
 
@@ -120,6 +117,9 @@ export function withheldNote(source: NodeJS.ProcessEnv = process.env): { msg: st
  * It goes without the app's own build mode too (see `projectEnvironment`): an app that runs from its built files
  * must not make a project install or test itself as a production build.
  *
+ * TMPDIR, TMP and TEMP point at the work folder's temporary folder, so what the program writes there lands on the
+ * work disk. While that folder cannot be used, the program keeps the inherited ones.
+ *
  * @param source - the environment to start from.
  * @param keep - names the caller explicitly preserves, such as a vendor program's own sign-in.
  * @returns the environment, the names that were kept from it, and a disposer for the temporary folder.
@@ -130,12 +130,8 @@ export function agentEnvironment(source: NodeJS.ProcessEnv = process.env, keep: 
   for (const name of withheld) delete env[name]
   // GitHub's are removed whatever was asked to be kept: an agent reaches GitHub through the host, never with a token.
   for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key]
-  const temporary = currentRunTemp()
-  const folder = mkdtempSync(join(temporary?.path ?? tmpdir(), 'perkos-agent-gh-'))
-  if (temporary?.npmCache !== undefined) {
-    env.npm_config_cache = temporary.npmCache
-    env.NPM_CONFIG_CACHE = temporary.npmCache
-  }
+  Object.assign(env, tempEnvironment())
+  const folder = makeTempOrSystemSync('perkos-agent-gh-')
   env.GH_CONFIG_DIR = folder
   // gh falls back to macOS Keychain even with an empty config directory.
   // Only OS-level isolation stops direct security find-generic-password access.

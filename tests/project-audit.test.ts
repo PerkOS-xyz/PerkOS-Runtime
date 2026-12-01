@@ -3,6 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { projectAudit } from '../src/main/core/project-audit'
 import type { LogEntry } from '../src/main/core/log'
 import { createApi } from '../src/main/api'
+import { openDatabase, transactor } from '../src/main/core/db'
+import { OpLog } from '../src/main/core/oplog'
 
 function fixture() {
   const at = (n: number) => new Date(n * 1000).toISOString()
@@ -20,7 +22,7 @@ function fixture() {
       board: () => [{ id: 't', code: 'P-1', name: 'Task', ownerNode: 'remote', prompt: 'excluded prompt' }],
       reviewSummaries: () => [1, 2].map(n => ({ id: `r${n}`, taskId: 't', nodeId: 'local', agentName: 'Reviewer', createdAt: 2100 + n * 100, starts: [2200 + n, 2300 + n], finishedAt: 2500 + n, state: n === 1 ? 'sent back' : 'approved', note: 'reason', tree: 'tree', deadlineMs: 90000, prompt: 'excluded prompt', diff: 'excluded diff' })),
     },
-    oplog: { since: (_scope: string, vector: Record<string, number>) => vector.local ? [] : ops },
+    oplog: { taskHistory: () => ops, vector: () => ({ local: ops.length }) },
     get: (key: string) => key === 'log' ? log : undefined,
   } as unknown as Context
   return { ctx, at, entries, ops }
@@ -67,12 +69,20 @@ it('names an unread local journal instead of silently claiming it was read', asy
   expect(audit.journalsNotRead).toContainEqual({ computer: 'local', reason: 'Cannot read journal damaged.jsonl' })
 })
 
-it('reads every page of board history', async () => {
+it('keeps task history that was compacted out of the live log', async () => {
   const { ctx } = fixture()
-  const since = ctx.oplog.since
-  const all = since('project:p', {})
-  vi.spyOn(ctx.oplog, 'since').mockImplementation((_scope, vector) => all.filter(op => op.seq > (vector.local ?? 0)).slice(0, 1))
-  expect((await projectAudit(ctx, 'p')).tasks[0]!.entries.filter(e => e.source === 'board history')).toHaveLength(all.length)
+  using database = openDatabase(':memory:')
+  const log = new OpLog(database, 'local', transactor(database))
+  const now = Date.now()
+  vi.setSystemTime(now - 40 * 24 * 60 * 60_000)
+  log.write('project:p', 'task', 't', { createdAt: 1000, status: 'In progress', prompt: 'excluded prompt' })
+  vi.useRealTimers()
+  log.write('project:p', 'task', 't', { status: 'Review' })
+  expect(await log.compact(now, () => [])).toBe(3)
+  expect(log.since('project:p', {}).map(op => op.field)).toEqual(['status'])
+  ;(ctx as unknown as { oplog: unknown }).oplog = log
+  const history = (await projectAudit(ctx, 'p')).tasks[0]!.entries.filter(e => e.source === 'board history')
+  expect(history.map(e => e.event)).toEqual(['created', 'started', 'finished'])
 })
 
 it('refuses export outside the app window before accessing project data or saving', async () => {

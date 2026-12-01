@@ -1,3 +1,4 @@
+import { builderHoldText } from './builderHoldLine'
 import { buildCandidates, buildPreference, runtimeAccess } from './setup'
 import type { AccessMode, BuilderHold, BuilderLimit, Project, Task } from './contract'
 import { waitingFor } from './tasks'
@@ -56,7 +57,12 @@ export interface RouterStatus {
   /** Builders with active work or multiple queued runs. */
   workAhead?: string[]
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; githubAccessBlocked?: true }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; accessFailures?: Record<string, string>; githubAccessBlocked?: true }>
+}
+
+export function reportedBuildAccessNotice(status: RouterStatus | undefined, projectId: string, builder: RouterStatus['builders'][number]): string | undefined {
+  const failures = status?.projects[projectId]?.accessFailures
+  return failures === undefined ? builder.buildAccessNotice : Object.hasOwn(failures, builder.id) ? failures[builder.id] : undefined
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -153,7 +159,7 @@ export interface RouterOverview {
   decisionsLastHour: number
 }
 
-type KeptReason = 'owner not answering' | 'owner can start it' | 'pinned' | 'started before'
+type KeptReason = 'owner not answering' | 'owner can start it' | 'owner held' | 'owner low on memory' | 'pinned' | 'started before'
   | 'moved twice' | 'moved lately' | 'refused lately' | 'no computer can take it' | 'move limit reached' | typeof BUILD_NODE_EXCLUDED | typeof BUILD_AGENT_EXCLUDED
 
 interface KeptTask {
@@ -192,8 +198,13 @@ interface Destination {
   agentName: string
 }
 
-type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'capacity' | 'chain' | 'cpu' | 'id' | 'builder role'
+type CapacityBlock = 'held' | 'memory'
+type Rule = 'only candidate' | 'runtime' | 'not merger' | 'update pending' | 'capacity' | 'chain' | 'cpu' | 'id' | 'builder role' | CapacityBlock
   | typeof EXPIRED_TASK_LEASE_RULE
+
+export function routingDecisionText(rule: string, text: string): string {
+  return `Routing rule (${rule}). ${text}`
+}
 
 interface RouteMove {
   taskId: string
@@ -212,7 +223,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
-    && builder.buildAccessNotice === undefined
+    && reportedBuildAccessNotice(status, input.project.id, builder) === undefined
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
@@ -230,13 +241,33 @@ function freeSlots(status: RouterStatus, promised?: Promised, limit = status.lim
   return limit - status.working - status.queued - (promised?.slots ?? 0)
 }
 
-function capacityPerSlot(status: RouterStatus, now: number): number {
+function capacityBlock(status: RouterStatus, now: number): CapacityBlock | undefined {
   const { builderLoad, hold, memory } = status
+  if (hold !== undefined || (builderLoad !== undefined && builderLoad.load > Math.max(1, builderLoad.cores))) return 'held'
+  if (memory !== undefined && Math.abs(now - memory.at) < 60_000
+    && (memory.freePercent < 20 || (memory.swapUsedPercent ?? 0) > 80)) return 'memory'
+}
+
+function capacityBlockText(status: RouterStatus, block: CapacityBlock): string {
+  if (block === 'memory') {
+    const { freePercent, swapUsedPercent } = status.memory!
+    return freePercent < 20 ? `${status.name} had ${freePercent}% free memory, below the 20% routing minimum.`
+      : `${status.name} had ${swapUsedPercent}% swap in use, above the 80% routing limit.`
+  }
+  if (status.hold !== undefined) {
+    const words = builderHoldText(status.hold)
+    return `${status.name} was held. ${words}${words.endsWith('.') ? '' : '.'}`
+  }
+  const { load, cores } = status.builderLoad!
+  return `${status.name} was held. Load ${Math.round(load)} on ${cores} cores is above one per core.`
+}
+
+function capacityPerSlot(status: RouterStatus, now: number): number {
+  if (capacityBlock(status, now) !== undefined) return 0
+  const { builderLoad, memory } = status
   const cores = Math.max(1, builderLoad?.cores ?? 1)
-  if (hold !== undefined || (builderLoad !== undefined && builderLoad.load > cores)) return 0
   if (memory === undefined || Math.abs(now - memory.at) >= 60_000) return cores
   const swap = Math.max(0, memory.swapUsedPercent ?? 0)
-  if (memory.freePercent < 20 || swap > 80) return 0
   const free = Math.min(1, memory.freePercent / 25)
   return cores * free * (1 - swap / 200)
 }
@@ -337,9 +368,14 @@ export function buildAvailability(nodeId: string, input: AvailabilityInput):
 
 function moveAvailability(nodeId: string, input: AvailabilityInput) {
   const { reason, builders } = buildAvailability(nodeId, input)
-  if (builders === undefined) return { reason }
-  const capacity = freeCapacity(input.statuses[nodeId]!, input.promised[nodeId], input.now)
-  return capacity > 0 ? { builders, capacity } : { reason: 'no free slot' as const }
+  const status = input.statuses[nodeId]!
+  if (builders === undefined) {
+    const blocked = reason === 'no free slot' || (reason === 'updating' && status.hold?.kind === 'installing')
+      ? capacityBlock(status, input.now) : undefined
+    return { reason, blocked }
+  }
+  const capacity = freeCapacity(status, input.promised[nodeId], input.now)
+  return capacity > 0 ? { builders, capacity } : { reason: 'no free slot' as const, blocked: capacityBlock(status, input.now) }
 }
 
 export function whyNot(nodeId: string, input: RouteInput): DestinationReason | undefined {
@@ -517,10 +553,10 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       keep(agentExclusion)
       continue
     }
-    const eligible = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId)).flatMap(nodeId => {
-      const { builders, capacity } = moveAvailability(nodeId, current)
-      return builders === undefined ? [] : [{ nodeId, builders, capacity }]
-    })
+    const destinations = nodes.filter(nodeId => nodeId !== from && !used.has(nodeId))
+      .map(nodeId => ({ nodeId, ...moveAvailability(nodeId, current) }))
+    const eligible = destinations.flatMap(({ nodeId, builders, capacity }) =>
+      builders === undefined ? [] : [{ nodeId, builders, capacity }])
     const reservation = promised[from]
     const suggested = owner?.builders.find(builder => builder.id === task.agentId)
     const assignedRuntime = suggested?.runtime ?? input.agents[from]?.find(agent => agent.id === task.agentId)?.runtime
@@ -529,8 +565,11 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const queued = isQueuedForRouting(task)
     const workAhead = suggested === undefined ? undefined : owner?.workAhead?.includes(suggested.id)
     const busy = suggested !== undefined && ((queued ? workAhead ?? !suggested.free : !suggested.free)
-      || reservation?.agents.includes(suggested.id))
-    if (!expired && queued && owner !== undefined && !busy) {
+      || reservation?.agents.includes(suggested.id)
+      || reportedBuildAccessNotice(owner, input.project.id, suggested) !== undefined)
+    const exclusion = buildNodeExclusion(input.project, from)
+    const ownerBlock = owner === undefined || owner.stopped || exclusion !== undefined ? undefined : capacityBlock(owner, input.now)
+    if (!expired && queued && owner !== undefined && !busy && ownerBlock === undefined && !owner.updating && !owner.stopped) {
       keep('owner can start it')
       continue
     }
@@ -539,8 +578,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const noFreeBuilder = localBuilders.length > 0 && freeBuilders(localBuilders, reservation).length === 0
     const noCompatibleReplacement = incompatible && freeBuilders(localBuilders, reservation).length === 0
     const freeMerger = from === merger && mergerBuilds !== 'any' && eligible.length > 0
-    const exclusion = buildNodeExclusion(input.project, from)
-    const ownerCanStart = !expired && owner !== undefined && exclusion === undefined && !owner.updating && !owner.stopped && !full
+    const ownerCanStart = !expired && owner !== undefined && exclusion === undefined && ownerBlock === undefined
+      && !owner.updating && !owner.stopped && !full
       && (!busy || (!queued && incompatible)) && !noFreeBuilder && !noCompatibleReplacement && !githubBlocked && !freeMerger
     const ownerCapacity = ownerCanStart ? freeCapacity(owner, reservation, input.now) : 0
     if (ownerCanStart && !eligible.some(({ nodeId, capacity }) => (mergerBuilds !== 'last' || nodeId !== merger)
@@ -554,7 +593,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       continue
     }
     if (moves.length >= (input.moveLimit ?? 3) || eligible.length === 0) {
-      keep(eligible.length === 0 ? (owner === undefined ? undefined : exclusion) ?? 'no computer can take it' : 'move limit reached')
+      const ownerHeld = ownerBlock === 'held' ? 'owner held' : ownerBlock === 'memory' ? 'owner low on memory' : undefined
+      keep(eligible.length === 0 ? (owner === undefined ? undefined : exclusion ?? ownerHeld) ?? 'no computer can take it' : 'move limit reached')
       continue
     }
 
@@ -576,11 +616,13 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const winner = candidates[0]!
     const runnerUp = candidates[1]
     const rankingRule = runnerUp === undefined ? 'only candidate' : compare(winner, runnerUp)[1]
+    const blockedDestination = runnerUp === undefined ? destinations.find(({ blocked }) => blocked !== undefined) : undefined
     const rule = expired ? EXPIRED_TASK_LEASE_RULE : waiters > 0 ? 'chain' : ownerCanStart ? 'capacity'
-      : rankingRule
+      : ownerBlock ?? rankingRule
     const reasonText = expired ? 'The task lease was last renewed at least 30 minutes ago.'
       : owner === undefined ? `${offline!.name} has not answered for at least five minutes.`
       : exclusion !== undefined ? `${owner.name}: ${exclusion}.`
+      : ownerBlock !== undefined ? capacityBlockText(owner, ownerBlock)
       : owner.updating ? `${owner.name} was updating.`
       : owner.stopped ? `${owner.name} was stopped.`
       : githubBlocked ? `${owner.name} could not read the project repository on GitHub.`
@@ -592,8 +634,10 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
       : `${owner.name} was reserved for merging while another computer could build.`
     const capacityText = !expired && !ownerCanStart && rankingRule === 'capacity' && runnerUp !== undefined
       ? ` ${winner.to.name} had more available builder capacity than ${runnerUp.to.name}.` : ''
+    const blockedText = !expired && blockedDestination?.blocked !== undefined
+      ? ` ${capacityBlockText(input.statuses[blockedDestination.nodeId]!, blockedDestination.blocked)}` : ''
     const chainText = rule === 'chain' ? ` ${waiters === 1 ? '1 task waits' : `${waiters} tasks wait`} on this task.` : ''
-    const text = reasonText + capacityText + chainText
+    const text = reasonText + capacityText + blockedText + chainText
     moves.push({ taskId: task.id, from, to: winner.to, rule, text, candidates: candidates.slice(0, 3).map(candidate => candidate.to),
       ...(offline === undefined ? {} : { silentOwner: offline }),
     })

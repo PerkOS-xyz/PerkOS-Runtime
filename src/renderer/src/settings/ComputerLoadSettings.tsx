@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { WorkFolderStatus } from '../../../shared/contract'
-import { builderHoldLine } from '../nodes/builderHoldLine'
+import { builderHoldLine } from '../../../shared/builderHoldLine'
 import { useNodeLoad } from '../nodes/useNodeLoad'
 import { useOnDevice } from '../remote/device'
 import { BuilderLimitSetting } from './BuilderLimitSetting'
@@ -11,24 +11,43 @@ function percent(value: number | undefined, label: string): string {
   return value === undefined ? 'Unavailable' : `${Math.round(value)}% ${label}`
 }
 
+const workFolderAtWindow = "The work folder can be changed only at this computer's own window."
+
+function workFolderError(failure: unknown, fallback: string): string {
+  const message = failure instanceof Error ? failure.message : String(failure ?? '')
+  return message.includes('on the computer itself, not from a browser or a phone.') ? workFolderAtWindow : message || fallback
+}
+
 function WorkFolderSetting() {
   const onDevice = useOnDevice()
   const [storage, setStorage] = useState<WorkFolderStatus>()
   const [disk, setDisk] = useState('')
   const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const [readError, setReadError] = useState('')
+  const [chooseError, setChooseError] = useState('')
   useEffect(() => {
     if (onDevice) return
     let active = true
-    const refresh = () => {
-      void window.perkos.nodes.workFolder().then(value => { if (active) setStorage(value) },
-        failure => { if (active) setError(String(failure)) })
+    const refresh = async () => {
+      try {
+        const value = await window.perkos.nodes.workFolder()
+        if (active) {
+          setStorage(value)
+          setReadError('')
+        }
+      } catch (failure) {
+        if (active) setReadError(workFolderError(failure, 'Could not read the work folder.'))
+      }
     }
-    refresh()
+    void refresh()
     const timer = setInterval(refresh, 10_000)
     return () => { active = false; clearInterval(timer) }
   }, [onDevice])
-  if (onDevice) return null
+  if (onDevice || chooseError === workFolderAtWindow || readError) {
+    return <section><p className="hint" role={onDevice ? undefined : 'alert'}>
+      {onDevice || chooseError === workFolderAtWindow ? workFolderAtWindow : readError}
+    </p></section>
+  }
 
   const options = [
     { value: '', label: 'Browse folders' },
@@ -37,9 +56,9 @@ function WorkFolderSetting() {
   const selected = options.some(each => each.value === disk) ? disk : ''
   const choose = async (location: string | null) => {
     setSaving(true)
-    setError('')
+    setChooseError('')
     try { setStorage(await window.perkos.nodes.chooseWorkFolder(location)) }
-    catch (failure) { setError(String(failure)) }
+    catch (failure) { setChooseError(workFolderError(failure, 'Could not change the work folder.')) }
     finally { setSaving(false) }
   }
   return <section>
@@ -55,7 +74,7 @@ function WorkFolderSetting() {
       </div>
     </SettingRow>
     {storage?.available === false && <p role="status">Work folder unavailable. Reconnect its disk or choose an available folder.</p>}
-    {error && <p role="alert">{error}</p>}
+    {chooseError && <p role="alert">{chooseError}</p>}
   </section>
 }
 
