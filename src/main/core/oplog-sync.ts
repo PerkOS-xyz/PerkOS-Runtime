@@ -99,7 +99,7 @@ export function markersFrom(ctx: Context, nodeId: string, scope: string): Marker
   const grant = linkGrants.get(ctx.root)?.(nodeId)
   if ((grant !== undefined && ownComputerLink(grant) && ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false)
     || ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
-  return (grant === undefined || fullShare(grant)) && savedLender(ctx, nodeId, scope) ? 'lender' : 'author'
+  return lentBy(ctx, nodeId, scope) ? 'lender' : 'author'
 }
 
 function savedLender(ctx: Context, nodeId: string, scope: string): boolean {
@@ -107,19 +107,24 @@ function savedLender(ctx: Context, nodeId: string, scope: string): boolean {
   return project !== undefined && ctx.get('projects')?.lender?.(project) === nodeId
 }
 
-/** Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. */
+/**
+ * Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. Only a
+ * computer with a full grant can lend a project, so a saved lender with no grant had its access removed.
+ */
 export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
   const grant = linkGrants.get(ctx.root)?.(nodeId)
   return grant !== undefined && fullShare(grant) && savedLender(ctx, nodeId, scope)
 }
 
+/** Whether this computer takes raw log changes of `scope` from `nodeId`, as it would if that computer pushed them. */
 function allowsOplogPull(ctx: Context, nodeId: string, scope: string): boolean {
   const projects = ctx.get('projects')
   if (projects !== undefined && !isSharedScope(scope, projects)) return false
   const grant = linkGrants.get(ctx.root)?.(nodeId)
+  // A full grant covers the project's lender (see lentBy).
   if (grant !== undefined) return allowsOplogPush(ctx, grant, scope)
-  // A one-way link has no incoming grant. Use the trust saved on this computer.
-  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true || savedLender(ctx, nodeId, scope)
+  // A one-way link has no incoming grant: only the person's own computers send changes over one.
+  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true
 }
 
 /** The catch-up problem to tell the person when a link sent markers this computer may not take from it. */
@@ -146,6 +151,8 @@ export async function pullOps(
   { signal, total = none() }: { signal?: AbortSignal; total?: ApplyReport } = {},
 ): Promise<ApplyReport> {
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
+    // Not asked at all, so nothing is downloaded or refused: this computer's own setting decides it.
+    if (!allowsOplogPull(ctx, nodeId, scope)) break
     const before = ctx.oplog.vector(scope)
     const batch = await call('oplog.since', [scope, before, MAX_BATCH, CHECKPOINT_SYNC])
     // Finish an in-flight read even after the deadline. Recovery must apply
@@ -254,7 +261,7 @@ export class OplogSync extends Service {
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
       }, (ops, markers) => this.ctx.oplog.apply(scope, ops, id, markers))
-      if (taken.refusedBy?.notShared) throw new LinkDoesNotShare()
+      if (taken.refusedBy?.notShared || !allowsOplogPull(this.ctx, id, scope)) throw new LinkDoesNotShare()
       if (!coversVector(this.ctx.oplog.vector(scope), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw untrustedMarkers(taken) ?? new Error('The project log did not catch up over this link.')
       }
