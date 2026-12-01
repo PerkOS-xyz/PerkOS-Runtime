@@ -12,6 +12,8 @@ import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
+import { Housekeeping } from '../src/main/core/housekeeping'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, encryptionKeyFingerprint, encryptionPublicJwk, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
 import { discoverTls, tlsAddress, WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
@@ -1299,6 +1301,39 @@ describe('who asks, said with each call to a linked computer', () => {
     expect(await call(nodeId, 'nodes.load', [since])).toEqual({ latest, series: [latest] })
     expect(read).toHaveBeenLastCalledWith(since)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
+  })
+
+  it('refuses cleanup starts from linked computers and devices, and lets them read cleanup status', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const tidy = vi.fn(async () => 0)
+    const housekeeping = new Housekeeping({
+      dataDir: home.dataDir, workFolder: new WorkFolder(home.dataDir), temporaryFolder: home.dataDir, busy: () => false, repos: () => [],
+      expiredProofImages: () => [], keepBranch: () => false, tidy, log: () => {},
+    })
+    home.ctx.provide('housekeeping')
+    home.ctx.set('housekeeping', housekeeping)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    const linkCall = vi.spyOn(NodeLink.prototype, 'call')
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toBeUndefined()
+    const wire = linkCall.mock.contexts[linkCall.mock.calls.findIndex(([method]) => method === 'nodes.cleanupStatus')] as NodeLink
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('cannot be done through another computer')
+    for (const asking of [AT_THE_WINDOW, BY_ITSELF, PHONE]) {
+      await expect(wire.call('nodes.cleanUp', ['start'], asking)).rejects.toThrow('not allowed to clean up this computer')
+      const peer = createApi(home.ctx, { ...windowHost, local: false, peer: 'linked', asking }).handlers
+      expect(() => peer['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
+      expect(() => peer['nodes.call']!(nodeId, 'nodes.cleanUp', ['start'])).toThrow(NOT_FROM_A_DEVICE)
+    }
+    const phone = createApi(home.ctx, paired('Phone', 'act')).handlers
+    expect(() => phone['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
+    expect(tidy).not.toHaveBeenCalled()
+
+    const local = createApi(home.ctx, windowHost).handlers
+    expect(local['nodes.cleanUp']!('start')).toEqual({ status: 'running' })
+    await until(() => housekeeping.cleanupStatus()?.status === 'done')
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toMatchObject({ status: 'done', freedBytes: expect.any(Number) })
+    expect(tidy).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false)
   })
 
   it('says the window, the paired device with what it may do, or the app itself, as each one asks', async () => {

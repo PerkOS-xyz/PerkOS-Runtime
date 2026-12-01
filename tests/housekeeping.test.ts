@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,6 +29,10 @@ vi.mock(import('node:fs'), async importOriginal => {
     return Object.assign(Object.create(Object.getPrototypeOf(entry) as object) as object, entry, { dev: Number(entry.dev) + 1 })
   }) as typeof fs.statSync
   return { ...fs, statSync, default: { ...fs, statSync } }
+})
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, stat: vi.fn(fs.stat), statfs: vi.fn() }
 })
 
 const DAY = 24 * 60 * 60_000
@@ -69,6 +74,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   otherDisks.length = 0
+  vi.mocked(stat).mockReset()
+  vi.mocked(statfs).mockReset()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -338,6 +345,84 @@ describe('housekeeping', () => {
     expect(log).not.toHaveBeenCalled()
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'busy', freedBytes: 0 }))
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+  })
+
+  it('runs manually on the same day as the report and measures the space freed', async () => {
+    const diskChanged = vi.fn()
+    const workFolder = new WorkFolder(data)
+    const chosen = join(dir, 'chosen')
+    mkdirSync(chosen)
+    workFolder.select(chosen)
+    const { housekeeping, tidy } = make({ diskChanged, workFolder })
+    await housekeeping.run()
+    const { stat: actualStat } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    vi.mocked(stat).mockImplementation(async (...args) => {
+      const entry = await actualStat(...args)
+      if (entry !== undefined && args[0] === workFolder.path) entry.dev = Number(entry.dev) + 1
+      return entry
+    })
+    const volume = { type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 }
+    vi.mocked(statfs)
+      .mockResolvedValueOnce(volume).mockResolvedValueOnce(volume)
+      .mockResolvedValueOnce({ ...volume, bavail: 125 }).mockResolvedValueOnce({ ...volume, bavail: 150 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'done', freedBytes: 75 * 4096 }))
+    expect(vi.mocked(statfs).mock.calls).toEqual([[data], [workFolder.path], [data], [workFolder.path]])
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
+    expect(existsSync(join(temp, 'perkos-merge-group-open'))).toBe(true)
+    expect(tidy).toHaveBeenCalledTimes(2)
+    expect(tidy).toHaveBeenLastCalledWith(expect.any(Number), false)
+    expect(diskChanged).toHaveBeenCalledOnce()
+  })
+
+  it('a manual run only reports compaction and leaves the daily schedule alone', async () => {
+    const compact = vi.fn(async () => 4)
+    const { housekeeping, log, state } = make({ compact })
+    const report = join(data, 'housekeeping.json')
+    const saved = { firstAt: state.now - 10 * DAY, compactFirstAt: state.now - 10 * DAY, lastAt: state.now - 60_000 }
+    writeFileSync(report, JSON.stringify(saved))
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(compact).toHaveBeenCalledOnce()
+    expect(compact).toHaveBeenCalledWith(state.now, true)
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ ...saved, last: { dryRun: false, compactReportOnly: true, compactedChanges: 4 } })
+    expect(log).toHaveBeenLastCalledWith('housekeeping.swept', expect.stringContaining('the daily pass compacts 4'), expect.objectContaining({ compactReportOnly: true }))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ compactReportOnly: false })
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
+  })
+
+  it('a manual run never prunes or removes checkouts on an unplugged work-folder disk', async () => {
+    const disk = join(dir, 'Other disk')
+    const disconnected = disk + '-disconnected'
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const task = join(root, 'project', 'task')
+    sh(repo, 'worktree', 'add', '-q', '-b', 'perkos/external', task)
+    writeFileSync(join(task, 'draft.txt'), 'unsaved')
+    renameSync(disk, disconnected)
+    mkdirSync(disk)
+    const { housekeeping, log } = make({ workFolder })
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(log.mock.calls.filter(([event]) => event === 'housekeeping.prune_skipped')).toEqual([
+      ['housekeeping.prune_skipped', expect.stringContaining(root), { repo, root }],
+    ])
+    expect(sh(repo, 'worktree', 'list')).toContain(task)
+    expect(branches()).toContain('perkos/external')
+    rmSync(disk, { recursive: true })
+    renameSync(disconnected, disk)
+    expect(sh(task, 'status', '--porcelain')).toBe('?? draft.txt')
   })
 
   it.each([false, true])('previews trash before deleting expired notes (existing housekeeping: %s)', async existing => {

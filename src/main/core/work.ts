@@ -1347,6 +1347,7 @@ export class Work extends Service {
   }
 
   private workFolderChanged(): void {
+    this.ctx.get('nodeLoad')?.refreshDiskSoon()
     this.next()
     this.workFinished()
     void this.reviewTasks().catch(this.caught('work.review', 'work.ts resume reviews after work folder change'))

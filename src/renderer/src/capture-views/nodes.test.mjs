@@ -9,6 +9,13 @@ it('captures the Nodes list directly', async () => {
   expect(result.exitCode).toBe(0)
 })
 
+it('waits for the disk cleanup status before capturing Nodes', async () => {
+  const result = await runShot({ view: 'nodes-disk-use' })
+  expect(result.query).toMatchObject({ shot: 'nodes', diskUse: 'true' })
+  expect(result.scripts[0]).toContain('.computer-disk')
+  expect(result.exitCode).toBe(0)
+})
+
 it('submits the join form and waits for the check number before capture', async () => {
   const result = await runShot({ view: 'node-link-waiting' })
   expect(result.query).toMatchObject({ shot: 'nodes', linkWaiting: 'true' })
