@@ -7,6 +7,7 @@ import { isTaskTempFolder, WORK_TMP, type WorkFolder } from './work-folder'
 import { readJson, writeJson } from './store'
 import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
 import { knowledgeTrashFolders } from './knowledge'
+import { pruneKnowledgeSyncObjects } from './knowledge-sync'
 import type { NodeCleanup } from '../../shared/contract'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -36,6 +37,10 @@ export interface HousekeepingResult {
   compactedChanges: number
   /** Compaction came after the other passes, so its first sweep on a computer only reports, also after an update. */
   compactReportOnly: boolean
+  /** Sync pruning came after the other passes, so its first sweep on a computer only reports, also after an update. */
+  syncObjectsDryRun: boolean
+  /** Old note versions in the sync cache that no peer base or review still references. */
+  syncObjects: number
 }
 
 export interface HousekeepingOptions {
@@ -53,7 +58,7 @@ export interface HousekeepingOptions {
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
   /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
   compact?: (now: number, dryRun: boolean) => Promise<number>
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped' | 'housekeeping.sync_prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
   /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
@@ -174,17 +179,19 @@ export class Housekeeping {
 
   private async sweep(manual = false): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown } }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown; syncObjects?: unknown } }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (!manual && lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
     const dryRun = !manual && typeof saved.firstAt !== 'number'
     // An existing housekeeping schedule also previews the new trash pass once.
     const trashDryRun = dryRun || typeof saved.last?.trashFiles !== 'number'
+    // The same for sync pruning: its first pass on a computer only reports, a manual one too.
+    const syncObjectsDryRun = dryRun || typeof saved.last?.syncObjects !== 'number'
     // Its own first-run key: a computer that already swept before compaction existed still only reports once.
     // A manual run only reports too: compacting rewrites the database while the person waits.
     const compactReportOnly = manual || dryRun || typeof saved.compactFirstAt !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0, compactedChanges: 0, compactReportOnly }
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0, compactedChanges: 0, compactReportOnly, syncObjectsDryRun, syncObjects: 0 }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
@@ -195,6 +202,8 @@ export class Housekeeping {
     }
     if (!current()) return
     result.trashFiles = await this.knowledgeTrash(now, trashDryRun, current)
+    if (!current()) return
+    result.syncObjects = this.syncObjects(syncObjectsDryRun)
     if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun, current)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
@@ -213,8 +222,23 @@ export class Housekeeping {
     const leftovers = dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day`
       : `Housekeeping removed ${compactReportOnly ? removed : total} leftovers${compactNote}`
     const trash = trashDryRun ? ` Would remove ${result.trashFiles} files from knowledge trash starting the next day.` : ` Removed ${result.trashFiles} files from knowledge trash.`
-    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}`, { ...result })
+    const sync = syncObjectsDryRun ? ` Would remove ${result.syncObjects} old note versions from the sync cache starting the next day.`
+      : ` Removed ${result.syncObjects} old note versions from the sync cache.`
+    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}${sync}`, { ...result })
     return result
+  }
+
+  /**
+   * Sync copies of note versions that no peer base and no review still references. The prune stops at anything it
+   * cannot read, so nothing goes; that skips only this pass, and the next day tries again.
+   */
+  private syncObjects(dryRun: boolean): number {
+    try {
+      return pruneKnowledgeSyncObjects(join(this.options.dataDir, 'knowledge-sync'), dryRun)
+    } catch (error) {
+      this.options.log('housekeeping.sync_prune_skipped', 'Skipped pruning the knowledge sync cache', { reason: String(error) })
+      return 0
+    }
   }
 
   private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
