@@ -1696,6 +1696,9 @@ export interface ComputerUpdateAnswer {
   answer: UpdateAnswer
 }
 
+/** The public half of a computer's X25519 key, advertised on its authenticated links. */
+export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
