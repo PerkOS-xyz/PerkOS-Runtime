@@ -48,8 +48,8 @@ import { Desks } from '../src/main/plugins/desks'
 import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
-import { WORK_FOLDER_WAIT, WORK_TMP } from '../src/main/core/work-folder'
-import { tempRoot } from '../src/main/core/run-temp'
+import { WORK_FOLDER_WAIT, WORK_TMP, WorkFolderUnavailable } from '../src/main/core/work-folder'
+import { currentTaskStep, tempRoot } from '../src/main/core/run-temp'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -276,6 +276,53 @@ it('waits for the work disk in a review, a merge check for another computer and 
     finish(false)
     await ctx.fiber.dispose()
   }
+})
+
+it('starts a review pass outside the task step whose change set it going', async () => {
+  const ctx = await core()
+  try {
+    const { task } = setup(ctx, false)
+    const item = task('Working in a step')
+    const other = task('Changed by the step')
+    const seen: unknown[] = []
+    vi.spyOn(ctx.work as unknown as { reviewPass: () => Promise<void> }, 'reviewPass').mockImplementation(async () => { seen.push(currentTaskStep()) })
+    await ctx.work['inTaskStep'](item.id, 'build', async () => {
+      tempRoot()
+      ctx.projects.record(other.id, { result: 'Changed in the step' })
+      // As a board change, a finished step or a timer does: set going, not waited for.
+      void ctx.work.reviewTasks()
+      await until(() => seen.length > 0)
+    })
+    expect(seen.every(step => step === undefined)).toBe(true)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps a workflow approval while the work disk is missing, and checks it again once the disk is back', async () => {
+  const ctx = await core()
+  const disk = join(temp, 'Work disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  try {
+    ctx.work.setWorkFolder(disk)
+    const repo = join(temp, 'repo')
+    mkdirSync(repo)
+    const git = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+    git('init', '-q', '-b', 'main')
+    writeFileSync(join(repo, 'file.txt'), 'reviewed\n')
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Reviewed work')
+    const { task, finishReview } = workflowSubmission(ctx)
+    ctx.projects.record(task.id, { worktree: repo, branch: 'main' })
+    const tree = await reviewedTree(repo)
+    ctx.projects.record(task.id, { reviewTree: tree })
+    expect((await finishReview()).reviewApproval).toMatchObject({ tree })
+    renameSync(disk, parked)
+    await expect(ctx.work['requireWorkflowReview'](ctx.projects.task(task.id)!)).rejects.toThrow(WorkFolderUnavailable)
+    expect(ctx.projects.task(task.id)!.reviewApproval).toMatchObject({ tree })
+    renameSync(parked, disk)
+    await expect(ctx.work['requireWorkflowReview'](ctx.projects.task(task.id)!)).resolves.toBeUndefined()
+    expect(ctx.projects.task(task.id)!.reviewApproval).toMatchObject({ tree })
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('writes the owner lease on start and renews it every minute until the task stops', async () => {

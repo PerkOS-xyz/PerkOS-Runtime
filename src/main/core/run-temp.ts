@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { constants, mkdtempSync, renameSync, rmSync, statSync } from 'node:fs'
+import { constants, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { access, lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -44,16 +44,58 @@ const steps = new AsyncLocalStorage<TaskStep>()
 /** How many steps use each task folder now. A task folder in use is never removed. */
 const taskFoldersInUse = new Map<string, number>()
 
+/** A step's folder name in its task's folder. */
+const STEP_NAME = /^[brmca]-[a-zA-Z0-9]{6}$/
+
 /** The step of a task this code runs in, while that step lasts. */
 export function currentTaskStep(): TaskStep | undefined {
   const step = steps.getStore()
   return step?.active ? step : undefined
 }
 
-/** The step's folder, made at the first use. */
+/**
+ * Run `start` outside any task step. Work that a step only sets going, and does not wait for, starts here: it is
+ * not part of the step, so it must never use the step's folder, which goes when the step ends.
+ */
+export function outsideTaskStep<T>(start: () => T): T {
+  return steps.exit(start)
+}
+
+/**
+ * Step folders a task's folder holds while no step of this app uses it are what a run that ended without its
+ * cleanup, such as a crash, left behind: merge checkouts among them. Only one copy of the app uses a data folder,
+ * and the task's folder is named for it, so none of them can be another program's. Each is renamed and removed.
+ */
+function removeLeftoverSteps(parent: string, taskId: string): void {
+  let names: string[]
+  try { names = readdirSync(parent) }
+  catch { /* Silent: A folder that cannot be read keeps its leftovers for the daily housekeeping. */ return }
+  for (const name of names) {
+    if (!STEP_NAME.test(name)) continue
+    const path = join(parent, name)
+    const retired = join(dirname(parent), `perkos-task-cleanup-${randomUUID()}`)
+    try {
+      if (!lstatSync(path).isDirectory()) continue
+      renameSync(path, retired)
+    } catch (error) {
+      journalTempNotRemoved(path, error, { taskId })
+      continue
+    }
+    void removeRunTemp(retired, { taskId })
+  }
+}
+
+/**
+ * The step's folder, made at the first use. While the work folder cannot be used, it throws WorkFolderUnavailable,
+ * also once made: work waits for the disk rather than failing on a folder that went with it.
+ */
 function stepFolder(step: TaskStep): string {
-  if (step.path !== undefined) return step.path
+  if (step.path !== undefined) {
+    workFolder?.assertAvailable()
+    return step.path
+  }
   const parent = step.taskFolder()
+  if (!taskFoldersInUse.has(parent)) removeLeftoverSteps(parent, step.taskId)
   const path = mkdtempSync(join(parent, step.kind[0] + '-'))
   step.path = path
   step.parentFolder = parent
@@ -64,11 +106,10 @@ function stepFolder(step: TaskStep): string {
 /**
  * Run one step of a task with its own temporary folder in the task's folder, removed when the step ends. The folder
  * is only made when the step asks for a temporary folder, so a step that never does needs no work disk. A step
- * of the same task already running is used as it is.
+ * inside another, of the same task too, gets a folder of its own: one never ends while another still uses it.
  * @param removed - called once the step's folder is gone, or right away when the step made none.
  */
 export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFolder: () => string, run: () => Promise<T>, removed?: () => void): Promise<T> {
-  if (currentTaskStep()?.taskId === taskId) return run()
   const step: TaskStep = { taskId, kind, taskFolder, active: true }
   try {
     return await steps.run(step, run)

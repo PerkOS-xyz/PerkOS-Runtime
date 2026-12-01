@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { isTaskTempFolder, WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
-import { currentTaskStep, disks, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, removeTaskTemp, STEP_TMPDIR_MAX, stepTempEnvironment, taskFolderInUse, tempEnvironment, tempRoot, tempRoots, useWorkFolderTemp, withTaskStep } from '../src/main/core/run-temp'
+import { currentTaskStep, disks, outsideTaskStep, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, removeTaskTemp, STEP_TMPDIR_MAX, stepTempEnvironment, taskFolderInUse, tempEnvironment, tempRoot, tempRoots, useWorkFolderTemp, withTaskStep } from '../src/main/core/run-temp'
 
 let root: string
 let data: string
@@ -214,8 +214,11 @@ it('gives each step of a task its own folder in the task\'s folder and removes i
     step = tempRoot()
     expect(dirname(step)).toBe(folder)
     expect(basename(step)).toMatch(/^m-[a-zA-Z0-9]{6}$/)
-    // A step of the same task inside it uses the same folder.
-    await withTaskStep('task-1', 'check', () => storage.taskTmp('task-1'), async () => { expect(tempRoot()).toBe(step) })
+    // A step inside it, of the same task too, gets a folder of its own.
+    await withTaskStep('task-1', 'check', () => storage.taskTmp('task-1'), async () => {
+      expect(dirname(tempRoot())).toBe(folder)
+      expect(tempRoot()).not.toBe(step)
+    })
     expect(taskFolderInUse(folder)).toBe(true)
     expect(await removeTaskTemp(folder, 'task-1')).toBe(false)
     expect(existsSync(step)).toBe(true)
@@ -230,6 +233,71 @@ it('gives each step of a task its own folder in the task\'s folder and removes i
   expect(await removeTaskTemp(folder, 'task-1')).toBe(true)
   expect(existsSync(folder)).toBe(false)
   expect(readdirSync(join(root, WORK_TMP)).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+})
+
+it('never lets a step that ends remove the folder of one it set going, of the same task too', async () => {
+  const storage = new WorkFolder(data)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  let later: Promise<void> | undefined
+  let laterFolder: string | undefined
+  let outer: string | undefined
+  let outside: unknown = 'unset'
+  await withTaskStep('task-1', 'build', () => storage.taskTmp('task-1'), async () => {
+    outer = tempRoot()
+    // A review it sets going without waiting for it.
+    later = withTaskStep('task-1', 'review', () => storage.taskTmp('task-1'), async () => {
+      laterFolder = tempRoot()
+      await held
+      expect(existsSync(laterFolder)).toBe(true)
+    })
+    outsideTaskStep(() => { outside = currentTaskStep() })
+  })
+  expect(outside).toBeUndefined()
+  expect(laterFolder).not.toBe(outer)
+  await expect.poll(() => existsSync(outer!)).toBe(false)
+  expect(existsSync(laterFolder!)).toBe(true)
+  release()
+  await later
+  await expect.poll(() => existsSync(laterFolder!)).toBe(false)
+})
+
+it('removes the step folders a crashed run left in a task\'s folder, but never one a step of this app uses', async () => {
+  const storage = new WorkFolder(data)
+  const folder = storage.taskTmp('task-1')
+  const crashed = join(folder, 'm-AbC123')
+  mkdirSync(join(crashed, 'perkos-merge-4242-XyZ789'), { recursive: true })
+  writeFileSync(join(crashed, 'perkos-merge-4242-XyZ789', 'file'), 'x')
+  writeFileSync(join(folder, 'b-notdir'), 'a file is not a step folder')
+  await withTaskStep('task-1', 'merge', () => storage.taskTmp('task-1'), async () => {
+    const step = tempRoot()
+    expect(existsSync(crashed)).toBe(false)
+    expect(existsSync(join(folder, 'b-notdir'))).toBe(true)
+    // While this step uses the task's folder, another step of the task leaves its folder alone.
+    await withTaskStep('task-1', 'check', () => storage.taskTmp('task-1'), async () => {
+      tempRoot()
+      expect(existsSync(step)).toBe(true)
+    })
+  })
+  await expect.poll(() => readdirSync(join(root, WORK_TMP)).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+})
+
+it('waits for the work disk when it goes in the middle of a step', async () => {
+  const storage = new WorkFolder(data)
+  const chosen = join(root, 'other disk')
+  mkdirSync(chosen)
+  storage.select(chosen)
+  useWorkFolderTemp(storage)
+  try {
+    await withTaskStep('task-1', 'merge', () => storage.taskTmp('task-1'), async () => {
+      expect(dirname(dirname(tempRoot()))).toBe(join(chosen, WORK_TMP))
+      renameSync(chosen, join(root, 'disconnected'))
+      expect(() => tempRoot()).toThrow(WorkFolderUnavailable)
+      await expect(makeMergeTemp('perkos-merge-peer-')).rejects.toThrow(WorkFolderUnavailable)
+      expect(stepTempEnvironment()).toBeUndefined()
+    })
+    expect(existsSync(chosen)).toBe(false)
+  } finally { releaseWorkFolderTemp(storage) }
 })
 
 it('never removes an unmarked or linked folder as a task\'s, nor one on a disk that is not the chosen one', async () => {
