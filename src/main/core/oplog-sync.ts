@@ -104,7 +104,7 @@ export function markersFrom(ctx: Context, nodeId: string, scope: string): Marker
 /** Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. */
 export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
   const project = scopeProject(scope)
-  if (project === undefined || ctx.projects.lender?.(project) !== nodeId) return false
+  if (project === undefined || ctx.get('projects')?.lender?.(project) !== nodeId) return false
   const grant = linkGrants.get(ctx.root)?.(nodeId)
   return grant !== undefined && fullShare(grant)
 }

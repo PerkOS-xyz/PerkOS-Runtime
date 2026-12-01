@@ -1,5 +1,5 @@
 import { Home } from '../src/main/core/home'
-import { approvePending, linkComputers } from './link-fixture'
+import { approvePending, legacyComputer, linkComputers } from './link-fixture'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -39,7 +39,8 @@ import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
 
 const folders: string[] = []
-const machines: Array<{ ctx: Context; remote?: RemoteAccess }> = []
+interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
+const machines: Machine[] = []
 afterEach(async () => {
   for (const each of machines.splice(0)) {
     await each.remote?.dispose()
@@ -86,7 +87,7 @@ it('queues a send-back for an away owner, reuses its request ID and reports a re
   const studio = await machine(true)
   await studio.ctx.plugin(Log, { dataDir: folders.at(-1)! })
   studio.ctx.nodes.rename('Mac Studio')
-  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const owner = await linkForSync(laptop, studio)
   const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Queued changes' })
   laptop.ctx.projects.adopt({ id: project.id, name: project.name })
   const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
@@ -134,7 +135,7 @@ it('queues a send-back for an away owner, reuses its request ID and reports a re
 it('reports a busy send-back as queued and survives a disconnect before its reply', async () => {
   const laptop = await machine()
   const studio = await machine(true)
-  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const owner = await linkForSync(laptop, studio)
   const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Busy owner' })
   laptop.ctx.projects.adopt({ id: project.id, name: project.name })
   const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Repair the task', ownerNode: owner.id })
@@ -323,7 +324,7 @@ it('reports a queued start for an undispatched task and a held start for a prere
 it('reports the start state from the linked computer that owns the task', async () => {
   const laptop = await machine()
   const studio = await machine(true)
-  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const owner = await linkForSync(laptop, studio)
   const project = projectWithCheckout(studio.ctx, folders.at(-1)!, { orgId: studio.ctx.orgs.active(), name: 'Linked checkout' })
   laptop.ctx.projects.adopt({ id: project.id, name: project.name })
   const builder = studio.ctx.bots.create({ ...agent, name: 'Builder' })
@@ -656,7 +657,7 @@ it('changes the proposed reviewer’s model and runtime in place', async () => {
 it('adds the reviewer in the linked computer’s business, once even if the question is pressed twice', async () => {
   const studio = await machine(true)
   const laptop = await machine()
-  const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const node = await linkForSync(laptop, studio)
   await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'), { timeout: 3000 })
   const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Reviews' })
   laptop.ctx.projects.adopt({ id: project.id, name: project.name })
@@ -685,7 +686,7 @@ const fake: BotRuntime = {
 }
 
 
-async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
+async function machine(serve = false): Promise<Machine> {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lead-'))
   folders.push(dataDir)
   const ctx = new Context()
@@ -706,13 +707,20 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
   ctx.effect(() => ctx.runtimes.add(fake))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
   if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
-  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: await freePort() }
+  const made: Machine = { ctx, dataDir, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
   }
   machines.push(made)
   return made
+}
+
+function linkForSync(receiver: Machine, source: Machine) {
+  const { id, name } = source.ctx.nodes.self()
+  legacyComputer(receiver.dataDir, name, id)
+  receiver.remote ??= new RemoteAccess(receiver.ctx, { dataDir: receiver.dataDir, webRoot: receiver.dataDir, port: receiver.port })
+  return linkComputers(receiver.ctx.nodes, source.remote!)
 }
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
@@ -1013,7 +1021,7 @@ describe('the lead of a project', () => {
   it('has the lead plan when another computer asks for a plan and can reach it', async () => {
     const studio = await machine(true)
     const laptop = await machine()
-    const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
+    const node = await linkForSync(laptop, studio)
     for (let i = 0; i < 200 && laptop.ctx.nodes.list()[0]?.state !== 'online'; i++) await new Promise(resolve => setTimeout(resolve, 15))
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Cafe site' })
     studio.ctx.projects.adopt({ id: project.id, name: project.name })

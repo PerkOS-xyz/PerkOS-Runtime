@@ -1,4 +1,4 @@
-import { linkComputers } from './link-fixture'
+import { legacyComputer, linkComputers } from './link-fixture'
 import { callTool } from '../src/coordinator/tools'
 import type { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
@@ -409,16 +409,21 @@ it.each([40_000, 70 * 1024])('relays a %i-character review and verdict A â†’ B â
   await c.roster.announce()
   reviewer(b, 'Hermes reviewer', 'hermes')
   b.projects.adopt(project); c.projects.adopt(project)
-  const serve = async (ctx: Context): Promise<RemoteAccess> => {
+  const remoteFor = async (ctx: Context): Promise<RemoteAccess> => {
     const dir = machines.find(item => item.ctx === ctx)!.dir
     const remote = new RemoteAccess(ctx, { dataDir: dir, webRoot: join(dir, 'web'), port: await freePort() })
-    await remote.enable()
     ctx.effect(() => () => remote.dispose())
     return remote
   }
-  const relay = await serve(b)
-  await linkComputers(a.nodes, relay)
-  await linkComputers(c.nodes, relay)
+  const relay = await remoteFor(b)
+  await relay.enable()
+  const { id, name } = b.nodes.self()
+  for (const ctx of [a, c]) {
+    const dir = machines.find(item => item.ctx === ctx)!.dir
+    legacyComputer(dir, name, id)
+    await remoteFor(ctx)
+    await linkComputers(ctx.nodes, relay)
+  }
   for (const ctx of [a, b, c]) await ctx.plugin(OplogSync)
   // The computer in the middle sees one that connects to it a few milliseconds before that one's own link is
   // open. Each computer waits for its own link before it calls through it.
