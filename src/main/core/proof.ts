@@ -555,9 +555,9 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         if (!failedFiles.own.length && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           const diagnosticStarted = performance.now()
+          // Silent: the suite failure is still valid when the isolated runner cannot start.
           const retry = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: diagnostic ? Math.min(timeoutMs, 60_000) : timeoutMs, env, ...(signal === undefined ? {} : { signal }) }).catch(() => {
             signal?.throwIfAborted()
-            // The suite failure is still valid when the isolated runner cannot start.
             return undefined
           })
           const passed = retry?.code === 0 && !retry.timedOut
