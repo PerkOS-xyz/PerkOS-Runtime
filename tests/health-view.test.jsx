@@ -27,6 +27,17 @@ it('says nothing keeps failing when nothing does', () => {
   expect(markup).toContain('>Fine</span>')
 })
 
+it.each([['warning', 'warn'], ['critical', 'off']])('shows a %s disk alert on the affected computer', (level, marker) => {
+  const text = 'Mac mini is low on disk space. PerkOS files use 12.0 GB.'
+  const container = document.createElement('div')
+  container.innerHTML = renderToStaticMarkup(<HealthView report={{
+    computers: [laptop, { ...mini, disk: { nodeId: mini.nodeId, level, text } }], problems: [],
+  }} />)
+  const row = container.querySelector(`.health-computers li[data-level="${marker}"]`)
+  expect(row.textContent).toContain(text)
+  expect(row.textContent).toContain('1 problem now')
+})
+
 it('shows each computer and what to do about what still fails', () => {
   const markup = renderToStaticMarkup(<HealthView report={{ computers: [laptop, mini, studio], problems: [problem, { ...problem, id: 'b', nodeId: 'laptop', computer: 'PerkOS', text: 'Reviews on PerkOS kept failing because Grok read as signed out.', over: true }] }} />)
   expect(markup).toContain('1 thing keeps failing. What to do is below.')
