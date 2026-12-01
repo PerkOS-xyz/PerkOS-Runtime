@@ -3,6 +3,7 @@ import type { BuilderHold } from '../../../shared/contract'
 export function builderHoldLine(hold: BuilderHold | undefined, limit: number | null): string | undefined {
   if (hold?.kind === 'installing') return 'Installing an update'
   if (limit !== 0 || hold === undefined) return undefined
+  if (hold.kind === 'work-folder') return hold.reason
   if (hold.kind === 'limit') return `Builder limit set to ${hold.limit}`
   if (hold.kind === 'load') return `Waiting for room: load ${Math.round(hold.load)} on ${hold.cores} cores (last minute)`
   if (hold.kind === 'memory') return `Waiting for room: ${Math.round(hold.freePercent)}% memory free`

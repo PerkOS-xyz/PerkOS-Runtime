@@ -15,6 +15,8 @@ export interface CheckTurn {
   phase?: CheckPhase
   /** Deferred retries wait for all running and ordinary queued checks to finish. */
   whenIdle?: boolean
+  /** A disconnected work disk keeps the check queued until the computer can use it again. */
+  canStart?: () => boolean
   signal?: AbortSignal
   waiting?: (code: string) => void
   ready?: () => void
@@ -125,6 +127,10 @@ export class CheckLine {
   /** Change how many checks run at once: waiting checks take a slot this opens at once. */
   choose(setting: CheckSlotSetting): void {
     this.setting = setting
+    this.recheck()
+  }
+
+  recheck(): void {
     this.pump()
     this.tell()
   }
@@ -217,13 +223,14 @@ export class CheckLine {
       if (this.active.length >= slots) break
       const workers = this.workers(Math.max(1, this.machine.cores()), this.active)
       if (workers === 0) break
-      let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge')
-      if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && !this.holdBuilders)
+      const ready = (entry: Entry): boolean => entry.turn.canStart?.() !== false
+      let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge' && ready(entry))
+      if (index === -1 && !this.holdBuilders) index = this.pending.findIndex(entry => !entry.turn.whenIdle && ready(entry))
       if (index === -1) {
         if (this.active.length > 0) break
         // A held builder cannot make progress. Let queued merge retries finish
         // so their merge operations can release the update drain.
-        index = this.pending.findIndex(entry => !this.holdBuilders || entry.turn.kind === 'merge')
+        index = this.pending.findIndex(entry => (!this.holdBuilders || entry.turn.kind === 'merge') && ready(entry))
         if (index === -1) break
       }
       const entry = this.pending.splice(index, 1)[0]!

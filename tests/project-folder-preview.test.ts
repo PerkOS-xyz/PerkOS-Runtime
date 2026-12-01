@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { previewNewProjectFolder, projectDestination } from '../src/main/core/project-folder-preview'
+import { WorkFolder } from '../src/main/core/work-folder'
 
 const disk = vi.hoisted(() => ({ devices: new Map<string, bigint>(), available: new Map<string, bigint>() }))
 vi.mock('node:fs', async importOriginal => {
@@ -108,6 +109,20 @@ describe('target folder inspection', () => {
     expect(await preview()).toEqual({
       status: 'blocked', reason: 'space', destination,
       volumes: [{ kind: 'worktrees', path: project, availableBytes: 16 * 1024, requiredBytes: 1024 ** 3 }],
+    })
+  })
+
+  it('checks the selected work disk before offering to clone a project', async () => {
+    const selected = join(root, 'external')
+    mkdirSync(selected)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(selected)
+    disk.devices.set(home, 1n)
+    disk.devices.set(selected, 2n)
+    disk.available.set(selected, 32n)
+    expect(await previewNewProjectFolder(scope, undefined, data, check, workFolder)).toEqual({
+      status: 'blocked', reason: 'space', destination,
+      volumes: [{ kind: 'worktrees', path: selected, availableBytes: 32 * 1024, requiredBytes: 1024 ** 3 }],
     })
   })
 

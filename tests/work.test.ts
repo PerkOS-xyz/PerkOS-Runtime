@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -48,6 +48,7 @@ import { Desks } from '../src/main/plugins/desks'
 import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
+import { WORK_FOLDER_WAIT } from '../src/main/core/work-folder'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -135,6 +136,54 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('changes the work folder while idle and resumes a held build when its disk returns', async () => {
+  const ctx = await core()
+  const disk = join(temp, 'External disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  let builds = 0
+  let release!: () => void
+  const running = new Promise<void>(resolve => { release = resolve })
+  reply = async function* () {
+    if (++builds === 1) await running
+    yield 'Finished.'
+  }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Already working')
+    ctx.work.start(first.id)
+    await until(() => builds === 1)
+    const firstPath = ctx.projects.task(first.id)?.worktree
+    expect(firstPath).toBe(join(temp, 'data-worktrees', first.projectId, first.id))
+    expect(() => ctx.work.setWorkFolder(disk)).toThrow('work to finish')
+    release()
+    await until(() => ctx.work.states().length === 0)
+    ctx.work.setWorkFolder(disk)
+    expect(await ctx.work.mergeCheckComputer(first.projectId, false)).toMatchObject({ id: ctx.nodes.self().id })
+
+    renameSync(disk, parked)
+    mkdirSync(disk)
+    const second = task('Wait for its disk')
+    ctx.work.start(second.id)
+    await until(() => ctx.work.states().some(run => run.taskId === second.id && run.activity === WORK_FOLDER_WAIT))
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 1, limit: 0, hold: { kind: 'work-folder' } })
+    expect(ctx.projects.task(second.id)?.worktree).toBeUndefined()
+    expect(builds).toBe(1)
+    expect(await ctx.work.mergeCheckComputer(second.projectId, false)).toBeUndefined()
+    expect(existsSync(join(disk, 'data-worktrees'))).toBe(false)
+
+    rmSync(disk, { recursive: true })
+    renameSync(parked, disk)
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+    expect(ctx.projects.task(second.id)?.worktree).toBe(join(disk, 'data-worktrees', second.projectId, second.id))
+    expect(ctx.projects.task(first.id)?.worktree).toBe(firstPath)
+    expect(builds).toBe(2)
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
 
 it('writes the owner lease on start and renews it every minute until the task stops', async () => {
   const ctx = await core()

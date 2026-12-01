@@ -17,6 +17,24 @@ function lineOf(setting: CheckLine['setting'], cores = 12, load = 0) {
   return line
 }
 
+it('keeps a merge check queued if its disk disconnects while a slot is occupied', async () => {
+  const line = lineOf(1), active = latch()
+  let connected = true
+  const first = line.run({ code: 'A' }, () => active.promise)
+  const run = vi.fn(async () => {})
+  const queued = line.run({ code: 'B', kind: 'merge', canStart: () => connected }, run)
+  connected = false
+  active.release()
+  await first
+  expect(line.running).toBe(0)
+  expect(line.depth).toBe(1)
+  expect(run).not.toHaveBeenCalled()
+  connected = true
+  line.recheck()
+  await queued
+  expect(run).toHaveBeenCalledOnce()
+})
+
 it('runs in request order and updates the task blocking each waiting card', async () => {
   const line = lineOf(1), first = latch(), second = latch()
   const order: string[] = [], waiting = vi.fn()

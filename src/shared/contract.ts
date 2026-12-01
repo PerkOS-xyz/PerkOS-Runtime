@@ -44,6 +44,7 @@ export type BuilderHold =
   | { kind: 'load'; load: number; cores: number }
   | { kind: 'memory'; freePercent: number }
   | { kind: 'merge' }
+  | { kind: 'work-folder'; reason: string }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
 
@@ -55,6 +56,21 @@ export interface BuilderStatus {
   queued: number
   setting?: BuilderLimit
   hold?: BuilderHold
+}
+
+export interface WorkDisk {
+  path: string
+  name: string
+  internal: boolean
+  freeBytes: number
+  totalBytes: number
+}
+
+export interface WorkFolderStatus {
+  path: string
+  defaultPath: string
+  available: boolean
+  disks: WorkDisk[]
 }
 
 /**
@@ -2395,6 +2411,8 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    workFolder(): Promise<WorkFolderStatus>
+    chooseWorkFolder(disk: string | null): Promise<WorkFolderStatus>
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
