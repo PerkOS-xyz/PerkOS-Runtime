@@ -241,12 +241,13 @@ it.each([
   { state: 'offline', minutesAgo: 6, approvalBy: 'person', bypass: true },
   { state: 'offline', minutesAgo: 6, approvalBy: 'reviewer', bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: cooling, bypass: true },
-  { state: 'online', minutesAgo: 4, approvalBy: 'person', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 4, approvalBy: 'person', notice: cooling, bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'person', notice: 'Running merge checks', bypass: false },
   { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: cooling, bypass: true },
-  { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: 4, approvalBy: 'reviewer', notice: cooling, bypass: true },
   { state: 'online', minutesAgo: 6, approvalBy: 'reviewer', notice: 'Running merge checks', bypass: false },
-  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: false },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: cooling, bypass: true },
+  { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: 'Waiting for checks on TASK-845', bypass: true },
   { state: 'online', minutesAgo: undefined, approvalBy: 'reviewer', notice: NOTHING_TO_MERGE, bypass: true },
 ] as const)('queues by approval after a turn timeout ($state, $minutesAgo minutes ago, $approvalBy approval, $notice)', async (row) => {
   const { state, minutesAgo, approvalBy, bypass } = row

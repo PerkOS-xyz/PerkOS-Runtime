@@ -268,7 +268,7 @@ it('expires an idle turn, releases its shared lease and journals both transition
       started()
       return new Promise<void>(() => {})
     }, { prepare: async () => ({ computer: 'Workshop', limitMs: 15 * 60_000 }) })
-    const rejected = expect(result).rejects.toThrow(/exceeded the project merge turn limit/)
+    const rejected = expect(result).rejects.toThrow(/Waiting for the project merge turn again after releasing it.*Waiting for merge preparation/)
     await vi.advanceTimersByTimeAsync(4 * 60_000)
     expect(started).toHaveBeenCalledOnce()
     progress?.()

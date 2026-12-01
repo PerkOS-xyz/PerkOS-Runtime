@@ -15,7 +15,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { builderIdleText, explainBuilderIdle, freeBuilderSlots, type BuilderIdleComputer, type BuilderIdleReason } from '../../shared/builder-idle'
 import { buildStatus, formatBuildVersion, latestKnownBuild, updateWaitLine, waitingBuildLine } from '../../shared/build-version'
 import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } from '../../shared/chats'
-import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
+import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, MergeStall, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import { deskSparky } from '../../shared/desks'
 import { statedWaitReason } from '../../shared/file-waits'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
@@ -34,7 +34,7 @@ import { personOnlySettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, REPLACED_PROPOSAL, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
-import { activeMergeStalls } from '../merge-stall'
+import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
@@ -2697,7 +2697,7 @@ export class SparkyDesk extends Service {
         : this.ctx.nodes.knownBots(nodeId)?.find(bot => bot.id === id)?.name,
       here: this.ctx.get('nodes')?.self().name ?? computerName(),
       now,
-      mergeStall: activeMergeStalls(this.ctx).get(project.id),
+      mergeStall: this.mergeStall(project.id, tasks, now),
       ...(details?.since === undefined ? {} : { since: details.since }),
       ...(details?.freeComputers === undefined ? {} : { freeComputers: details.freeComputers }),
       ...(details?.complete || groups === undefined ? {} : { groups }),
@@ -2715,6 +2715,14 @@ export class SparkyDesk extends Service {
         },
       }),
     }), computers: [...byId.values()], ...(localUpdate === undefined ? {} : { localUpdate }) }
+  }
+
+  /**
+   * The project's stalled merge line: the window's alert, or else read from the board, so Sparky names it and the
+   * task holding the turn on a computer with no window too.
+   */
+  private mergeStall(projectId: string, tasks: readonly Task[], now: number): MergeStall | undefined {
+    return activeMergeStalls(this.ctx).get(projectId) ?? mergeStallForBoard(tasks, now)
   }
 
   private messages(projectId: string): CoordinationMessage[] {

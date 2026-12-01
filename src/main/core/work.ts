@@ -23,8 +23,8 @@ import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { buildContext, contextSize, journalTrim, modelWindow, type ContextPart, type ContextTrim } from './context-budget'
 import { postReviewEscalation, readRethink } from './coordinator'
 import { recordSizeRepair } from './repair'
-import { checkLine } from './check-line'
-import { MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnBudget, type MergeTurnHolder, type MergeTurnStore } from './merge-turn'
+import { checkLine, type CheckSlot } from './check-line'
+import { isMergeTurnDeferred, MERGE_CHECK_LINE_NOTICE, MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_MEMORY_NOTICE, MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnDeferred, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnHolder, type MergeTurnStore, type RunReservedMergeCheck } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
 import { waitingForTask } from '../../shared/tasks'
@@ -542,8 +542,7 @@ const REVIEW_RESUME_MS = 20 * 60_000
 /** How long a computer waits for its copy of a task to match a review record before it cancels the review. */
 const REVIEW_COPY_WAIT_MS = 60_000
 const MERGE_OFFLINE_GRACE_MS = 5 * 60_000
-const MERGE_COOLING_GRACE_MS = 5 * 60_000
-const MERGE_COOLING_NOTICE = 'Waiting for the project merge turn while a computer cools.'
+const mergeTurnRetries = (notice: string | undefined) => isMergeTurnRetry(notice) || isMergeTurnDeferred(notice)
 const UNTOUCHED_RETRY_SUFFIX = '. Retrying in 10 minutes.'
 const BROKEN_MAIN_NOTICE = 'merge-untouched-tests'
 const TASK_OWNERSHIP_LOST = new Error('This computer lost the task.')
@@ -640,6 +639,7 @@ export class Work extends Service {
       for (const merges of this.mergeCheckStops.values()) for (const merge of merges) merge.abort()
       this.mergeCheckStops.clear()
       for (const job of this.peerMergeJobs.values()) job.stop.abort()
+      for (const reservation of this.peerMergeReservations.values()) reservation.release()
       for (const check of this.freshChecks.values()) check.abort()
       this.baseCheckStop.abort()
     })
@@ -1451,16 +1451,55 @@ export class Work extends Service {
     this.reviewerTimers.add(timer)
   }
 
-  private readonly peerMergeJobs = new Map<string, { stop: AbortController; result: PeerCheckResult }>()
+  private readonly peerMergeJobs = new Map<string, { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number }>()
+  private readonly peerMergeReservations = new Map<string, {
+    taskId: string; runCheck: RunReservedMergeCheck; refresh: () => void; started: () => void; release: () => void
+  }>()
   private readonly mergeCheckTimes = new Map<string, { at: number; time: Promise<number | undefined> }>()
   private get peerMergeRunning(): boolean {
     return [...this.peerMergeJobs.values()].some(job => job.result === 'running')
   }
 
+  /** Why this computer cannot run a merge check now: low disk space, heat or memory pressure. */
+  private mergePressure(): string | undefined {
+    const disk = this.diskHold
+    if (disk !== undefined) return `${MERGE_DISK_NOTICE} ${disk}.`
+    if (this.gone()) return undefined
+    const load = this.ctx?.get?.('nodeLoad')
+    if (load?.thermalPressure) return MERGE_COOLING_NOTICE
+    if (load?.pressure || load?.read?.().memoryPressure) return MERGE_MEMORY_NOTICE
+  }
+
+  private mergeCheckWait(): string {
+    const code = checkLine.runningCodes()[0]
+    return `${MERGE_CHECK_LINE_NOTICE} on ${this.ctx.nodes.self().name}${code ? ` (waiting for checks on ${code})` : ''}.`
+  }
+
+  private async reserveMergeCheck(code: string, signal: AbortSignal, whenIdle: boolean): Promise<{ runCheck: RunReservedMergeCheck; releaseCheckSlot: () => void } | undefined> {
+    let releaseCheckSlot!: () => void
+    const done = new Promise<void>(resolve => { releaseCheckSlot = resolve })
+    return new Promise((resolve, reject) => {
+      void checkLine.run({
+        code, kind: 'merge', signal, whenIdle, canStart: () => this.workFolderReady(),
+        waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
+      }, async slot => {
+        let running: Promise<unknown> | undefined
+        const runCheck = <T>(checks: (slot: CheckSlot) => Promise<T>) => {
+          const result = checks(slot)
+          running = result
+          return result
+        }
+        resolve({ runCheck, releaseCheckSlot })
+        await done
+        await running?.catch(() => undefined) // Silent: the check caller handles its own error. Keep the slot through cleanup.
+      }).catch(error => error instanceof MergeTurnDeferred ? resolve(undefined) : reject(error))
+    })
+  }
+
   private freeForMergeChecks(remote: boolean): number | undefined {
     if (this.gone() || this.diskHold !== undefined || !this.workFolderReady()) return undefined
     const nodeLoad = this.ctx?.get?.('nodeLoad')
-    if (nodeLoad?.thermalPressure) return undefined
+    if (this.mergePressure() || checkLine.running >= checkLine.slots() || checkLine.depth) return undefined
     const load = nodeLoad?.read()
     const work = this.load()
     if (this.braked() || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.holdingStarts
@@ -1499,27 +1538,71 @@ export class Work extends Service {
     return { id, name, cpuBusy, buildSuite: true, ...(typicalMs === undefined ? {} : { typicalMs }) }
   }
 
+  private async reservePeerMerge(key: string, taskId: string, expiresAt: number): Promise<'running' | undefined> {
+    const remaining = expiresAt - Date.now()
+    if (remaining <= 0 || remaining > MAX_CHECK_MINUTES * 60_000 || this.freeForMergeChecks(true) === undefined) return
+    const signal = AbortSignal.timeout(Math.min(remaining, MERGE_TURN_POLL_MS))
+    const reservation = await this.reserveMergeCheck(this.ctx.projects.task(taskId)?.code ?? taskId, signal, false)
+    if (!reservation) return
+    if (signal.aborted || this.mergePressure()) {
+      reservation.releaseCheckSlot()
+      return
+    }
+    const release = () => {
+      clearTimeout(timer)
+      this.peerMergeReservations.delete(key)
+      reservation.releaseCheckSlot()
+    }
+    // Free a reservation if its caller disappears before sending the check input.
+    const timer = setTimeout(release, 3 * MERGE_TURN_POLL_MS)
+    timer.unref()
+    this.peerMergeReservations.set(key, {
+      taskId, runCheck: reservation.runCheck, release, started: () => clearTimeout(timer),
+      refresh: () => { if (Date.now() < expiresAt) timer.refresh(); else release() },
+    })
+    return 'running'
+  }
+
   /** Start a bounded job, or read its result without keeping the linked-computer RPC open. */
-  peerMergeCheck(peer: string, taskId: string, token: string, expiresAt: number, input?: MergeCheckInput): PeerCheckResult | undefined {
+  peerMergeCheck(peer: string, taskId: string, token: string, expiresAt: number, input?: MergeCheckInput): PeerCheckResult | { progress: number } | Promise<'running' | undefined> | undefined {
     const key = JSON.stringify([peer, token])
     const existing = this.peerMergeJobs.get(key)
     if (existing) {
-      if (!input && expiresAt === 0) existing.stop.abort()
-      return existing.result
+      if (!input && (expiresAt === 0 || (existing.merge && existing.result === 'running' && this.mergePressure()))) {
+        existing.stop.abort()
+        return undefined
+      }
+      return existing.result === 'running' && existing.progress !== undefined ? { progress: existing.progress } : existing.result
+    }
+    const reserved = this.peerMergeReservations?.get(key)
+    if (reserved?.taskId === taskId && !input) {
+      if (expiresAt !== 0 && !this.mergePressure()) {
+        reserved.refresh()
+        return this.peerMergeReservations.has(key) ? 'running' : undefined
+      }
+      reserved.release()
+      return undefined
     }
     const task = this.ctx.projects.task(taskId)
     const project = task && this.ctx.projects.project(task.projectId)
-    if (!input || !task?.pushRepo || !project?.folder || input.full !== (project.access === 'full')) return undefined
+    if (!task?.pushRepo || !project?.folder) return undefined
+    // Negative expiry with no check input reserves a slot before the caller claims the project turn.
+    if (!input) return expiresAt < 0 && peerMayCheck(task, peer, project.merger?.nodeId)
+      ? this.reservePeerMerge(key, taskId, -expiresAt) : undefined
+    if (input.full !== (project.access === 'full')) return undefined
     const suite = input.buildSuite
     if (suite ? task.ownerNode !== peer || task.status !== 'In progress' || task.attempt?.runId !== suite.runId
       : !peerMayCheck(task, peer, project.merger?.nodeId) || task.approvedHead !== (input.heads?.[0] ?? input.head)) return undefined
-    if (this.freeForMergeChecks(true) === undefined) return undefined
+    if (reserved ? reserved.taskId !== taskId || suite || this.mergePressure() : this.freeForMergeChecks(true) === undefined) return undefined
     const minutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
     const remaining = Math.min(expiresAt - Date.now(), (suite ? MAX_CHECK_MINUTES + 5 : minutes) * 60_000)
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(remaining)])
-    const job: { stop: AbortController; result: PeerCheckResult } = { stop, result: 'running' }
+    const job: { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number } = {
+      stop, result: 'running', merge: !suite, ...(reserved && { progress: 0 }),
+    }
+    reserved?.started()
     this.peerMergeJobs.set(key, job)
     this.refreshKeepAwake?.()
     const run = async () => {
@@ -1533,31 +1616,41 @@ export class Work extends Service {
         }, buildSuiteMinutes(typicalMs, minutes))
       }
       const mergeAttemptId = typeof input.mergeAttemptId === 'string' && /^[a-f0-9-]{36}$/.test(input.mergeAttemptId) ? input.mergeAttemptId : token
-      return checkPeerMerge(project, task, input, { code: task.code ?? task.id, kind: 'merge', signal, log: this.ctx.get('log'), fields: { ...mergeJournal(task), mergeAttemptId },
-        canStart: () => this.workFolderReady() }, this.checkCache)
+      return checkPeerMerge(project, task, input, {
+        code: task.code ?? task.id, kind: 'merge', signal, log: this.ctx.get('log'), fields: { ...mergeJournal(task), mergeAttemptId },
+        canStart: () => this.workFolderReady(),
+        waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
+        ready: () => { if (this.mergePressure()) stop.abort() },
+      }, this.checkCache, reserved?.runCheck, reserved && (() => { job.progress = (job.progress ?? 0) + 1 }))
     }
     void run().then(result => { job.result = typeof result === 'object' ? result : result ? 'passed' : 'failed' }, () => { job.result = 'failed' }).finally(() => {
+      reserved?.release()
       this.workFinished()
       setTimeout(() => this.peerMergeJobs.delete(key), 60_000).unref()
     })
     return job.result
   }
 
-  private async runPeerMergeCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, expiresAt: number, signal: AbortSignal): Promise<boolean> {
-    return await this.runPeerCheck(computer, task, input, expiresAt, signal) === 'passed'
+  private async runPeerMergeCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, expiresAt: number, signal: AbortSignal, token?: string, progress?: () => void): Promise<boolean> {
+    return await this.runPeerCheck(computer, task, input, expiresAt, signal, token, progress) === 'passed'
   }
 
-  private async runPeerCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, expiresAt: number, signal: AbortSignal): Promise<unknown> {
-    const token = randomUUID()
+  private async runPeerCheck(computer: MergeCheckComputer, task: Task, input: MergeCheckInput, expiresAt: number, signal: AbortSignal, token: string = randomUUID(), progress?: () => void): Promise<unknown> {
     const call = (expiresAt: number, request?: MergeCheckInput) => this.ctx.nodes.call(
       computer.id, 'tasks.peerMergeCheck', [task.id, token, expiresAt, request], BY_ITSELF)
     try {
       let result = await untilStopped(call(expiresAt, input), signal)
-      while (result === 'running') {
+      let observed = 0
+      for (;;) {
+        const count = field(result, 'progress')
+        if (result !== 'running' && typeof count !== 'number') return result
+        if (typeof count === 'number' && count > observed) {
+          observed = count
+          progress?.()
+        }
         await delay(1_000, undefined, { signal })
         result = await untilStopped(call(expiresAt), signal)
       }
-      return result
     } catch {
       // Silent: a failed peer check falls back to the local runner if the merge is still active.
     } finally {
@@ -1660,7 +1753,6 @@ export class Work extends Service {
     let firstRepairs = this.repairsMain(task)
     const now = Date.now()
     const offlineBefore = now - MERGE_OFFLINE_GRACE_MS
-    let noticeAt: Map<string, string> | undefined
     let nodes: ReturnType<typeof this.ctx.nodes.list> | undefined
     for (const other of this.ctx.projects.board(task.projectId)) {
       if (other.id === task.id || !this.inApprovalLine(other)) continue
@@ -1675,12 +1767,9 @@ export class Work extends Service {
           const computer = (nodes ??= this.ctx.nodes.list()).find(node => node.id === computerId)
           if (computer?.state === 'offline' && computer.lastSeenAt !== undefined && computer.lastSeenAt < offlineBefore) continue
         }
-        if (other.approvalBy === 'person' && card?.reason === MERGE_COOLING_NOTICE) {
-          if (now - this.mergeCardReasonSince(other) > MERGE_COOLING_GRACE_MS) continue
-        } else if (other.reviewNotice === MERGE_COOLING_NOTICE) {
-          noticeAt ??= this.ctx.oplog.changedAt(projectScope(task.projectId), TASK, 'reviewNotice')
-          if (now - Date.parse(noticeAt.get(other.id) ?? '') > MERGE_COOLING_GRACE_MS) continue
-        }
+        const notice = (other.approvalBy === 'person' && card?.reason) || other.reviewNotice
+        if (notice === MERGE_COOLING_NOTICE || notice === MERGE_MEMORY_NOTICE || notice?.startsWith(MERGE_CHECK_LINE_NOTICE)
+          || notice?.startsWith(MERGE_DISK_NOTICE) || notice?.startsWith('Waiting for checks on ') || isMergeTurnDeferred(notice)) continue
         if (remote && other.pr && remotePullRequestEnded?.(other.pr)) continue
         first = other
         firstAt = at
@@ -1705,12 +1794,7 @@ export class Work extends Service {
     this.mergeCheckStops.set(task.id, controllers)
     this.refreshKeepAwake?.()
     let computer: MergeCheckComputer | undefined
-    let budget: MergeTurnBudget | undefined
-    const localHold = (): string | undefined => {
-      const disk = this.diskHold
-      if (disk !== undefined) return `Waiting for the project merge turn due to low disk space. ${disk}.`
-      if (!this.gone() && this.ctx?.get?.('nodeLoad')?.thermalPressure) return MERGE_COOLING_NOTICE
-    }
+    let peerToken: string | undefined
     const remotePullRequests = new Map<string, { ended: boolean; retryAt: number; pending: Promise<void> }>()
     const remotePullRequestEnded = (url: string): boolean => {
       const last = remotePullRequests.get(url)
@@ -1742,18 +1826,18 @@ export class Work extends Service {
       const current = this.ctx.projects.task(task.id)
       if (current?.checksWithout !== undefined && this.ctx.projects.owns(current)) this.ctx.projects.record(task.id, { checksWithout: null })
     }
-    const chooseComputer = async (signal: AbortSignal) => {
+    const chooseComputer = async (signal: AbortSignal, unavailable = new Set<string>()) => {
       const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
       const self = this.ctx.nodes.self()
       const current = this.ctx.projects.task(task.id) ?? task
       const project = this.ctx.projects.project(task.projectId)
       const peers = peerMayCheck(current, self.id, project?.merger?.nodeId)
-        ? this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id) : []
+        ? this.ctx.nodes.list().filter(node => node.state === 'online' && !unavailable.has(node.id)).map(node => node.id) : []
       return findCheckComputer(untilStopped(this.mergeCheckComputer(task.projectId, false), probe), peers, id =>
         untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
     }
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
-      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string,
+      run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string, whenIdle = false,
     ): Promise<Result> => {
       const startedAt = performance.now()
       const taskCode = task.code ?? task.id
@@ -1775,6 +1859,8 @@ export class Work extends Service {
       const queueStop = approvedAt === undefined
         ? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)]) : controller.signal
       let lastNotice: string | undefined
+      let capacityWait: string | undefined
+      const unavailable = new Set<string>()
       const showWaiting = (notice: string) => {
         park()
         if (notice !== lastNotice) {
@@ -1814,7 +1900,7 @@ export class Work extends Service {
         try {
           const self = this.ctx.nodes.self()
           return await withMergeTurn(store, controller.signal, validate, notice =>
-            showWaiting(computer === undefined ? localHold() ?? notice : notice),
+            showWaiting(capacityWait ?? (computer === undefined ? this.mergePressure() : undefined) ?? notice),
             (event, data) => this.ctx.get('log')?.write('info', event, { ...fields, mergeAttemptId, data: { ...data } }), runChecks, {
               startedAt, probing: park,
               acquired: (started, expiresAt) => {
@@ -1822,7 +1908,7 @@ export class Work extends Service {
                 localHolder = { code: taskCode, startedAt: started }
                 this.mergeLineHolder.set(task.projectId, localHolder)
                 this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, {
-                  mergeTurn: { startedAt: started, expiresAt, computer: self.name },
+                  mergeTurn: { startedAt: started, expiresAt, computer: computer?.name ?? self.name },
                 })
               },
               released: () => {
@@ -1830,22 +1916,72 @@ export class Work extends Service {
                   && this.ctx.projects.task(task.id)?.mergeTurn?.startedAt === localHolder.startedAt) {
                   this.ctx.oplog.write(projectScope(task.projectId), TASK, task.id, { mergeTurn: null })
                 }
+                if (this.mergeLineHolder.get(task.projectId) === localHolder) this.mergeLineHolder.delete(task.projectId)
               },
               waitingHolder,
               prepare: async signal => {
+                peerToken = undefined
                 const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
                 const project = this.ctx.projects.project(task.projectId)
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
-                computer = await chooseComputer(probe)
-                if (!computer && localHold() !== undefined) return undefined
-                budget = {
-                  computer: computer?.name ?? this.ctx.nodes.self().name, fullTime,
+                computer = await chooseComputer(probe, unavailable)
+                if (!computer || computer.id === self.id) unavailable.clear()
+                const local = !computer || computer.id === self.id
+                capacityWait = local ? this.mergePressure() : undefined
+                if (!capacityWait && local && (checkLine.running >= checkLine.slots() || (whenIdle && (checkLine.running || checkLine.depth)))) {
+                  capacityWait = this.mergeCheckWait()
+                }
+                if (capacityWait) {
+                  showWaiting(capacityWait)
+                  return undefined
+                }
+                const budget = {
+                  computer: computer?.name ?? self.name, fullTime,
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
                     : checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes),
                 }
                 await beforeTake?.(signal)
-                return budget
+                if (local) {
+                  const reservation = await this.reserveMergeCheck(taskCode, signal, whenIdle)
+                  capacityWait = this.mergePressure() ?? (!reservation ? this.mergeCheckWait() : undefined)
+                  if (!reservation || capacityWait) {
+                    reservation?.releaseCheckSlot()
+                    showWaiting(capacityWait ?? this.mergeCheckWait())
+                    return undefined
+                  }
+                  return { ...budget, ...reservation, holdReason: () => this.mergePressure() }
+                }
+                const peer = computer!
+                const token = randomUUID()
+                const call = (expiry: number) => this.ctx.nodes.call(peer.id, 'tasks.peerMergeCheck', [task.id, token, expiry], BY_ITSELF)
+                const expiry = Date.now() + Math.min(MAX_CHECK_MINUTES * 60_000, budget.limitMs)
+                const reserved = await untilStopped(call(-expiry), probe)
+                  .catch(() => undefined) // Silent: try another runner when the peer cannot confirm its reservation.
+                const cancel = () => { void call(0).catch(() => undefined) } // Silent: the peer has its own expiry if cancellation cannot reach it.
+                if (reserved === 'running') {
+                  peerToken = token
+                  const reason = `${MERGE_CHECK_LINE_NOTICE} on ${peer.name}.`
+                  let hold: string | undefined
+                  let polling = false
+                  const timer = setInterval(async () => {
+                    if (polling) return
+                    polling = true
+                    try {
+                      const state = await untilStopped(call(expiry), AbortSignal.timeout(MERGE_TURN_POLL_MS))
+                      if (state !== 'running' && state !== 'passed' && typeof field(state, 'progress') !== 'number') hold = reason
+                    } catch {
+                      hold = `Waiting for ${peer.name} to answer about its merge check line.`
+                    } finally { polling = false }
+                  }, MERGE_TURN_POLL_MS)
+                  timer.unref()
+                  return { ...budget, holdReason: () => hold, releaseCheckSlot: () => { clearInterval(timer); cancel() } }
+                }
+                cancel()
+                unavailable.add(peer.id)
+                capacityWait = `${MERGE_CHECK_LINE_NOTICE} on ${peer.name}.`
+                showWaiting(capacityWait)
+                return undefined
               },
               canTake: () => !this.ctx.nodes.updater?.draining && !this.ctx.nodes.updater?.applying
                 && !this.mergeLineHolder.has(task.projectId) && !earlier(),
@@ -1853,6 +1989,9 @@ export class Work extends Service {
                 ...fields, data: { operation, error: error instanceof Error ? error.message : String(error) },
               }),
             })
+        } catch (error) {
+          if (capacityWait && error instanceof MergeTurnWaitExpired && !isMergeTurnDeferred(error.message)) throw new MergeTurnDeferred(capacityWait)
+          throw error
         } finally {
           if (localHolder && this.mergeLineHolder.get(task.projectId) === localHolder) {
             this.mergeLineHolder.delete(task.projectId)
@@ -1891,8 +2030,9 @@ export class Work extends Service {
     }
     const start = async (): Promise<T> => {
       if (this.gone()) throw new Error('Work stopped.')
+      const options = this.mergeOptions(task, controller, fields, saveOutput)
       return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
-        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure,
+        () => job({ ...options, runAttempt, beforeTurn: clearBaseFailure, checkPressure: () => this.mergePressure(),
           waitForEarlier: () => {
             const current = this.ctx.projects.task(task.id)
             const approvedAt = current?.mergeApproval?.at ?? current?.reviewedAt
@@ -1900,7 +2040,7 @@ export class Work extends Service {
           },
           groupFollowers: () => {
             const current = this.ctx.projects.task(task.id)
-            if (!this.trainAdvance || !current || localHold() !== undefined || this.brokenMain?.has(task.projectId)) return []
+            if (!this.trainAdvance || !current || this.mergePressure() !== undefined || this.brokenMain?.has(task.projectId)) return []
             const approvedAt = current.mergeApproval?.at ?? current.reviewedAt
             if (approvedAt === undefined || this.earlierMerge(current, approvedAt, remotePullRequestEnded)) return []
             const project = this.ctx.projects.project(task.projectId)
@@ -1996,39 +2136,42 @@ export class Work extends Service {
               turn?.assertHeld()
               if (selected && selected.id !== self.id) {
                 unpark()
+                turn?.progress?.(`Waiting for merge checks on ${selected.name}.`)
                 ready?.()
                 const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
                 const signal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
-                const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal)
+                const args: [string?, (() => void)?] = turn && peerToken ? [peerToken, turn.progress] : []
+                const passed = await this.runPeerMergeCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal, ...args)
                 controller.signal.throwIfAborted()
                 turn?.assertHeld()
                 if (passed) {
                   turn?.progress?.()
                   return true
                 }
-                if (turn && budget) budget.computer = self.name
+                if (turn) throw new MergeTurnDeferred(`Waiting for merge checks on ${selected.name}.`)
               }
-              const notice = localHold()
-              if (notice === undefined) {
+              const pressure = this.mergePressure()
+              if (pressure === undefined) {
                 unpark()
                 return false
               }
+              if (turn) throw new MergeTurnDeferred(pressure)
               if (!held) {
                 held = true
                 const current = this.ctx.projects.task(task.id)
                 if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
                   && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
-                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: notice }, fields.by)
+                  this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: pressure }, fields.by)
                 } else {
-                  this.noteMerge(task.id, notice)
+                  this.noteMerge(task.id, pressure)
                 }
-                if (!turn) park()
+                park()
                 this.mergeWaitNotifications.get(task.id)?.()
               }
               try {
                 await delay(MERGE_TURN_POLL_MS, undefined, { signal: waitSignal })
               } catch (error) {
-                if (!turn && !controller.signal.aborted && waitSignal.aborted) throw new MergeTurnWaitExpired()
+                if (!controller.signal.aborted && waitSignal.aborted) throw new MergeTurnDeferred(pressure)
                 throw error
               }
               selected = await chooseComputer(waitSignal)
@@ -3240,7 +3383,8 @@ export class Work extends Service {
       && (task.approvalBy === 'person' || task.approvalBy === 'reviewer')
     const resumeTurnWait = mergeTurnCardNotice(request) !== undefined
     if (resumeTurnWait && !accept) return
-    if (request.state === 'retry' && resumeTurnWait && Date.now() - (request.blockedAt ?? this.mergeCardReasonSince(task)) < MERGE_TURN_RETRY_MS) return
+    if ((request.state === 'retry' || isMergeTurnDeferred(request.reason)) && resumeTurnWait
+      && Date.now() - (request.blockedAt ?? this.mergeCardReasonSince(task)) < MERGE_TURN_RETRY_MS) return
     if (automatic && !resumeBaseMove && !resumeTurnWait && (!project.mergeAfterApproval || task.approvalBy !== 'person')) return
     if (!accept && request.state === 'dismissed') {
       this.ctx.projects.recordMerge(task, { ...request, state: 'retry' }, by)
@@ -3323,6 +3467,11 @@ export class Work extends Service {
           turnOverruns: value => { mergeTurnOverruns = value },
           checkTurn: options.checkTurn && {
             ...options.checkTurn,
+            waiting: code => {
+              const card = activeApproval()?.mergeRequest
+              if (card) this.ctx.projects.recordMerge(task, { ...card, reason: `${MERGE_CHECK_LINE_NOTICE} (waiting for checks on ${code}).` }, by)
+              options.checkTurn?.waiting?.(code)
+            },
             ready: () => {
               const card = activeApproval()?.mergeRequest
               if (!card) return
@@ -3353,9 +3502,9 @@ export class Work extends Service {
           this.sendBack(taskId, notice)
           return
         }
-        if (isMergeTurnRetry(notice)) {
+        if (mergeTurnRetries(notice)) {
           if (this.ctx.projects.merger(task.projectId)?.nodeId === this.ctx.nodes.self().id) {
-            this.ctx.projects.recordMerge(task, { ...request, state: 'retry', reason: notice, blockedAt: Date.now(), mergeCheckOutput, mergeCheckReuse, mergeTurnOverruns }, by)
+            this.ctx.projects.recordMerge(task, { ...request, state: isMergeTurnDeferred(notice) ? 'merging' : 'retry', reason: notice, blockedAt: Date.now(), mergeCheckOutput, mergeCheckReuse, mergeTurnOverruns }, by)
           }
           return
         }
@@ -3605,7 +3754,7 @@ export class Work extends Service {
     if (current === undefined || (current.status !== 'Done'
       && (current.dispatchState !== 'awaiting_merge' || current.mergeApproval?.at !== shipped.mergeApproval?.at))) return undefined
     const startBaseMoveWaits = result === MERGE_BASE_MOVED_BLOCK && !isMergeBaseMoveLimit(shipped.reviewNotice)
-      && !MERGE_RUNNING.test(shipped.reviewNotice ?? '') && !isMergeTurnRetry(shipped.reviewNotice)
+      && !MERGE_RUNNING.test(shipped.reviewNotice ?? '') && !mergeTurnRetries(shipped.reviewNotice)
     const tries = startBaseMoveWaits ? 0 : current.mergeAgain?.tries ?? 0
     const waitingOnBaseMove = result === MERGE_BASE_MOVED_BLOCK && mergeAgainAfter(result, tries) !== undefined
     const notice = waitingOnBaseMove ? MERGE_BASE_MOVED_STOP : result
@@ -3623,7 +3772,7 @@ export class Work extends Service {
     const merged = notice.startsWith('Merged by') || notice === 'Already merged'
     const log = this.ctx.get('log')
     if (merged) log?.write('info', 'merge.merged', { ...fields, msg: notice, data: history.merged(notice === 'Already merged' ? 'github' : undefined) })
-    else if (!isMergeTurnRetry(notice) && !notice.startsWith(CHECKS_OUTSIDE_TEST)) log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
+    else if (!mergeTurnRetries(notice) && !notice.startsWith(CHECKS_OUTSIDE_TEST)) log?.write('warn', 'merge.blocked', { ...fields, msg: notice, data: { reason: notice } })
     if (merged && current.pr !== shipped.pr) return undefined
     const mergeChecks = checksPassed !== undefined && shipped.pr !== undefined ? { pr: shipped.pr, passed: checksPassed } : null
     if (current.status === 'Done') {
@@ -3697,7 +3846,8 @@ export class Work extends Service {
     if (notice === MERGE_BASE_MOVED_BLOCK) {
       this.ctx.projects.record(task.id, { reviewNotice: MERGE_BASE_MOVED_STOP, mergeAgain: { tries, at: since } })
     }
-    const minWait = notice !== undefined && MERGE_RUNNING.test(notice) ? Math.max(MERGE_RUNNING_MS, wait) : wait
+    const minWait = isMergeTurnDeferred(notice) ? MERGE_TURN_RETRY_MS
+      : notice !== undefined && MERGE_RUNNING.test(notice) ? Math.max(MERGE_RUNNING_MS, wait) : wait
     return Date.now() - since >= minWait ? since : undefined
   }
 
@@ -3865,7 +4015,7 @@ export class Work extends Service {
     const tries = (task.mergeAgain?.tries ?? 0) + 1
     const cutShort = notice !== undefined && !isMergeBaseMoveLimit(notice) && MERGE_RUNNING.test(notice)
     const reason = notice === undefined ? 'approved and never shipped' : cutShort ? 'the merge was cut short' : reviewExit(notice).reason
-    if (!isMergeTurnRetry(notice)) this.ctx.projects.record(taskId, {
+    if (!mergeTurnRetries(notice)) this.ctx.projects.record(taskId, {
       mergeAgain: { tries, at: Date.now() },
       ...(notice === MERGE_BASE_MOVED_STOP ? { reviewNotice: MERGE_BASE_MOVED } : {}),
     })
