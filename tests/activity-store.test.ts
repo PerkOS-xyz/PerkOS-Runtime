@@ -1,5 +1,9 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 import { expect, it, vi } from 'vitest'
-import { BoardStore } from '../src/renderer/src/work/activity-store'
+import { BOARD_POLL_MS, BoardStore } from '../src/renderer/src/work/activity-store'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import type { Task } from '../src/shared/contract'
 
@@ -50,6 +54,10 @@ it('loads unopened local and linked boards once and applies 200 changes without 
   const unchanged = store.get('same')?.tasks[1]
   const listener = vi.fn()
   const otherListener = vi.fn()
+  const changedCard = vi.fn()
+  const unchangedCard = vi.fn()
+  store.subscribeTask('same', 'a', changedCard)
+  store.subscribeTask('same', 'b', unchangedCard)
   store.subscribe('same', listener)
   store.subscribe('same', otherListener, 'peer')
   for (let revision = 2; revision <= 201; revision++) store.handle(change('same', revision, 'Edit ' + revision))
@@ -57,10 +65,13 @@ it('loads unopened local and linked boards once and applies 200 changes without 
   store.setLinkedProjects(linked)
   expect(store.get('same')?.tasks[0]?.name).toBe('Edit 201')
   expect(store.get('same')?.tasks[1]).toBe(unchanged)
+  expect(store.getTask('same', 'b')).toBe(unchanged)
   expect(store.get('local')).toBe(other)
   expect(store.get('same', 'peer')).toBe(remote)
   expect(store.get('remote', 'peer')?.revision).toBe(1)
   expect(listener).toHaveBeenCalledTimes(200)
+  expect(changedCard).toHaveBeenCalledTimes(200)
+  expect(unchangedCard).not.toHaveBeenCalled()
   expect(otherListener).not.toHaveBeenCalled()
   expect(read.mock.calls).toEqual([['same', undefined], ['local', undefined], ['same', 'peer'], ['remote', 'peer']])
 })
@@ -119,4 +130,64 @@ it('keeps scoped full frames on the delta path and ignores an in-flight reply af
   store.setLinkedProjects(linked(true))
   await vi.waitFor(() => expect(store.get('project', 'peer')?.revision).toBe(1))
   expect(read).toHaveBeenCalledTimes(3)
+})
+
+it('keeps recurring desktop renderer reads at least ten seconds apart outside active steps', () => {
+  const directory = fileURLToPath(new URL('../src/renderer/src/', import.meta.url))
+  const fastSteps = new Set([
+    'chat/useDictation.ts:300',
+    'nodes/JoinComputer.tsx:APPROVAL_POLL_MS',
+    'settings/SpeechSetting.tsx:downloading ? 400 : BOARD_POLL_MS',
+  ])
+  const shortReads: string[] = []
+  const visit = (node: ts.Node, check: (node: ts.Node) => void): void => {
+    check(node)
+    node.forEachChild(child => visit(child, check))
+  }
+  expect(BOARD_POLL_MS).toBe(10_000)
+  for (const entry of readdirSync(directory, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !/\.tsx?$/.test(entry.name)) continue
+    const path = join(entry.parentPath, entry.name)
+    const file = relative(directory, path).replaceAll('\\', '/')
+    // The browser's pairing gate and socket reconnection are outside the desktop preload path.
+    if (file === 'remote/RemoteGate.tsx' || file === 'remote/client.ts') continue
+    const source = ts.createSourceFile(file, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
+    const delays = new Map([['BOARD_POLL_MS', BOARD_POLL_MS]])
+    visit(source, node => {
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isNumericLiteral(node.initializer)) {
+        delays.set(node.name.getText(source), Number(node.initializer.text))
+      }
+    })
+    visit(source, node => {
+      if (!ts.isCallExpression(node)) return
+      const method = node.expression.getText(source).replace(/^window\./, '')
+      if (method !== 'setInterval' && method !== 'setTimeout') return
+      const [callback, delay] = node.arguments
+      if (!callback || !delay) return
+      const call = callback.getText(source)
+      const argument = delay.getText(source)
+      const clockOnly = call === '() => setNow(Date.now())' ||
+        (file === 'work/useCrossProjectViews.ts' && call === '() => setReads(current => ({ ...current, now: Date.now() }))')
+      if (clockOnly || fastSteps.has(file + ':' + argument)) return
+      if (file === 'work/SparkyPanel.tsx' && call === 'check' && argument === 'delay') {
+        expect(delays.get('PROPOSAL_READ_GAP_MS')).toBeGreaterThanOrEqual(10_000)
+        return
+      }
+      if (method === 'setTimeout') {
+        // A callback scheduling itself is a poll. Event-driven coalescing has separate fake-timer tests.
+        const functionName = call.match(/^(?:\(\) => (?:void )?)?(\w+)(?:\(\))?$/)?.[1]
+        if (functionName === undefined) return
+        let parent: ts.Node | undefined = node.parent
+        while (parent && !((ts.isVariableDeclaration(parent) || ts.isFunctionDeclaration(parent))
+          && parent.name?.getText(source) === functionName)) parent = parent.parent
+        if (!parent) return
+      }
+      const ms = ts.isNumericLiteral(delay) ? Number(delay.text) : delays.get(argument)
+      if (ms === undefined || ms < 10_000) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart())
+        shortReads.push(`${file}:${line + 1} (${argument})`)
+      }
+    })
+  }
+  expect(shortReads).toEqual([])
 })

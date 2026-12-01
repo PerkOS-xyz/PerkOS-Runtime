@@ -7,6 +7,7 @@ import { agentActivity } from '../src/renderer/src/agents/agentActivity'
 import { useNodeAgentActivity } from '../src/renderer/src/agents/useNodeAgentActivity'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
 import { OnDevice } from '../src/renderer/src/remote/device'
+import { ConnectAgent } from '../src/renderer/src/settings/ConnectAgent'
 
 const studio = { id: 'studio', name: 'Mac Studio', url: 'http://studio', state: 'online', linkedAt: 0, queued: [] }
 const mini = { id: 'mini', name: 'Mac mini', url: 'http://mini', state: 'offline', lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime(), linkedAt: 0, queued: [] }
@@ -100,14 +101,14 @@ it('filters by computer and keeps the working counts visible on paired devices',
   expect(section('This computer')).not.toBeNull()
 })
 
-it('refreshes no more than every five seconds and makes no activity calls while Agents is closed', async () => {
+it('refreshes no more than every ten seconds and makes no activity calls while Agents is closed', async () => {
   const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
   await render('home')
   await advance(10000)
   expect(call).not.toHaveBeenCalled()
   await render('agents')
   expect(call).toHaveBeenCalledTimes(3)
-  await advance(4999)
+  await advance(9999)
   expect(call).toHaveBeenCalledTimes(3)
   call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [{ ...load, current: 'The next task', done: 8 }] } : method === 'tasks.work' ? work : [])
   await advance(1)
@@ -117,6 +118,19 @@ it('refreshes no more than every five seconds and makes no activity calls while 
   await render('home')
   await advance(15000)
   expect(call).toHaveBeenCalledTimes(6)
+})
+
+it('polls connected agents at ten-second intervals only while the settings are mounted', async () => {
+  const connection = { list: vi.fn(async () => []) }
+  const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  await act(async () => root.render(<ConnectAgent connection={connection} enabled />))
+  await advance(9_999)
+  expect(connection.list).toHaveBeenCalledOnce()
+  await advance(1)
+  expect(connection.list).toHaveBeenCalledTimes(2)
+  await act(async () => root.render(null))
+  await advance(10_000)
+  expect(connection.list).toHaveBeenCalledTimes(2)
 })
 
 it('opens Nodes directly with local agents and refreshes linked activity while it stays open', async () => {
@@ -134,7 +148,7 @@ it('opens Nodes directly with local agents and refreshes linked activity while i
   expect(onChat).toHaveBeenCalledWith(studio.id, bot.id)
 
   call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [] } : method === 'chats.live' ? [{ botId: bot.id }] : [])
-  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  await act(async () => vi.advanceTimersByTimeAsync(10000))
   expect(studioSection.querySelector('.agent-card-doing').textContent).toBe('Free')
   expect(here.querySelector('.agent-card-doing').textContent).toBe('Free')
 })
@@ -183,7 +197,7 @@ it('waits for the reconnected computer’s answer before showing work again', as
   expect(section('Mac Studio').textContent).toContain('Waiting for activity…')
   expect(container.querySelector('.source').textContent).toContain('0 working now')
   expect(call).toHaveBeenCalledTimes(3)
-  await act(async () => vi.advanceTimersByTimeAsync(5000))
+  await act(async () => vi.advanceTimersByTimeAsync(10000))
   expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
 })
 

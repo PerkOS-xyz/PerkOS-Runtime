@@ -96,6 +96,30 @@ function lines(event: string) {
   return entries.filter(entry => entry.event === event)
 }
 
+it('refuses handover until a shared project is reread after isolation', async () => {
+  await ctx.plugin(Scheduler)
+  const self = ctx.nodes.self()
+  ctx.projects.setRouter(projectId, { nodeId: remote, name: 'Linked', moves: true })
+  const waiting = task()
+  const links = vi.mocked(ctx.nodes.list)
+  links.mockReturnValue(ctx.nodes.list().map(link => ({ ...link, state: 'offline' })))
+  ctx.emit('nodes/changed', links())
+  vi.setSystemTime(Date.now() + 300_000)
+
+  const to = { ownerNode: remote, ownerName: 'Linked' }
+  const why = { rule: 'only candidate', text: 'A free slot on Linked' }
+  expect(ctx.router.handover(waiting.id, to, why)).toEqual({ moved: false, reason: 'waiting for shared project sync' })
+  ctx.emit('nodes/event', remote, { type: 'activity/link', online: true })
+  const api = createApi(ctx, { local: false, peer: remote, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => {} })
+  try {
+    await expect(api.handlers['router.handover']!(waiting.id, to, why)).resolves.toEqual({ moved: false, reason: 'waiting for shared project sync' })
+    expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(self.id)
+    expect(lines('router.handed_over')).toEqual([])
+  } finally {
+    api.dispose()
+  }
+})
+
 it('gives a router task a local owner, then places it once without using a move', async () => {
   chooseRouter(true)
   const self = ctx.nodes.self()

@@ -1292,7 +1292,7 @@ export class Projects extends Service {
     const nodeId = this.ctx.nodes.self().id
     const preview: ProjectFolderPreview = project.folder !== undefined && await checkoutStatus(project.folder, repository) === 'ready'
       ? { status: 'ready', destination: project.folder }
-      : await previewNewProjectFolder({ projectId: id, nodeId, repository }, destination, dirname(this.projectsFile), checkoutStatus)
+      : await previewNewProjectFolder({ projectId: id, nodeId, repository }, destination, dirname(this.projectsFile), checkoutStatus, this.ctx.get('work')?.workFolder)
     if (!this.items.includes(project) || this.isLocalOnly(id) || !isDeepStrictEqual(repository, this.sharedRepository(id))) {
       throw new Error('Project settings changed. Preview the folder again.')
     }

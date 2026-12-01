@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, posix, win32 } from 'node:path'
 import type { ProjectFolderPreview, ProjectFolderStatus, ProjectRepository } from '../../shared/contract'
 import { projectWorktreeRoots } from './git'
+import type { WorkFolder } from './work-folder'
 
 const HEADROOM = 1024 ** 3
 const invalidPath = 'Choose a full folder path inside this computer’s home folder using valid folder names.'
@@ -61,6 +62,7 @@ export async function previewNewProjectFolder(
   requested: string | undefined,
   dataDir: string,
   checkoutStatus: (folder: string, repository: ProjectRepository) => Promise<ProjectFolderStatus>,
+  workFolder?: WorkFolder,
 ): Promise<ProjectFolderPreview> {
   const home = homedir()
   const destination = projectDestination(scope.repository, requested, home)
@@ -74,7 +76,8 @@ export async function previewNewProjectFolder(
     accessSync(found.directory, constants.W_OK | constants.X_OK)
   }
 
-  const [projectRoot] = projectWorktreeRoots(dataDir, scope.projectId)
+  workFolder?.assertAvailable()
+  const [projectRoot] = projectWorktreeRoots(dataDir, scope.projectId, workFolder)
   const worktreeRoot = dirname(projectRoot)
   let worktrees = dirname(worktreeRoot)
   for (const path of [worktreeRoot, projectRoot]) {

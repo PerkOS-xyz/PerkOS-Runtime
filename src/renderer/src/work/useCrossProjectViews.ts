@@ -4,9 +4,8 @@ import type { Bot, NodeView, Org, ProjectDecisions, WorkState } from '../../../s
 import type { JoinedProject, NodeChip } from '../../../shared/projects-across-nodes'
 import type { NodeTeam } from '../nodes/useNodes'
 import type { CrossProjectSnapshot } from './crossProjectViews'
-import type { BoardStore } from './activity-store'
+import { BOARD_POLL_MS, type BoardStore } from './activity-store'
 
-const WORK_MS = 5_000
 const DECISIONS_MS = 30_000
 const MAX_READS = 4
 
@@ -293,7 +292,7 @@ export function useCrossProjectViews(input: Inputs) {
       const source = read.sources.find(source => boards.get(id, source.nodeId) !== undefined)
       const snapshot = source && boards.get(id, source.nodeId)
       if (source && snapshot && read.board?.snapshot !== snapshot) {
-        const refreshDecisions = read.board !== undefined || sourceKey(read.decisionSource) !== sourceKey(source)
+        const refreshDecisions = read.board?.stale || sourceKey(read.decisionSource) !== sourceKey(source)
         read.board = { source, snapshot, stale: false }
         read.boardError = undefined
         if (refreshDecisions) loadDecisions(id, read, source)
@@ -307,7 +306,7 @@ export function useCrossProjectViews(input: Inputs) {
         else loadBoard(id, read)
       }
     }, DECISIONS_MS)
-    const workTimer = setInterval(refreshPeers, WORK_MS)
+    const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
     const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
     return () => {
       active = false
@@ -357,7 +356,7 @@ export function useCrossProjectViews(input: Inputs) {
           id: node.id, name: node.name, offline,
           agents: node.permissionEnded !== undefined ||
             (reads.blockedTeams.has(node.id) && reads.blockedTeams.get(node.id) === team) ? undefined : team?.bots,
-          work: !offline && peer?.signature === peerKey(node) && peer.at !== undefined && reads.now - peer.at < 2 * WORK_MS
+          work: !offline && peer?.signature === peerKey(node) && peer.at !== undefined && reads.now - peer.at < 2 * BOARD_POLL_MS
             ? peer.work : undefined,
         }
       }),

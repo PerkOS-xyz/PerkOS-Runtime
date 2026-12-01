@@ -5,7 +5,7 @@ import { APP_OWNS_GIT } from '../src/shared/auto-run-check'
 import { diffBudget, diffSize, reviewCardLine, reviewDeadline, reviewerHistory } from '../src/shared/review'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -162,6 +162,23 @@ async function settled(ctx: Context, id: string) {
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice ?? ctx.projects.task(id)?.reviewedBy, { timeout: 5_000 }).not.toBeUndefined()
   await expect.poll(() => ctx.projects.task(id)?.reviewNotice, { timeout: 5_000 }).not.toBe('Reviewer is reading this task.')
 }
+
+it('holds a new local review while the work disk is missing and resumes it when the disk returns', async () => {
+  const ctx = await machine()
+  const { task: change, project } = task(ctx)
+  const local = reviewer(ctx)
+  const disk = join(machines.at(-1)!.dir, 'Work disk')
+  mkdirSync(disk)
+  ctx.work.setWorkFolder(disk)
+  renameSync(disk, disk + '-unplugged')
+  ctx.projects.record(change.id, { status: 'Review', result: 'Result' })
+  await ctx.work.reviewTasks()
+  expect(ctx.projects.reviews(project.id)).toEqual([])
+  expect(asked).toEqual([])
+
+  renameSync(disk + '-unplugged', disk)
+  await expect.poll(() => ctx.projects.task(change.id)?.reviewedBy).toBe(local.name)
+})
 it('journals reconciliation exceptions once as scheduler failures', async () => {
   const ctx = await machine()
   const { project } = task(ctx)
