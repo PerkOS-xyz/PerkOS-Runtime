@@ -3337,7 +3337,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .router-summary h2 { margin: 0; color: var(--text); font-size: 15px; }
 .router-hold { margin: 4px 0; color: var(--warn); }
 .computer-routing { flex: 1 0 100%; }
-.node-load {
+.node-load, .computer-disk {
   --cpu: var(--ember-soft);
   --memory: var(--ok);
   display: grid;
@@ -3350,7 +3350,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   color: var(--text-muted);
   font-size: 13px;
 }
-.computer-head > .node-load { flex: 1 0 100%; }
+.computer-head > :is(.node-load, .computer-disk) { flex: 1 0 100%; }
+.computer-disk-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.computer-disk strong { color: var(--text); }
 .node-load-gauges {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

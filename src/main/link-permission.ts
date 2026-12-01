@@ -227,6 +227,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
+  if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)

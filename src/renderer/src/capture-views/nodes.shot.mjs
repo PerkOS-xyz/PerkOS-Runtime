@@ -99,6 +99,7 @@ async function prepareUnlinkCleanup({ contents }) {
 
 export default [
   { name: 'nodes', component: 'ShotNodes' },
+  { name: 'nodes-disk-use', component: 'ShotNodes', query: { shot: 'nodes', diskUse: 'true' }, ready: '.computer-disk [role="status"]' },
   { name: 'nodes-builder-room', component: 'ShotNodes', query: { shot: 'nodes', builderRoom: 'true' } },
   { name: 'node-link-join', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, ready: '#link-invitation' },
   { name: 'node-link-waiting', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, prepare: prepareWaiting, paint: true },
