@@ -211,6 +211,11 @@ export class NodeLoadSampler extends Service {
   get diskReading(): Readonly<NodeDiskReading> { return this.disk }
   private diskHoldLine?: string
 
+  refreshDiskSoon(): void {
+    this.diskReadAt = -Infinity
+    this.diskUsageReadAt = -Infinity
+  }
+
   private async refreshDisk(folder: string | undefined, now: number): Promise<void> {
     if (folder === undefined || this.diskReadingInFlight || now - this.diskReadAt < DISK_READ_INTERVAL) return
     this.diskReadAt = now

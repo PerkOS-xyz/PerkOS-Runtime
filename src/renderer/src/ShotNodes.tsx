@@ -87,6 +87,7 @@ if (shot.get('shot') === 'nodes') {
       link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),
       finishLink: async () => undefined,
       updateNow: async () => {},
+      cleanUp: async () => shot.has('diskUse') ? { status: 'done', freedBytes: 7.4e9 } : null,
       updateAll: async () => [
         { id: 'here', name: 'MacBook Pro', answer: 'updating' },
         { id: 'studio', name: 'Linux workstation', answer: 'after-runs' },
@@ -102,7 +103,15 @@ if (shot.get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  const shown = shot.has('linkWaiting') ? [] : nodes
+  const shown = shot.has('linkWaiting') ? [] : shot.has('diskUse') ? [{ ...nodes[0]!, cleanupAllowed: false }, ...nodes.slice(1)] : nodes
+  const localLoad = history(now, 99, 88, 3)
+  const linkedLoad = history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 })
+  if (shot.has('diskUse')) {
+    Object.assign(localLoad.latest!, { diskFreeBytes: 86e9, diskTotalBytes: 500e9,
+      diskUsage: { worktrees: 24, worktreesBytes: 48e9, databaseBytes: 650e6, backupsBytes: 1.2e9, temporaryBytes: 4.8e9 } })
+    Object.assign(linkedLoad.latest!, { diskFreeBytes: 29e9, diskTotalBytes: 500e9,
+      diskUsage: { worktrees: 38, worktreesBytes: 63e9, databaseBytes: 920e6, backupsBytes: 2.1e9, temporaryBytes: 10.7e9 } })
+  }
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={shown.length} onlineNodeCount={shown.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={shown}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}
@@ -112,8 +121,8 @@ export function ShotNodes() {
       teams={{ studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] }, mini: { bots: [], runtimes: [] } }}
       activity={{ studio: { ...activity, work: [], loads: [{ ...agentLoad, backlog: 2, done: 4 }] } }}
       loads={{
-        local: history(now, 99, 88, 3),
-        linked: { studio: history(now, 24, 49, 0, { tempC: 97.5, tempCriticalC: 100 }), mini: history(now - 90_000, 72, 69, 1) },
+        local: localLoad,
+        linked: { studio: linkedLoad, mini: history(now - 90_000, 72, 69, 1) },
       }}
       onChat={noop}
     />

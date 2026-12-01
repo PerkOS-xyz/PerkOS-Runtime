@@ -142,7 +142,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'projects.setFolderPath', 'projects.clearFolder', 'projects.folderStart', 'projects.folderJob', 'projects.folderCancel', 'projects.folderDecide', 'chats.setFolderPath', 'chats.clearFolder',
   'projects.git.branch', 'projects.git.commit', 'projects.git.push', 'projects.git.pull', 'projects.git.openPullRequest',
   // Making a project from a desk makes agents and sets a folder and its reach; looking at a folder reads this computer's disk.
-  'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
+  'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit', 'nodes.cleanUp',
 ])
 
 /**
@@ -151,7 +151,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository',
+  'projects.shareRepository', 'remote.setLinkPermission',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -1999,6 +1999,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const saved = ctx.work.setBuilderLimit(limit)
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
+    },
+    'nodes.cleanUp': action => {
+      if (!host.local && (behind?.for.kind !== 'person' || behind.for.device !== undefined)) throw new Error(NOT_AT_THE_WINDOW)
+      const housekeeping = ctx.get('housekeeping')
+      if (housekeeping === undefined) throw new Error('Cleanup is unavailable on this computer.')
+      if (action === 'status') return housekeeping.cleanupStatus()
+      if (action === 'start') return housekeeping.cleanUp()
+      throw new Error('Choose a cleanup action.')
     },
     'nodes.self': () => {
       const computer = computerForCaller(ctx.nodes.self())

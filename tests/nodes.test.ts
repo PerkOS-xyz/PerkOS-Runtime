@@ -12,6 +12,7 @@ import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
+import { Housekeeping } from '../src/main/core/housekeeping'
 import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
 import { WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
@@ -1176,6 +1177,42 @@ describe('who asks, said with each call to a linked computer', () => {
     expect(await call(nodeId, 'nodes.load', [since])).toEqual({ latest, series: [latest] })
     expect(read).toHaveBeenLastCalledWith(since)
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
+  })
+
+  it('cleans the linked computer only with its explicit permission for this device', async () => {
+    const home = await computer({ serve: true })
+    const laptop = await computer()
+    const tidy = vi.fn(async () => 0)
+    const housekeeping = new Housekeeping({
+      dataDir: home.dataDir, temporaryFolder: home.dataDir, busy: () => false, repos: () => [],
+      expiredProofImages: () => [], keepBranch: () => false, tidy, log: () => {},
+    })
+    home.ctx.provide('housekeeping')
+    home.ctx.set('housekeeping', housekeeping)
+    const nodeId = await linkTo(laptop, home)
+    const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
+    const allowed = () => laptop.ctx.nodes.list()[0]?.cleanupAllowed
+    await until(() => allowed() === false)
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('not allowed to clean up this computer')
+    expect(tidy).not.toHaveBeenCalled()
+
+    const device = home.remote!.status().devices[0]!
+    const phone = createApi(home.ctx, { ...paired('Phone', 'act'), remote: home.remote! }).handlers
+    const { agents, projects, may } = device.permission!
+    const draft = { agents, projects, may, cleanUp: true }
+    expect(() => phone['remote.setLinkPermission']!(device.id, draft)).toThrow(NOT_FROM_A_DEVICE)
+    createApi(home.ctx, { ...windowHost, remote: home.remote! }).handlers['remote.setLinkPermission']!(device.id, draft)
+    await until(() => allowed() === true)
+    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.cleanUp', ['start'], BY_ITSELF)).rejects.toThrow()
+    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.cleanUp', ['start'], PHONE)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).resolves.toEqual({ status: 'running' })
+    await until(() => housekeeping.cleanupStatus()?.status === 'done')
+    await expect(call(nodeId, 'nodes.cleanUp', ['status'])).resolves.toMatchObject({ status: 'done', freedBytes: expect.any(Number) })
+    expect(tidy).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false)
+
+    home.remote!.setLinkPermission(device.id, { agents, projects, may })
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('not allowed to clean up this computer')
+    await until(() => allowed() === false)
   })
 
   it('says the window, the paired device with what it may do, or the app itself, as each one asks', async () => {

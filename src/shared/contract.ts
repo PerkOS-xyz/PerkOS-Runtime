@@ -1615,6 +1615,8 @@ export interface LinkPermissionDraft {
   agents: 'all' | string[]
   projects: 'all' | string[]
   may: LinkAction[]
+  /** Explicit permission to run housekeeping on the computer that granted this link. */
+  cleanUp?: true | undefined
   until?: number
   taskLimit?: number
 }
@@ -1751,6 +1753,8 @@ export interface NodeView extends ComputerVersion {
   permissionEnded?: number
   /** Omitted when the connected computer does not advertise remote builder-limit changes. */
   builderLimitEditable?: boolean
+  /** Omitted when the linked computer does not advertise a cleanup command. */
+  cleanupAllowed?: boolean
   /** Messages written for its agents that it does not have yet, oldest first. */
   queued: QueuedMessage[]
   /** Send-backs waiting for this computer, or refused by it. */
@@ -1927,6 +1931,8 @@ export interface NodeWorkLoad {
 
 export interface NodeDiskUsage {
   worktreesBytes: number
+  /** Older computers report the size only. */
+  worktrees?: number
   databaseBytes: number
   backupsBytes: number
   temporaryBytes: number
@@ -1939,6 +1945,11 @@ export interface NodeDiskReading {
   /** Latest measured local footprint of the app's data and copies. */
   diskUsage?: NodeDiskUsage
 }
+
+export type NodeCleanup =
+  | { status: 'running' }
+  | { status: 'failed' }
+  | { status: 'done' | 'busy'; freedBytes?: number }
 
 export interface DiskAlert {
   nodeId: string
@@ -1975,6 +1986,7 @@ export interface LinkShare {
   roster?: RosterNode
   syncWrites: boolean
   builderLimitEditable?: boolean
+  cleanupAllowed?: boolean
 }
 
 export interface MergeStall {
@@ -2439,6 +2451,7 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    cleanUp(action: 'start' | 'status'): Promise<NodeCleanup | null>
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>

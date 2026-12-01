@@ -314,6 +314,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       builderStatus: () => call('nodes.builderStatus'),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
+      cleanUp: action => call('nodes.cleanUp', action),
       list: () => call('nodes.list'),
       load: () => call('nodes.load'),
       watchLoad: open => call('nodes.watchLoad', open),

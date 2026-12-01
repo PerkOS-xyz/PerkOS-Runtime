@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -13,6 +14,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
 import { Housekeeping, type HousekeepingOptions } from '../src/main/core/housekeeping'
+
+vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>(), statfs: vi.fn() }))
 
 const DAY = 24 * 60 * 60_000
 let dir: string
@@ -114,6 +117,26 @@ describe('housekeeping', () => {
     expect(log).not.toHaveBeenCalled()
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'busy', freedBytes: 0 }))
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+  })
+
+  it('runs manually on the same day as the report and measures the space freed', async () => {
+    const diskChanged = vi.fn()
+    const { housekeeping, tidy } = make({ diskChanged })
+    await housekeeping.run()
+    const volume = { type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 }
+    vi.mocked(statfs).mockResolvedValueOnce(volume).mockResolvedValueOnce({ ...volume, bavail: 125 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'done', freedBytes: 25 * 4096 }))
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
+    expect(existsSync(join(temp, 'perkos-merge-group-open'))).toBe(true)
+    expect(tidy).toHaveBeenCalledTimes(2)
+    expect(tidy).toHaveBeenLastCalledWith(expect.any(Number), false)
+    expect(diskChanged).toHaveBeenCalledOnce()
   })
 })
 

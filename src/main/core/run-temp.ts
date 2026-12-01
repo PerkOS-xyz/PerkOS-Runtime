@@ -63,6 +63,8 @@ function ownerIsAlive(pid: string): boolean {
 const mergeTempName = /^perkos-(?:merge-(?:(?:peer|base|group|turn)-)?|(?:base-recheck|approved-merge)-)(?:([1-9][0-9]{0,9})-)?[a-zA-Z0-9]{6}$/
 const legacyMergeTempName = /^perkos-approved-merge-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 
+export const isRuntimeTemporary = (name: string): boolean => name.startsWith('perkos-')
+
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
 export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: AbortSignal): Promise<NodeDiskUsage> {
   const missing = (error: NodeJS.ErrnoException): undefined => {
@@ -70,7 +72,8 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
     return undefined
   }
   const linked = new Set<string>()
-  const size = async (path: string): Promise<number> => {
+  let worktrees = 0
+  const size = async (path: string, taskDepth = -1): Promise<number> => {
     signal?.throwIfAborted()
     const entry = await lstat(path).catch(missing)
     if (entry === undefined) return 0
@@ -80,22 +83,24 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
       linked.add(key)
     }
     const bytes = entry.blocks === undefined ? entry.size : entry.blocks * 512
-    return entry.isDirectory() ? bytes + await sum(path, await readdir(path).catch(missing) ?? []) : bytes
+    if (!entry.isDirectory()) return bytes
+    if (taskDepth === 0) worktrees += 1
+    return bytes + await sum(path, await readdir(path).catch(missing) ?? [], taskDepth - 1)
   }
-  const sum = async (dir: string, names: string[]): Promise<number> => {
+  const sum = async (dir: string, names: string[], taskDepth = -1): Promise<number> => {
     let bytes = 0
-    for (const name of names) bytes += await size(join(dir, name))
+    for (const name of names) bytes += await size(join(dir, name), taskDepth)
     return bytes
   }
   const data = await realpath(dataDir)
   // Match projectWorktreeRoots, including the sibling location for new task folders.
-  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`)) + await size(join(data, 'worktrees'))
+  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`), 2) + await size(join(data, 'worktrees'), 2)
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
-  const copies = (await readdir(root).catch(missing) ?? []).filter(name =>
-    mergeTempName.test(name) || legacyMergeTempName.test(name) || /^perkos-(?:main-test|review-index|update)-[a-zA-Z0-9]{6}$/.test(name))
+  const copies = (await readdir(root, { withFileTypes: true }).catch(missing) ?? [])
+    .filter(entry => entry.isDirectory() && isRuntimeTemporary(entry.name)).map(entry => entry.name)
   const temporaryBytes = await size(join(data, 'host-git')) + await sum(root, copies)
-  return { worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
+  return { worktrees, worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
 }
 
 /** Reclaim legacy copies and copies whose app process has exited. */

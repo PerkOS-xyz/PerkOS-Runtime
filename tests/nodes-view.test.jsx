@@ -460,7 +460,7 @@ it('reads the overview on open and every 15 seconds until Nodes closes', async (
 
 it('keeps Nodes unchanged when the router plugin is off', async () => {
   await render()
-  const markup = () => container.innerHTML.replace(/id="_r_\w+_"/g, '')
+  const markup = () => container.innerHTML.replace(/(?:id|aria-describedby)="_r_\w+_"/g, '')
   const original = markup()
   await act(async () => root.render(null))
   window.perkos.router = { overview: vi.fn().mockResolvedValue({ projects: [], statuses: {}, decisionsLastHour: 0 }) }
@@ -485,6 +485,62 @@ function loadSample({ cpu = 32, memoryFreePercent = 78, perCore = 0.25, limits, 
   }
   return { latest, series: [latest] }
 }
+
+function diskSample(free, count) {
+  const load = loadSample()
+  Object.assign(load.latest, {
+    diskFreeBytes: free * 1e9, diskTotalBytes: 200e9,
+    diskUsage: { worktrees: count, worktreesBytes: 8e9, databaseBytes: 40e6, backupsBytes: 2e9, temporaryBytes: 500e6 },
+  })
+  return load
+}
+
+it('shows free disk, the PerkOS breakdown and the linked cleanup permission in Nodes', async () => {
+  const computers = [{ ...nodes[0], cleanupAllowed: false }, nodes[1]]
+  const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
+  await act(async () => root.render(<NodesView nodes={computers} teams={{}} loads={loads} onChat={() => {}} />))
+  const disk = name => container.querySelector(`[aria-label="${name}"] [aria-label="Disk use"]`)
+  expect(disk('This computer').textContent).toContain('60.0 GB free (30.0%)')
+  expect(disk('This computer').textContent).toContain('PerkOS uses 10.5 GB')
+  expect(disk('This computer').textContent).toContain('Task folders5 · 8 GB')
+  const studio = disk('Studio Mac')
+  expect(studio.textContent).toContain('22.0 GB free (11.0%)')
+  expect([...studio.querySelectorAll('dl > div')].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]))
+    .toEqual([['Task folders', '18 · 8 GB'], ['Database', '40 MB'], ['Database copies', '2 GB'], ['Temporary copies', '500 MB']])
+  expect(studio.querySelector('button').disabled).toBe(true)
+  expect(studio.textContent).toContain('Settings → Devices')
+  expect(disk('Laptop').textContent).toContain('Free disk space unavailable')
+  expect(call.mock.calls.some(([, method]) => method === 'nodes.cleanUp')).toBe(false)
+})
+
+it.each([undefined, 'studio'])('starts cleanup and displays the reported space freed (%s)', async id => {
+  vi.useFakeTimers()
+  let running = false
+  let done = false
+  const cleanUp = vi.fn(async action => {
+    if (action === 'start') running = true
+    return done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null
+  })
+  if (id === undefined) window.perkos.nodes.cleanUp = cleanUp
+  else {
+    const original = call.getMockImplementation()
+    call.mockImplementation((computer, method, args) =>
+      computer === id && method === 'nodes.cleanUp' ? cleanUp(args[0]) : original(computer, method, args))
+  }
+  const computers = id === undefined ? nodes : [{ ...nodes[0], cleanupAllowed: true }, nodes[1]]
+  await act(async () => root.render(<NodesView nodes={computers} teams={{}} loads={{ linked: {} }} onChat={() => {}} />))
+  const disk = container.querySelector(`[aria-label="${id === undefined ? 'This computer' : 'Studio Mac'}"] [aria-label="Disk use"]`)
+  const button = disk.querySelector('button')
+  await act(async () => button.click())
+  expect(cleanUp.mock.calls.filter(([action]) => action === 'start')).toHaveLength(1)
+  if (id !== undefined) expect(call).toHaveBeenCalledWith(id, 'nodes.cleanUp', ['start'])
+  expect(disk.querySelector('[role="status"]').textContent).toBe('Cleaning up…')
+  expect(button.disabled).toBe(true)
+  done = true
+  await act(async () => vi.advanceTimersByTimeAsync(2000))
+  expect(disk.querySelector('[role="status"]').textContent).toBe('200 MB freed.')
+  expect(button.disabled).toBe(false)
+})
 
 it.each([
   [59, 41, 0.59, 'room'],
@@ -537,12 +593,16 @@ it('shows plain No data for missing samples and offline computers with cached sa
 it('shows the selected computer’s gauges on the map', async () => {
   localStorage.setItem('perkos.nodes.mode', 'map')
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
-  const loads = { local: loadSample(), linked: { studio: loadSample({ cpu: 95 }) } }
+  const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
+  loads.linked.studio.latest.cpuBusy = 95
   await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
   const cpu = () => container.querySelector('.netmap-panel [aria-label="CPU"]')
+  const disk = () => container.querySelector('.netmap-panel [aria-label="Disk use"]').textContent
   expect(cpu().getAttribute('aria-valuetext')).toBe('32%')
+  expect(disk()).toContain('60.0 GB free')
   await act(async () => container.querySelector('.netmap-card input[value="studio"]').click())
   expect(cpu().getAttribute('aria-valuetext')).toBe('95%')
+  expect(disk()).toContain('22.0 GB free')
 })
 
 it('subscribes only while Nodes is mounted and updates load panels in place', async () => {

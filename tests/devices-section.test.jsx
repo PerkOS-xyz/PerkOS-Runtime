@@ -78,7 +78,7 @@ it('edits and ends a linked computer’s written permission', async () => {
   const check = label => [...container.querySelectorAll('label')].find(each => each.textContent.trim() === label).querySelector('input')
   try {
     await act(async () => { root.render(<DevicesSection />) })
-    expect(container.textContent).toContain('All agents, all projects, may do everything')
+    expect(container.textContent).toContain('All agents, all projects, may use and manage PerkOS')
     expect(container.textContent).toContain('Fingerprint 56E9-D81A-390B-05D2')
     expect(container.textContent).toContain('Linked ' + new Date(device.pairedAt).toLocaleString() + ' · Invitation invite-123')
     expect(container.textContent).toContain('Last seen just now')
@@ -88,11 +88,15 @@ it('edits and ends a linked computer’s written permission', async () => {
     await act(async () => { check('All projects').click() })
     await act(async () => { check('Menu').click() })
     await act(async () => { check('approve and merge').click() })
+    const cleanup = check('Allow this linked computer to run cleanup here')
+    expect(cleanup.checked).toBe(false)
+    await act(async () => cleanup.click())
     await act(async () => { button('Save').click() })
     expect(save).toHaveBeenCalledWith('studio', expect.objectContaining({
-      agents: ['cook'], projects: ['menu'], may: LINK_ACTIONS.filter(action => action !== 'approve and merge'),
+      agents: ['cook'], projects: ['menu'], may: LINK_ACTIONS.filter(action => action !== 'approve and merge'), cleanUp: true,
     }))
     expect(container.textContent).toContain('1 agent, 1 project')
+    expect(container.textContent).toContain('may clean up this computer')
     await act(async () => { button('End link').click() })
     expect(end).toHaveBeenCalledWith('studio')
     expect(container.querySelector('[role="status"]').textContent).toContain('permission ended on')
@@ -429,7 +433,7 @@ it.each(['own', 'date', 'tasks', 'both'])('creates an invitation for %s and shar
       expect(container.querySelector('[aria-live="polite"]').textContent).toContain('1 agent, 1 project, may see state, assign tasks')
     } else {
       await click(input('One of my computers'))
-      expect(container.querySelector('[aria-live="polite"]').textContent).toContain('All agents, all projects, may do everything')
+      expect(container.querySelector('[aria-live="polite"]').textContent).toContain('All agents, all projects, may use and manage PerkOS')
     }
     await click(button('Continue'))
     expect(enable).toHaveBeenCalledOnce()

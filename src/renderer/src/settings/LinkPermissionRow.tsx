@@ -6,13 +6,14 @@ type Choice = { id: string; name: string }
 export function permissionSummary(permission: LinkPermissionDraft & { completed?: number }, pending = false): string {
   const count = (ids: 'all' | string[], name: string) => ids === 'all' ? 'all ' + name + 's' : ids.length + ' ' + name + (ids.length === 1 ? '' : 's')
   const scope = count(permission.agents, 'agent') + ', ' + count(permission.projects, 'project')
-  const actions = permission.may.length === LINK_ACTIONS.length ? 'do everything' : permission.may.join(', ') || 'do nothing'
+  const actions = permission.may.length === LINK_ACTIONS.length ? 'use and manage PerkOS' : permission.may.join(', ') || 'do nothing'
   const end = [
     permission.until === undefined ? undefined : new Date(permission.until).toLocaleString(),
     permission.taskLimit === undefined ? undefined : permission.taskLimit + (permission.taskLimit === 1 ? ' task' : ' tasks')
       + (pending || permission.completed === undefined ? '' : ' (' + permission.completed + ' done)'),
   ].filter(Boolean)
   return scope[0]!.toUpperCase() + scope.slice(1) + ', may ' + actions
+    + (permission.cleanUp === true ? ', may clean up this computer' : '')
     + (end.length > 0 ? ', until ' + end.join(' or ') : pending ? ', no expiry' : '')
 }
 
@@ -76,6 +77,8 @@ function EditPermission({ name, permission, save, close }: {
           onChange={value => setDraft(before => ({ ...before, [key]: value }))} />
       ))}
       <LinkActions value={draft.may} onChange={may => setDraft(before => ({ ...before, may }))} />
+      <label><input type="checkbox" checked={draft.cleanUp === true}
+        onChange={event => setDraft({ ...draft, cleanUp: event.target.checked ? true : undefined })} /> Allow this linked computer to run cleanup here</label>
       <label>End date and time <input type="datetime-local" value={until} onChange={event => setUntil(event.target.value)} /></label>
       <label>Completed task limit <input type="number" min="1" step="1" value={limit} onChange={event => setLimit(event.target.value)} /></label>
       {permission.completed > 0 && <span>Saving starts a new permission with a fresh task count.</span>}

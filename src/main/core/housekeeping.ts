@@ -1,14 +1,21 @@
 import { execFile } from 'node:child_process'
-import { lstat, readdir, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
+import type { NodeCleanup } from '../../shared/contract'
+import { isRuntimeTemporary } from './run-temp'
 
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
-const TEMPORARY = /^perkos-/
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    housekeeping: Housekeeping
+  }
+}
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {
@@ -37,6 +44,7 @@ export interface HousekeepingOptions {
   temporaryFolder?: string
   /** Whether any process has the folder open. Unknown counts as open. */
   inUse?: (folder: string) => Promise<boolean>
+  diskChanged?: () => void
 }
 
 /** Does `lsof` find a process with a file open under the folder? Without `lsof` nothing is removed. */
@@ -53,6 +61,7 @@ function openByProcess(folder: string): Promise<boolean> {
 /** Clears leftovers once a day on an idle computer. The first run on a computer only reports. */
 export class Housekeeping {
   private running: Promise<HousekeepingResult | undefined> | undefined
+  private cleanup: NodeCleanup | null = null
   private readonly now: () => number
   private readonly file: string
 
@@ -75,28 +84,65 @@ export class Housekeeping {
 
   /** Sweep if a day has passed since the last sweep and the computer is idle. */
   run(): Promise<HousekeepingResult | undefined> {
+    if (this.cleanup?.status === 'running') return this.running ?? Promise.resolve(undefined)
     return this.running ??= this.sweep().finally(() => { this.running = undefined })
   }
 
-  private async sweep(): Promise<HousekeepingResult | undefined> {
+  cleanupStatus(): NodeCleanup | null { return this.cleanup }
+
+  /** Start one manual sweep. The window can check its result across reconnects. */
+  cleanUp(): NodeCleanup {
+    if (this.cleanup?.status === 'running') return this.cleanup
+    this.cleanup = { status: 'running' }
+    void this.cleanUpWhenReady().then(result => { this.cleanup = result }, (error: unknown) => {
+      this.cleanup = { status: 'failed' }
+      this.options.log('housekeeping.failed', 'Housekeeping failed', { reason: String(error) })
+    })
+    return this.cleanup
+  }
+
+  private async cleanUpWhenReady(): Promise<NodeCleanup> {
+    // The automatic pass already handles its own errors.
+    await this.running?.catch(() => undefined)
+    if (this.options.busy()) return { status: 'busy', freedBytes: 0 }
+    const { dataDir, temporaryFolder = tmpdir() } = this.options
+    const [data, temp] = await Promise.all([stat(dataDir), stat(temporaryFolder)]).catch(() => [])
+    const volumes = data !== undefined && temp !== undefined && data.dev !== temp.dev ? [dataDir, temporaryFolder] : [dataDir]
+    const freeSpace = (): Promise<number[]> => Promise.all(volumes.map(async path => {
+      const volume = await statfs(path)
+      return volume.bavail * (volume.frsize || volume.bsize)
+    }))
+    // A volume that cannot be measured should still be eligible for cleanup.
+    const before = await freeSpace().catch(() => undefined)
+    let result: HousekeepingResult | undefined
+    try { result = await this.sweep(true) }
+    finally { this.options.diskChanged?.() }
+    const after = before === undefined ? undefined : await freeSpace().catch(() => undefined)
+    const freedBytes = before === undefined || after === undefined ? undefined
+      : after.reduce((sum, free, i) => sum + Math.max(0, free - before[i]!), 0)
+    return { status: result === undefined ? 'busy' : 'done', ...(freedBytes === undefined ? {} : { freedBytes }) }
+  }
+
+  private async sweep(manual = false): Promise<HousekeepingResult | undefined> {
     const now = this.now()
     const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
-    if (lastAt !== undefined && now - lastAt < DAY_MS) return
+    if (!manual && lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
-    const dryRun = typeof saved.firstAt !== 'number'
+    const dryRun = !manual && typeof saved.firstAt !== 'number'
     const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0 }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
     for (const repo of new Set(this.options.repos())) {
       if (!current()) return
-      result.worktrees += await this.worktrees(repo, dryRun)
+      result.worktrees += await this.worktrees(repo, dryRun, current)
       result.branches += await this.branches(repo, dryRun, current)
     }
     if (!current()) return
-    result.proofImages = await this.proofImages(now, dryRun)
+    result.proofImages = await this.proofImages(now, dryRun, current)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
+    if (!current()) return
     writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
     const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',
@@ -109,12 +155,13 @@ export class Housekeeping {
     const inUse = this.options.inUse ?? openByProcess
     let count = 0
     for (const name of await readdir(root).catch(() => [] as string[])) { // Silent: an unreadable temporary folder has nothing to sweep.
-      if (!TEMPORARY.test(name) || !current()) continue
+      if (!current()) break
+      if (!isRuntimeTemporary(name)) continue
       const path = join(root, name)
       const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
       if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
       if (!dryRun) {
-        if (!current()) continue
+        if (!current()) break
         const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
         if (!removed) continue
       }
@@ -124,11 +171,11 @@ export class Housekeeping {
   }
 
   /** Registered worktrees whose folder is gone. */
-  private async worktrees(repo: string, dryRun: boolean): Promise<number> {
+  private async worktrees(repo: string, dryRun: boolean, current: () => boolean): Promise<number> {
     const preview = await git(repo, ['worktree', 'prune', '--dry-run', '--verbose'])
     if (preview.code !== 0) return 0
     const count = (preview.stdout + '\n' + preview.stderr).split('\n').filter(line => line.startsWith('Removing ')).length
-    if (!dryRun && count > 0) await git(repo, ['worktree', 'prune'])
+    if (!dryRun && count > 0 && current()) await git(repo, ['worktree', 'prune'])
     return count
   }
 
@@ -149,14 +196,17 @@ export class Housekeeping {
     return count
   }
 
-  private async proofImages(now: number, dryRun: boolean): Promise<number> {
+  private async proofImages(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const folder = join(this.options.dataDir, 'proof-images')
     let count = 0
     for (const id of this.options.expiredProofImages(now)) {
       if (!/^[a-f0-9]{64}$/.test(id)) continue
       const path = join(folder, `${id}.png`)
       if (!(await stat(path).catch(() => undefined))?.isFile()) continue // Silent: an image already gone needs no sweep.
-      if (!dryRun) await rm(path, { force: true })
+      if (!dryRun) {
+        if (!current()) break
+        await rm(path, { force: true })
+      }
       count += 1
     }
     return count

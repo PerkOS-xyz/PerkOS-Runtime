@@ -50,6 +50,7 @@ import { Brakes } from './brakes'
 import { Repair } from './repair'
 import { watchLessons } from './lessons'
 import { Health } from './health'
+import { Housekeeping } from './housekeeping'
 import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
@@ -174,6 +175,27 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  ctx.provide('housekeeping')
+  ctx.set('housekeeping', new Housekeeping({
+    dataDir: options.dataDir,
+    busy: () => ctx.work.computerBusy(),
+    repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
+    keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
+    expiredProofImages: now => {
+      const expired = new Set<string>()
+      const live = new Set<string>()
+      for (const project of ctx.projects.list()) {
+        for (const task of ctx.projects.board(project.id)) {
+          const old = task.status === 'Done' && now - (task.statusAt ?? task.updatedAt) > 30 * 24 * 60 * 60_000
+          for (const line of task.proof ?? []) if (line.image) (old ? expired : live).add(line.image.id)
+        }
+      }
+      return [...expired].filter(id => !live.has(id))
+    },
+    tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
+    log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
+    diskChanged: () => ctx.get('nodeLoad')?.refreshDiskSoon(),
+  }))
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   watchNoticeWebhook(ctx, options.dataDir)
