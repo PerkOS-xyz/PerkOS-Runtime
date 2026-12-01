@@ -69,6 +69,9 @@ export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
 /** A change kept out of the state because its author may not write that field. */
 export type RefusedChange = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
 const refusedChange = ({ entity, entityId, field, node }: OpMetadata): RefusedChange => ({ entity, entityId, field, node })
+interface RefusedTotal { entity: string; field: string; author: string; count: number; entityIds: string[] }
+/** Most entity ids one journal line of refused changes names. */
+const REFUSED_IDS = 10
 interface ChangedTimes {
   entity: string
   field?: string
@@ -1486,6 +1489,8 @@ export class Oplog extends Service {
   private readonly changedTimes = new Map<string, Map<string, ChangedTimes>>()
   private pendingWrites?: Map<string, ChangedField[]>
   private readonly kept = new Map<string, Map<string, unknown>>()
+  /** Open sync passes by scope and sender, with what they refused so far. */
+  private readonly passes = new Map<string, { depth: number; refused: Map<string, RefusedTotal> }>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
@@ -1725,7 +1730,7 @@ export class Oplog extends Service {
     const touched: ChangedField[] = []
     const unauthorized: RefusedChange[] = []
     const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
-    this.journalRefused(scope, unauthorized, sender)
+    this.refused(scope, unauthorized, sender)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
@@ -1738,20 +1743,54 @@ export class Oplog extends Service {
     checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
     const unauthorized: RefusedChange[] = []
     const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers, unauthorized)
-    this.journalRefused(scope, unauthorized, checkpoint?.sender)
+    this.refused(scope, unauthorized, checkpoint?.sender)
     return report
   }
 
-  /** One line per refused change; the sync pass journals the totals. */
-  private journalRefused(scope: string, refused: readonly RefusedChange[], sender?: string): void {
-    if (refused.length === 0) return
+  /**
+   * Run one sync pass of `scope` with `sender`, which may apply several pages: the changes refused in all of
+   * them are journaled together at the end, one line per author and field.
+   */
+  async syncPass<T>(scope: string, sender: string, run: () => Promise<T>): Promise<T> {
+    const key = `${scope}\0${sender}`
+    let pass = this.passes.get(key)
+    if (pass === undefined) this.passes.set(key, pass = { depth: 0, refused: new Map() })
+    pass.depth += 1
+    try {
+      return await run()
+    } finally {
+      pass.depth -= 1
+      if (pass.depth === 0) {
+        this.passes.delete(key)
+        this.journalRefused(scope, pass.refused, sender)
+      }
+    }
+  }
+
+  private refused(scope: string, changes: readonly RefusedChange[], sender?: string): void {
+    if (changes.length === 0) return
+    const pass = sender === undefined ? undefined : this.passes.get(`${scope}\0${sender}`)
+    const refused = pass?.refused ?? new Map<string, RefusedTotal>()
+    for (const { entity, entityId, field, node } of changes) {
+      const key = JSON.stringify([node, entity, field])
+      const total = refused.get(key) ?? { entity, field, author: node, count: 0, entityIds: [] }
+      total.count += 1
+      if (total.entityIds.length < REFUSED_IDS && !total.entityIds.includes(entityId)) total.entityIds.push(entityId)
+      refused.set(key, total)
+    }
+    // Outside a sync pass, such as a page another computer pushed, the page is the pass.
+    if (pass === undefined) this.journalRefused(scope, refused, sender)
+  }
+
+  /** One line per author and field; the sync pass journals the totals. */
+  private journalRefused(scope: string, refused: ReadonlyMap<string, RefusedTotal>, sender?: string): void {
     const log = this.ctx.get('log')
     const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
-    for (const { entity, entityId, field, node } of refused) {
+    for (const { entity, field, author, count, entityIds } of refused.values()) {
       log?.write('warn', 'sync.refused_change', {
         ...(projectId === undefined ? {} : { projectId }),
-        msg: `Kept ${field} of ${entity} ${entityId} out of the shared data: ${node} may not write it.`,
-        data: { entity, entityId, field, author: node, ...(sender === undefined ? {} : { peerNodeId: sender }) },
+        msg: `Kept ${count === 1 ? 'a change' : `${count} changes`} to ${field} of ${entity} out of the shared data: ${author} may not write it.`,
+        data: { entity, field, author, count, entityIds, ...(sender === undefined ? {} : { peerNodeId: sender }) },
       })
     }
   }

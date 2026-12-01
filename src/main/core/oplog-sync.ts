@@ -256,11 +256,11 @@ export class OplogSync extends Service {
       const target = cleanVector(await call('oplog.vector', [scope]))
       if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
       // A peer that compacted its log answers with checkpoints, which cover its compacted ranges.
-      const taken = await pullOps(this.ctx, id, scope, async (method, args) => {
+      const taken = await this.ctx.oplog.syncPass(scope, id, () => pullOps(this.ctx, id, scope, async (method, args) => {
         const batch = await call(method, args)
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
-      }, (ops, markers) => this.ctx.oplog.apply(scope, ops, id, markers))
+      }, (ops, markers) => this.ctx.oplog.apply(scope, ops, id, markers)))
       if (taken.refusedBy?.notShared || !allowsOplogPull(this.ctx, id, scope)) throw new LinkDoesNotShare()
       if (!coversVector(this.ctx.oplog.vector(scope), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw untrustedMarkers(taken) ?? new Error('The project log did not catch up over this link.')
@@ -316,7 +316,7 @@ export class OplogSync extends Service {
       if (grant !== undefined && !sharesLog(grant, scope)) continue
       const report = { scope, pulled: none(), pushed: none() }
       reports.push(report)
-      await this.syncScope(nodeId, report)
+      await this.ctx.oplog.syncPass(scope, nodeId, () => this.syncScope(nodeId, report))
     }
     return reports
   }

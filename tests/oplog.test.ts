@@ -475,13 +475,29 @@ describe('the log of one node', () => {
       expect(ctx.oplog.history(scope, 'task', 'proof').map(entry => entry.value)).toEqual([proof])
       expect(ctx.oplog.taskHistory(scope, ['proof']).map(op => op.value)).toEqual([proof])
       expect(ctx.oplog.replaced(forged!.id)).toBeUndefined()
-      // The sync pass journals its totals; the log names each refused change once.
+      // The sync pass journals its totals; the log names each refused author and field once.
       expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([])
       expect((await ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toEqual([
         expect.objectContaining({ level: 'warn', projectId: 'shared', data: {
-          entity: 'task', entityId: 'task', field: 'proof', author, peerNodeId: author,
+          entity: 'task', field: 'proof', author, count: 1, entityIds: ['task'], peerNodeId: author,
         } }),
       ])
+      // One sync pass of several pages journals one line per author and field, with the count.
+      ctx.oplog.write(scope, 'task', 'second', { ownerNode: owner })
+      swapChangesToPeer()
+      const pages = [
+        peer.write(scope, 'task', 'task', { proof: [{ status: 'failed', label: 'Not mine', at: 3 }], result: 'Not mine' }),
+        peer.write(scope, 'task', 'second', { proof: [] }),
+      ]
+      await ctx.oplog.syncPass(scope, author, async () => {
+        for (const page of pages) expect(ctx.oplog.apply(scope, page, author)).toMatchObject({ refusedBy: { unauthorizedField: page.length } })
+      })
+      const lines = (await ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries.map(entry => entry.data)
+      expect(lines).toHaveLength(3)
+      expect(lines).toEqual(expect.arrayContaining([
+        { entity: 'task', field: 'proof', author, count: 2, entityIds: ['task', 'second'], peerNodeId: author },
+        { entity: 'task', field: 'result', author, count: 1, entityIds: ['task'], peerNodeId: author },
+      ]))
       ctx.oplog.write(scope, 'task', 'task', { ownerNode: author })
       swapChangesToPeer()
       const [latest] = peer.write(scope, 'task', 'task', { proof: [{ status: 'passed', label: 'Tests', at: 2 }] })
