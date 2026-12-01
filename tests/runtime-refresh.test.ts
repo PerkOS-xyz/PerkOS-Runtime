@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -76,7 +76,19 @@ it('classifies local runtimes and both keyed and keyless routes served by Free m
     expect(modelRouteClass(freeStatus, 'keyless/lab/model')).toBe('free')
     const runtime = ctx.runtimes.get('free')!
     await expect(runtime.route?.('keyed/lab/model')).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
-    await expect(runtime.route?.('keyed/lab/model', ['free-keyed'])).resolves.toMatchObject({ id: 'free-keyless', routeClass: 'free' })
+    await expect(runtime.route?.('keyless/lab/model', ['free-keyless'])).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
+
+    runtime.cool?.('free-keyed', 'busy')
+    expect(modelRouteClass(await runtime.status())).toBe('paid-api')
+    await expect(runtime.route?.('keyed/lab/model')).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
+    await expect(runtime.route?.('keyed/lab/model', ['free-keyed'])).rejects.toThrow('No eligible Paid API provider can answer.')
+
+    ctx.connections.disconnect('keyed')
+    const disconnected = await runtime.status()
+    expect(modelRouteClass(disconnected)).toBe('free')
+    expect(modelRouteClass(disconnected, 'keyed/lab/model')).toBe('paid-api')
+    await expect(runtime.route?.('keyed/lab/model')).rejects.toThrow('No eligible Paid API provider can answer.')
+    await expect(runtime.route?.('', ['free-keyed'])).rejects.toThrow('No eligible Paid API provider can answer.')
   } finally {
     await ctx.fiber.dispose()
     vi.unstubAllGlobals()
@@ -85,6 +97,24 @@ it('classifies local runtimes and both keyed and keyless routes served by Free m
 })
 
 const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+
+it('reads a corrupt trust file as empty and lets the window replace it', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-corrupt-trusted-routes-'))
+  const file = join(dataDir, 'trusted-routes.json')
+  const ctx = new Context()
+  ctx.provide('db', { dataDir })
+  const { handlers } = createApi(ctx, windowHost)
+  const api = buildApi(async <T>(method: string, ...args: unknown[]) => handlers[method]!(...args) as T, () => () => {})
+  try {
+    writeFileSync(file, '["local",')
+    await expect(api.runtimes.trustedRoutes()).resolves.toEqual([])
+    await expect(api.runtimes.setTrustedRoute('paid-api', true)).resolves.toEqual(['paid-api'])
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(['paid-api'])
+    await expect(api.runtimes.trustedRoutes()).resolves.toEqual(['paid-api'])
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
 
 it('saves trust per computer and refuses writes from linked windows, phones and coordinators', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-trusted-routes-'))

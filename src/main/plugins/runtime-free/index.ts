@@ -2,10 +2,11 @@
  * Free models online: offers each free provider on the Connections screen and
  * answers agents through the connected ones. A model id is
  * `<provider>/<model>`. When a provider is busy or refuses before any text
- * arrives, the turn moves to the next connected provider and says so.
+ * arrives, the turn can move to a connected provider of the same or a more trusted class.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
+import { ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import type { ActiveConnection } from '../../core/connections'
 import { field } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
@@ -155,8 +156,13 @@ interface Attempt {
   model: string
 }
 
-function routeClass(attempt: Attempt): 'paid-api' | 'free' {
-  return attempt.connection.key === undefined ? 'free' : 'paid-api'
+function routeClass(provider: FreeProvider): 'paid-api' | 'free' {
+  return provider.keyUrl === undefined ? 'free' : 'paid-api'
+}
+
+/** Cooling can change the default provider without lowering the default's class. */
+function defaultAttempt(attempts: Attempt[]): Attempt | undefined {
+  return attempts.find(attempt => routeClass(attempt.free) === 'paid-api') ?? attempts[0]
 }
 
 class FreeRuntime implements BotRuntime {
@@ -186,6 +192,27 @@ class FreeRuntime implements BotRuntime {
     return false
   }
 
+  private async candidates(model: string, avoid: string[] = []): Promise<{ own: Attempt | undefined; eligible: [Attempt, ...Attempt[]] }> {
+    const connected = await this.connected()
+    const fallback = defaultAttempt(connected)
+    if (fallback === undefined) throw new Error('Connect a free provider in Settings, under Models, first.')
+
+    const slash = model.indexOf('/')
+    const providerId = slash < 0 ? '' : model.slice(0, slash)
+    const selected = this.providers.find(provider => provider.id === providerId)
+    // An engine retry of an implicit default keeps the first route's class even if it disconnected.
+    const firstTried = this.providers.find(provider => `free-${provider.id}` === avoid[0])
+    const minimum = routeClass(selected ?? firstTried ?? fallback.free)
+    const [first, ...others] = connected.filter(attempt =>
+      !avoid.includes(`free-${attempt.free.id}`) && (minimum === 'free' || routeClass(attempt.free) === minimum))
+    if (first === undefined) {
+      throw new Error(`No eligible ${ROUTE_CLASS_LABELS[minimum]} provider can answer. Check your connections in Settings, under Models.`)
+    }
+    const eligible: [Attempt, ...Attempt[]] = [first, ...others]
+    const own = eligible.find(attempt => attempt.free === selected)
+    return { own: own === undefined ? undefined : { ...own, model: model.slice(slash + 1) }, eligible }
+  }
+
   cool(routeId: string, reason: string, seconds = COOL_BUSY_S): void {
     const providerId = routeId.replace(/^free-/, '')
     this.cooling.set(providerId, { until: Date.now() + seconds * 1000, reason })
@@ -194,8 +221,11 @@ class FreeRuntime implements BotRuntime {
 
   async status(): Promise<RuntimeStatus> {
     const attempts = await this.connected()
-    const base = { id: this.id, label: 'Free models', where: 'Online', local: false, actions: [] }
-    const [first] = attempts
+    const base = {
+      id: this.id, label: 'Free models', where: 'Online', local: false, actions: [],
+      providerRouteClasses: Object.fromEntries(this.providers.map(provider => [provider.id, routeClass(provider)])),
+    }
+    const first = defaultAttempt(attempts)
     if (first === undefined) {
       return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Settings, under Models. Most take a minute and no card.', models: [], defaultModel: '' }
     }
@@ -207,8 +237,7 @@ class FreeRuntime implements BotRuntime {
     }))
     return {
       ...base,
-      routeClass: routeClass(first),
-      providerRouteClasses: Object.fromEntries(attempts.map(attempt => [attempt.free.id, routeClass(attempt)])),
+      routeClass: routeClass(first.free),
       ...(cooling.length === 0 ? {} : { cooling }),
       state: cooling.length === attempts.length ? 'busy' : 'ready',
       detail: cooling.length === attempts.length ? 'All connected providers are resting.' : `Answers come from ${names}, not this computer.`,
@@ -226,23 +255,19 @@ class FreeRuntime implements BotRuntime {
   }
 
   /**
-   * The agent engine runs on the model's own provider, or on the first
-   * connected one that is not resting; the engine moves to the next one when
-   * a provider fails before answering.
+   * The engine prefers the selected model and can retry on another provider
+   * within its route class or a more trusted one.
    */
   async route(model: string, avoid: string[] = []): Promise<EngineRoute> {
-    const connected = (await this.connected()).filter(attempt => !avoid.includes(`free-${attempt.free.id}`))
-    const slash = model.indexOf('/')
-    const own = connected.find(attempt => attempt.free.id === model.slice(0, Math.max(slash, 0)))
-    // The agent's own provider, unless it is resting and another one is not.
-    const usable = own !== undefined && (!this.resting(own.free.id) || connected.every(attempt => this.resting(attempt.free.id)))
-    const attempt = usable ? { ...own, model: model.slice(slash + 1) } : connected[0]
-    if (attempt === undefined) throw new Error('Connect a free provider in Settings, under Models, first.')
+    const { own, eligible } = await this.candidates(model, avoid)
+    // Prefer the selected model if its provider can answer or every eligible provider is resting.
+    const usable = own !== undefined && (!this.resting(own.free.id) || eligible.every(attempt => this.resting(attempt.free.id)))
+    const attempt = usable ? own : eligible[0]
     const key = attempt.connection.key ?? attempt.free.anonymousKey
     if (key === undefined) throw new Error(`${attempt.free.label} cannot run an agent with tools yet. Connect a provider with a key, such as Groq.`)
     return {
       id: `free-${attempt.free.id}`,
-      routeClass: routeClass(attempt),
+      routeClass: routeClass(attempt.free),
       label: attempt.free.label,
       baseURL: attempt.free.baseUrl,
       apiKey: key,
@@ -256,21 +281,18 @@ class FreeRuntime implements BotRuntime {
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
-    const connected = await this.connected()
-    if (connected.length === 0) throw new Error('Connect a free provider in Settings, under Models, first.')
-    const slash = request.model.indexOf('/')
-    const providerId = slash < 0 ? '' : request.model.slice(0, slash)
-    const own = connected.find(attempt => attempt.free.id === providerId)
+    const { own, eligible } = await this.candidates(request.model)
     const attempts = own === undefined
-      ? connected
-      : [{ ...own, model: request.model.slice(slash + 1) }, ...connected.filter(attempt => attempt !== own)]
-    if (own === undefined && request.model !== '') yield { type: 'status', text: `That model's provider is not connected. Using ${connected[0]?.free.label}.` }
+      ? eligible
+      : [own, ...eligible.filter(attempt => attempt.free !== own.free)]
+    if (own === undefined && request.model !== '') yield { type: 'status', text: `That model's provider is not connected. Using ${eligible[0].free.label}.` }
 
     const failures: string[] = []
     for (const [index, attempt] of attempts.entries()) {
       if (index > 0) yield { type: 'status', text: `${failures.at(-1)} Trying ${attempt.free.label}…` }
       let started = false
       try {
+        yield { type: 'route', route: `free-${attempt.free.id}`, routeClass: routeClass(attempt.free) }
         for await (const chunk of this.stream(attempt, request)) {
           if (chunk.type === 'text') started = true
           yield chunk

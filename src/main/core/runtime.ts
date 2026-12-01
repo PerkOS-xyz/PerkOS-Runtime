@@ -14,6 +14,8 @@ import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/mo
 export type RuntimeChunk =
   | { type: 'command'; outcome: CommandOutcome; input?: unknown }
   | { type: 'identity'; identity: RuntimeIdentity }
+  /** The endpoint about to receive a text chat attempt, including each fallback. */
+  | { type: 'route'; route: string; routeClass: RouteClass }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */

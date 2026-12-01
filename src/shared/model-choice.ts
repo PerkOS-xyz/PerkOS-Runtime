@@ -14,7 +14,12 @@ export const ROUTE_CLASS_LABELS = {
 export const ROUTE_CLASSES = Object.keys(ROUTE_CLASS_LABELS) as RouteClass[]
 export const DEFAULT_TRUSTED_ROUTES: readonly RouteClass[] = ['local', 'own-vendor']
 
-/** Class of the selected model on this runtime, including its default when no specific provider is available. */
+/** Unknown routes are never trusted. Later privacy filters must use only this helper to decide route trust. */
+export function isTrustedRoute(routeClass: RouteClass | undefined, trusted: readonly RouteClass[]): boolean {
+  return routeClass !== undefined && trusted.includes(routeClass)
+}
+
+/** Least trusted class allowed for the selected model, or the class allowed by the runtime default. */
 export function modelRouteClass(runtime: RuntimeStatus | undefined, model = ''): RouteClass | undefined {
   const providers = runtime?.providerRouteClasses
   if (providers === undefined) return runtime?.routeClass

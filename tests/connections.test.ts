@@ -122,23 +122,50 @@ describe('connections', () => {
     expect((await ctx.connections.connect('kilo')).state).toBe('on')
 
     const chunks = await answer(ctx, 'kilo/good-model')
-    expect(chunks[0]).toEqual({ type: 'status', text: 'Thinking…' })
-    expect(chunks[1]).toEqual({ type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } })
+    expect(chunks.slice(0, 3)).toEqual([
+      { type: 'route', route: 'free-kilo', routeClass: 'free' },
+      { type: 'status', text: 'Thinking…' },
+      { type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } },
+    ])
     expect(chunks.filter(chunk => chunk.type === 'text').map(chunk => chunk.type === 'text' ? chunk.delta : '').join('')).toBe('free answer ')
     await ctx.fiber.dispose()
   })
 
-  it('moves to the next provider when one is busy, and says so', async () => {
-    const busy = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
-    const spare = await fakeProvider({ models: ['good-model'], reply: 'from spare' })
-    const ctx = await core([provider('busy', busy, true), provider('spare', spare, false)])
-    await ctx.connections.connect('busy', 'k1')
-    await ctx.connections.connect('spare')
+  it.each(['paid-api', 'free'])('reports a fallback from %s to a keyed provider when busy', async routeClass => {
+    const keyed = routeClass === 'paid-api'
+    const busy = await fakeProvider({ key: keyed ? 'k1' : undefined, models: ['good-model'], status: 429 })
+    const spare = await fakeProvider({ key: 'k2', models: ['good-model'], reply: 'from spare' })
+    const ctx = await core([provider('busy', busy, keyed), provider('spare', spare, true)])
+    try {
+      await ctx.connections.connect('busy', keyed ? 'k1' : undefined)
+      await ctx.connections.connect('spare', 'k2')
 
-    const chunks = await answer(ctx, 'busy/good-model')
-    expect(chunks).toContainEqual({ type: 'status', text: 'BUSY is busy right now. Trying SPARE…' })
-    expect(chunks.at(-1)).toEqual({ type: 'text', delta: 'spare ' })
-    await ctx.fiber.dispose()
+      const chunks = await answer(ctx, 'busy/good-model')
+      expect(chunks).toContainEqual({ type: 'status', text: 'BUSY is busy right now. Trying SPARE…' })
+      expect(chunks.filter(chunk => chunk.type === 'route')).toEqual([
+        { type: 'route', route: 'free-busy', routeClass },
+        { type: 'route', route: 'free-spare', routeClass: 'paid-api' },
+      ])
+      expect(chunks.at(-1)).toEqual({ type: 'text', delta: 'spare ' })
+      await expect(ctx.runtimes.get('free')?.route?.('busy/good-model')).resolves.toMatchObject({
+        id: 'free-spare', routeClass: 'paid-api',
+      })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('never sends a keyed model’s chat to a keyless provider after failure or disconnection', async () => {
+    const busy = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
+    const keyless = await fakeProvider({ models: ['good-model'] })
+    const ctx = await core([provider('busy', busy, true), provider('keyless', keyless, false)])
+    try {
+      await ctx.connections.connect('busy', 'k1')
+      await ctx.connections.connect('keyless')
+
+      await expect(answer(ctx, '')).rejects.toThrow('No free provider could answer. BUSY is busy right now.')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('No free provider could answer. BUSY is busy right now.')
+      ctx.connections.disconnect('busy')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('No eligible Paid API provider can answer.')
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('reports a resting runtime when its only provider is rate limited', async () => {

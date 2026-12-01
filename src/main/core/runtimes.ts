@@ -3,16 +3,23 @@
  * A plugin registers inside `ctx.effect()` so unloading it removes it.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RouteClass, RuntimeStatus } from '../../shared/contract'
-import { DEFAULT_TRUSTED_ROUTES, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../shared/model-choice'
+import { DEFAULT_TRUSTED_ROUTES, isTrustedRoute, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../shared/model-choice'
 import type { BotRuntime } from './runtime'
-import { readJson, writeJson } from './store'
+import { writeJson } from './store'
 
 /** A computer's own preferences. No shared operation carries these. */
 export function trustedRoutes(dataDir: string): RouteClass[] {
-  const stored = readJson(join(dataDir, 'trusted-routes.json'), DEFAULT_TRUSTED_ROUTES)
-  return Array.isArray(stored) ? ROUTE_CLASSES.filter(route => stored.includes(route)) : []
+  let stored: unknown
+  try {
+    stored = JSON.parse(readFileSync(join(dataDir, 'trusted-routes.json'), 'utf8'))
+  } catch (error) {
+    // A missing file gets the first-run defaults. A damaged or unreadable file grants no trust.
+    return error instanceof Error && 'code' in error && error.code === 'ENOENT' ? [...DEFAULT_TRUSTED_ROUTES] : []
+  }
+  return Array.isArray(stored) ? ROUTE_CLASSES.filter(route => isTrustedRoute(route, stored)) : []
 }
 
 export function setTrustedRoute(dataDir: string, route: unknown, trusted: unknown): RouteClass[] {
@@ -20,7 +27,7 @@ export function setTrustedRoute(dataDir: string, route: unknown, trusted: unknow
     throw new Error('Choose a valid model route class and trust setting.')
   }
   const previous = trustedRoutes(dataDir)
-  const next = ROUTE_CLASSES.filter(item => item === route ? trusted : previous.includes(item))
+  const next = ROUTE_CLASSES.filter(item => item === route ? trusted : isTrustedRoute(item, previous))
   writeJson(join(dataDir, 'trusted-routes.json'), next)
   return next
 }
