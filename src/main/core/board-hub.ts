@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Task, TaskStatus } from '../../shared/contract'
 
 export const BOARD_CHECK_MS = 10_000
+const BOARD_AUDIT_MS = 5 * 60_000
+const BOARD_REPAIR_MS = 4 * 60_000
 
 export type BoardFields = Record<string, unknown>
 export type BoardRow = { id: string; fields: BoardFields }
@@ -26,15 +28,22 @@ export class BoardHub {
   private sorted?: Task[]
   private view?: BoardView
   private checkedAt = -Infinity
+  private generation = 0
   private currentRevision = 0
 
-  constructor(private readonly read: () => BoardRead) {
+  constructor(private readonly read: () => BoardRead, private readonly scopeGeneration: () => number) {
     this.check()
   }
 
   get revision(): number { return this.currentRevision }
 
   advance(): void { this.currentRevision += 1 }
+
+  markPatched(): void {
+    const generation = this.scopeGeneration()
+    // A later patch only covers its own changes; an earlier gap still needs an audit.
+    if (generation === this.generation + 1) this.generation = generation
+  }
 
   row(id: string): BoardEntry | undefined { return this.entries.get(id) }
 
@@ -107,13 +116,18 @@ export class BoardHub {
     for (const index of Object.values(this.indexes)) index.clear()
     this.sorted = undefined
     this.view = undefined
+    this.generation = this.scopeGeneration()
     this.advance()
   }
 
   /** Compare with the store, retaining unchanged task objects and previously published snapshots. */
   check(onDrift?: (id: string, topic: 'tasks' | 'merge-requests') => void): number {
     const now = performance.now()
-    if (now - this.checkedAt < BOARD_CHECK_MS) return 0
+    const elapsed = now - this.checkedAt
+    if (elapsed < BOARD_REPAIR_MS) return 0
+    const generation = this.scopeGeneration()
+    // A write can bypass the generation counter, so even a clean scope eventually gets a full audit.
+    if (elapsed < BOARD_AUDIT_MS && generation === this.generation) return 0
     const initial = this.checkedAt === -Infinity
     this.checkedAt = now
     const { entries, merges } = this.read()
@@ -139,6 +153,7 @@ export class BoardHub {
       if (!merges.has(id)) changed(id, 'merge-requests')
     }
     this.merges = merges
+    this.generation = generation
     if (initial || drift.size === 0) return 0
     this.advance()
     return drift.size

@@ -495,8 +495,10 @@ export class Projects extends Service {
       }
       const changedReviews = this.refreshBoardReviews(projectId, scope, touched)
       const board = this.boards.get(projectId)
-      if (board) this.patchBoard(projectId, scope, board, touched, changedReviews)
-      else if (touched.some(({ entity }) => entity === TASK || entity === 'review' || entity === 'merge-request')
+      if (board) {
+        this.patchBoard(projectId, scope, board, touched, changedReviews)
+        board.markPatched()
+      } else if (touched.some(({ entity }) => entity === TASK || entity === 'review' || entity === 'merge-request')
         || this.items.some(item => item.id === projectId)) this.hub(projectId).advance()
     }, { prepend: true })
     // Publish changed fields after the board and its local repairs are ready.
@@ -1956,7 +1958,11 @@ export class Projects extends Service {
   private hub(projectId: string): BoardHub {
     let hub = this.boards.get(projectId)
     if (hub === undefined) {
-      hub = new BoardHub(() => timed('board.rebuild', () => this.readBoard(projectId), { projectId, thresholdMs: 200 }))
+      const scope = projectScope(projectId)
+      hub = new BoardHub(
+        () => timed('board.rebuild', () => this.readBoard(projectId), { projectId, thresholdMs: 200 }),
+        () => this.ctx.oplog.scopeGeneration(scope),
+      )
       this.boards.set(projectId, hub)
     }
     return hub

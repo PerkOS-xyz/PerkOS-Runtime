@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { applyBoardEvent } from '../src/shared/board-events'
+import { BoardHub } from '../src/main/core/board-hub'
 import { Bots } from '../src/main/core/bots'
 import { openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
@@ -31,30 +32,77 @@ afterEach(async () => {
   rmSync(dataDir, { recursive: true, force: true })
 })
 
-function makeBoard() {
+function makeBoard(taskCount = 850) {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Board' })
   const scope = `project:${project.id}`
   const cycleId = ctx.projects.currentCycleId(project.id)
-  ctx.oplog.writeBatch(scope, Array.from({ length: 850 }, (_, i) => ({
+  ctx.oplog.writeBatch(scope, Array.from({ length: taskCount }, (_, i) => ({
     entity: 'task', id: `task-${i}`,
     fields: { name: `Task ${i}`, createdAt: i, code: `TASK-${i + 1}`, allocation: `TASK-${i + 1}`, status: 'Backlog', cycleId },
   })))
   return { project, scope }
 }
 
-it('reads an 850-task board from the store at most six times during a minute with 1,000 writes', () => {
-  const list = vi.spyOn(ctx.oplog, 'list')
-  const { project, scope } = makeBoard()
+it('loads a 1,000-task board once and audits it three times in 15 minutes of continuous writes', () => {
+  const scans = vi.spyOn(ctx.oplog, 'creators')
+  const { project, scope } = makeBoard(1_000)
+  expect(scans).toHaveBeenCalledExactlyOnceWith(scope, 'task')
+  expect(ctx.projects.board(project.id)).toHaveLength(1_000)
   for (let i = 0; i < 1_000; i++) {
     const result = String(i)
     const status = i % 2 === 0 ? 'Backlog' : 'Review'
     ctx.oplog.write(scope, 'task', 'task-0', { result, status })
     expect(ctx.projects.task('task-0')?.result).toBe(result)
     expect(ctx.projects.board(project.id)[0]?.status).toBe(status)
-    if (i < 999) vi.advanceTimersByTime(60)
+    vi.advanceTimersByTime(900)
+    expect(scans).toHaveBeenCalledTimes(1 + Math.floor((i + 1) * 900 / 300_000))
   }
-  expect(list.mock.calls.filter(([, entity, field]) => entity === 'task' && field === undefined)).toHaveLength(6)
-  expect(list.mock.calls.filter(([, entity]) => entity === 'merge-request')).toHaveLength(6)
+})
+
+it('skips unchanged scope generations between audits and preserves clean snapshots and revisions', () => {
+  const scans = vi.spyOn(ctx.oplog, 'creators')
+  const { project, scope } = makeBoard(1_000)
+  vi.advanceTimersByTime(250)
+  const board = ctx.projects.board(project.id)
+  const revision = ctx.projects.boardRevision(project.id)
+  const snapshot = ctx.projects.publishedBoard(project.id)
+  const changed = vi.fn()
+  const published = vi.fn()
+  ctx.on('board/changed', changed)
+  ctx.on('tasks/published', published)
+  const generation = ctx.oplog.scopeGeneration(scope)
+  ctx.oplog.write('global', 'fixture', 'unrelated', { value: 1 })
+  expect(ctx.oplog.scopeGeneration(scope)).toBe(generation)
+
+  vi.advanceTimersByTime(299_749)
+  expect(scans).toHaveBeenCalledExactlyOnceWith(scope, 'task')
+  vi.advanceTimersByTime(600_001)
+  expect(scans.mock.calls).toEqual(Array.from({ length: 4 }, () => [scope, 'task']))
+  expect(ctx.projects.boardRevision(project.id)).toBe(revision)
+  expect(ctx.projects.board(project.id)).toBe(board)
+  expect(ctx.projects.publishedBoard(project.id)).toBe(snapshot)
+  expect(changed).not.toHaveBeenCalled()
+  expect(published).not.toHaveBeenCalled()
+})
+
+it('audits a missed generation after four minutes even if later patches arrive', () => {
+  let generation = 0
+  const read = vi.fn(() => ({ entries: [], merges: new Map() }))
+  const hub = new BoardHub(read, () => generation)
+  generation += 1 // The write landed without a patch.
+  generation += 1
+  hub.markPatched()
+
+  vi.advanceTimersByTime(239_999)
+  hub.check()
+  expect(read).toHaveBeenCalledTimes(1)
+  vi.advanceTimersByTime(1)
+  hub.check()
+  expect(read).toHaveBeenCalledTimes(2)
+
+  vi.advanceTimersByTime(240_000)
+  hub.check()
+  expect(read).toHaveBeenCalledTimes(2)
 })
 
 it('patches only tasks touched by a remote batch and publishes a coalesced revision', () => {
@@ -94,21 +142,55 @@ it('patches only tasks touched by a remote batch and publishes a coalesced revis
   } finally { database.close() }
 })
 
-it('checks for drift, fixes the memory copy and journals the affected project', async () => {
+it('repairs missed task and merge-request updates and deletions at the periodic audit', async () => {
   await ctx.plugin(Log, { dataDir })
-  const { project, scope } = makeBoard()
+  const { project, scope } = makeBoard(3)
+  const merge = { id: 'merge', head: 'head', pr: 'pr', summary: 'Before', state: 'merging', reason: '' }
+  ctx.oplog.write(scope, 'merge-request', 'task-0', merge)
+  ctx.oplog.write(scope, 'merge-request', 'task-2', merge)
+  vi.advanceTimersByTime(250)
+  const before = ctx.projects.publishedBoard(project.id)
+  const revision = ctx.projects.boardRevision(project.id)
+  const generation = ctx.oplog.scopeGeneration(scope)
   const entry = vi.spyOn(ctx.log, 'write')
+  const published = vi.fn()
+  const changed = vi.fn()
+  ctx.on('tasks/published', published)
+  ctx.on('board/changed', changed)
   const outOfBand = new OpLog(ctx.db.database, 'fixture', ctx.db.transaction)
   outOfBand.write(scope, 'task', 'task-0', { name: 'Corrected', status: 'Review' })
+  outOfBand.write(scope, 'merge-request', 'task-0', { summary: 'Corrected' })
+  const remove = ctx.db.database.prepare('DELETE FROM state WHERE scope = ? AND entity = ? AND entity_id = ?')
+  remove.run(scope, 'task', 'task-1')
+  remove.run(scope, 'merge-request', 'task-2')
+  expect(ctx.oplog.scopeGeneration(scope)).toBe(generation)
+
+  vi.advanceTimersByTime(299_749)
   expect(ctx.projects.task('task-0')?.name).toBe('Task 0')
-  vi.advanceTimersByTime(9_999)
-  expect(ctx.projects.task('task-0')?.name).toBe('Task 0')
+  expect(ctx.projects.mergeRequest(project.id, 'task-0')?.summary).toBe('Before')
+  expect(ctx.projects.task('task-1')).toBeDefined()
+  expect(ctx.projects.mergeRequest(project.id, 'task-2')).toBeDefined()
+  expect(changed).not.toHaveBeenCalled()
+
   vi.advanceTimersByTime(1)
-  expect(ctx.projects.task('task-0')?.name).toBe('Corrected')
+  expect(ctx.projects.task('task-0')).toMatchObject({ name: 'Corrected', mergeRequest: { summary: 'Corrected' } })
+  expect(ctx.projects.mergeRequest(project.id, 'task-0')?.summary).toBe('Corrected')
+  expect(ctx.projects.task('task-1')).toBeUndefined()
+  expect(ctx.projects.task('task-2')?.mergeRequest).toBeUndefined()
+  expect(ctx.projects.mergeRequest(project.id, 'task-2')).toBeUndefined()
   expect(ctx.projects.tasks(project.id, { status: 'Review' }).map(task => task.id)).toEqual(['task-0'])
-  expect(entry).toHaveBeenCalledWith('warn', 'board.hub.drift', { projectId: project.id, data: { count: 1 } })
-  vi.advanceTimersByTime(10_000)
-  expect(entry.mock.calls.filter(([, event]) => event === 'board.hub.drift')).toHaveLength(1)
+  expect(changed).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, revision: revision + 1, changes: expect.arrayContaining([
+    { id: 'task-0', topic: 'tasks' }, { id: 'task-1', topic: 'tasks' },
+    { id: 'task-0', topic: 'merge-requests' }, { id: 'task-2', topic: 'merge-requests' },
+  ]) })
+  expect(entry.mock.calls.filter(([, event]) => event === 'board.hub.drift')).toEqual([
+    ['warn', 'board.hub.drift', { projectId: project.id, data: { count: 3 } }],
+  ])
+  vi.advanceTimersByTime(250)
+  const [delta, snapshot] = published.mock.calls[0]!
+  expect(published).toHaveBeenCalledTimes(1)
+  expect(delta.removed).toEqual(['task-1'])
+  expect(applyBoardEvent(before, delta)).toEqual(snapshot)
 })
 
 it('serves task and project reads from memory and refreshes settings on a project change', () => {
