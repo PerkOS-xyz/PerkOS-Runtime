@@ -4,6 +4,7 @@ import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } f
 import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
+import { Coordinator } from '../src/coordinator/client'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -34,6 +35,7 @@ import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
 import { createApi } from '../src/main/api'
+import { confirmReach, type ReachMessage } from '../src/main/reach-confirm'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -462,6 +464,67 @@ describe('remote access', () => {
     expect(await pending).toMatchObject({ result: { model: 'echo', instructions: bot.instructions } })
   })
 
+  it('keeps a linked coordinator waiting while all seven parts get their own reading time', async () => {
+    const { peer, project, bot } = await reachFixture()
+    const link = new NodeLink(base, peer.token, { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() })
+    const coordinator = new Coordinator(port, join(dataDir, 'coordinator.json'))
+    const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation((_node, method, args, asking) => link.call(method, args, asking))
+    const answers: Array<(answer: number) => void> = []
+    const show = vi.fn((_message: ReachMessage, signal: AbortSignal) => new Promise<number | undefined>(resolve => {
+      answers.push(resolve)
+      signal.addEventListener('abort', () => resolve(undefined), { once: true })
+    }))
+    remote.confirmReachAtWindow = (request, signal) => confirmReach(request, show, signal)
+    link.start()
+    try {
+      await coordinator.pair(remote.pairAgent('coordinate').code, 'Helper')
+      remote.setManageAgents(remote.status().devices.find(device => device.name === 'Helper')!.id, true)
+      await coordinator.connect()
+      await vi.waitFor(() => expect(link.open).toBe(true))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+      const flushProgress = async (intervals: number) => {
+        for (let index = 0; index < intervals; index++) {
+          await vi.advanceTimersByTimeAsync(15_000)
+          // A reply on each socket lets its preceding progress messages run before advancing the clock again.
+          await link.call('bots.list', [], AT_THE_WINDOW)
+          await coordinator.call('nodes.list')
+        }
+      }
+      const commands = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
+      const first = link.call('projects.setAllowed', [project.id, commands], AT_THE_WINDOW).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1))
+      const instructions = 'x'.repeat(8000)
+      const pending = coordinator.call('nodes.call', ['studio', 'bots.update', [bot.id, { instructions }]]).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(2))
+      for (let index = 0; index < 2; index++) {
+        await flushProgress(3)
+        expect(show).toHaveBeenCalledTimes(index + 1)
+        answers[index]!(1)
+      }
+      await first
+      expect(ctx.projects.project(project.id)?.allow).toEqual(commands)
+
+      for (let index = 0; index < 7; index++) {
+        await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(index + 3))
+        const [message, signal] = show.mock.calls[index + 2]!
+        expect(message.message).toContain(`part ${index + 1} of 7`)
+        expect(message.buttons[1]).toBe(index === 6 ? 'Allow change' : 'Next')
+        await flushProgress(3)
+        expect(signal.aborted).toBe(false)
+        expect(ctx.bots.get(bot.id)?.instructions).toBe(bot.instructions)
+        answers[index + 2]!(1)
+      }
+      expect(await pending).toMatchObject({ instructions })
+      expect(ctx.bots.get(bot.id)?.instructions).toBe(instructions)
+    } finally {
+      coordinator.close()
+      link.stop()
+      await remote.stop()
+      vi.useRealTimers()
+      forward.mockRestore()
+    }
+  })
+
   it('cancels a pending reach change when this computer disables remote access', async () => {
     const { call, confirm, decisions, project } = await reachFixture()
     const setAccess = vi.spyOn(ctx.projects, 'setAccess')
@@ -667,12 +730,16 @@ describe('remote access', () => {
     expect(confirm).toHaveBeenCalledTimes(1)
   })
 
-  it('never holds a link request behind an allowed-commands question, and drops expired requests from the limit', async () => {
+  it('closes the allowed-commands sheet for link requests and asks it again when they finish', async () => {
     const { peer, call, connect, confirm, decisions, project, bot } = await reachFixture()
     const scope = `project:${project.id}`
     ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     const first = call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm.mock.calls[0]?.[1].aborted).toBe(true))
+    expect(confirm).toHaveBeenCalledTimes(1)
+    // The native sheet takes time to close and may return its cancel button's answer.
+    decisions[0]!(false)
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
     expect(confirm.mock.calls[1]?.[0].kept).toBeUndefined()
 
@@ -688,12 +755,16 @@ describe('remote access', () => {
     decisions[1]!(true)
     expect(await first).toHaveProperty('result')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(3))
+    expect(confirm.mock.calls[2]?.[0].kept).toBeUndefined()
     decisions[2]!(true)
     expect(await next).toHaveProperty('result')
     expect(ctx.chats.access(bot.id)).toBe('full')
-    // The allowed-commands question was waiting all along, apart.
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
-    decisions[0]!(true)
+    expect(ctx.projects.project(project.id)?.allowDeclined).toBeUndefined()
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(4))
+    expect(confirm.mock.calls[3]?.[0]).toEqual(confirm.mock.calls[0]?.[0])
+    expect(confirm.mock.calls[3]?.[1].aborted).toBe(false)
+    decisions[3]!(true)
     await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test']))
   })
 

@@ -22,7 +22,7 @@ import { extname, join, resolve, sep } from 'node:path'
 import { setTimeout as yieldTimer } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
-import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
+import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
@@ -47,6 +47,7 @@ import { forOthers, forwardEvents } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
+import { linkedReachProgress } from './core/node-link'
 import type { AllowWriter } from './core/projects'
 
 declare module '@deepseek-ai/cordis' {
@@ -93,6 +94,8 @@ const MAX_BODY = 4096
 /** Events kept so a device that drops can catch up when it reconnects. */
 const RECENT_EVENTS = 4000
 const SEQUENCE_BLOCK = 1000
+/** Renew the caller's reply timer while a confirmation waits for its turn or for the person. */
+const REACH_PROGRESS_MS = 15_000
 
 type ReplayItem = { seq: number; event: CoreEvent; key?: string }
 type SavedReplay = { boot: string; seq: number; dropped: number; recent: ReplayItem[] }
@@ -362,13 +365,14 @@ export class RemoteAccess {
   confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
   /** Link requests waiting for the window: a linked computer waits on each one. */
   private readonly reachQueue = new QuestionQueue()
-  /** Questions about commands another computer allowed, apart so they never hold a link request back. */
+  /** Questions about commands another computer allowed. They yield the window to link requests. */
   private readonly allowQueue = new QuestionQueue()
+  private allowAtWindow?: { pause: AbortController; closed: Promise<void> }
   private reachLifetime = new AbortController()
   /** Per project, the commands the person left for later; they are not asked about again until something new comes. */
   private readonly allowLater = new Map<string, Set<string>>()
   // API handlers are shared across reconnects, but each request belongs to the socket that sent it.
-  private readonly linkCallSignal = new AsyncLocalStorage<AbortSignal>()
+  private readonly linkCallContext = new AsyncLocalStorage<{ signal: AbortSignal; progress?: () => void }>()
   /** Projects whose commands allowed on another computer are being asked about at the window. */
   private readonly allowAsks = new Set<string>()
 
@@ -826,8 +830,8 @@ export class RemoteAccess {
   }
 
   private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, check: () => void): Promise<void> | void {
-    const connection = this.linkCallSignal.getStore()
-    if (connection === undefined || connection.aborted) throw new Error(REACH_NEEDS_WINDOW)
+    const call = this.linkCallContext.getStore()
+    if (call === undefined || call.signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
     const currentDevice = () => {
       const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
       if (device === undefined || this.unconfirmed(device)) throw new Error('That computer is no longer linked.')
@@ -841,26 +845,37 @@ export class RemoteAccess {
     // Only requests still waiting count: one whose signal aborted has already left the queue.
     if (this.reachQueue.size >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
     const computer = sayable(device.name) || 'A linked computer'
-    const signal = AbortSignal.any([connection, AbortSignal.timeout(50_000)])
+    // Older callers have a fixed reply deadline and cannot wait through multiple reading budgets.
+    const signal = call.progress === undefined
+      ? AbortSignal.any([call.signal, AbortSignal.timeout(LINK_REACH_PART_MS)]) : call.signal
+    call.progress?.()
+    const progress = call.progress === undefined ? undefined : setInterval(call.progress, REACH_PROGRESS_MS).unref()
     return this.reachQueue.run(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
       let dismiss!: (approved: undefined) => void
       const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
       using abort = addAbortListener(signal, () => dismiss(undefined))
+      const allowed = this.allowAtWindow
+      if (allowed !== undefined) {
+        allowed.pause.abort()
+        await Promise.race([allowed.closed, cancelled])
+        if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
+        currentDevice()
+      }
       const approved = await Promise.race([confirm({ computer, change }, signal), cancelled])
       if (signal.aborted || approved !== true) throw new Error('The affected computer did not approve the change.')
       currentDevice()
     }, signal).catch(error => {
       throw signal.aborted && error === signal.reason ? new Error(REACH_NEEDS_WINDOW) : error
-    })
+    }).finally(() => clearInterval(progress))
   }
 
   /**
    * Ask this computer's person about the commands another computer allowed on a shared project. They are not in
    * effect here until approved; the shared log applies them either way, so the project keeps syncing, and the
-   * decision is kept here, so a Decline is not asked again. These questions wait in their own queue: a link request
-   * never waits behind one.
+   * decision is kept here, so a Decline is not asked again. A link request pauses the current question, which
+   * resumes when the link requests are finished.
    * @param projectId - one project, or every project when left out.
    * @param writers - the changes that came in and what each computer added in its own change. A link whose switch
    * is on decides for the person only about the commands it added itself; everything else is asked about.
@@ -896,26 +911,46 @@ export class RemoteAccess {
       this.allowAsks.add(id)
       let decided = false
       void this.allowQueue.run(async () => {
-        const shown = projects.pendingAllowed(id)
-        if (signal.aborted || shown.length === 0) return
         let dismiss!: (approved: undefined) => void
         const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
         using abort = addAbortListener(signal, () => dismiss(undefined))
-        const approved = await Promise.race([confirm({ computer, kept: true, change: {
-          summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
-          detail: shown.join('\n'),
-        } }, signal), cancelled])
-        if (signal.aborted) return
-        if (approved === undefined) {
-          // Not decided: it waits in Project settings, and is not asked about again until something new comes.
-          this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+        while (!signal.aborted) {
+          if (this.reachQueue.size > 0) {
+            await Promise.race([this.reachQueue.whenIdle(), cancelled])
+            continue
+          }
+          const shown = projects.pendingAllowed(id)
+          if (shown.length === 0) return
+          const pause = new AbortController()
+          let close!: () => void
+          const closed = new Promise<void>(done => { close = done })
+          this.allowAtWindow = { pause, closed }
+          let approved: boolean | undefined
+          try {
+            approved = await Promise.race([confirm({ computer, kept: true, change: {
+              summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
+              detail: shown.join('\n'),
+            } }, AbortSignal.any([signal, pause.signal])), cancelled])
+          } finally {
+            this.allowAtWindow = undefined
+            close()
+          }
+          if (signal.aborted) return
+          if (pause.signal.aborted) continue
+          if (approved === undefined) {
+            // It waits in Project settings until a new command arrives or the person decides there.
+            this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+            return
+          }
+          // Only what is still undecided: a link with its switch on may have approved some meanwhile.
+          const open = projects.pendingAllowed(id)
+          projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
+          decided = true
           return
         }
-        // Only what is still undecided: a link with its switch on may have approved some meanwhile.
-        const open = projects.pendingAllowed(id)
-        projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
-        decided = true
-      }).catch(error => this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)).finally(() => {
+      }, signal).catch(error => {
+        if (!signal.aborted) this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)
+      }).finally(() => {
         this.allowAsks.delete(id)
         // Commands that arrived while the person was deciding are asked about next.
         if (decided) this.askSharedAllowed(id)
@@ -2078,7 +2113,7 @@ export class RemoteAccess {
         client.close(4401, 'Pairing expired')
         return
       }
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; reachProgress?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -2202,8 +2237,13 @@ export class RemoteAccess {
       if (peer === undefined) this.usedDevice(deviceId)
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       const invoke = () => timed(`remote.call.${method}`, () => handler(...values))
+      const progress = message.reachProgress === true ? () => send({ reachWaiting: id }) : undefined
       Promise.resolve()
-        .then(() => reachSignal === undefined ? invoke() : this.linkCallSignal.run(reachSignal, invoke))
+        .then(() => {
+          if (reachSignal !== undefined) return this.linkCallContext.run({ signal: reachSignal, progress }, invoke)
+          if (method === 'nodes.call' && (progress !== undefined || mcpDevice)) return linkedReachProgress.run(progress ?? false, invoke)
+          return invoke()
+        })
         .then(result => {
           if (peer === undefined) return result
           if (client.readyState !== client.OPEN) return undefined
