@@ -114,6 +114,36 @@ it('round trips workflow evidence through oplog sync, snapshots and compact boar
   expect(cleared).toEqual(peer.projects.publishedBoard(project.id))
 })
 
+it('cuts long published notices while retaining the result and the original database values', async () => {
+  const { ctx } = await machine(false)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Long task notices' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Task' })
+  const scope = `project:${project.id}`
+  ctx.oplog.write(scope, 'task', task.id, { waitNotice: 'Waiting' })
+  await until(() => ctx.projects.publishedBoard(project.id).tasks[0]?.waitNotice === 'Waiting')
+  const before = ctx.projects.publishedBoard(project.id)
+  const deltas: BoardDelta[] = []
+  ctx.on('tasks/published', delta => { if (delta.projectId === project.id) deltas.push(delta) })
+  const long = 'x'.repeat(1024 * 1024)
+  // Older data can exceed the current op write limit.
+  ctx.db.database.prepare("UPDATE state SET value = ? WHERE scope = ? AND entity = 'task' AND entity_id = ? AND field = 'waitNotice'")
+    .run(JSON.stringify(long), scope, task.id)
+  const text = long.slice(0, 32 * 1024)
+  const fields = { reviewNotice: text, rebalanceNotice: text, error: text, result: text }
+  ctx.oplog.write(scope, 'task', task.id, fields)
+  await until(() => deltas.length === 1)
+  const snapshot = ctx.projects.publishedBoard(project.id)
+  const saved = { waitNotice: long, ...fields }
+  for (const key of ['waitNotice', 'reviewNotice', 'rebalanceNotice', 'error'] as const) {
+    expect(snapshot.tasks[0]?.[key]).toHaveLength(8192)
+    expect(snapshot.tasks[0]?.[key]).toMatch(/\n\[cut\]$/)
+    expect(ctx.projects.task(task.id)?.[key]).toBe(saved[key])
+  }
+  expect(snapshot.tasks[0]?.result).toBe(text)
+  expect(ctx.oplog.get(scope, 'task', task.id)).toMatchObject(saved)
+  expect(applyBoardEvent(before, deltas[0]!)).toEqual(snapshot)
+})
+
 describe('one board across linked computers', () => {
   it('lowers a linked computer’s builder limit from the window and reads back the setting', async () => {
     const source = await machine(false)
