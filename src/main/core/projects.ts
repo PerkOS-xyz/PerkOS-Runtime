@@ -61,6 +61,24 @@ import { previewNewProjectFolder } from './project-folder-preview'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
 
+const PUBLISHED_TEXT_MAX = 8 * 1024
+const PUBLISHED_TEXT_CUT = '\n[cut]'
+const publishedTaskCopies = new WeakMap<Task, Task>()
+
+function publishedTask(task: Task): Task {
+  const cached = publishedTaskCopies.get(task)
+  if (cached !== undefined) return cached
+  let published = task
+  for (const key of ['waitNotice', 'reviewNotice', 'rebalanceNotice', 'error'] as const) {
+    const text = task[key]
+    if (typeof text !== 'string' || text.length <= PUBLISHED_TEXT_MAX) continue
+    if (published === task) published = { ...task }
+    published[key] = text.slice(0, PUBLISHED_TEXT_MAX - PUBLISHED_TEXT_CUT.length) + PUBLISHED_TEXT_CUT
+  }
+  if (published !== task) publishedTaskCopies.set(task, published)
+  return published
+}
+
 export function isFolderWait(notice: string | undefined): boolean {
   return notice === PLAIN_FOLDER_ELSEWHERE || notice?.endsWith(FOLDER_WAIT_SUFFIX) === true
 }
@@ -498,7 +516,7 @@ export class Projects extends Service {
       }
       this.ensureCodes(project.id)
       const hub = this.hub(project.id)
-      this.published.set(project.id, { ...this.publishedBoard(project.id), revision: hub.revision, tasks: hub.tasks() })
+      this.published.set(project.id, { ...this.publishedBoard(project.id), revision: hub.revision, tasks: hub.tasks().map(publishedTask) })
       this.withBoard(project)
     }
     ctx.inject(['work'], () => this.publishTakeoverCapacity())
@@ -558,9 +576,9 @@ export class Projects extends Service {
       this.boardTimers.delete(projectId)
       const before = this.publishedBoard(projectId)
       const hub = this.hub(projectId)
-      const tasks = hub.tasks()
       const revision = hub.revision
-      if (tasks === before.tasks) return
+      if (revision === before.revision) return
+      const tasks = hub.tasks().map(publishedTask)
       const previous = new Map(before.tasks.map(task => [task.id, task]))
       const delta: BoardDelta = { type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: this.boardEpoch, revision,
         ...(before.revision === revision - 1 ? {} : { baseRevision: before.revision ?? 0 }),

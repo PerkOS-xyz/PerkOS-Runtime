@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
+import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -20,6 +21,7 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
+import { NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
@@ -109,6 +111,186 @@ describe('remote access', () => {
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
   const tlsServer = (): Server => [...(remote as unknown as { servers: Set<Server> }).servers].find(server => server instanceof HttpsServer)!
 
+  it('resumes cached peer boards and sends a snapshot when the base is missing or too old', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    await ctx.plugin(Log, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Original', prompt: 'é'.repeat(8_000) })
+    const current = () => ctx.projects.publishedBoard(project.id)
+    await vi.waitFor(() => expect(current().tasks).toHaveLength(1))
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, recentEvents: 5 })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const events: CoreEvent[] = []
+    const reset = vi.fn()
+    const link = new NodeLink(base, token, {
+      state: () => undefined, reset, unpaired: () => undefined, event: event => events.push(event),
+    }, { retryMinMs: 60_000 })
+    const boots = async () => (await ctx.log.query({ eventPrefix: 'link.filtered' })).entries
+    const completed = (count: number) => vi.waitFor(async () => {
+      expect((await boots()).filter(entry => (entry.data as { complete?: boolean })?.complete)).toHaveLength(count)
+    })
+    const boards = () => events.filter(event => event.type === 'tasks' || event.type === 'tasks/delta')
+    const disconnect = async () => {
+      const { socket } = link as unknown as { socket: WebSocket }
+      const closed = new Promise(resolve => socket.once('close', resolve))
+      socket.terminate()
+      await closed
+      events.length = 0
+    }
+    const rename = async (name: string) => {
+      ctx.projects.updateTask(task.id, { name })
+      await vi.waitFor(() => expect(current().tasks[0]?.name).toBe(name))
+    }
+    link.start()
+    try {
+      await completed(1)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      const [cold] = await boots()
+      expect(cold?.data).toMatchObject({ peerNodeId: 'laptop', bytes: expect.any(Number), ms: expect.any(Number) })
+      expect((cold?.data as { ms: number }).ms).toBeGreaterThan(0)
+      expect((cold?.data as { bytes: number }).bytes).toBeGreaterThan(Buffer.byteLength(JSON.stringify(current())))
+
+      await disconnect()
+      link.wake()
+      await completed(2)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+      const [warm] = await boots()
+      expect((warm?.data as { bytes: number }).bytes).toBeLessThan((cold?.data as { bytes: number }).bytes)
+
+      await disconnect()
+      for (let i = 0; i < 10; i++) ctx.emit('task/milestone', {
+        type: 'task/milestone', projectId: project.id, taskId: task.id, milestone: 'needs-you', at: i,
+      })
+      link.wake()
+      await completed(3)
+      expect(reset).toHaveBeenCalledTimes(1)
+      expect(boards()).toEqual([])
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('One publication later')
+      link.wake()
+      await completed(4)
+      await vi.waitFor(() => expect(boards()).toMatchObject([{ type: 'tasks/delta', projectId: project.id }]))
+      expect([...link.boardSnapshots()]).toEqual([current()])
+
+      await disconnect()
+      await rename('Two publications behind')
+      await rename('Current')
+      link.wake()
+      await completed(5)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+
+      await disconnect()
+      await remote.dispose()
+      // Simulate a restart with a new event history boot, keeping the board revision the peer already has.
+      const replayFile = join(dataDir, 'remote-events.json')
+      const beforeBoot = JSON.parse(readFileSync(replayFile, 'utf8')).boot
+      rmSync(replayFile)
+      remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await remote.enable()
+      expect(JSON.parse(readFileSync(replayFile, 'utf8')).boot).not.toBe(beforeBoot)
+      link.wake()
+      await completed(6)
+      await vi.waitFor(() => expect(boards()).toEqual([current()]))
+      expect(reset).toHaveBeenCalledTimes(2)
+    } finally { link.stop() }
+  })
+
+  it('paces all 16 large boards for a peer without resume and keeps sending updates', { timeout: 15_000 }, async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const projectIds = Array.from({ length: 16 }, (_, index) => {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: `Shared ${index}` })
+      ctx.oplog.writeBatch(`project:${project.id}`, Array.from({ length: 8 }, (_, task) => ({
+        entity: 'task', id: `large-${index}-${task}`, fields: { name: `Large ${task}`, prompt: 'é'.repeat(9_000) },
+      })))
+      return project.id
+    })
+    await vi.waitFor(() => {
+      for (const id of projectIds) expect(ctx.projects.publishedBoard(id).tasks).toHaveLength(8)
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const frames: Array<{ event?: CoreEvent; boardResume?: unknown }> = []
+    socket.on('message', raw => frames.push(JSON.parse(String(raw))))
+    const pong = vi.fn()
+    socket.on('pong', pong)
+    const reads: string[] = []
+    const published = ctx.projects.publishedBoard.bind(ctx.projects)
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementation(id => {
+      if (reads.length === 0) setTimeout(() => {
+        reads.push('heartbeat')
+        socket.ping()
+      }, 0)
+      reads.push(id)
+      return published(id)
+    })
+    try {
+      await vi.waitFor(() => expect(frames.flatMap(({ event }) => event?.type === 'tasks' ? [event.projectId] : []))
+        .toEqual(projectIds), { timeout: 8_000 })
+      expect(frames.every(frame => frame.boardResume === undefined)).toBe(true)
+      expect(reads).toEqual([projectIds[0], 'heartbeat', ...projectIds.slice(1)])
+      expect(pong).toHaveBeenCalledTimes(1)
+      build.mockRestore()
+      const before = ctx.projects.publishedBoard(projectIds[0]!)
+      ctx.projects.updateTask(before.tasks[0]!.id, { name: 'Later change' })
+      await vi.waitFor(() => {
+        const delta = frames.find(({ event }) => event?.type === 'tasks/delta')?.event as BoardDelta | undefined
+        expect(delta).toBeDefined()
+        expect(applyBoardEvent(before, delta!)?.tasks[0]?.name).toBe('Later change')
+      })
+    } finally {
+      build.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  it('replaces a queued bootstrap board when a scoped peer supporting deltas needs a new full board', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    ctx.projects.createTask({ projectId: project.id, name: 'Initial' })
+    await vi.waitFor(() => expect(ctx.projects.publishedBoard(project.id).tasks).toHaveLength(1))
+    const board = ctx.projects.publishedBoard(project.id)
+    const queued = { ...board, tasks: [{ ...board.tasks[0]!, result: 'x'.repeat(LINK_EVENT_CHARS) }] }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: project.id, version: BOARD_VERSION, epoch: board.epoch,
+      revision: board.revision! + 1, added: [], removed: [],
+      changed: [{ id: queued.tasks[0]!.id, fields: { name: 'Latest' }, unset: [] }],
+    }
+    const latest = applyBoardEvent(queued, delta)!
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementationOnce(() => {
+      // Publish while the initial full board is queued and before its first frame is sent.
+      queueMicrotask(() => ctx.emit('tasks/published', delta, latest))
+      return queued
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const file = join(dataDir, 'devices.json')
+    const devices = readJson(file, []) as Array<{ permission: { projects: string[] | 'all' } }>
+    devices[0]!.permission.projects = [project.id]
+    writeJson(file, devices)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const boards: CoreEvent[] = []
+    socket.on('message', raw => {
+      const { event } = JSON.parse(String(raw)) as { event?: CoreEvent }
+      if (event?.type === 'tasks' || event?.type === 'tasks/delta') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(latest))
+      expect(boards).toEqual([latest])
+    } finally {
+      build.mockRestore()
+      socket.terminate()
+    }
+  })
+
   it('delivers a reply before an earlier large event finishes on the same link', async () => {
     await remote.enable()
     const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
@@ -144,6 +326,120 @@ describe('remote access', () => {
       expect(JSON.parse(chunks.join(''))).toMatchObject({ event })
       expect(chunks.every(chunk => chunk.length <= LINK_EVENT_CHARS)).toBe(true)
     } finally { socket.close() }
+  })
+
+  const queuePeer = async (token: string, chunks: boolean, receive?: (event: CoreEvent) => void): Promise<WebSocket> => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`, {
+      headers: chunks ? { [LINK_EVENT_CHUNKS]: '1' } : {},
+    })
+    let pending = ''
+    const hello = new Promise<void>((resolve, reject) => {
+      socket.once('error', reject)
+      socket.on('message', raw => {
+        const frame = JSON.parse(String(raw)) as { hello?: unknown; event?: CoreEvent; eventChunk?: string; lastChunk?: boolean }
+        if (frame.hello !== undefined) resolve()
+        if (receive === undefined) return
+        if (frame.event !== undefined) receive(frame.event)
+        if (frame.eventChunk === undefined) return
+        pending += frame.eventChunk
+        if (!frame.lastChunk) return
+        const { event } = JSON.parse(pending) as { event?: CoreEvent }
+        pending = ''
+        if (event !== undefined) receive(event)
+      })
+    })
+    await hello
+    return socket
+  }
+
+  const relayBoard = (nodeId: string, projectId: string, revision: number, result: string): void => {
+    const board: BoardSnapshot = {
+      type: 'tasks', projectId, version: BOARD_VERSION, epoch: 'relay', revision,
+      tasks: [{ id: 'task', projectId, name: `Revision ${revision}`, prompt: '', status: 'Done', priority: 'Medium',
+        createdAt: 1, updatedAt: revision, result }],
+    }
+    if (revision === 1) {
+      ctx.emit('nodes/event', nodeId, board)
+      return
+    }
+    ctx.emit('nodes/event', nodeId, {
+      type: 'tasks/delta', projectId, version: BOARD_VERSION, epoch: board.epoch, revision,
+      added: [], removed: [], changed: [{ id: 'task', fields: { name: `Revision ${revision}`, updatedAt: revision }, unset: [] }],
+    }, board)
+  }
+
+  it('sends a cached relayed board to a new peer even when it is absent from replay', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    const cached = { nodeId: 'mini', event: {
+      type: 'tasks', projectId: 'shared', version: BOARD_VERSION, epoch: 'relay', revision: 1, tasks: [],
+    } } as const satisfies { nodeId: string; event: BoardSnapshot }
+    const snapshots = vi.spyOn(ctx.nodes, 'boardSnapshots').mockImplementation(function* () { yield cached })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: CoreEvent[] = []
+    const socket = await queuePeer(token, true, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards).toEqual([{ type: 'node/event', ...cached }]))
+    } finally {
+      snapshots.mockRestore()
+      socket.terminate()
+    }
+  })
+
+  it.each([true, false])('keeps only the newest queued full board per node and project (chunks: %s)', async chunks => {
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const boards: Array<[string, string, number | undefined]> = []
+    const socket = await queuePeer(token, chunks, event => {
+      if (event.type === 'node/event' && event.event.type === 'tasks') {
+        boards.push([event.nodeId, event.event.projectId, event.event.revision])
+      }
+    })
+    try {
+      socket.pause()
+      // Publish more than 32 MiB before the sender can drain the queue.
+      const result = 'x'.repeat(192 * 1024)
+      for (let revision = 1; revision <= 200; revision++) {
+        relayBoard('mini', 'shared', revision, result)
+        if (revision === 100) {
+          relayBoard('omarchy', 'shared', 1, result)
+          relayBoard('mini', 'other', 1, result)
+        }
+      }
+      relayBoard('mini', 'last', 1, '')
+      socket.resume()
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(['mini', 'last', 1]), { timeout: 3_000 })
+      expect(boards).toHaveLength(4)
+      expect(boards).toEqual([
+        ['omarchy', 'shared', 1], ['mini', 'other', 1], ['mini', 'shared', 200], ['mini', 'last', 1],
+      ])
+      expect(socket.readyState).toBe(WebSocket.OPEN)
+    } finally { socket.terminate() }
+  })
+
+  it.each([true, false])('disconnects a slow peer at the byte cap and logs the queue size (chunks: %s)', async chunks => {
+    await ctx.plugin(Log, { dataDir })
+    await remote.enable()
+    const { token, deviceId } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const socket = await queuePeer(token, chunks)
+    try {
+      socket.pause()
+      const result = 'x'.repeat(4 * 1024 * 1024)
+      for (let project = 1; project <= 33; project++) relayBoard('mini', `project-${project}`, 1, result)
+      socket.resume()
+      await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.CLOSED), { timeout: 2_000 })
+      await vi.waitFor(async () => {
+        const { entries } = await ctx.log.query({ eventPrefix: 'link.queue_full' })
+        expect(entries).toHaveLength(1)
+        const data = entries[0]!.data as Record<string, unknown>
+        expect(data).toMatchObject({ deviceId, peerNodeId: 'laptop', bytes: expect.any(Number), entries: expect.any(Number) })
+        expect(data.bytes).toBeGreaterThan(LINK_QUEUE_CHARS)
+        expect(data.entries).toBeGreaterThan(0)
+      })
+    } finally { socket.terminate() }
   })
 
   it('keeps the socket when a pong is 5.1 seconds late and closes it after sustained silence', async () => {
