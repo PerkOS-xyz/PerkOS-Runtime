@@ -118,6 +118,7 @@ function InvitationPermission({ onInvite }: { onInvite(invitation: LinkInvitatio
           {choices.projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </select></label>
         <LinkActions value={draft.may} onChange={may => setDraft(before => ({ ...before, may }))} />
+        <small>Talk to agents lets guests talk in task and project chats only.</small>
         <label>End date and time <input type="datetime-local" value={date} onChange={event => setDate(event.target.value)} /></label>
         <label>Completed task limit <input type="number" min="1" step="1" value={limit} onChange={event => setLimit(event.target.value)} /></label>
         <small>Set an end date, a completed task limit, or both. If you set both, access ends when either is reached.</small>

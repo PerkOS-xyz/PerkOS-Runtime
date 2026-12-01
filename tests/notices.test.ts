@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CoordinationMessage, Task } from '../src/shared/contract'
+import type { CoordinationMessage, DiskAlert, Task } from '../src/shared/contract'
+import { DEFAULT_NOTICE_PREFS } from '../src/shared/notice-prefs'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Checks } from '../src/main/core/checks'
@@ -21,7 +22,7 @@ import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import { questionNotices, reviewNotices, Told, waitingNotice } from '../src/main/notices'
+import { DiskNotices, questionNotices, reviewNotices, saveNoticeWebhookUrl, Told, waitingNotice, watchNoticeWebhook } from '../src/main/notices'
 import { allowList, claudePermissionArgs, matchesAllow } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -32,7 +33,63 @@ afterEach(() => {
 
 const task = (fields: Partial<Task>): Task => ({ id: 't1', projectId: 'p', name: 'Price the menu', prompt: '', status: 'Review', priority: 'Medium', result: 'Prices.', agentName: 'Chef', createdAt: 1, updatedAt: 1, ...fields })
 
+it('sends linked computer disk alerts to the configured webhook even with no projects or window', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-disk-notice-'))
+  folders.push(dir)
+  const address = 'https://notify.example.com/perkos'
+  const post = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+  const ctx = new Context()
+  const warning: DiskAlert = { nodeId: 'mini', level: 'warning', text: 'Mini has 22 GB free' }
+  const critical: DiskAlert = { ...warning, level: 'critical', text: 'Mini paused work with 8 GB free' }
+  let alerts: DiskAlert[] = []
+  let enabled = false
+  ctx.provide('nodes', { self: () => ({ id: 'router' }) })
+  ctx.provide('projects', { list: () => [] })
+  ctx.provide('profile', { noticePrefs: () => ({ ...DEFAULT_NOTICE_PREFS, disk: enabled }) })
+  ctx.provide('health', { diskAlerts: () => alerts })
+  const report = (...next: DiskAlert[]): void => {
+    alerts = next
+    ctx.emit('health/disk', alerts)
+  }
+  try {
+    watchNoticeWebhook(ctx, dir)
+    report(warning)
+    expect(post).not.toHaveBeenCalled()
+    saveNoticeWebhookUrl(dir, address)
+    ctx.emit('notices/prefs')
+    expect(post).not.toHaveBeenCalled()
+    enabled = true
+    ctx.emit('notices/prefs')
+    expect(post).toHaveBeenCalledExactlyOnceWith(address, expect.objectContaining({ method: 'POST' }))
+    expect(JSON.parse(String(post.mock.calls[0]?.[1]?.body))).toMatchObject({ nodeId: 'mini', level: 'warning', cause: warning.text })
+    report(warning)
+    report(critical)
+    report(critical)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(String(post.mock.calls[1]?.[1]?.body))).toMatchObject({ nodeId: 'mini', level: 'critical', cause: critical.text })
+    report()
+    report(warning)
+    expect(post).toHaveBeenCalledTimes(3)
+  } finally {
+    await ctx.fiber.dispose()
+    post.mockRestore()
+  }
+})
+
 describe('what the person is told', () => {
+  it('respects system disk notices and announces each episode and escalation once', () => {
+    const notices = new DiskNotices()
+    const warning = { nodeId: 'mini', level: 'warning' as const, text: 'Mini has 22 GB free' }
+    const critical = { ...warning, level: 'critical' as const, text: 'Mini paused work with 8 GB free' }
+    expect(notices.fresh([warning], false)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([warning])
+    expect(notices.fresh([{ ...warning, text: 'Mini has 21 GB free' }], true)).toEqual([])
+    expect(notices.fresh([critical], true)).toEqual([critical])
+    expect(notices.fresh([critical], true)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([])
+    expect(notices.fresh([], true)).toEqual([])
+    expect(notices.fresh([warning], true)).toEqual([warning])
+  })
   it('shows the latest primary reason on a send-back notice when it is recorded', () => {
     const stopped = task({ reviewNotice: 'Stopped after 3 reviewer rounds. The person needs to review this task.' })
     const review = { id: 'r', projectId: 'p', taskId: 't1', round: 3, agentId: 'r', agentName: 'Reviewer',
@@ -329,7 +386,7 @@ describe('waiting counts by task id', () => {
 
   it('leaves out the kinds the person turned off', () => {
     const tasks = board({ id: 't1', dispatchState: 'failed', error: 'x' }, { id: 't2', conflicts: [{ id: 'c', field: 'name', kept: 1, other: 2 }] })
-    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true }
+    const prefs = { approvals: true, review: true, questions: true, stopped: false, conflicts: true, disk: true }
     expect(waitingNotice({ ...input, tasks, prefs }).taskIds).toEqual(['t2'])
     expect(waitingNotice({ ...input, tasks, prefs: { ...prefs, conflicts: false } }).notice).toBeUndefined()
   })

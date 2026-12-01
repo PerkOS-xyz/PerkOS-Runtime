@@ -95,6 +95,36 @@ async function core(): Promise<Context> {
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it('holds new builds, reviews and merge checks until free disk space returns', async () => {
+  const ctx = await core()
+  const reason = 'Low disk space: 8.0 GB free (4.0%)'
+  let diskHold: string | undefined = reason
+  ctx.provide('nodeLoad', { get diskHold() { return diskHold }, read: () => ({ series: [], latest: null }) })
+  try {
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Low disk' })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for space', agentId: bot.id })
+    ctx.projects.setAutoRun(project.id, true)
+
+    expect(ctx.work.builderStatus()).toMatchObject({ limit: 0, hold: { kind: 'disk', reason } })
+    expect(ctx.work.builderSlots(8, 0)).toBe(0)
+    expect(() => ctx.work.start(task.id)).toThrow(reason)
+    await expect(ctx.work.reviewAnswer(bot.id, 'Review')).rejects.toThrow(reason)
+    await expect(ctx.work.mergeDecision(task.id, task.id, true)).rejects.toThrow(reason)
+    await expect(ctx.work.mergeCheckComputer(project.id, true)).resolves.toBeUndefined()
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Backlog', waitNotice: reason })
+    expect(ctx.work.states()).toEqual([])
+
+    diskHold = undefined
+    await expect(ctx.work.mergeCheckComputer(project.id, true)).resolves.toMatchObject({ id: ctx.nodes.self().id })
+    expect(await ctx.scheduler.look()).toEqual([task.id])
+    await expect.poll(() => took).toContain(task.name)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 it('gathers 500 task writes in two seconds into at most three scheduler wakes', async () => {
   vi.useFakeTimers()
   const ctx = await core()
@@ -897,6 +927,7 @@ describe('waiting task rebalancing', () => {
 
   it.each([
     { mode: 'cpu', expected: 'studio' },
+    { mode: 'disk', expected: 'linux' },
     { mode: 'no-folder', expected: 'linux' },
     { mode: 'excluded', expected: 'linux' },
     { mode: 'excluded-agent', expected: 'linux' },
@@ -929,13 +960,15 @@ describe('waiting task rebalancing', () => {
       ctx.projects.setMerger(project.id, { nodeId: 'merger', agentId: 'merger-agent', name: 'Merger' })
       const nodes = ['merger', 'studio', 'linux'].map(id => ({ id, name: id, url: '', state: 'online' as const, linkedAt: 0, queued: [] }))
       vi.spyOn(ctx.nodes, 'list').mockReturnValue(mode === 'offline' ? [] : nodes)
-      vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === busy.id)
+      vi.spyOn(ctx.work, 'busy').mockImplementation(id => mode !== 'disk' && id === busy.id)
+      const low = 'Low disk space: 8.0 GB free'
+      if (mode === 'disk') vi.spyOn(ctx.work, 'diskHold', 'get').mockReturnValue(low)
       const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
         if (method === 'projects.folderReady') return mode !== 'no-folder' || id !== 'studio'
         if (method === 'bots.list') return [{ ...busy, orgId: mode === 'other-business' ? 'elsewhere' : busy.orgId, id: id + '-agent', name: id + ' builder', runtime: mode === 'access' && id === 'studio' ? 'grok' : (mode === 'runtime' && id === 'studio') || (mode === 'merger-runtime' && id !== 'merger') ? 'other' : 'fake', role: mode === 'reviewers' ? 'reviewer' : 'developer' }]
         if (method === 'orgs.list') return { orgs: ctx.orgs.list() }
         if (method === 'tasks.work') return mode === 'occupied' ? [{ agentId: id + '-agent', state: 'working' }] : []
-        if (method === 'nodes.builderStatus') return { cores: 12, limit: 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
+        if (method === 'nodes.builderStatus') return { cores: 12, limit: mode === 'disk' && id === 'studio' ? 0 : 4, running: mode === 'full' ? 4 : id === 'linux' ? 2 : 0 }
         if (method === 'nodes.load') {
           if (mode === 'fallback' || mode === 'excluded' || mode === 'excluded-agent') throw new Error('No load sampler')
           return { latest: { at: Date.now(), cpuBusy: id === 'merger' ? 0 : id === 'studio' ? 10 : 40 }, series: [] }
@@ -978,13 +1011,14 @@ describe('waiting task rebalancing', () => {
         expect(call).not.toHaveBeenCalled()
       }
       if (expected) {
-        const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': Busy was busy'
+        const why = mode === 'disk' ? low : 'Busy was busy'
+        const line = 'Moved from Busy on ' + ctx.nodes.self().name + ': ' + why
         expect(moved.rebalanceNotice).toBe(line)
         expect(moves).toHaveLength(1)
         expect((await ctx.log.query({ eventPrefix: 'task.rebalanced' })).entries).toHaveLength(1)
-        expect(moves[0]![2]?.data).toMatchObject({ from: { agentId: busy.id }, to: { ownerNode: expected }, why: 'Busy was busy' })
+        expect(moves[0]![2]?.data).toMatchObject({ from: { agentId: busy.id }, to: { ownerNode: expected }, why })
         expect(notes).toHaveLength(1)
-        expect(notes[0]!.fields.text).toContain('to ' + expected + ' builder on ' + expected + ': Busy was busy.')
+        expect(notes[0]!.fields.text).toContain('to ' + expected + ' builder on ' + expected + ': ' + why + '.')
         await ctx.scheduler.look()
         expect(journal.mock.calls.filter(call => call[1] === 'task.rebalanced')).toHaveLength(1)
       } else {

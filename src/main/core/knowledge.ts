@@ -960,10 +960,10 @@ export class Knowledge extends Service {
     return { text: lines.length ? `${heading}\n${lines.join('\n\n')}` : '', omitted: notes.length - lines.length }
   }
 
-  /** Project matches, global matches, then the remaining familiar lists. */
-  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):'): string {
-    const scopes = [...(projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []),
-      { id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' }]
+  /** Project matches, any permitted Global matches, then the remaining familiar lists. */
+  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false): string {
+    const scopes = projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []
+    if (!projectOnly) scopes.push({ id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' })
     const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request) }))
     const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => forAgent(note, `### ${note.category} · ${note.title}\n${note.body.slice(0, 2400)}`))] : [])
     const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)))).filter(Boolean)
@@ -971,9 +971,10 @@ export class Knowledge extends Service {
   }
 
   /** Record only titles whose heading survived the context budget. */
-  journal(text: string, fields: LogFields): void {
+  journal(text: string, fields: LogFields, projectOnly?: string): void {
     const lines = text.split('\n')
-    const titles = [...this.located().keys()].flatMap(scope => {
+    const scopes = projectOnly === undefined ? [...this.located().keys()] : [`project:${projectOnly}`]
+    const titles = scopes.flatMap(scope => {
       try { return this.all(scope).filter(note => this.safe(note)) } catch { return [] }
     }).filter(note => {
       const label = `${note.category} · ${note.title}`

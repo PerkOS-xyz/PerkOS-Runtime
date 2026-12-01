@@ -215,11 +215,12 @@ export class Scheduler extends Service {
       || buildAgentExclusion(currentProject, chosen.computer.id, chosen.bot.id) !== undefined
       || buildAgentExclusion(currentProject, self.id, current.agentId) !== undefined
       || currentProject.rebalanceWaiting === false
-      || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
+      || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined
+        && this.ctx.work.diskHold === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
     const why = commandRetry ? `${agentName} cannot run commands`
-      : buildNodeExclusion(currentProject, self.id) ?? `${agentName} was busy`
+      : buildNodeExclusion(currentProject, self.id) ?? this.ctx.work.diskHold ?? `${agentName} was busy`
     this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}`, ...(commandRetry && (current.status !== 'Backlog' || current.dispatchState !== undefined) ? { commandRetry: true } : {}) })
     this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why, ...(skipped.length === 0 ? {} : { skipped }) } })
     this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
@@ -267,10 +268,12 @@ export class Scheduler extends Service {
     const slotAvailable = (task: Task, bound = false): boolean => {
       if (bound ? !this.ctx.projects.owns(task)
         : task.ownerNode !== self || (task.pin !== undefined && task.pin.nodeId !== self)) return false
-      if (free > 0) return true
+      const disk = this.ctx.work.diskHold
+      if (free > 0 && disk === undefined) return true
       const occupied = capacity.limit - free
-      const waitNotice = `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
-      if (notice(task) === undefined || (bound && notice(task) !== waitNotice)) {
+      const waitNotice = disk ?? `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
+      const previous = notice(task)
+      if (previous !== waitNotice && (previous === undefined || bound || disk !== undefined)) {
         wait(task, waitNotice)
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
@@ -422,6 +425,10 @@ export class Scheduler extends Service {
             continue
           }
           const hasSlot = slotAvailable(task)
+          if (this.ctx.work.diskHold !== undefined) {
+            if (currentProject.router?.moves !== true) await this.rebalance(current, currentProject, reserved)
+            continue
+          }
           const assigned = this.ctx.work.assignedAgent(current, project)
           const accessWait = team?.accessWait !== undefined && (!hasSlot
             || !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id))) ? team.accessWait : undefined
@@ -477,7 +484,7 @@ export class Scheduler extends Service {
           const current = this.ctx.projects.currentBoardTask(project.id, task.id)
           if (current?.ownerNode === self && !this.ctx.work.githubAccessBlocked(project.id)) {
             const reason = error instanceof Error ? error.message : String(error)
-            if (isFolderWait(reason)) wait(current, reason)
+            if (isFolderWait(reason) || reason === this.ctx.work.diskHold) wait(current, reason)
             else writes.push({ scope: projectScope(project.id), entity: TASK, id: current.id,
               fields: { dispatchState: 'failed', error: fit(reason) },
               current: () => this.ctx.projects.currentBoardTask(project.id, current.id) === current })
