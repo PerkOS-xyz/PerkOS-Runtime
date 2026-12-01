@@ -1351,11 +1351,11 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
       alerts.set(row.id, row.proposal.intro)
     }
   }
-  const groups = projects.flatMap(({ id, name }) => {
+  const groups = projects.flatMap(({ id, name, cleanupOffer }) => {
     const alerts = alertsByProject.get(id)!
     const stall = mergeStalls[id]
     if (stall !== undefined) alerts.set('merge-stall', stall.text)
-    return alerts.size === 0 ? [] : [{ projectId: id, name, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
+    return alerts.size === 0 && cleanupOffer === undefined ? [] : [{ projectId: id, name, cleanupOffer, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
   })
   const alerts = [...diskAlerts, ...Array.from(computerAlerts, text => ({ id: 'notice:' + text, text }))]
   return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />

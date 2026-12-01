@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
-import { lstat, readdir, rm, stat, statfs, unlink } from 'node:fs/promises'
+import { lstat, readdir, realpath, rm, stat, statfs, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { legacyWorkTempRoots, removeTaskTemp, systemTempRoot, taskFolderInUse, workTempRoot } from './run-temp'
 import { isTaskTempFolder, WORK_TMP, type WorkFolder } from './work-folder'
 import { readJson, writeJson } from './store'
 import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
 import { knowledgeTrashFolders } from './knowledge'
+import { pruneKnowledgeSyncObjects } from './knowledge-sync'
 import type { NodeCleanup } from '../../shared/contract'
 
 const DAY_MS = 24 * 60 * 60_000
@@ -36,6 +37,10 @@ export interface HousekeepingResult {
   compactedChanges: number
   /** Compaction came after the other passes, so its first sweep on a computer only reports, also after an update. */
   compactReportOnly: boolean
+  /** Sync pruning came after the other passes, so its first sweep on a computer only reports, also after an update. */
+  syncObjectsDryRun: boolean
+  /** Old note versions in the sync cache that no peer base or review still references; absent when the pass was skipped. */
+  syncObjects?: number
 }
 
 export interface HousekeepingOptions {
@@ -45,15 +50,22 @@ export interface HousekeepingOptions {
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
   repos: () => string[]
-  /** True for a branch whose task is not finished: it may only look merged because nothing was committed yet. */
-  keepBranch: (branch: string) => boolean
+  /**
+   * True for a branch whose task is not finished: it may only look merged because nothing was committed yet.
+   * Also true in the repository of a project whose own cleanup decides about its branches.
+   */
+  keepBranch: (branch: string, repo: string) => boolean
   /** Ids of proof images that only tasks Done for more than 30 days use. */
   expiredProofImages: (now: number) => string[]
+  /** Checked again just before an image goes: true when a board started to use it meanwhile. */
+  keepProofImage?: (id: string, now: number) => boolean
   /** The existing pass that removes folders of finished tasks. */
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
   /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
   compact?: (now: number, dryRun: boolean) => Promise<number>
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
+  /** Where knowledge sync keeps its objects, bases and reviews; `<dataDir>/knowledge-sync` when absent, undefined while unknown. */
+  knowledgeSyncDir?: () => string | undefined
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped' | 'housekeeping.sync_prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
   /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
@@ -174,17 +186,19 @@ export class Housekeeping {
 
   private async sweep(manual = false): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown } }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown; syncObjects?: unknown } }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (!manual && lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
     const dryRun = !manual && typeof saved.firstAt !== 'number'
     // An existing housekeeping schedule also previews the new trash pass once.
     const trashDryRun = dryRun || typeof saved.last?.trashFiles !== 'number'
+    // The same for sync pruning: its first pass on a computer only reports, a manual one too.
+    const syncObjectsDryRun = dryRun || typeof saved.last?.syncObjects !== 'number'
     // Its own first-run key: a computer that already swept before compaction existed still only reports once.
     // A manual run only reports too: compacting rewrites the database while the person waits.
     const compactReportOnly = manual || dryRun || typeof saved.compactFirstAt !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0, compactedChanges: 0, compactReportOnly }
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0, compactedChanges: 0, compactReportOnly, syncObjectsDryRun }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
@@ -195,6 +209,10 @@ export class Housekeeping {
     }
     if (!current()) return
     result.trashFiles = await this.knowledgeTrash(now, trashDryRun, current)
+    if (!current()) return
+    // A skipped pass leaves syncObjects out of the record, so a first pass that failed still only reports next time.
+    const syncObjects = this.syncObjects(syncObjectsDryRun)
+    if (syncObjects !== undefined) result.syncObjects = syncObjects
     if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun, current)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
@@ -213,8 +231,27 @@ export class Housekeeping {
     const leftovers = dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day`
       : `Housekeeping removed ${compactReportOnly ? removed : total} leftovers${compactNote}`
     const trash = trashDryRun ? ` Would remove ${result.trashFiles} files from knowledge trash starting the next day.` : ` Removed ${result.trashFiles} files from knowledge trash.`
-    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}`, { ...result })
+    const sync = result.syncObjects === undefined ? ' Skipped the sync cache this time.'
+      : syncObjectsDryRun ? ` Would remove ${result.syncObjects} old note versions from the sync cache starting the next day.`
+      : ` Removed ${result.syncObjects} old note versions from the sync cache.`
+    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}${sync}`, { ...result })
     return result
+  }
+
+  /**
+   * Sync copies of note versions that no peer base and no review still references. The prune stops at anything it
+   * cannot read, so nothing goes; that skips only this pass, returns undefined, and the next day tries again.
+   */
+  private syncObjects(dryRun: boolean): number | undefined {
+    const { knowledgeSyncDir = () => join(this.options.dataDir, 'knowledge-sync'), log } = this.options
+    const dir = knowledgeSyncDir()
+    if (dir === undefined) return
+    try {
+      return pruneKnowledgeSyncObjects(dir, dryRun)
+    } catch (error) {
+      log('housekeeping.sync_prune_skipped', 'Skipped pruning the knowledge sync cache', { reason: String(error) })
+      return
+    }
   }
 
   private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
@@ -343,29 +380,43 @@ export class Housekeeping {
     let count = 0
     for (const branch of listed.stdout.split('\n').map(line => line.trim()).filter(Boolean)) {
       if (!current()) break
-      if (this.options.keepBranch(branch)) continue
+      const allowed = (): boolean => current() && !this.options.keepBranch(branch, repo)
+      if (!allowed()) continue
       if (dryRun) {
         const merged = await git(repo, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'refs/heads/main'])
         const checkouts = await git(repo, ['worktree', 'list', '--porcelain', '-z'])
         if (merged.code === 0 && checkouts.code === 0 && !checkouts.stdout.split('\0').includes(`branch refs/heads/${branch}`)) count += 1
-      } else if (await removeMergedTaskBranch(repo, branch, undefined, current) === 'removed') count += 1
+      } else if (await removeMergedTaskBranch(repo, branch, undefined, allowed) === 'removed') count += 1
     }
     return count
   }
 
   private async proofImages(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const folder = join(this.options.dataDir, 'proof-images')
-    let count = 0
-    for (const id of this.options.expiredProofImages(now)) {
-      if (!/^[a-f0-9]{64}$/.test(id)) continue
-      const path = join(folder, `${id}.png`)
-      if (!(await stat(path).catch(() => undefined))?.isFile()) continue // Silent: an image already gone needs no sweep.
-      if (!dryRun) {
-        if (!current()) break
-        await rm(path, { force: true })
-      }
-      count += 1
-    }
-    return count
+    const keep = this.options.keepProofImage
+    const ids = this.options.expiredProofImages(now)
+    return (await tidyProofImages(this.options.dataDir, ids, id => current() && !keep?.(id, now), dryRun)).count
   }
+}
+
+/**
+ * Measure or remove the app's own proof images. Only files directly in the data folder's `proof-images` count:
+ * a redirected folder is left alone. `current` is asked again just before each image goes.
+ */
+export async function tidyProofImages(dataDir: string, ids: Iterable<string>, current: (id: string) => boolean, dryRun: boolean): Promise<{ count: number; bytes: number }> {
+  const result = { count: 0, bytes: 0 }
+  const root = await realpath(dataDir).catch(() => undefined) // Silent: a data folder that cannot be resolved has nothing to sweep.
+  if (root === undefined) return result
+  const folder = join(root, 'proof-images')
+  const own = async (): Promise<boolean> => await realpath(folder).catch(() => undefined) === folder // Silent: a missing folder has nothing to sweep.
+  if (!await own()) return result
+  for (const id of ids) {
+    if (!/^[a-f0-9]{64}$/.test(id)) continue
+    const path = join(folder, `${id}.png`)
+    const entry = await lstat(path).catch(() => undefined) // Silent: an image already gone needs no sweep.
+    if (!entry?.isFile() || !await own() || !current(id)) continue
+    if (!dryRun && !await rm(path, { force: true }).then(() => true, () => false)) continue // Silent: an image that cannot be removed is tried again later.
+    result.count += 1
+    result.bytes += entry.size
+  }
+  return result
 }

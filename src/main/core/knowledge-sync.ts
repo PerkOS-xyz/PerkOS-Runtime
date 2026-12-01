@@ -12,7 +12,7 @@
  */
 import { BY_ITSELF } from '../../shared/initiator'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
@@ -51,7 +51,74 @@ export interface SyncReport {
   conflicts: number
 }
 
-const isEntry = (value: unknown): value is KnowledgeSyncEntry => typeof value === 'object' && value !== null && typeof (value as SyncEntry).id === 'string' && typeof (value as SyncEntry).path === 'string'
+const OBJECT_HASH = /^[a-f0-9]{64}$/
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+const isEntry = (value: unknown): value is KnowledgeSyncEntry => isRecord(value)
+  && typeof value.id === 'string' && typeof value.path === 'string' && typeof value.hash === 'string'
+
+function syncDirectory(dir: string): Dirent[] {
+  const info = lstatSync(dir, { throwIfNoEntry: false })
+  if (info === undefined) return []
+  if (!info.isDirectory()) throw new Error('Invalid knowledge sync directory.')
+  return readdirSync(dir, { withFileTypes: true })
+}
+
+function syncRecords(dir: string): unknown[] {
+  return syncDirectory(dir).filter(file => file.name.endsWith('.json')).flatMap(file => {
+    const records = file.isFile() ? readJson(join(dir, file.name), undefined) : undefined
+    if (!isRecord(records)) throw new Error('Invalid knowledge sync records.')
+    return Object.values(records)
+  })
+}
+
+/** Keep the reference scan and removals synchronous with sync's object and base writes. */
+export function pruneKnowledgeSyncObjects(dir: string, dryRun: boolean): number {
+  const root = lstatSync(dir, { throwIfNoEntry: false })
+  if (root === undefined) return 0
+  if (!root.isDirectory()) throw new Error('Invalid knowledge sync directory.')
+  const shards = syncDirectory(join(dir, 'objects'))
+  if (shards.length === 0) return 0
+  const referenced = new Set<string>()
+  const mark = (hash: unknown): void => {
+    if (hash === '') return // A delete has no object.
+    if (typeof hash !== 'string' || !OBJECT_HASH.test(hash)) throw new Error('Invalid knowledge sync object reference.')
+    referenced.add(hash)
+  }
+  const peers = join(dir, 'peers')
+  for (const peer of syncDirectory(peers)) {
+    if (!peer.isDirectory() && !peer.isSymbolicLink()) continue
+    for (const entry of syncRecords(join(peers, peer.name))) {
+      if (!isEntry(entry)) throw new Error('Invalid knowledge sync base.')
+      mark(entry.hash)
+    }
+  }
+  for (const review of syncRecords(join(dir, 'reviews'))) {
+    if (!isRecord(review)) throw new Error('Invalid knowledge sync review.')
+    for (const reference of [review.received, review.discarded]) {
+      if (reference === undefined) continue
+      if (!isRecord(reference)) throw new Error('Invalid knowledge sync review reference.')
+      mark(reference.hash)
+    }
+  }
+  let count = 0
+  for (const shard of shards) {
+    if (!shard.isDirectory() || !/^[a-f0-9]{2}$/.test(shard.name)) continue
+    const folder = join(dir, 'objects', shard.name)
+    for (const file of syncDirectory(folder)) {
+      if (!file.isFile() || !OBJECT_HASH.test(file.name) || !file.name.startsWith(shard.name) || referenced.has(file.name)) continue
+      if (!dryRun) rmSync(join(folder, file.name))
+      count += 1
+    }
+  }
+  return count
+}
+
+/** Compare object versions. A path collision can leave the same text at different paths. */
+function holdsVersion(current: KnowledgeSyncEntry | undefined, expected: SyncEntry | undefined): boolean {
+  if (current?.discarded === true) return false
+  if (expected === undefined || expected.deleted === true) return current === undefined || current.deleted === true
+  return current !== undefined && current.deleted !== true && current.hash === expected.hash
+}
 
 export class KnowledgeSync extends Service {
   static readonly inject = ['knowledge', 'nodes', 'projects']
@@ -165,7 +232,7 @@ export class KnowledgeSync extends Service {
       if (!file.isFile() || !file.name.endsWith('.json')) continue
       const base = readJson(join(dir, file.name), {}) as Record<string, SyncEntry>
       for (const entry of Object.values(base)) {
-        if (isEntry(entry) && /^[a-f0-9]{64}$/.test(entry.hash)) hashes.add(entry.hash)
+        if (isEntry(entry) && OBJECT_HASH.test(entry.hash)) hashes.add(entry.hash)
       }
     }
     return hashes
@@ -227,10 +294,14 @@ export class KnowledgeSync extends Service {
   /** Sync one scope with one node, and keep the new base once both sides hold it. */
   private async syncScope(nodeId: string, scopeId: string): Promise<SyncReport> {
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
+    const peerEntries = async (): Promise<Map<string, KnowledgeSyncEntry>> => {
+      const entries = await call('knowledge.sync.entries', [scopeId])
+      if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error('The linked computer returned invalid knowledge sync entries.')
+      return new Map(entries.map(entry => [entry.id, entry]))
+    }
     const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
     const local = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
-    const remoteList = await call('knowledge.sync.entries', [scopeId])
-    const remote = new Map((Array.isArray(remoteList) ? remoteList.filter(isEntry) : []).map(entry => [entry.id, entry]))
+    const remote = await peerEntries()
     const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
     const base = new Map(Object.values(stored).filter(isEntry).map(entry => [entry.id, entry]))
     const canPush = () => {
@@ -258,7 +329,7 @@ export class KnowledgeSync extends Service {
       objects.set(hash, content)
       return hash
     }
-    const next = writable ? new Map([...base].filter(([id]) => discarded(id))) : new Map(base)
+    const next = new Map(base)
     const deleted = (entry: SyncEntry): SyncEntry => ({ id: entry.id, path: entry.path, hash: '', deleted: true })
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
@@ -273,7 +344,10 @@ export class KnowledgeSync extends Service {
         if (originalEntry !== undefined) next.set(step.id, originalEntry)
         continue
       }
-      if (step.kind === 'drop') continue
+      if (step.kind === 'drop') {
+        next.delete(step.id)
+        continue
+      }
       if (step.kind === 'same') {
         if (a !== undefined) next.set(step.id, a)
         if (mine !== undefined) keep(mine.content)
@@ -331,9 +405,25 @@ export class KnowledgeSync extends Service {
     // Unlinking may have completed while we waited for the other computer.
     if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
     this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) })
-    for (const [hash, content] of objects) this.keep(hash, content)
-    // Both sides now hold this: it is the base the next sync compares with. A note that landed
-    // at another path here (its place was taken) shows as a move next time, and settles.
+    const changed = [...new Set([...base.keys(), ...next.keys()])].filter(id => !holdsVersion(base.get(id), next.get(id)))
+    if (changed.length > 0) {
+      // An apply can succeed without installing every change. Check both copies before releasing an old base.
+      const confirmed = await peerEntries()
+      if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return report
+      const installed = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
+      for (const id of changed) {
+        const proposed = next.get(id)
+        const canKeep = proposed === undefined || proposed.deleted === true || objects.has(proposed.hash) || existsSync(this.objectFile(proposed.hash))
+        if (canKeep && holdsVersion(confirmed.get(id), proposed) && holdsVersion(installed.get(id), proposed)) continue
+        const previous = base.get(id)
+        if (previous === undefined) next.delete(id)
+        else next.set(id, previous)
+      }
+    }
+    for (const { hash } of next.values()) {
+      const content = objects.get(hash)
+      if (content !== undefined) this.keep(hash, content)
+    }
     writeJson(this.baseFile(nodeId, scopeId), Object.fromEntries(next))
     return report
   }

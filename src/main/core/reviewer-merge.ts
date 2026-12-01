@@ -32,7 +32,7 @@ import type { CheckCache } from './check-cache'
 
 import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitiveMergePath } from './merge-sensitive'
 
-const warmChecks = new WarmCheckWorktrees()
+export const warmChecks = new WarmCheckWorktrees()
 
 export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
 

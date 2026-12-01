@@ -11,6 +11,7 @@ const idleNoticeDetails = '2 tasks wait for another task. 1 project alert. PerkO
 
 it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], ['closed', 'compact'],
   ['closed', undefined, 'desk-sparky'], ['closed', undefined, 'desk-project-chat'],
+  ['closed', undefined, 'project-cleanup-chat'], ['closed', undefined, 'project-cleanup-bell'],
   ['minimized', undefined, 'desk-sparky', true], ['minimized', undefined, 'desk-project-chat', true],
   ['minimized', undefined, 'desk-sparky', true, 'open', 300],
   ['minimized', undefined, 'desk-project-chat', true, 'open', 300],
@@ -90,6 +91,12 @@ it.each([[undefined], ['closed'], ['open'], ['minimized'], ['closed', 'full'], [
     }
     const { ShotBoard } = await import('../src/renderer/src/ShotBoard')
     await act(async () => { root.render(<ShotBoard />) })
+    if (view.startsWith('project-cleanup-')) {
+      const card = host.querySelector(boardViews.find(candidate => candidate.name === view).ready)
+      expect(card?.textContent).toContain('All tasks are finished: free 29.4 GB')
+      expect(errors).not.toHaveBeenCalled()
+      return
+    }
     if (view === 'board-blocked-waits') {
       expect(host.querySelector(fixture.ready)?.textContent).toMatch(/^TASK-797 waits for you and holds up 4 tasks\./)
       expect(errors).not.toHaveBeenCalled()

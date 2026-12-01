@@ -2320,6 +2320,7 @@ export async function removePublishedWorktree(options: {
   kept: (reason: string) => void
   /** Run every safety check, but leave the folder in place. */
   dryRun?: boolean
+  measure?: boolean
 }): Promise<{ bytes: number } | undefined> {
   const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept, dryRun } = options
   const keep = (reason: string): undefined => {
@@ -2358,7 +2359,7 @@ export async function removePublishedWorktree(options: {
       return
     }
   }
-  if (dryRun) return { bytes: 0 }
+  if (dryRun) return current() ? { bytes: options.measure ? await folderBytes(worktreePath) : 0 } : undefined
   const bytes = await folderBytes(worktreePath)
   const removed = await worktreeRemove({
     repoPath, worktreePath,
