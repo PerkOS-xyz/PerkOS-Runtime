@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { agentWorkspaceBesideData, gitDefaultComparisonBase, prepareAgentWorkspace, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { agentWorkspaceBesideData, gitDefaultComparisonBase, prepareAgentWorkspace, releaseDeletedTaskCheckout, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 import { fileBox } from '../src/main/core/file-box'
 import { journalPerformance } from '../src/main/core/perf'
 import { WorkFolder } from '../src/main/core/work-folder'
@@ -400,6 +400,31 @@ describe('worktrees', () => {
     expect(existsSync(worktreePath)).toBe(false)
     expect(readFileSync(index)).toEqual(before)
   })
+
+  it.each(['detached HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'])(
+    'keeps the registration of a deleted app-locked checkout with %s', async state => {
+      const path = join(dir, 'checkout')
+      sh(repo, 'worktree', 'add', '-q', '--lock', '--reason', 'PerkOS work folder', '-b', 'perkos/check', path)
+      const admin = sh(path, 'rev-parse', '--absolute-git-dir')
+      const marker = join(admin, state)
+      if (state === 'detached HEAD') {
+        sh(path, 'switch', '-q', '--detach')
+        commit(path, 'detached.md')
+      } else if (state.startsWith('rebase-')) mkdirSync(marker)
+      else writeFileSync(marker, sh(path, 'rev-parse', 'HEAD') + '\n')
+      const head = join(admin, 'HEAD')
+      const reflog = join(admin, 'logs', 'HEAD')
+      const savedHead = readFileSync(head, 'utf8')
+      const savedReflog = readFileSync(reflog, 'utf8')
+      rmSync(path, { recursive: true })
+
+      await expect(releaseDeletedTaskCheckout(repo, path, admin, () => true, () => true)).resolves.toBe(false)
+      expect(readFileSync(join(admin, 'locked'), 'utf8').trim()).toBe('PerkOS work folder')
+      expect(readFileSync(head, 'utf8')).toBe(savedHead)
+      expect(readFileSync(reflog, 'utf8')).toBe(savedReflog)
+      if (state !== 'detached HEAD') expect(existsSync(marker)).toBe(true)
+    },
+  )
 
   it('removes the worktree but keeps the branch unless asked', async () => {
     const first = await worktreeAdd({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1' })

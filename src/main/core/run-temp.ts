@@ -488,7 +488,12 @@ const legacyMergeTempName = /^perkos-approved-merge-[a-f0-9]{8}(?:-[a-f0-9]{4}){
 export const isRuntimeTemporary = (name: string): boolean => name.startsWith('perkos-')
 
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
-export async function readDiskUsage(dataDir: string, roots: string | readonly string[] = tempRoots(), signal?: AbortSignal, workFolder?: WorkFolder): Promise<NodeDiskUsage> {
+export async function readDiskUsage(
+  dataDir: string,
+  roots: string | readonly string[] = [...tempRoots(), ...legacyWorkTempRoots()],
+  signal?: AbortSignal,
+  workFolder?: WorkFolder,
+): Promise<NodeDiskUsage> {
   const unavailable = (error: NodeJS.ErrnoException): undefined => {
     if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'EPERM') throw error
     return undefined

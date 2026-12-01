@@ -13,7 +13,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { findCli } from '../src/main/core/cli'
 import { projectWorktreeRoots } from '../src/main/core/git'
 import { Log } from '../src/main/core/log'
-import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
+import { readDiskUsage, releaseWorkFolderTemp, removeMergeTemp, sweepMergeTemps, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { createApi } from '../src/main/api'
@@ -323,6 +323,44 @@ it('counts everything in the work folder\'s temporary folder and only the app\'s
   const after = await readDiskUsage(data, [other, work])
   expect(after.temporaryBytes - before.temporaryBytes).toBeGreaterThanOrEqual(8192)
   expect(after.temporaryBytes - before.temporaryBytes).toBeLessThan(12288)
+})
+
+it('includes this user’s legacy PerkOS folders in the default temporary usage', async () => {
+  const data = join(dataDir, 'app')
+  const chosen = join(dataDir, 'chosen')
+  const previous = join(dataDir, 'previous')
+  const system = join(dataDir, 'system')
+  for (const path of [data, chosen, previous, system]) mkdirSync(path)
+  const folder = new WorkFolder(data)
+  folder.select(previous)
+  folder.select(chosen)
+  // Keep the fixture itself outside the system scan of PerkOS directories.
+  for (const name of ['TMPDIR', 'TMP', 'TEMP']) vi.stubEnv(name, system)
+  useWorkFolderTemp(folder)
+  try {
+    const before = await readDiskUsage(data)
+    let expected = 0
+    for (const root of [chosen, previous]) {
+      const legacy = join(root, 'tmp')
+      const copy = join(legacy, 'perkos-merge-old')
+      const payload = join(copy, 'checkout')
+      const bytes = Buffer.alloc(4096, 1)
+      mkdirSync(copy, { recursive: true })
+      writeFileSync(payload, bytes)
+      mkdirSync(join(legacy, 'other-program'))
+      writeFileSync(join(legacy, 'other-program', 'cache'), bytes)
+      writeFileSync(join(legacy, 'perkos-log.txt'), bytes)
+      for (const path of [copy, payload]) {
+        const entry = await fsPromises.lstat(path)
+        expected += entry.blocks === undefined ? entry.size : entry.blocks * 512
+      }
+    }
+    expect(expected).toBeGreaterThan(0)
+    expect((await readDiskUsage(data)).temporaryBytes - before.temporaryBytes).toBe(expected)
+  } finally {
+    releaseWorkFolderTemp(folder)
+    vi.unstubAllEnvs()
+  }
 })
 
 it('counts task folders at the chosen and previous locations with available disks', async () => {

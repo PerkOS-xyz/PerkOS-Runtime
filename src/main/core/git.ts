@@ -2209,17 +2209,19 @@ export async function lockTaskWorktree(repoPath: string, path: string, admin: st
 
 /**
  * Release the app-locked registration of a checkout whose folder was deleted while its disk is plugged in,
- * so its branch is no longer seen as in use. A record with staged work or an open merge stays.
+ * so its branch is no longer seen as in use. Detached checkouts, staged work and unfinished Git operations stay.
  */
 export async function releaseDeletedTaskCheckout(repoPath: string, path: string, admin: string, rootAvailable: () => boolean, current: () => boolean): Promise<boolean> {
   return serialized(repoPath, async () => {
     const missing = (): boolean => current() && rootAvailable() && lstatSync(path, { throwIfNoEntry: false }) === undefined
     if (!missing() || !lockedByApp(admin)) return false
-    if (lstatSync(join(admin, 'MERGE_HEAD'), { throwIfNoEntry: false }) || lstatSync(join(admin, 'index.lock'), { throwIfNoEntry: false })) return false
+    if (['MERGE_HEAD', 'index.lock', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']
+      .some(file => lstatSync(join(admin, file), { throwIfNoEntry: false }))) return false
     const head = join(admin, 'HEAD')
     if (!lstatSync(head, { throwIfNoEntry: false })?.isFile()) return false
     const pointer = readFileSync(head, 'utf8').trimEnd()
-    const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', (pointer.startsWith('ref: ') ? pointer.slice(5) : pointer) + '^{commit}'])
+    if (!pointer.startsWith('ref: refs/heads/')) return false
+    const tip = await gitFresh(repoPath, ['rev-parse', '--verify', '--quiet', pointer.slice(5) + '^{commit}'])
     if (tip.code !== 0) return false
     const index = join(admin, 'index')
     const entry = lstatSync(index, { throwIfNoEntry: false })
