@@ -23,7 +23,7 @@ const waiting: Task = {
   mergeTurnWait: { since, holder: 'TASK-868', holderSince: since - 60_000 },
 }
 
-it('updates elapsed time on the board and in the dialog without a board update', async () => {
+it.each(['full', 'compact'])('updates elapsed time on the %s board and in the dialog without a board update', async density => {
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
   vi.setSystemTime(since + 172_000)
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -35,7 +35,10 @@ it('updates elapsed time on the board and in the dialog without a board update',
     await act(async () => root.render(createElement(ProjectBoard, {
       project, tasks: [waiting], crews: [], agents: [], work: [], open: { version: 1, taskIds: [waiting.id] }, onEdit: () => {},
     })))
-    const card = node.querySelector('.merge-approval [role="status"]')
+    if (density === 'compact') {
+      await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="Compact view"]')!.click())
+    }
+    const card = node.querySelector(density === 'compact' ? '.board-compact-task .board-card-live' : '.merge-approval [role="status"]')
     const dialog = node.querySelector('.task-dialog-actions [role="status"]')
     const before = 'Waiting for the project merge turn for 2m 52s (held by TASK-868 for 3m 52s).'
     expect(card?.textContent).toBe(before)
@@ -47,6 +50,7 @@ it('updates elapsed time on the board and in the dialog without a board update',
   } finally {
     await act(async () => root.unmount())
     node.remove()
+    localStorage.clear()
     vi.unstubAllGlobals()
     vi.useRealTimers()
   }
