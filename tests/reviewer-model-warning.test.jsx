@@ -51,16 +51,21 @@ const choose = async (selector, value) => {
 const role = name => [...container.querySelectorAll('button.role')].find(button => button.textContent.trim() === name)
 
 it('lists supported access levels and the projects they rule out for this agent', async () => {
+  const disclosure = 'With Full access this agent can read any file of this user on this computer, your notes included.'
+  const runtimeField = () => container.querySelector('#bot-runtime').closest('.field').textContent
   await show({ id: 'g1', name: 'Grok 1', role: 'builder', runtime: 'grok', model: '', instructions: '', createdAt: 1, orgId: 'work' })
   expect(container.textContent).toContain('Builds with Full access.')
+  expect(runtimeField()).toContain(disclosure)
   expect(container.textContent).toContain('Cannot build in Plugins (Ask first).')
   expect(container.textContent).not.toContain('Other business')
   expect(container.textContent).not.toContain('Full project')
   await choose('#bot-runtime', 'codex')
   expect(container.textContent).toContain('Builds with Ask first or Full access.')
+  expect(runtimeField()).toContain(disclosure)
   expect(container.textContent).not.toContain('Cannot build in')
   await choose('#bot-runtime', 'ask-only')
   expect(container.textContent).toContain('Builds with Ask first.')
+  expect(runtimeField()).not.toContain(disclosure)
   expect(container.textContent).toContain('Cannot build in Full project (Full access).')
 })
 

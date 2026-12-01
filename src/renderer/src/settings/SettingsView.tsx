@@ -168,6 +168,13 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       ],
       computer: [
         { names: ["This computer's name"], content: <ComputerNameForm /> },
+        { names: ['Access levels', 'Ask first', 'Full access'], content:
+          <section className="settings-card" aria-labelledby="access-levels-title">
+            <header><h3 id="access-levels-title">Access levels</h3></header>
+            <p className="hint">Ask first limits the commands agents can run.</p>
+            <p className="hint">With Full access this agent can read any file of this user on this computer, your notes included.</p>
+          </section>,
+        },
         ...(window.runtimePower || shot ? [{ names: [keepAwakeLabel], content: <KeepAwakeSetting shot={shot} /> }] : []),
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],

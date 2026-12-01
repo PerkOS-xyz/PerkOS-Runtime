@@ -27,12 +27,13 @@ function setup(output: string, changed = '', added = '') {
 }
 const run = (command = 'npx vitest run') => runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command }] })
 
-it('retries untouched failures alone once, keeps their names and reports a pass', async () => {
+it('retries untouched failures alone once and keeps the failed suite and passing retry', async () => {
   setup('FAIL tests/quiet.test.ts\nFAIL tests/other.test.ts\nTest Files 2 failed')
   vi.mocked(runShell).mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
   const finished = vi.fn()
   const proof = await runChecks({ folder: '/task', full: false, checks: [{ label: 'Tests', command: 'npx vitest run' }], onFinished: finished })
-  expect(proof[0]).toMatchObject({ status: 'passed', note: expect.stringContaining('Failed first, passed alone: tests/quiet.test.ts, tests/other.test.ts') })
+  expect(proof[0]).toMatchObject({ status: 'failed' })
+  expect(proof[1]).toMatchObject({ label: 'Tests passed alone', status: 'passed', note: 'tests/quiet.test.ts, tests/other.test.ts' })
   // The app attaches this callback's proof, including the original suite summary.
   expect(finished.mock.calls[0]?.[0]?.note).toMatch(/^Task's own test files: none changed\n/)
   expect(finished.mock.calls[0]?.[0]?.note).toContain('Test Files 2 failed')
@@ -147,7 +148,7 @@ it('puts added test results before long suite output and preserves the suite sum
   const proof = await run()
   expect(proof[0]?.note).toMatch(/^Task's own test files: tests\/x.test.ts \(12 passed\)\n/)
   expect(proof[0]?.note).toContain('Test Files 1 failed | 20 passed')
-  expect(proof[0]?.note).toContain('Failed first, passed alone: tests/quiet.test.ts')
+  expect(proof[1]).toMatchObject({ label: 'Tests passed alone', status: 'passed', note: 'tests/quiet.test.ts' })
   expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npx vitest run './tests/x.test.ts'" }))
 })
 
@@ -226,7 +227,7 @@ it.each(['vitest run', 'node custom-tests.cjs'])('checks npm script support befo
     setup('FAIL tests/quiet.test.ts')
     vi.mocked(runShell).mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
     const proof = await runChecks({ folder, full: false, checks: [{ label: 'Tests', command: 'npm test' }] })
-    expect(proof[0]?.status).toBe(script === 'vitest run' ? 'passed' : 'failed')
+    expect(proof.map(line => line.status)).toEqual(script === 'vitest run' ? ['failed', 'passed'] : ['failed'])
     expect(runShell).toHaveBeenCalledTimes(script === 'vitest run' ? 2 : 1)
     if (script === 'vitest run') expect(runShell).toHaveBeenLastCalledWith(expect.objectContaining({ command: "npm test -- './tests/quiet.test.ts'" }))
   } finally { rmSync(folder, { recursive: true, force: true }) }
@@ -239,7 +240,8 @@ it('uses the explicit base in a detached worktree for retries and proof', async 
     .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/quiet.test.ts (1 test)' })
     .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: '✓ tests/own.test.ts (2 tests)' })
   const proof = await runChecks({ folder: '/detached', base: 'merge-base-sha', full: true, checks: [{ label: 'Tests', command: 'npx vitest run' }] })
-  expect(proof[0]).toMatchObject({ status: 'passed', note: expect.stringContaining("Task's own test files: tests/own.test.ts (2 passed)") })
+  expect(proof[0]).toMatchObject({ status: 'failed', note: expect.stringContaining("Task's own test files: tests/own.test.ts (2 passed)") })
+  expect(proof[1]).toMatchObject({ label: 'Tests passed alone', status: 'passed', note: 'tests/quiet.test.ts' })
   expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: "npx vitest run './tests/quiet.test.ts'" }))
   expect(vi.mocked(git).mock.calls.map(([, args]) => args)).toEqual([
     ['diff', '--no-renames', '--name-only', '-z', 'merge-base-sha'], ['ls-files', '--others', '--exclude-standard', '-z'],

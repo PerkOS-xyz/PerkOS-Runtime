@@ -870,8 +870,13 @@ export class Chats extends Service {
         { name: 'Older messages', priority: 5, count: before.length, text: earlier },
         { name: 'Current request', priority: 1, required: true, text: latest?.role === 'user' ? latest.content : '' },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
-      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, turn.knowledgeProject)
+      const knowledge = this.ctx.get('knowledge')
+      knowledge?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, turn.knowledgeProject)
       persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
+      const sessionPersona = [fitted[0], ...briefs.map(({ name }, index) => {
+        const text = fitted[index + 1]!
+        return name === 'Knowledge' || name === 'Project rules' ? knowledge?.sessionNotes(text, turn.knowledgeProject) : text
+      })].filter(Boolean).join('\n\n')
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
@@ -879,6 +884,7 @@ export class Chats extends Service {
         model: turn.model,
         effort: bot.effort,
         persona,
+        sessionPersona,
         access,
         text: fitted[offset + 1]!,
         earlier: fitted[offset]!,
