@@ -4,7 +4,7 @@ import type { Bot, Project, Task } from '../../../shared/contract'
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, isQueuedForRouting, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, isQueuedForRouting, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, routingDecisionText, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -43,6 +43,7 @@ type ReclaimOwner = { nodeId: string; name: string; at: number } | { nodeId: str
 export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
   ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
     taskId, taskCode: task?.code, projectId: task?.projectId,
+    ...(moved && rule !== undefined ? { msg: routingDecisionText(rule, reason) } : {}),
     data: { task: taskId, from: task?.ownerNode ?? ctx.nodes.self().id, to, rule, reason },
   })
 }
