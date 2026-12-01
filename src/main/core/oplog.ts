@@ -80,6 +80,8 @@ const RETENTION_MS = 30 * 24 * 60 * 60_000
 const COMPACT_CHUNK = 5_000
 /** Most free pages returned to the disk in one step after a sweep. */
 const VACUUM_PAGES = 2_048
+/** Largest file rewritten in one go to switch it to incremental vacuum; a larger one keeps reusing its free pages. */
+const VACUUM_LIMIT_BYTES = 512 * 1024 * 1024
 export const CHECKPOINT_SYNC = 'checkpoint-v1'
 
 /**
@@ -849,14 +851,19 @@ export class OpLog {
    * vacuum, which takes one full rewrite; afterwards it frees a few pages at a time, yielding between steps.
    * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
    * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
-   * @returns how long the full rewrite took, when it ran.
+   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long.
+   * @returns how long the full rewrite took, when it ran, or the size of a file it skipped.
    */
-  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean } = {}): Promise<{ vacuumMs?: number }> {
+  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number } = {}):
+    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number }> {
     const rest = options.rest ?? pause
     const idle = options.idle ?? (() => true)
     if (!idle()) return {}
     const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
     if (pragma('auto_vacuum') !== 2) {
+      const bytes = pragma('page_count') * pragma('page_size')
+      const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
+      if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
       const store = pragma('temp_store')
       const started = performance.now()
       this.database.exec('PRAGMA temp_store = FILE')
@@ -1493,9 +1500,15 @@ export class Oplog extends Service {
     }, dryRun, { idle })
     if (!dryRun && moved > 0) {
       try {
-        const { vacuumMs } = await this.log.reclaim({ idle })
+        const { vacuumMs, skippedBytes, limitBytes } = await this.log.reclaim({ idle })
         if (vacuumMs !== undefined) {
           this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
+        }
+        if (skippedBytes !== undefined) {
+          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', {
+            msg: `Kept the database file as it is: at ${Math.round(skippedBytes / 1024 / 1024)} MB, rewriting it would take too long; SQLite reuses the freed space`,
+            data: { bytes: skippedBytes, limitBytes },
+          })
         }
       } catch (error) {
         // Silent: the space comes back on the next sweep; the compacted log is already consistent.

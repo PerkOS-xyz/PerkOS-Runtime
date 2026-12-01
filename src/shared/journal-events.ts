@@ -116,6 +116,7 @@ export const journalEvents = {
   'link.refused': ['peerNodeId', 'action'],
   'link.permission_migrated': ['peerNodeId'],
   'node.online': ['peerNodeId', 'direction', 'version', 'rttMs', 'clockOffsetMs'],
+  'oplog.vacuum_skipped': ['bytes', 'limitBytes'],
   'oplog.vacuumed': ['durationMs'],
   'perf.counters': [],
   'perf.main_thread_busy': ['op', 'callsPerMinute', 'secondsPerMinute'],

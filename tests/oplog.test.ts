@@ -338,6 +338,10 @@ describe('the database', () => {
     expect(pragma('freelist_count')).toBeGreaterThan(0)
     expect(await writer.reclaim({ idle: () => false })).toEqual({})
     expect(pragma('auto_vacuum')).toBe(0)
+    // A file above the limit is not rewritten: it keeps reusing its free pages.
+    const size = pragma('page_count') * pragma('page_size')
+    expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
+    expect(pragma('auto_vacuum')).toBe(0)
     // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
     expect(pragma('temp_store')).toBe(2)
     expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
