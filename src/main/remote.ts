@@ -43,7 +43,7 @@ import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
-import { forOthers, forwardEvents } from './events'
+import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
@@ -110,7 +110,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
   switch (event.type) {
     case 'tasks': case 'plan': case 'coordination': return `${event.type}:${event.projectId}`
     case 'bots': case 'runtimes': case 'connections': case 'orgs': case 'projects': case 'work': case 'checks':
-    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': return event.type
+    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': case 'knowledge/privacy': return event.type
     case 'oplog': return `oplog:${event.scope}`
     case 'knowledge': return `knowledge:${event.scopeId}`
     case 'node/event': {
@@ -1863,6 +1863,7 @@ export class RemoteAccess {
     const enqueuePayload = (payload: unknown, options?: EventOptions): void => enqueue(() => JSON.stringify(payload), options)
     let grant = linked?.permission
     const sharedEvent = (event: CoreEvent): CoreEvent | undefined => {
+      if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
       if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
@@ -2033,6 +2034,8 @@ export class RemoteAccess {
     if (grant !== undefined && !fullShare(grant)) sendSnapshots()
     const listener = (encode: (deltas: boolean) => string, event: CoreEvent, seq: number): void => {
       if (client.readyState !== client.OPEN) return
+      // Before the full-share shortcut below: these never reach a linked computer.
+      if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return
       // Keep the latest copy for any relayed board still waiting to be built into a frame.
       if (event.type === 'node/event' && event.event.type === 'tasks') {
         const key = snapshotKey(event)!
