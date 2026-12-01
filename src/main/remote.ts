@@ -7,8 +7,11 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { addAbortListener } from 'node:events'
+import { isDeepStrictEqual } from 'node:util'
 import { createReadStream, existsSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
@@ -23,10 +26,10 @@ import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNK
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
-import { type Asking, askingOf } from '../shared/initiator'
+import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -41,8 +44,10 @@ import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents } from './events'
-import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, taskInPermission, versionForLink } from './link-permission'
+import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
+import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
+import type { AllowWriter } from './core/projects'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -151,6 +156,8 @@ interface Device {
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
   permission?: LinkPermission
+  /** The affected computer's person delegated decisions about agent reach to this link. */
+  decideAgentReach?: true
   introduced?: true
   /** What a phone or browser may do. Absent on one paired before there was a choice: it may act, as it could. */
   scope?: DeviceScope
@@ -174,6 +181,10 @@ interface Device {
    */
   key?: PublicJwk
   encryptionKey?: EncryptionPublicJwk
+  /** The encryption key came from an older computer, with no signature: only the pinned link vouches for it. */
+  encryptionKeyUnsigned?: true
+  /** The encryption key came signed with the computer's identity key: an unsigned key never replaces it. */
+  encryptionKeySigned?: true
   tlsRequired?: true
   encrypted?: true
 }
@@ -254,6 +265,8 @@ export interface RemoteOptions {
   /** How many recent events a reconnecting device can catch up on. */
   recentEvents?: number
 }
+
+export type { LinkReachRequest } from './reach-confirm'
 
 /**
  * What a linked computer is told when what it says of who is behind a call cannot be read. It is shown at that
@@ -342,6 +355,22 @@ export class RemoteAccess {
   private updatingAgentProjects = false
   /** Stops listening to the account, for the computers let in by it. */
   private readonly stopAccount: Array<() => void>
+  /**
+   * Ask the person at this computer's window. True approves, false declines, and undefined leaves it undecided:
+   * the question was put off or dismissed, or the window went away.
+   */
+  confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
+  /** Link requests waiting for the window: a linked computer waits on each one. */
+  private readonly reachQueue = new QuestionQueue()
+  /** Questions about commands another computer allowed, apart so they never hold a link request back. */
+  private readonly allowQueue = new QuestionQueue()
+  private reachLifetime = new AbortController()
+  /** Per project, the commands the person left for later; they are not asked about again until something new comes. */
+  private readonly allowLater = new Map<string, Set<string>>()
+  // API handlers are shared across reconnects, but each request belongs to the socket that sent it.
+  private readonly linkCallSignal = new AsyncLocalStorage<AbortSignal>()
+  /** Projects whose commands allowed on another computer are being asked about at the window. */
+  private readonly allowAsks = new Set<string>()
 
   constructor(private readonly ctx: Context, private readonly options: RemoteOptions) {
     linkGrants.set(ctx.root, nodeId => this.grantTo(nodeId))
@@ -382,7 +411,10 @@ export class RemoteAccess {
     this.saveReplay()
     this.port = options.port ?? REMOTE_PORT
     this.stopEvents = forwardEvents(ctx, (event, snapshot) => this.publish(event, snapshot))
-    this.stopAgentProjects = ctx.on('projects/changed', () => this.scopeAgentBuilders())
+    this.stopAgentProjects = ctx.on('projects/changed', () => {
+      this.scopeAgentBuilders()
+      this.askSharedAllowed()
+    })
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
       listenBoard(ctx, 'remote', { tasks: ['status'] }, 1_000, batch => {
@@ -399,6 +431,7 @@ export class RemoteAccess {
         this.changed()
       }),
       ctx.on('account/listed', (listed, asked) => this.accountListed(listed, asked)),
+      ctx.on('projects/allowPending', (projectId, writers) => this.askSharedAllowed(projectId, writers)),
       ctx.on('account/changed', account => {
         if (account !== undefined) return
         this.linking.clear()
@@ -549,7 +582,12 @@ export class RemoteAccess {
           throw new Error('Open links on this device.')
         },
       }
-      const own = createApi(this.ctx, host)
+      const makeApi = (apiHost: ApiHost) => createApi(this.ctx, apiHost, nodeId === undefined ? undefined
+        : (method, args, change) => this.requestLinkReach(nodeId, deviceId, change, () => {
+          const { error } = this.authorizeLink(deviceId, nodeId, method, args)
+          if (error !== undefined) throw new Error(error)
+        }))
+      const own = makeApi(host)
       // For a linked computer: the handlers of each someone it has said is behind a call, made once for each.
       const said = new Map<string, ReturnType<typeof createApi>>()
       session = {
@@ -572,7 +610,7 @@ export class RemoteAccess {
               said.get(oldest)?.dispose()
               said.delete(oldest)
             }
-            api = createApi(this.ctx, { ...host, asking })
+            api = makeApi({ ...host, asking })
             said.set(key, api)
           }
           return api.handlers
@@ -758,9 +796,131 @@ export class RemoteAccess {
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId && each.nodeId !== undefined)
     if (device === undefined) throw new Error('That computer is no longer linked.')
+    // A changed permission asks the person again before this computer decides for them.
+    if (device.permission === undefined || permissionEnd(device.permission) !== undefined
+      || !isDeepStrictEqual(permissionDraft(device.permission), draft)) delete device.decideAgentReach
     device.permission = { ...draft, givenAt: Date.now(), givenBy: this.permissionGiver(), completed: 0 }
     writeJson(this.devicesFile, devices)
     return this.permissionsChanged()
+  }
+
+  /** The incoming links whose delegation can be changed from the desktop menu. */
+  agentReachLinks(): Array<{ id: string; name: string; delegated: boolean }> {
+    return this.devices().filter(device => this.canDelegateReach(device))
+      .map(device => ({ id: device.id, name: sayable(device.name) || 'Linked computer', delegated: device.decideAgentReach === true }))
+  }
+
+  private canDelegateReach(device: Device): boolean {
+    return device.nodeId !== undefined && !this.unconfirmed(device)
+      && device.permission !== undefined && permissionEnd(device.permission) === undefined
+  }
+
+  setLinkReach(deviceId: string, delegated: boolean): void {
+    const devices = this.devices()
+    const device = devices.find(each => each.id === deviceId)
+    if (device === undefined || !this.canDelegateReach(device)) throw new Error('That computer does not have an active link.')
+    if (delegated) device.decideAgentReach = true
+    else delete device.decideAgentReach
+    writeJson(this.devicesFile, devices)
+    this.changed()
+  }
+
+  private requestLinkReach(nodeId: string, deviceId: string, change: LinkReachChange, check: () => void): Promise<void> | void {
+    const connection = this.linkCallSignal.getStore()
+    if (connection === undefined || connection.aborted) throw new Error(REACH_NEEDS_WINDOW)
+    const currentDevice = () => {
+      const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
+      if (device === undefined || this.unconfirmed(device)) throw new Error('That computer is no longer linked.')
+      check()
+      return device
+    }
+    const device = currentDevice()
+    if (device.decideAgentReach === true) return
+    const confirm = this.confirmReachAtWindow
+    if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
+    // Only requests still waiting count: one whose signal aborted has already left the queue.
+    if (this.reachQueue.size >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
+    const computer = sayable(device.name) || 'A linked computer'
+    const signal = AbortSignal.any([connection, AbortSignal.timeout(50_000)])
+    return this.reachQueue.run(async () => {
+      if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
+      currentDevice()
+      let dismiss!: (approved: undefined) => void
+      const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
+      using abort = addAbortListener(signal, () => dismiss(undefined))
+      const approved = await Promise.race([confirm({ computer, change }, signal), cancelled])
+      if (signal.aborted || approved !== true) throw new Error('The affected computer did not approve the change.')
+      currentDevice()
+    }, signal).catch(error => {
+      throw signal.aborted && error === signal.reason ? new Error(REACH_NEEDS_WINDOW) : error
+    })
+  }
+
+  /**
+   * Ask this computer's person about the commands another computer allowed on a shared project. They are not in
+   * effect here until approved; the shared log applies them either way, so the project keeps syncing, and the
+   * decision is kept here, so a Decline is not asked again. These questions wait in their own queue: a link request
+   * never waits behind one.
+   * @param projectId - one project, or every project when left out.
+   * @param writers - the changes that came in and what each computer added in its own change. A link whose switch
+   * is on decides for the person only about the commands it added itself; everything else is asked about.
+   */
+  askSharedAllowed(projectId?: string, writers: readonly AllowWriter[] = []): void {
+    const projects = this.ctx.get('projects')
+    if (projects === undefined) return
+    const linkOf = (node: string) => this.devices().find(each => each.nodeId === node)
+    const decides = (node: string) => {
+      const device = linkOf(node)
+      return device !== undefined && device.decideAgentReach === true && this.canDelegateReach(device)
+    }
+    const delegated = new Set(writers.flatMap(writer => (decides(writer.node) ? writer.added : [])))
+    for (const id of projectId === undefined ? projects.list().map(project => project.id) : [projectId]) {
+      const own = projects.pendingAllowed(id).filter(command => delegated.has(command))
+      if (own.length > 0 && !this.allowAsks.has(id)) {
+        // The decision announces the project; the question about the rest, with its writer, is asked here.
+        this.allowAsks.add(id)
+        try { projects.decideAllowed(id, own, true) } finally { this.allowAsks.delete(id) }
+      } else if (own.length > 0) projects.decideAllowed(id, own, true)
+      const pending = projects.pendingAllowed(id)
+      if (this.allowAsks.has(id) || pending.length === 0) continue
+      // Left for later: asked again only when a command the person has not put off comes in.
+      const later = this.allowLater.get(id)
+      if (later !== undefined && pending.every(command => later.has(command))) continue
+      const confirm = this.confirmReachAtWindow
+      // Without a window the commands stay out of effect; the next window asks.
+      if (confirm === undefined) continue
+      const askers = [...new Set(writers.filter(writer => !decides(writer.node)).map(writer =>
+        sayable(linkOf(writer.node)?.name ?? this.ctx.get('nodes')?.list().find(node => node.id === writer.node)?.name ?? '')))]
+      const computer = (askers.length === 1 ? askers[0] : '') || 'A linked computer'
+      const signal = this.reachLifetime.signal
+      this.allowAsks.add(id)
+      let decided = false
+      void this.allowQueue.run(async () => {
+        const shown = projects.pendingAllowed(id)
+        if (signal.aborted || shown.length === 0) return
+        let dismiss!: (approved: undefined) => void
+        const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
+        using abort = addAbortListener(signal, () => dismiss(undefined))
+        const approved = await Promise.race([confirm({ computer, kept: true, change: {
+          summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
+          detail: shown.join('\n'),
+        } }, signal), cancelled])
+        if (signal.aborted) return
+        if (approved === undefined) {
+          // Not decided: it waits in Project settings, and is not asked about again until something new comes.
+          this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+          return
+        }
+        // Only what is still undecided: a link with its switch on may have approved some meanwhile.
+        const open = projects.pendingAllowed(id)
+        projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
+        decided = true
+      }).catch(error => this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)).finally(() => {
+        this.allowAsks.delete(id)
+        // Commands that arrived while the person was deciding are asked about next.
+        if (decided) this.askSharedAllowed(id)
+      })
+    }
   }
 
   endLinkPermission(deviceId: string): RemoteStatus {
@@ -1357,6 +1517,8 @@ export class RemoteAccess {
 
   /** Close the server and every connection. */
   async stop(): Promise<void> {
+    this.reachLifetime.abort()
+    this.reachLifetime = new AbortController()
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()
@@ -1544,13 +1706,33 @@ export class RemoteAccess {
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
-  private learnEncryptionKey(deviceId: string, offered: unknown): void {
-    const encryptionKey = encryptionPublicJwk(offered)
-    if (encryptionKey === undefined) return
+  /**
+   * Save the encryption key a linked computer advertised, when its signature checks against the pinned identity key.
+   * An older computer sends no signature: its key is still taken, on the pinned link, and marked unsigned, unless the
+   * saved key came signed. A refused key is journaled and the saved one kept.
+   */
+  private learnEncryptionKey(deviceId: string, pinned: PublicJwk, offered: unknown, signature: unknown): void {
+    const learned = offeredEncryptionKey(offered, signature, pinned)
+    if (learned === undefined) return
+    const { key: encryptionKey } = learned
     const devices = this.devices()
-    if (devices.some(device => device.id === deviceId && device.encryptionKey?.x !== encryptionKey.x)) {
-      writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? { ...device, encryptionKey } : device))
+    const device = devices.find(each => each.id === deviceId)
+    if (device === undefined) return
+    const nodes = this.ctx.get('nodes')
+    if (learned.refused !== undefined) {
+      nodes?.encryptionKeyRefused(device.nodeId ?? deviceId, encryptionKey, learned.refused)
+      return
     }
+    const unsigned = learned.unsigned === true
+    const take = takeEncryptionKey(device, encryptionKey, unsigned)
+    if (take === 'refuse') nodes?.encryptionKeyRefused(device.nodeId ?? deviceId, encryptionKey, 'unsigned-after-signed')
+    if (take !== 'save') return
+    if (device.encryptionKey !== undefined && device.encryptionKey.x !== encryptionKey.x) {
+      nodes?.encryptionKeyReplaced(device.nodeId ?? deviceId, device.encryptionKey, encryptionKey)
+    }
+    const { encryptionKeyUnsigned: _unsigned, encryptionKeySigned: _signed, ...kept } = device
+    writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? { ...kept, encryptionKey,
+      ...(unsigned ? { encryptionKeyUnsigned: true as const } : { encryptionKeySigned: true as const }) } : each))
   }
 
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, tls: boolean, address?: string): void {
@@ -1590,6 +1772,8 @@ export class RemoteAccess {
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
+    const connection = peer === undefined ? undefined : new AbortController()
+    const reachSignal = connection === undefined ? undefined : AbortSignal.any([connection.signal, this.reachLifetime.signal])
     if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
     let bootstrapBytes = linked?.permission === undefined ? 0 : this.sendPermissionEnd(client, linked.permission)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
@@ -1804,7 +1988,8 @@ export class RemoteAccess {
       if (peerHandshake) {
         const nodes = this.ctx.get('nodes')
         enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
-          encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined } })
+          encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined,
+          encryptionKeySignature: tls && key !== undefined ? nodes?.encryptionKeySignature() : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
       } else journal.connect()
     }
@@ -1893,7 +2078,7 @@ export class RemoteAccess {
         client.close(4401, 'Pairing expired')
         return
       }
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -1909,7 +2094,7 @@ export class RemoteAccess {
       }
       const ack = message.peerLinkAck
       if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
-        if (handshakeTimer !== undefined && tls && key !== undefined) this.learnEncryptionKey(deviceId, ack.encryptionKey)
+        if (handshakeTimer !== undefined && tls && key !== undefined) this.learnEncryptionKey(deviceId, key, ack.encryptionKey, ack.encryptionKeySignature)
         clearTimeout(handshakeTimer)
         handshakeTimer = undefined
         journal.connect(linkHandshake(ack.version, ack.at, startedAt, performance.now() - started))
@@ -2016,8 +2201,9 @@ export class RemoteAccess {
       }
       if (peer === undefined) this.usedDevice(deviceId)
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
+      const invoke = () => timed(`remote.call.${method}`, () => handler(...values))
       Promise.resolve()
-        .then(() => timed(`remote.call.${method}`, () => handler(...values)))
+        .then(() => reachSignal === undefined ? invoke() : this.linkCallSignal.run(reachSignal, invoke))
         .then(result => {
           if (peer === undefined) return result
           if (client.readyState !== client.OPEN) return undefined
@@ -2032,6 +2218,7 @@ export class RemoteAccess {
         })
     })
     client.on('close', code => {
+      connection?.abort()
       clearTimeout(resumeTimer)
       recordBootstrap?.(false)
       clearEvents()

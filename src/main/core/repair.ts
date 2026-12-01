@@ -417,7 +417,7 @@ export class Repair extends Service {
       // A builder asked to fix a failed check needs what the check printed, not only its name.
       const printed = exit.reason === 'checks failed' && task.mergeCheckOutput !== undefined ? `\n\nWhat the failed check printed:\n${task.mergeCheckOutput.slice(-3_000)}` : ''
       const mainChanges = exit.reason === 'checks failed' ? this.mergesSinceReview(task, board) : ''
-      const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''))
+      const blocked = cannotRunCommands(this.ctx.bots.get(task.agentId ?? ''), project.id)
       try { this.ctx.work.sendBack(task.id, `${exit.note ?? exit.reason}${mainChanges}${printed}`) } catch (error) {
         this.ctx.get('log')?.write('warn', 'repair.failed', { ...taskJournal(task), data: { error, durationMs: duration() } })
         return false

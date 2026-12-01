@@ -471,6 +471,7 @@ it('catches up a conflicting reviewer-approved pull request by itself and merges
   expect(caught(journal, 'merge.merged')[0]?.[2]).toMatchObject({ data: { via: 'reviewer', attempts: 2 } })
   // The merge checks ran once, on the new tree, and no second review was asked for.
   expect(fixture.runs()).toBe(1)
+  expect(now().mergeCheckReuse).toContain(`Merge checks ran on the builder's computer (${work.nodes.self().name}).`)
   expect(work.projects.reviewSummaries(project.id).filter(record => record.taskId === task.id)).toHaveLength(1)
   expect(now().approvedHead).toBe(pushed)
   expect(now().reviewedBy).toBe('Reviewer')

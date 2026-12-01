@@ -34,7 +34,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
-import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -48,6 +48,7 @@ import type {} from './db'
 import { field } from './json'
 import type {} from './nodes'
 import type { ChangedField } from './oplog'
+import { AllowDecisions } from './allow-decisions'
 import { readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import { codeAssignments, legacyProjectKey, projectKey } from '../../shared/task-codes'
 import { readJson, writeJson } from './store'
@@ -85,6 +86,12 @@ export function isFolderWait(notice: string | undefined): boolean {
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
+/** One change to a project's allowed commands from another computer, and what that computer added in it. */
+export interface AllowWriter {
+  node: string
+  added: string[]
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     projects: Projects
@@ -98,6 +105,11 @@ declare module '@deepseek-ai/cordis' {
     'projects/changed'(projects: BoardProject[]): void
     /** A new project's settings are ready. */
     'projects/initialized'(projectId: string): void
+    /**
+     * Another computer allowed commands that wait for this computer's person. `writers` are the changes that came
+     * in, each with the commands its own computer added to the list; empty when not known.
+     */
+    'projects/allowPending'(projectId: string, writers: readonly AllowWriter[]): void
     'tasks/published'(delta: BoardDelta, snapshot: BoardSnapshot): void
   }
 }
@@ -391,6 +403,7 @@ export class Projects extends Service {
   private readonly projectsFile: string
   private readonly readOnly: boolean
   private readonly folderJobs: ProjectFolderJobs
+  private readonly allowDecisions: AllowDecisions
   private journal?: TaskJournal
   private readonly journalPending = new Map<string, Set<string>>()
   private items: SavedProject[]
@@ -432,6 +445,13 @@ export class Projects extends Service {
     if (!config.readOnly) this.journal = new TaskJournal(ctx, join(config.dataDir, 'task-journal.json'))
     const projects = readJson(this.projectsFile, [])
     this.items = Array.isArray(projects) ? projects.map(readProject).filter((project): project is SavedProject => project !== undefined) : []
+    this.allowDecisions = new AllowDecisions(join(config.dataDir, 'allowed-commands.json'), this.readOnly)
+    if (this.allowDecisions.fresh) {
+      // Every command in effect before decisions were kept stays in effect: the version before applied the whole
+      // shared list. Only changes after the update wait for this computer's person.
+      for (const project of this.items) this.allowDecisions.decide(project.id, this.sharedAllowed(project.id), 'approved')
+      this.allowDecisions.save()
+    }
     if (config.readOnly) return
     this.importTasks(join(config.dataDir, 'tasks.json'))
     // Existing selected folders supply their identity for boards created before it was shared.
@@ -495,14 +515,13 @@ export class Projects extends Service {
         field.entity === TASK && field.field === 'status' ? [field.entityId] : []))
       const changes = boardChanges(touched)
       if (changes.length > 0) this.announceBoard(projectId, changes)
-      const project = this.project(projectId)
-      const previous = this.settings.get(projectId)
-      if (!project) this.settings.delete(projectId)
-      else if (previous?.project !== project) {
-        const settings = { project, folderOrigin: this.folderOrigin(projectId) }
-        this.settings.set(projectId, settings)
-        if (!isDeepStrictEqual(previous, settings)) ctx.emit('projects/changed', this.list())
+      // Pulled or pushed alike, commands another computer allowed wait here for this computer's person. Each change
+      // in the batch is read on its own, so one computer is never taken for the writer of another's commands.
+      const allowed = touched?.filter(field => field.entity === PROJECT && field.entityId === projectId && field.field === 'allow' && field.node !== self) ?? []
+      if ((touched === undefined || allowed.length > 0) && this.pendingAllowed(projectId).length > 0) {
+        ctx.emit('projects/allowPending', projectId, allowed.map(field => ({ node: field.node, added: this.addedAllowed(field.opId) })))
       }
+      this.announceSettings(projectId)
       if (touched?.some(field => field.entity === PROJECT && ['folderOrigin', 'repository', 'plainFolderHost'].includes(field.field))) ctx.emit('projects/folder', projectId)
     })
     for (const id of new Set([...this.items.map(project => project.id), ...ctx.oplog.scopes().flatMap(scope => scopeProject(scope) ?? [])])) {
@@ -679,6 +698,18 @@ export class Projects extends Service {
     }
   }
 
+  /** Tell the window when a project's settings, as read on this computer, changed. */
+  private announceSettings(projectId: string): void {
+    const project = this.project(projectId)
+    const previous = this.settings.get(projectId)
+    if (!project) this.settings.delete(projectId)
+    else if (previous?.project !== project) {
+      const settings = { project, folderOrigin: this.folderOrigin(projectId) }
+      this.settings.set(projectId, settings)
+      if (!isDeepStrictEqual(previous, settings)) this.ctx.emit('projects/changed', this.list())
+    }
+  }
+
   private sharedSettings(id: string): BoardFields | undefined {
     if (!this.projectSettings.has(id)) this.projectSettings.set(id, this.ctx.oplog.get(projectScope(id), PROJECT, id))
     return this.projectSettings.get(id)
@@ -698,6 +729,8 @@ export class Projects extends Service {
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
     const allow = this.allowed(project.id)
+    const allowWaiting = this.allowDecisions.undecided(project.id, this.sharedAllowed(project.id))
+    const allowDeclined = this.allowDecisions.declined(project.id, this.sharedAllowed(project.id))
     const business = this.sharedBusiness(project.id)
     const repository = this.sharedRepository(project.id)
     project = { ...project, ...(business === undefined ? {} : { sharedBusiness: business }), ...(repository === undefined ? {} : { repository }) }
@@ -714,7 +747,7 @@ export class Projects extends Service {
     const excludedReviewAgents = settings?.excludedReviewAgents
     project.cleanupFinishedTasks = settings?.cleanupFinishedTasks !== false
     project.cleanupGraceHours = isCleanupGraceHours(settings?.cleanupGraceHours) ? settings.cleanupGraceHours : DEFAULT_CLEANUP_GRACE_HOURS
-    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: settings?.rebalanceWaiting !== false, fixStoppedTasks: settings?.fixStoppedTasks === true, learnAlone: settings?.learnAlone !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(settings?.key) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...desk }
+    return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: settings?.rebalanceWaiting !== false, fixStoppedTasks: settings?.fixStoppedTasks === true, learnAlone: settings?.learnAlone !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(settings?.key) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...(allowWaiting.length === 0 ? {} : { allowWaiting }), ...(allowDeclined.length === 0 ? {} : { allowDeclined }), ...desk }
   }
 
   /** Resolve the saved orders or the shared defaults for project settings and failover. */
@@ -1173,9 +1206,51 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
-  private allowed(projectId: string): string[] {
+  /** The project's shared list, as every computer on it sees it. */
+  private sharedAllowed(projectId: string): string[] {
     const allow = this.sharedSettings(projectId)?.['allow']
     return Array.isArray(allow) ? allow.filter((each): each is string => typeof each === 'string') : []
+  }
+
+  /** @returns the commands one change added to the list it replaced; none when the change cannot be read here. */
+  private addedAllowed(opId: string | undefined): string[] {
+    const change = opId === undefined ? undefined : this.ctx.oplog.replaced(opId)
+    if (change === undefined) return []
+    const list = (value: unknown): string[] => Array.isArray(value) ? value.filter((each): each is string => typeof each === 'string') : []
+    const before = list(change.base)
+    return list(change.value).filter(command => !before.includes(command))
+  }
+
+  /** The shared list limited to the commands this computer's person approved: the list in effect here. */
+  private allowed(projectId: string): string[] {
+    return this.allowDecisions.inEffect(projectId, this.sharedAllowed(projectId))
+  }
+
+  /** @returns the commands another computer allowed that wait for this computer's person. */
+  pendingAllowed(projectId: string): string[] {
+    if (!this.items.some(item => item.id === projectId)) return []
+    return this.allowDecisions.undecided(projectId, this.sharedAllowed(projectId))
+  }
+
+  /** @returns the commands on the shared list this computer's person declined. */
+  declinedAllowed(projectId: string): string[] {
+    if (!this.items.some(item => item.id === projectId)) return []
+    return this.allowDecisions.declined(projectId, this.sharedAllowed(projectId))
+  }
+
+  /**
+   * Put commands another computer allowed in effect here, or keep them out; the decision is kept on this computer.
+   * @param projectId - the project.
+   * @param commands - the commands the person was shown.
+   * @param approved - whether the person approved them.
+   */
+  decideAllowed(projectId: string, commands: readonly string[], approved: boolean): void {
+    // Only what is on the shared list now: a decision never stands in for a command not yet allowed anywhere.
+    const shared = this.sharedAllowed(projectId)
+    const listed = commands.filter(command => shared.includes(command))
+    if (listed.length === 0 || !this.allowDecisions.decide(projectId, listed, approved ? 'approved' : 'declined')) return
+    this.projectReads.delete(projectId)
+    this.announceSettings(projectId)
   }
 
   /**
@@ -1193,7 +1268,33 @@ export class Projects extends Service {
       if (command.length > 120 || !/^[\w@./:=+-]+( [\w@./:=+-]+)*$/.test(command)) throw new Error(`"${command.slice(0, 60)}" is not one plain command. Allow a command like npm run e2e, without pipes, chains or redirections.`)
     }
     if (clean.length > 20) throw new Error('Allow up to 20 commands.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: clean })
+    // Commands another computer allowed that are not in effect here stay on the shared list for the others.
+    const shared = this.sharedAllowed(id)
+    const inEffect = this.allowed(id)
+    const next = [...clean, ...shared.filter(command => !inEffect.includes(command) && !clean.includes(command))]
+    if (next.length > 20) throw new Error('Allow up to 20 commands, counting those another computer allowed that are not in effect here.')
+    if (this.allowDecisions.decide(id, clean, 'approved')) this.projectReads.delete(id)
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next })
+    this.announceSettings(id)
+    return this.withBoard(project)
+  }
+
+  /**
+   * Take commands off the project's shared list, on every computer, and forget this computer's decisions about
+   * them, so they are asked about again if they come back.
+   * @param id - the project.
+   * @param commands - the commands to take off.
+   * @returns the project.
+   */
+  removeAllowed(id: string, commands: readonly string[]): Project {
+    const project = this.items.find(item => item.id === id)
+    if (project === undefined) throw new Error('That project no longer exists.')
+    const shared = this.sharedAllowed(id)
+    const next = shared.filter(command => !commands.includes(command))
+    if (next.length !== shared.length) this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next })
+    this.allowDecisions.forget(id, commands)
+    this.projectReads.delete(id)
+    this.announceSettings(id)
     return this.withBoard(project)
   }
 
@@ -1326,6 +1427,11 @@ export class Projects extends Service {
   startProjectFolder(id: string, consent: string, caller = 'window', settled?: (job: ProjectFolderJob) => void,
     progress?: (job: ProjectFolderJob) => void): ProjectFolderJob {
     return this.folderJobs.start(id, consent, caller, settled, progress)
+  }
+
+  /** @returns the destination a previewed folder setup would use, or undefined when the consent is unknown. */
+  projectFolderDestination(id: string, consent: string, caller = 'window'): string | undefined {
+    return this.folderJobs.destination(id, consent, caller)
   }
 
   projectFolderJob(id: string): ProjectFolderJob | undefined {
@@ -2818,7 +2924,7 @@ export class Projects extends Service {
       const agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       if (agent.orgId !== undefined && agent.orgId !== project.orgId) throw new Error(`${agent.name} works for another business.`)
-      const blocked = buildAccessNotice(agent)
+      const blocked = buildAccessNotice(agent, project.id)
       if (blocked !== undefined) throw new Error(blocked)
       const notice = this.localAssigneeAccessNotice(project, agent.runtime)
       if (notice !== undefined) throw new Error(`${notice} ${RUNTIME_ACCESS_ACTION}`)
@@ -2834,7 +2940,10 @@ export class Projects extends Service {
 
   private remoteAssigneeAccessNotice(project: Project, agentId: string, ownerNode: string, status?: RouterStatus): string | undefined {
     const builder = this.reportedBuilder(ownerNode, agentId, status)
-    if (builder?.buildAccessNotice !== undefined) return builder.buildAccessNotice
+    if (builder !== undefined) {
+      const blocked = reportedBuildAccessNotice(status, project.id, builder)
+      if (blocked !== undefined) return blocked
+    }
     if (builder !== undefined && status?.projects[project.id]?.builders.includes(agentId)) {
       const notice = runtimeAccessNotice(this.runtimeLabel(builder.runtime), runtimeAccess(builder.runtime, builder.accessLevels), project.access ?? 'ask')
       return notice === undefined ? undefined : `${notice} ${RUNTIME_ACCESS_ACTION}`
@@ -2842,7 +2951,7 @@ export class Projects extends Service {
     const peer = this.ctx.get('roster')?.list().find(each => each.nodeId === ownerNode)
     const announced = peer?.agents.find(each => each.id === agentId)
     const known = this.ctx.nodes.knownBots(ownerNode)?.find(each => each.id === agentId)
-    const blocked = buildAccessNotice(announced ?? known)
+    const blocked = buildAccessNotice(announced ?? known, project.id)
     if (blocked !== undefined) return blocked
     const runtime = announced?.runtime ?? known?.runtime
     if (runtime === undefined) return undefined

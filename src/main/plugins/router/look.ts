@@ -5,7 +5,7 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, routingDecisionText, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type { BoardPass, PassWrite } from '../../core/projects'
@@ -405,7 +405,7 @@ export class RouterLook {
           continue
         }
         this.promises.push({ nodeId: move.to.nodeId, agentId: move.to.agentId, until: Date.now() + PROMISE_MS })
-        this.write('router.moved', { ...fields, msg: move.text, data })
+        this.write('router.moved', { ...fields, msg: routingDecisionText(move.rule, move.text), data })
         const from = ownerless ? 'no computer' : (move.silentOwner?.name ?? statuses[move.from]?.name ?? task.ownerName ?? move.from)
         this.ctx.get('projectChat')?.note(project.id,
           `${task.code ?? task.name} moved from ${from} to ${move.to.agentName} on ${move.to.name}: ${move.text}`)
@@ -490,7 +490,8 @@ export class RouterLook {
       // The winning destination is also a candidate. Give the journal separate
       // objects so its circular-reference guard retains both.
       const recorded = byId.get(move.taskId)?.ownerNode === undefined ? { ...move, from: 'no computer' } : move
-      this.write('router.would_move', { ...fields(move.taskId), msg: recorded.text, data: { ...recorded, to: { ...recorded.to } } })
+      this.write('router.would_move', { ...fields(move.taskId), msg: routingDecisionText(recorded.rule, recorded.text),
+        data: { ...recorded, to: { ...recorded.to } } })
       this.decisions.push(now)
     }
     for (const kept of plan.kept) {
