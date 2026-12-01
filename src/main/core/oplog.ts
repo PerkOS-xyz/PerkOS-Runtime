@@ -616,6 +616,20 @@ export class OpLog {
     })
   }
 
+  /**
+   * The changes to the tasks of one scope, live and compacted: compaction keeps every task value, so unlike
+   * `since`, which reads only the live log, this is the whole task history.
+   * @param fields - only these fields, when given.
+   * @returns the changes in clock order, without signatures.
+   */
+  taskHistory(scope: string, fields?: readonly string[]): Op[] {
+    const filter = fields === undefined ? '' : ' AND field IN (SELECT value FROM json_each(?))'
+    const rows = this.database.prepare(`SELECT id, scope, node, seq, lamport, entity, entity_id, field, value, base, at
+      FROM ${this.historyTable} WHERE scope = ? AND entity = 'task' AND value IS NOT NULL${filter} ORDER BY lamport, node, seq`)
+      .all(scope, ...(fields === undefined ? [] : [JSON.stringify(fields)])) as unknown as OpRow[]
+    return rows.map(fromRow)
+  }
+
   /** The computer that wrote the creation time of each entity. */
   creators(scope: string, entity: string): Map<string, string> {
     const rows = this.database.prepare(`SELECT s.entity_id AS id, s.node FROM state s
@@ -1319,6 +1333,11 @@ export class Oplog extends Service {
 
   vector(scope: string): Vector {
     return this.log.vector(scope)
+  }
+
+  /** See `OpLog.taskHistory`. */
+  taskHistory(scope: string, fields?: readonly string[]): Op[] {
+    return this.log.taskHistory(scope, fields)
   }
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
