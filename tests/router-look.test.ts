@@ -135,7 +135,7 @@ it('gives a router task a local owner, then places it once without using a move'
   expect(placed.agentId).toBeUndefined()
   expect(placed.placement).toBeUndefined()
   expect(placed.route?.moves ?? 0).toBe(0)
-  expect(lines('router.placed')).toMatchObject([{ taskId: waiting.id, data: { computer: remote, reason: 'count' } }])
+  expect(lines('router.placed')).toMatchObject([{ taskId: waiting.id, data: { computer: remote, reason: 'capacity' } }])
   expect(write).toHaveBeenCalledOnce()
   await advance(30_000)
   expect(write).toHaveBeenCalledOnce()
@@ -669,6 +669,39 @@ it.each(['full computer', 'busy agent'] as const)('hands over a ready task from 
   } finally {
     await owner.fiber.dispose()
   }
+})
+
+it('hands over a previously run queued task and journals how many tasks it unblocks', async () => {
+  chooseRouter(true)
+  const self = ctx.nodes.self()
+  const source = ctx.bots.create({ name: 'Busy builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+  const waiting = ctx.projects.createTask({ projectId, name: 'Previously queued', ownerNode: self.id, agentId: source.id, pin: false })
+  const child = task(self.id, [waiting.id])
+  const blocker = ctx.projects.createTask({ projectId, name: 'Working', ownerNode: self.id, agentId: source.id, pin: false })
+  ctx.projects.record(blocker.id, { status: 'In progress', dispatchState: 'working' })
+  ctx.projects.record(waiting.id, { status: 'In progress', dispatchState: 'queued',
+    attempt: { runNumber: 1, attemptId: 'earlier', runId: 'earlier', agentId: source.id } })
+  vi.spyOn(ctx.work, 'states').mockReturnValue([
+    { taskId: blocker.id, projectId, agentId: source.id, state: 'working', text: '' },
+    { taskId: waiting.id, projectId, agentId: source.id, state: 'queued', text: '' },
+  ])
+  vi.spyOn(ctx.work, 'busy').mockImplementation(id => id === source.id)
+  vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, setting: 5, limit: 3, running: 1, queued: 1, load: 1 })
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => status())
+  ctx.oplog.write('global', 'node', remote, {
+    name: status().name, agents: [{ ...status().builders[0]!, role: 'developer', accessLevels: ['ask', 'full'] }],
+  })
+  expect(ctx.router.status()).toMatchObject({ limit: 3, targetLimit: 5, workAhead: [source.id] })
+
+  await advance(300)
+
+  expect(ctx.projects.task(waiting.id)).toMatchObject({ ownerNode: remote, status: 'Backlog',
+    route: { moves: 1, last: [{ rule: 'chain' }] } })
+  expect(ctx.projects.task(waiting.id)?.attempt).toBeUndefined()
+  expect(ctx.projects.task(blocker.id)).toMatchObject({ ownerNode: self.id, status: 'In progress', dispatchState: 'working' })
+  expect(ctx.projects.task(child.id)?.ownerNode).toBe(self.id)
+  expect(lines('router.moved')).toMatchObject([{ taskId: waiting.id, data: { rule: 'chain',
+    text: 'Busy builder on ' + self.name + ' was unavailable. 1 task waits on this task.' } }])
 })
 
 it('asks for at most three of four movable tasks and uses each destination once', async () => {

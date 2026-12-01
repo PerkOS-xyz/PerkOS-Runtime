@@ -1482,6 +1482,31 @@ it('keeps tasks with a branch, pull request, review history, or a pin out of rem
   } finally { await ctx.fiber.dispose() }
 })
 
+it('allows a queued retry with a clean checkout and refuses loose edits or even an empty commit', async () => {
+  const ctx = await core()
+  try {
+    const { task, scout } = setup(ctx)
+    const item = task('Previously run')
+    const checkout = await gitOperations.worktreeAdd({
+      repoPath: ctx.projects.readyFolder(item.projectId)!.path, dataDir, projectId: item.projectId,
+      taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+    })
+    const queued = ctx.projects.record(item.id, {
+      status: 'In progress', dispatchState: 'queued', worktree: checkout.worktreePath, branch: checkout.branch,
+      diffStart: checkout.startCommit, attempt: { runNumber: 1, attemptId: 'earlier', runId: 'earlier', agentId: scout },
+    })
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(true)
+    const edit = join(checkout.worktreePath, 'new-file.txt')
+    writeFileSync(edit, 'unfinished work')
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+    rmSync(edit)
+    const commit = await gitOperations.git(checkout.worktreePath,
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Previous run'])
+    expect(commit.code).toBe(0)
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('finishes an interrupted run without accessing disposed services or starting queued work', async () => {
   const ctx = await core()
   const work = ctx.work
