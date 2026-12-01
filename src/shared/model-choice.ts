@@ -19,7 +19,7 @@ export function isTrustedRoute(routeClass: RouteClass | undefined, trusted: read
   return routeClass !== undefined && trusted.includes(routeClass)
 }
 
-/** Least trusted class allowed for the selected model, or the class allowed by the runtime default. */
+/** The only route class for the selected model or runtime default, including fallbacks. */
 export function modelRouteClass(runtime: RuntimeStatus | undefined, model = ''): RouteClass | undefined {
   const providers = runtime?.providerRouteClasses
   if (providers === undefined) return runtime?.routeClass

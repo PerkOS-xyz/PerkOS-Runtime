@@ -1374,9 +1374,9 @@ export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
 
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
-  /** Least trusted class allowed by the default route, including fallbacks. Omitted when unknown. */
+  /** The only class the default choice can route to, including fallbacks. Omitted when unknown. */
   routeClass?: RouteClass
-  /** Least trusted class allowed for each provider/model choice, even if its provider is disconnected. */
+  /** The only class each provider/model choice can route to, including fallbacks when disconnected. */
   providerRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]

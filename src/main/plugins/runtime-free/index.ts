@@ -2,7 +2,7 @@
  * Free models online: offers each free provider on the Connections screen and
  * answers agents through the connected ones. A model id is
  * `<provider>/<model>`. When a provider is busy or refuses before any text
- * arrives, the turn can move to a connected provider of the same or a more trusted class.
+ * arrives, the turn can move to a connected provider of the same route class.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RuntimeStatus } from '../../../shared/contract'
@@ -160,7 +160,7 @@ function routeClass(provider: FreeProvider): 'paid-api' | 'free' {
   return provider.keyUrl === undefined ? 'free' : 'paid-api'
 }
 
-/** Cooling can change the default provider without lowering the default's class. */
+/** Cooling can change the default provider within its route class. */
 function defaultAttempt(attempts: Attempt[]): Attempt | undefined {
   return attempts.find(attempt => routeClass(attempt.free) === 'paid-api') ?? attempts[0]
 }
@@ -202,11 +202,11 @@ class FreeRuntime implements BotRuntime {
     const selected = this.providers.find(provider => provider.id === providerId)
     // An engine retry of an implicit default keeps the first route's class even if it disconnected.
     const firstTried = this.providers.find(provider => `free-${provider.id}` === avoid[0])
-    const minimum = routeClass(selected ?? firstTried ?? fallback.free)
+    const choiceClass = routeClass(selected ?? firstTried ?? fallback.free)
     const [first, ...others] = connected.filter(attempt =>
-      !avoid.includes(`free-${attempt.free.id}`) && (minimum === 'free' || routeClass(attempt.free) === minimum))
+      !avoid.includes(`free-${attempt.free.id}`) && routeClass(attempt.free) === choiceClass)
     if (first === undefined) {
-      throw new Error(`No eligible ${ROUTE_CLASS_LABELS[minimum]} provider can answer. Check your connections in Settings, under Models.`)
+      throw new Error(`No eligible provider can answer on the ${ROUTE_CLASS_LABELS[choiceClass]} route. Check your connections in Settings, under Models.`)
     }
     const eligible: [Attempt, ...Attempt[]] = [first, ...others]
     const own = eligible.find(attempt => attempt.free === selected)
@@ -229,6 +229,8 @@ class FreeRuntime implements BotRuntime {
     if (first === undefined) {
       return { ...base, state: 'needs-setup', detail: 'Connect a free provider in Settings, under Models. Most take a minute and no card.', models: [], defaultModel: '' }
     }
+    const defaultClass = routeClass(first.free)
+    const busy = attempts.every(attempt => routeClass(attempt.free) !== defaultClass || this.resting(attempt.free.id))
     const names = attempts.map(attempt => attempt.free.label).join(', ')
     const cooling = attempts.filter(attempt => this.resting(attempt.free.id)).map(attempt => ({
       label: attempt.free.label,
@@ -237,10 +239,10 @@ class FreeRuntime implements BotRuntime {
     }))
     return {
       ...base,
-      routeClass: routeClass(first.free),
+      routeClass: defaultClass,
       ...(cooling.length === 0 ? {} : { cooling }),
-      state: cooling.length === attempts.length ? 'busy' : 'ready',
-      detail: cooling.length === attempts.length ? 'All connected providers are resting.' : `Answers come from ${names}, not this computer.`,
+      state: busy ? 'busy' : 'ready',
+      detail: busy ? 'All providers for the default route are resting.' : `Answers come from ${names}, not this computer.`,
       models: attempts.flatMap(attempt => attempt.connection.models.map(model => `${attempt.free.id}/${model}`)),
       defaultModel: `${first.free.id}/${first.model}`,
       modelCatalog: (await Promise.all(attempts.map(async attempt => {
@@ -256,7 +258,7 @@ class FreeRuntime implements BotRuntime {
 
   /**
    * The engine prefers the selected model and can retry on another provider
-   * within its route class or a more trusted one.
+   * within its route class.
    */
   async route(model: string, avoid: string[] = []): Promise<EngineRoute> {
     const { own, eligible } = await this.candidates(model, avoid)

@@ -76,19 +76,20 @@ it('classifies local runtimes and both keyed and keyless routes served by Free m
     expect(modelRouteClass(freeStatus, 'keyless/lab/model')).toBe('free')
     const runtime = ctx.runtimes.get('free')!
     await expect(runtime.route?.('keyed/lab/model')).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
-    await expect(runtime.route?.('keyless/lab/model', ['free-keyless'])).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
+    await expect(runtime.route?.('keyless/lab/model')).resolves.toMatchObject({ id: 'free-keyless', routeClass: 'free' })
+    await expect(runtime.route?.('keyless/lab/model', ['free-keyless'])).rejects.toThrow('No eligible provider can answer on the Free provider route.')
 
     runtime.cool?.('free-keyed', 'busy')
     expect(modelRouteClass(await runtime.status())).toBe('paid-api')
     await expect(runtime.route?.('keyed/lab/model')).resolves.toMatchObject({ id: 'free-keyed', routeClass: 'paid-api' })
-    await expect(runtime.route?.('keyed/lab/model', ['free-keyed'])).rejects.toThrow('No eligible Paid API provider can answer.')
+    await expect(runtime.route?.('keyed/lab/model', ['free-keyed'])).rejects.toThrow('No eligible provider can answer on the Paid API route.')
 
     ctx.connections.disconnect('keyed')
     const disconnected = await runtime.status()
     expect(modelRouteClass(disconnected)).toBe('free')
     expect(modelRouteClass(disconnected, 'keyed/lab/model')).toBe('paid-api')
-    await expect(runtime.route?.('keyed/lab/model')).rejects.toThrow('No eligible Paid API provider can answer.')
-    await expect(runtime.route?.('', ['free-keyed'])).rejects.toThrow('No eligible Paid API provider can answer.')
+    await expect(runtime.route?.('keyed/lab/model')).rejects.toThrow('No eligible provider can answer on the Paid API route.')
+    await expect(runtime.route?.('', ['free-keyed'])).rejects.toThrow('No eligible provider can answer on the Paid API route.')
   } finally {
     await ctx.fiber.dispose()
     vi.unstubAllGlobals()
