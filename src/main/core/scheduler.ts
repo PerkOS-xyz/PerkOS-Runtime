@@ -44,6 +44,10 @@ const SETTLE_MS = 300
 const EVERY_MS = 60_000
 const PREREQUISITE_RETRY_MS = 5_000
 const RANK: Record<TaskPriority, number> = { High: 0, Medium: 1, Low: 2 }
+/** How long a shared project may wait to catch up once a link is back before its starts go on without it. */
+export const SHARED_CATCH_UP_MS = 10 * 60_000
+/** The Backlog line while a shared project waits to catch up after this computer lost every link. */
+export const SHARED_HOLD_NOTICE = 'Waits: new starts wait for this project to catch up with a linked computer'
 
 export class Scheduler extends Service {
   static readonly inject = ['projects', 'work', 'nodes', 'bots', 'orgs', 'oplog']
@@ -59,6 +63,10 @@ export class Scheduler extends Service {
     refreshed: Set<string>
     reading: Set<string>
     incoming: Map<string, Map<string, Vector>>
+    /** The projects whose hold is journaled, once per hold. */
+    journaled: Set<string>
+    /** When a link came back during this hold. */
+    backAt?: number
   }
   private readonly prerequisiteRetries = new Map<string, number>()
   /** What agents are on, so streamed text does not start a look. */
@@ -105,18 +113,37 @@ export class Scheduler extends Service {
     this.updateRecovery()
     this.reachable = this.ctx.nodes.reachable()
     this.offlineSince = this.reachable.size > 0 ? undefined : this.offlineSince ?? Date.now()
+    if (this.recovery !== undefined) this.recovery.backAt = this.offlineSince === undefined ? this.recovery.backAt ?? Date.now() : undefined
   }
 
   private updateRecovery(): void {
     if (this.offlineSince !== undefined && Date.now() - this.offlineSince >= OWNER_SILENCE_MS
       && this.recovery?.since !== this.offlineSince) {
-      this.recovery = { since: this.offlineSince, refreshed: new Set(), reading: new Set(), incoming: new Map() }
+      this.recovery = { since: this.offlineSince, refreshed: new Set(), reading: new Set(), incoming: new Map(), journaled: new Set() }
     }
   }
 
   sharedStartsHeld(project: Project): boolean {
     this.updateRecovery()
-    return this.recovery !== undefined && !this.recovery.refreshed.has(project.id) && this.isShared(project)
+    if (this.recovery === undefined || this.recovery.refreshed.has(project.id) || !this.isShared(project)) return false
+    return !this.catchUpTimedOut(project.id)
+  }
+
+  /** Release a hold that still waits for its project to catch up long after a link came back. */
+  private catchUpTimedOut(projectId: string): boolean {
+    const recovery = this.recovery
+    if (recovery?.backAt === undefined || recovery.refreshed.has(projectId) || Date.now() - recovery.backAt < SHARED_CATCH_UP_MS) return false
+    this.releaseShared(recovery, projectId, 'catch-up timed out')
+    return true
+  }
+
+  private releaseShared(recovery: NonNullable<Scheduler['recovery']>, projectId: string, reason: string): void {
+    if (recovery.refreshed.has(projectId)) return
+    recovery.refreshed.add(projectId)
+    this.ctx.get('log')?.write('info', 'scheduler.shared_released', {
+      projectId, msg: `Automatic starts go on: ${reason}`, data: { reason, heldMs: Math.max(0, Date.now() - recovery.since - OWNER_SILENCE_MS) },
+    })
+    this.soon()
   }
 
   private isShared(project: Project): boolean {
@@ -134,10 +161,9 @@ export class Scheduler extends Service {
     recovery.reading.add(projectId)
     void sync.refreshProject(projectId).then(peer => {
       this.watchLinks()
-      if (peer !== undefined && this.reachable.has(peer) && this.recovery === recovery) {
-        recovery.refreshed.add(projectId)
-        this.soon()
-      }
+      if (this.recovery !== recovery) return
+      if (peer === false) this.releaseShared(recovery, projectId, 'no link shares this project')
+      else if (peer !== undefined && this.reachable.has(peer)) this.releaseShared(recovery, projectId, 'caught up')
     }).finally(() => recovery.reading.delete(projectId))
   }
 
@@ -156,8 +182,7 @@ export class Scheduler extends Service {
     const target = pending?.get(projectId)
     if (target === undefined || !coversVector(this.ctx.oplog.vector(scope), target)) return
     pending?.delete(projectId)
-    recovery.refreshed.add(projectId)
-    this.soon()
+    this.releaseShared(recovery, projectId, 'caught up')
   }
 
   private soon(): void {
@@ -358,13 +383,32 @@ export class Scheduler extends Service {
       const held = () => {
         this.updateRecovery()
         if (this.recovery === undefined || !(shared ??= this.isShared(project))) return false
+        if (this.catchUpTimedOut(project.id) && recovery === this.recovery) refreshed.add(project.id)
         return recovery !== this.recovery || !refreshed.has(project.id)
       }
+      const bound = this.ctx.projects.boardColumns(project.id) !== undefined
+      const waitsToStart = (task: Task) => (bound ? this.ctx.projects.owns(task) : task.ownerNode === self)
+        && task.status === 'Backlog' && task.dispatchState === undefined
       if (held()) {
-        if (!this.recovery?.refreshed.has(project.id)) this.refreshSharedProject(project.id)
+        const current = this.recovery
+        // Otherwise the hold ended during this pass, and the next pass reads the newer board.
+        if (current === undefined || current.refreshed.has(project.id)) continue
+        if (!current.journaled.has(project.id)) {
+          current.journaled.add(project.id)
+          const reason = `no link up for ${OWNER_SILENCE_MS / 60_000} minutes`
+          this.ctx.get('log')?.write('info', 'scheduler.shared_hold', { projectId: project.id, msg: `Automatic starts wait: ${reason}`, data: { reason } })
+        }
+        if (current.backAt !== undefined) this.wakeAt(current.backAt + SHARED_CATCH_UP_MS)
+        this.refreshSharedProject(project.id)
+        // One Backlog line while the hold lasts, through the same wait notices as the other holds.
+        for (const task of tasks) {
+          const wanted = project.autoRun === true && waitsToStart(task)
+          if (wanted && notice(task) !== SHARED_HOLD_NOTICE) wait(task, SHARED_HOLD_NOTICE)
+          else if (!wanted && task.waitNotice === SHARED_HOLD_NOTICE) wait(task, null)
+        }
         continue
       }
-      const bound = this.ctx.projects.boardColumns(project.id) !== undefined
+      for (const task of tasks) if (task.waitNotice === SHARED_HOLD_NOTICE) wait(task, null)
       const returned = new Set<string>()
       if (!updating && !bound) for (const task of tasks) {
         if (task.ownerNode !== self || task.pin === undefined || task.pin.nodeId === self

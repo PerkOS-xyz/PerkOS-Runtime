@@ -80,6 +80,11 @@ export function sharedOps(ops: readonly unknown[]): readonly unknown[] {
   return ops
 }
 
+/** A link that does not share the whole log of this project, as opposed to a call that failed. */
+class LinkDoesNotShare extends Error {
+  constructor() { super('The link does not share this project.') }
+}
+
 export function coversVector(here: Vector, target: Vector): boolean {
   return Object.entries(target).every(([node, seq]) => (here[node] ?? 0) >= seq)
 }
@@ -170,8 +175,12 @@ export class OplogSync extends Service {
     this.timers.set(nodeId, timer)
   }
 
-  /** Read a project through a live link before the scheduler uses local ownership again. */
-  async refreshProject(projectId: string): Promise<string | undefined> {
+  /**
+   * Read a project through a live link before the scheduler uses local ownership again.
+   * @returns the link that caught the project up; `false` when every online link refuses because it
+   * does not share this project's log; `undefined` when no link confirmed the refresh (a failed or slow call).
+   */
+  async refreshProject(projectId: string): Promise<string | false | undefined> {
     const scope = projectScope(projectId)
     if (!isSharedScope(scope, this.ctx.projects)) return
     const online = this.ctx.nodes.list().filter(node => node.state === 'online')
@@ -181,7 +190,7 @@ export class OplogSync extends Service {
         const grant = linkGrants.get(this.ctx.root)?.(id)
         if (!isSharedScope(scope, this.ctx.projects) || !readsScope(share, scope)
           || (share !== undefined && share.agents !== 'all') || (grant !== undefined && !sharesLog(grant, scope))) {
-          throw new Error('The link does not share this project.')
+          throw new LinkDoesNotShare()
         }
         return this.ctx.nodes.call(id, method, args, BY_ITSELF)
       }
@@ -198,8 +207,10 @@ export class OplogSync extends Service {
       }
       return id
     }))
-      // Silent: if no link confirms the refresh, the scheduler keeps starts held and retries.
-      .catch(() => undefined)
+      // Silent: if no link confirms the refresh, the scheduler keeps starts held and retries;
+      // when every online link refuses to share this project, it stops waiting for one.
+      .catch((error: unknown) => error instanceof AggregateError && error.errors.length > 0
+        && error.errors.every(each => each instanceof LinkDoesNotShare) ? false : undefined)
   }
 
   /**

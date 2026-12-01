@@ -640,6 +640,10 @@ describe('shared data between two nodes', () => {
     expect(laptop.ctx.projects.task(waiting.id)?.ownerNode).toBe(laptop.ctx.nodes.self().id)
 
     read.mockRestore()
+    // A link that shares only some agents refuses the project log, unlike a failed call.
+    const partial = vi.spyOn(laptop.ctx.nodes, 'sharingFrom').mockReturnValue({ agents: [], projects: 'all' } as unknown as ReturnType<typeof laptop.ctx.nodes.sharingFrom>)
+    await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBe(false)
+    partial.mockRestore()
     await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBe(homeId)
     expect(laptop.ctx.projects.task(waiting.id)).toMatchObject({ status: 'Backlog', ownerNode: homeId })
   })
