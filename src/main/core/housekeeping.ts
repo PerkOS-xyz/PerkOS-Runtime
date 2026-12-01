@@ -118,20 +118,20 @@ export class Housekeeping {
 
   private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const dir = join(this.options.dataDir, 'knowledge')
-    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0
+    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0 // Silent: no knowledge folder means no trash to sweep.
     const cutoff = now - TRASH_RETENTION_MS
     let count = 0
     const visit = async (folder: string): Promise<void> => {
-      if (!current() || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return
-      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      if (!current() || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return // Silent: a trash folder that does not exist has nothing to sweep.
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) { // Silent: an unreadable trash folder is tried again tomorrow.
         if (!current()) return
         const path = join(folder, entry.name)
         if (entry.isDirectory()) await visit(path)
         if (!entry.isFile()) continue
         // A rename into trash updates ctime even when it preserves mtime.
-        const file = await lstat(path).catch(() => undefined)
+        const file = await lstat(path).catch(() => undefined) // Silent: a trashed file that vanished needs no sweep.
         if (!file?.isFile() || Math.max(file.mtimeMs, file.ctimeMs) >= cutoff || !current()) continue
-        if (dryRun || await unlink(path).then(() => true, () => false)) count += 1
+        if (dryRun || await unlink(path).then(() => true, () => false)) count += 1 // Silent: a file that cannot be removed is tried again tomorrow.
       }
     }
     for (const folder of knowledgeTrashFolders(dir)) await visit(folder)
