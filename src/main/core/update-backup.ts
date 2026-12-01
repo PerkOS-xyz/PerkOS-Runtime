@@ -37,16 +37,25 @@ export function backupDatabase(database: DatabaseSync, dataDir: string, commit: 
   } finally {
     rmSync(staged, { force: true })
   }
-  // Keep this update's snapshot and the latest rolled-back copy, the one a rollback still reads.
-  const byAge = (pattern: RegExp) => readdirSync(dir)
-    .filter(name => name !== commit + '.db' && pattern.test(name))
-    .map(name => ({ file: join(dir, name), at: statSync(join(dir, name)).mtimeMs }))
+  pruneUpdateBackups(dataDir, snapshot, readRestore(dataDir))
+  return { file: join(dataDir, 'perkos.db'), snapshot, marker: restoreMarker(dataDir) }
+}
+
+/** Keep the current snapshot (or newest available) and one other copy, preferring a rollback. */
+export function pruneUpdateBackups(dataDir: string, snapshot: string, pending?: string): void {
+  const dir = join(dataDir, 'backups')
+  const names = readdirSync(dir)
+  const byAge = (pattern: RegExp) => names
+    .filter(name => pattern.test(name))
+    .map(name => join(dir, name))
+    .map(file => ({ file, at: statSync(file).mtimeMs }))
     .sort((a, b) => b.at - a.at)
-  for (const backup of byAge(/^(?:[a-f0-9]{40}|[a-f0-9]{64})\.db$/)) rmSync(backup.file)
-  const pending = readRestore(dataDir)
-  for (const copy of byAge(/^rolled-back-[a-f0-9-]+\.db$/).slice(1)) {
-    if (copy.file === pending) continue
+  const snapshots = byAge(/^(?:[a-f0-9]{40}|[a-f0-9]{64})\.db$/)
+  const current = snapshots.find(copy => copy.file === snapshot) ?? snapshots[0]
+  const rolledBack = byAge(/^rolled-back-[a-f0-9-]+\.db$/)
+  const other = rolledBack.find(copy => copy.file === pending) ?? rolledBack[0] ?? snapshots.find(copy => copy !== current)
+  for (const copy of [...snapshots, ...rolledBack]) {
+    if (copy === current || copy === other) continue
     for (const suffix of ['', '-wal', '-shm']) rmSync(copy.file + suffix, { force: true })
   }
-  return { file: join(dataDir, 'perkos.db'), snapshot, marker: restoreMarker(dataDir) }
 }

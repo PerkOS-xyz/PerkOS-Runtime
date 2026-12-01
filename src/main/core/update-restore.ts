@@ -8,7 +8,7 @@ import type { RollbackOp } from './oplog'
 import { linkGrants, sharesLog } from '../link-permission'
 import { pullOps } from './oplog-sync'
 import { readJson, writeJson } from './store'
-import { restoreMarker } from './update-backup'
+import { pruneUpdateBackups, restoreMarker } from './update-backup'
 
 interface PendingRollback {
   recovery: string
@@ -101,6 +101,11 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
   ctx.log.write(lost > 0 || count > 0 ? 'warn' : 'info', UPDATE_RESTORED, {
     msg, data: { lost, pending: count, recovery, before: restore.before },
   })
+  try {
+    pruneUpdateBackups(dataDir, join(dataDir, 'backups', restore.before + '.db'), restore.discarded)
+  } catch (error) {
+    ctx.log.error('io.step', 'Remove old update backups after rollback', error, { expected: true })
+  }
   ctx.log.flush()
   rmSync(marker)
 }

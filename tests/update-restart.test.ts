@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { afterEach, expect, it, vi } from 'vitest'
 import { spawn } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -9,7 +9,7 @@ import { openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { writeJson } from '../src/main/core/store'
-import { restoreMarker } from '../src/main/core/update-backup'
+import { backupDatabase, restoreMarker } from '../src/main/core/update-backup'
 import { pendingRollbackFile, recoverUpdate } from '../src/main/core/update-restore'
 import { restartAfterUpdate } from '../src/main/update-restart'
 import { legacyComputer } from './link-fixture'
@@ -111,6 +111,26 @@ it('waits for the old PID, folder owner and port before launching', async () => 
   expect(launched).toEqual(['npm run start'])
 })
 
+it('keeps the current and newest previous snapshot after successful updates', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-update-backups-'))
+  try {
+    using database = openDatabase(join(dataDir, 'perkos.db'))
+    const backups = join(dataDir, 'backups')
+    const { snapshot } = backupDatabase(database, dataDir, 'a'.repeat(40))
+    // Seed the three snapshots older versions could have left on disk.
+    for (const [index, digit] of ['a', 'c', 'b'].entries()) {
+      const file = join(backups, `${digit.repeat(40)}.db`)
+      if (file !== snapshot) copyFileSync(snapshot, file)
+      utimesSync(file, index + 1, index + 1)
+    }
+
+    backupDatabase(database, dataDir, 'd'.repeat(40))
+    expect(readdirSync(backups).sort()).toEqual(['b', 'd'].map(digit => `${digit.repeat(40)}.db`))
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 it.each(['offline outgoing peer', 'offline incoming peer', 'no peers'])('recovers the rolled-back log with %s', async links => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-update-restore-'))
   const ctx = new Context()
@@ -120,9 +140,14 @@ it.each(['offline outgoing peer', 'offline incoming peer', 'no peers'])('recover
     await ctx.plugin(Log, { dataDir })
     const node = ctx.nodes.self().id
     const before = 'a'.repeat(40)
+    const newest = 'b'.repeat(40)
     const recovery = 'rolled-back-abcd.db'
-    mkdirSync(join(dataDir, 'backups'))
-    const discarded = join(dataDir, 'backups', recovery)
+    const backups = join(dataDir, 'backups')
+    const older = backupDatabase(ctx.db.database, dataDir, 'c'.repeat(40)).snapshot
+    utimesSync(older, 1, 1)
+    const newestSnapshot = backupDatabase(ctx.db.database, dataDir, newest).snapshot
+    utimesSync(newestSnapshot, 2, 2)
+    const discarded = join(backups, recovery)
     const failed = openDatabase(discarded)
     const [missing] = new OpLog(failed, node, transactor(failed)).write('global', 'task', 't1', { name: 'Written before rollback' })
     failed.close()
@@ -133,6 +158,7 @@ it.each(['offline outgoing peer', 'offline incoming peer', 'no peers'])('recover
 
     await recoverUpdate(ctx, dataDir)
     expect(existsSync(restoreMarker(dataDir))).toBe(false)
+    expect(readdirSync(backups).filter(name => name.endsWith('.db')).sort()).toEqual([newest + '.db', recovery])
     const pendingFile = pendingRollbackFile(dataDir)
     if (links === 'no peers') {
       expect(existsSync(pendingFile)).toBe(false)

@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -39,7 +39,7 @@ import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { NodeLink } from '../src/main/core/node-link'
 import type { WebSocket } from 'ws'
 import { Log } from '../src/main/core/log'
-import { backupDatabase } from '../src/main/core/update-backup'
+import { backupDatabase, restoreMarker } from '../src/main/core/update-backup'
 import { pendingRollbackFile, recoverUpdate, UPDATE_RESTORED } from '../src/main/core/update-restore'
 
 const folders: string[] = []
@@ -788,6 +788,10 @@ describe('shared data between two nodes', () => {
     const scope = `project:${project.id}`
     await sync(homeId)
     const before = 'a'.repeat(40)
+    const backups = join(laptop.dataDir, 'backups')
+    await fs.mkdir(backups)
+    await fs.writeFile(join(backups, 'rolled-back-aaaa.db'), '')
+    await fs.writeFile(join(backups, 'rolled-back-aaaa.db-wal'), '')
     const database = backupDatabase(laptop.ctx.db.database, laptop.dataDir, before)
     const [shared] = laptop.ctx.oplog.write(scope, 'task', task.id, { acceptance: 'A peer holds this' })
     await sync(homeId)
@@ -851,6 +855,8 @@ describe('shared data between two nodes', () => {
       expect.objectContaining({ id: task.id, name: 'Keep this task', acceptance: 'A peer holds this' }),
     ]))
     expect(existsSync(database.marker)).toBe(false)
+    expect(readdirSync(backups).filter(name => name.endsWith('.db')).sort()).toEqual([basename(database.snapshot), basename(discarded)])
+    expect(existsSync(join(backups, 'rolled-back-aaaa.db-wal'))).toBe(false)
     const pendingFile = pendingRollbackFile(laptop.dataDir)
     const pending = JSON.parse(await fs.readFile(pendingFile, 'utf8')) as unknown
     expect(pending).toEqual([expect.objectContaining({
@@ -869,23 +875,25 @@ describe('shared data between two nodes', () => {
     expect((await restored.ctx.health.report()).updateRollback?.text).toContain('pending recovery')
   }, 15_000)
 
-  it('keeps the latest commit snapshot and the latest rolled-back copy, and preserves the board', async () => {
+  it.each([
+    { description: 'most recent rolled-back copy', pending: false, kept: 'c' },
+    { description: 'older rolled-back copy needed for recovery', pending: true, kept: 'a' },
+  ])('keeps the current snapshot and the $description, and preserves the board', async ({ pending, kept }) => {
     const node = await machine(false)
     node.ctx.oplog.write('global', 'task', 'kept', { name: 'On the board' })
     const backups = join(node.dataDir, 'backups')
+    backupDatabase(node.ctx.db.database, node.dataDir, 'a'.repeat(40))
     for (const [index, digit] of ['a', 'b', 'c'].entries()) {
-      const { snapshot } = backupDatabase(node.ctx.db.database, node.dataDir, digit.repeat(40))
-      await fs.utimes(snapshot, index + 1, index + 1)
       const copy = join(backups, `rolled-back-${digit.repeat(8)}.db`)
       await fs.writeFile(copy, '')
       await fs.writeFile(copy + '-wal', '')
       await fs.utimes(copy, index + 1, index + 1)
     }
+    const rollbackName = `rolled-back-${kept.repeat(8)}.db`
+    if (pending) await fs.writeFile(restoreMarker(node.dataDir), JSON.stringify({ discarded: join(backups, rollbackName) }))
     const latest = backupDatabase(node.ctx.db.database, node.dataDir, 'd'.repeat(40))
-    await fs.utimes(latest.snapshot, 4, 4)
-    expect(readdirSync(backups).sort()).toEqual(['c'.repeat(8), 'd'.repeat(40)].map((name, index) =>
-      index === 0 ? [`rolled-back-${name}.db`, `rolled-back-${name}.db-wal`] : [name + '.db']).flat().sort())
-    const snapshot = openDatabase(join(node.dataDir, 'backups', 'd'.repeat(40) + '.db'))
+    expect(readdirSync(backups).sort()).toEqual([basename(latest.snapshot), rollbackName, rollbackName + '-wal'])
+    const snapshot = openDatabase(latest.snapshot)
     try {
       expect(snapshot.prepare("SELECT value FROM state WHERE entity_id = 'kept'").get()).toEqual({ value: '"On the board"' })
     } finally { snapshot.close() }
