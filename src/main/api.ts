@@ -98,7 +98,7 @@ export interface ApiHost {
    * @param current - the folder chosen before, if any.
    * @returns the chosen folder, or undefined when they cancel.
    */
-  pickFolder(current: string | undefined): Promise<string | undefined>
+  pickFolder(current: string | undefined, title?: string): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
   /** Set when the client is another computer with PerkOS Runtime, linked to this one: its node id. */
@@ -151,7 +151,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository',
+  'projects.shareRepository', 'nodes.workFolder', 'nodes.chooseWorkFolder',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -1987,6 +1987,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.nodes.keepLatest(enabled)
     },
     'nodes.builderStatus': () => ctx.work.builderStatus(),
+    'nodes.workFolder': () => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.workFolder.status()
+    },
+    'nodes.chooseWorkFolder': async disk => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      const path = disk === null ? null : await host.pickFolder(text(disk, 'disk'), 'Choose a work folder')
+      if (path !== undefined) ctx.work.setWorkFolder(path)
+      return ctx.work.workFolder.status()
+    },
     'nodes.builderLimit': () => {
       if (!host.local) throw new Error('Read this setting on this computer.')
       return ctx.work.getBuilderLimit()
