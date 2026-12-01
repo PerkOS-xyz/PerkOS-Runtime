@@ -223,6 +223,8 @@ it.each([false, true])('sends further tests to the scope check at the cumulative
 
 it.each([
   { kind: 'a mixed request', paths: ['src/settings.spec.ts', 'src/other.ts'], consult: true },
+  { kind: 'a mixed request after an edit', paths: ['src/settings.spec.ts', 'src/other.ts'], consult: true, changed: true },
+  { kind: 'a request with a reason after an edit', paths: ['src/other.ts'], consult: true, changed: true, reason: 'The caller also needs updating.' },
   { kind: 'a test with no imports in scope', paths: ['src/settings.spec.ts', 'tests/unrelated.ts'], consult: true },
   { kind: 'an unrelated test after an edit', paths: ['src/settings.spec.ts', 'tests/unrelated.ts'], consult: true, changed: true },
   { kind: 'a shell script under tests', paths: ['src/settings.spec.ts', 'tests/run.sh'], consult: true },
@@ -232,7 +234,7 @@ it.each([
   { kind: 'a protected non-code path after an edit', paths: ['src/settings.spec.ts', 'tests/.env.test.yml'], consult: false, changed: true },
   { kind: 'too many tests', paths: tooManyTests, consult: false },
   { kind: 'too many tests after an edit', paths: tooManyTests, consult: false, changed: true },
-])('holds all of $kind for the existing scope check', async ({ paths, consult, changed }) => {
+])('holds all of $kind for the existing scope check', async ({ paths, consult, changed, reason }) => {
   track({
     ...Object.fromEntries(paths.filter(path => path.startsWith('tests/')).map(path => [path, "import '../src/settings'\n"])),
     [source]: 'export const setting = true\n',
@@ -242,7 +244,8 @@ it.each([
     'tests/run.sh': "# import '../src/settings'\n",
     'src/config.test.yml': importsSettings,
   })
-  const { prompts, judge, current, questions, settled } = start([notice(...paths)], {
+  const answer = JSON.stringify({ action: 'missing_allowed_file', files: paths, reason })
+  const { prompts, judge, current, questions, settled } = start([answer], {
     files: [source],
     edit: changed ? folder => writeFileSync(join(folder, source), 'export const setting = false\n') : undefined,
   })
