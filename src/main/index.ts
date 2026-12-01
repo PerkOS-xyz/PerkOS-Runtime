@@ -266,11 +266,11 @@ async function main(): Promise<void> {
   remote.confirmReachAtWindow = async (request, signal) => {
     if (window.isDestroyed() || signal.aborted) return undefined
     if (!window.isVisible() || window.isMinimized()) showPrimary()
-    return confirmReach(request, async message => {
-      if (window.isDestroyed() || signal.aborted) return undefined
-      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal })
-      return window.isDestroyed() || signal.aborted ? undefined : response
-    })
+    return confirmReach(request, async (message, reading) => {
+      if (window.isDestroyed() || reading.aborted) return undefined
+      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal: reading })
+      return window.isDestroyed() || reading.aborted ? undefined : response
+    }, signal)
   }
   // Commands another computer allowed while this one was closed wait for the person here.
   remote.askSharedAllowed()

@@ -11,6 +11,7 @@ import { pruneKnowledgeSyncObjects } from './knowledge-sync'
 import type { NodeCleanup } from '../../shared/contract'
 
 const DAY_MS = 24 * 60 * 60_000
+const WEEK_MS = 7 * DAY_MS
 const TRASH_RETENTION_MS = 30 * DAY_MS
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
@@ -63,9 +64,14 @@ export interface HousekeepingOptions {
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
   /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
   compact?: (now: number, dryRun: boolean) => Promise<number>
+  /**
+   * Give the database's free pages back to the disk, also when no compaction moved anything: at most weekly,
+   * after the daily sweep's compaction. It stops between steps once `current` says the computer is busy.
+   */
+  reclaim?: (current: () => boolean) => Promise<ReclaimOutcome>
   /** Where knowledge sync keeps its objects, bases and reviews; `<dataDir>/knowledge-sync` when absent, undefined while unknown. */
   knowledgeSyncDir?: () => string | undefined
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped' | 'housekeeping.sync_prune_skipped', message: string, data: Record<string, unknown>) => void
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped' | 'housekeeping.sync_prune_skipped' | 'housekeeping.vacuumed', message: string, data: Record<string, unknown>) => void
   now?: () => number
   /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
@@ -80,6 +86,31 @@ export interface HousekeepingOptions {
   inUse?: (path: string) => Promise<boolean>
   diskChanged?: () => void
 }
+
+/** What giving the database's free pages back did: see `OpLog.reclaim`. */
+export interface ReclaimOutcome {
+  vacuumMs?: number
+  /** How much smaller the database file and its write-ahead log are after the checkpoint that ends a finished pass. */
+  freedBytes?: number
+  skippedBytes?: number
+  limitBytes?: number
+  freeBytes?: number
+  neededBytes?: number
+  tempFolder?: string
+  stopped?: true
+}
+
+interface SavedHousekeeping {
+  lastAt?: unknown
+  firstAt?: unknown
+  compactFirstAt?: unknown
+  lastVacuumAt?: unknown
+  lastVacuumAttemptAt?: unknown
+  last?: { trashFiles?: unknown; syncObjects?: unknown }
+}
+
+const when = (value: unknown): number | undefined => typeof value === 'number' ? value : undefined
+const megabytes = (bytes: number): number => Math.round(bytes / 1024 / 1024)
 
 /** Does `lsof` find a process with the file, or a file under the folder, open? Without `lsof` nothing is removed. */
 async function openByProcess(path: string): Promise<boolean> {
@@ -112,7 +143,10 @@ async function changedSince(path: string, cutoff: number): Promise<boolean> {
   return false
 }
 
-/** Clears leftovers once a day on an idle computer. The first run on a computer only reports. */
+/**
+ * Clears leftovers once a day on an idle computer, and once a week gives the database's free pages back to the
+ * disk. The first run on a computer only reports.
+ */
 export class Housekeeping {
   private running: Promise<HousekeepingResult | undefined> | undefined
   private cleanup: NodeCleanup | null = null
@@ -186,7 +220,7 @@ export class Housekeeping {
 
   private async sweep(manual = false): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown; syncObjects?: unknown } }
+    const saved = readJson(this.file, {}) as SavedHousekeeping
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (!manual && lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
@@ -218,10 +252,15 @@ export class Housekeeping {
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
     if (!current()) return
     result.compactedChanges = await this.options.compact?.(now, compactReportOnly) ?? 0
+    // Never on a manual run, which the person waits for, nor on a first run, which only reports.
+    const vacuum = manual || dryRun ? { lastVacuumAt: when(saved.lastVacuumAt), lastVacuumAttemptAt: when(saved.lastVacuumAttemptAt) }
+      : await this.weeklyReclaim(now, saved, current)
     // A manual run leaves the daily pass's schedule and its first compaction report alone, so compaction keeps running.
     const compactFirstAt = typeof saved.compactFirstAt === 'number' ? saved.compactFirstAt : this.options.compact && !manual ? now : undefined
     const nextLastAt = manual ? lastAt : now
     writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, ...(compactFirstAt === undefined ? {} : { compactFirstAt }),
+      ...(vacuum.lastVacuumAt === undefined ? {} : { lastVacuumAt: vacuum.lastVacuumAt }),
+      ...(vacuum.lastVacuumAttemptAt === undefined ? {} : { lastVacuumAttemptAt: vacuum.lastVacuumAttemptAt }),
       ...(nextLastAt === undefined ? {} : { lastAt: nextLastAt }), last: { at: now, ...result } })
     const removed = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
     const total = removed + result.compactedChanges
@@ -236,6 +275,48 @@ export class Housekeeping {
       : ` Removed ${result.syncObjects} old note versions from the sync cache.`
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}${sync}`, { ...result })
     return result
+  }
+
+  /**
+   * Once a week, on an idle computer, give the database's free pages back to the disk. The attempt is saved before
+   * it starts, so a failure, a full disk, a busy computer or a manual cleanup, even one that takes the app down,
+   * waits a day.
+   * @returns when it last finished and when it was last tried, to save with the sweep.
+   */
+  private async weeklyReclaim(now: number, saved: SavedHousekeeping, current: () => boolean): Promise<{ lastVacuumAt?: number; lastVacuumAttemptAt?: number }> {
+    const { reclaim, log } = this.options
+    const lastVacuumAt = when(saved.lastVacuumAt)
+    const lastVacuumAttemptAt = when(saved.lastVacuumAttemptAt)
+    const kept = { lastVacuumAt, lastVacuumAttemptAt }
+    if (reclaim === undefined || !current()) return kept
+    if (lastVacuumAt !== undefined && now - lastVacuumAt < WEEK_MS) return kept
+    if (lastVacuumAttemptAt !== undefined && now - lastVacuumAttemptAt < DAY_MS) return kept
+    writeJson(this.file, { ...saved, lastVacuumAttemptAt: now })
+    const tried = { lastVacuumAt, lastVacuumAttemptAt: now }
+    const started = performance.now()
+    let outcome: ReclaimOutcome
+    try {
+      // A manual Clean up now waits for this pass, so its steps stop for it as they do for work.
+      outcome = await reclaim(() => current() && this.cleanup?.status !== 'running')
+    } catch (error) {
+      log('housekeeping.failed', 'Weekly database upkeep failed; it tries again tomorrow', { reason: String(error) })
+      return tried
+    }
+    // Busy before every free page went back: the rest waits a day.
+    if (outcome.stopped) return tried
+    const durationMs = Math.round(performance.now() - started)
+    const data = { durationMs, ...outcome }
+    if (outcome.skippedBytes !== undefined && outcome.limitBytes === undefined) {
+      const where = outcome.tempFolder === undefined ? 'on its disk' : `in the temporary folder ${outcome.tempFolder}`
+      log('housekeeping.vacuumed', `Weekly database upkeep kept the ${megabytes(outcome.skippedBytes)} MB database file as it is: rewriting it needs ${megabytes(outcome.neededBytes ?? 0)} MB free ${where}, and ${megabytes(outcome.freeBytes ?? 0)} MB is free; it tries again tomorrow`, data)
+      return tried
+    }
+    log('housekeeping.vacuumed', outcome.skippedBytes !== undefined
+      ? `Weekly database upkeep kept the ${megabytes(outcome.skippedBytes)} MB database file as it is: rewriting it would take too long; SQLite reuses its free space`
+      : outcome.vacuumMs !== undefined ? `Weekly database upkeep rewrote the database file in ${outcome.vacuumMs} ms and gave ${megabytes(outcome.freedBytes ?? 0)} MB back to the disk`
+        : `Weekly database upkeep gave ${megabytes(outcome.freedBytes ?? 0)} MB of free pages back to the disk in ${durationMs} ms`, data)
+    if (outcome.skippedBytes === undefined) this.options.diskChanged?.()
+    return { lastVacuumAt: now, lastVacuumAttemptAt: now }
   }
 
   /**

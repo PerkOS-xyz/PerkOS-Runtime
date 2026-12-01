@@ -181,6 +181,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   if (workTemp !== undefined) await sweepMergeTemps(ctx.log, workTemp)
   ctx.get('nodeLoad')?.refreshDiskSoon()
   // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
+  // Once a week, the database's free pages go back to the disk.
+  const databaseIdle = (): boolean => !ctx.work.computerBusy() && ctx.live.list().length === 0
   ctx.provide('housekeeping')
   ctx.set('housekeeping', new Housekeeping({
     dataDir: options.dataDir,
@@ -199,7 +201,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
     compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
       const grant = linkGrants.get(ctx.root)?.(peer)
       return grant === undefined || sharesLog(grant, scope)
-    }, () => !ctx.work.computerBusy() && ctx.live.list().length === 0),
+    }, databaseIdle),
+    // The weekly pass takes the same path as after a compaction, with its size and free-space limits.
+    reclaim: current => ctx.oplog.reclaim(() => current() && databaseIdle()),
     // Sync keeps its folder beside the knowledge folder, which a server can place elsewhere.
     knowledgeSyncDir: () => ctx.get('knowledge')?.syncDir,
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
