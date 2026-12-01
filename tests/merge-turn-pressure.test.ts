@@ -125,3 +125,33 @@ it.each(['person', 'reviewer'] as const)('clears the %s cooling wait before loca
     await checks.catch(() => {})
   }
 })
+
+it.each(['person', 'reviewer'] as const)('clears the %s cooling wait before a linked computer starts the checks', async approvalBy => {
+  const { work, current, since, ops, stop } = await pressureWork(approvalBy)
+  let linked = false
+  const self = ctx!.nodes.self()
+  work['mergeCheckComputer'] = async () => linked ? { id: 'linked', name: 'Linked', cpuBusy: 0 } : { id: self.id, name: 'Here', cpuBusy: 0 }
+  work['mergePressure'] = () => MERGE_COOLING_NOTICE
+  const notice = () => approvalBy === 'person' ? current().mergeRequest?.reason : current().reviewNotice
+  const atStart: { notice?: string; wait?: unknown }[] = []
+  work['runPeerCheck'] = vi.fn(async () => {
+    atStart.push({ notice: notice(), wait: current().mergeTurnWait })
+    return 'passed'
+  })
+  const checks = work['inMergeLine'](current(), async options => {
+    expect(await options.peerChecks!({ base: 'base', head: 'head', tree: 'tree', full: false }, undefined)).toBe(true)
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(notice()).toBe(MERGE_COOLING_NOTICE)
+    expect(current().mergeTurnWait).toEqual({ since })
+    linked = true
+    await vi.advanceTimersByTimeAsync(MERGE_TURN_POLL_MS)
+    await checks
+    expect(atStart).toEqual([{ notice: approvalBy === 'person' ? '' : undefined, wait: undefined }])
+    expect(ops('mergeTurnWait')).toEqual([{ since }, null])
+  } finally {
+    stop()
+    await checks.catch(() => {})
+  }
+})
