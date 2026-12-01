@@ -57,7 +57,11 @@ export interface Op {
   signature?: string
 }
 
-export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'> & { previousOwner?: string }
+export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'> & {
+  previousOwner?: string
+  /** The change that landed, for a change that arrived from another computer. */
+  opId?: string
+}
 export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
 interface ChangedTimes {
   entity: string
@@ -678,6 +682,18 @@ export class OpLog {
     return Object.fromEntries(rows.map(row => [row.node, Number(row.seq)]))
   }
 
+  /**
+   * @returns what one change wrote and what the change it replaced had written (`null` for a field's first value),
+   * or undefined when either is unknown here.
+   */
+  replaced(id: string): { value: unknown; base: unknown } | undefined {
+    const op = this.operation.get(id) as OpRow | undefined
+    if (op === undefined) return undefined
+    const base = op.base === null ? undefined : this.operation.get(op.base) as OpRow | undefined
+    if (op.base !== null && base === undefined) return undefined
+    return { value: JSON.parse(op.value), base: base === undefined ? null : JSON.parse(base.value) }
+  }
+
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
@@ -1120,7 +1136,7 @@ export class OpLog {
           }
           report.applied += 1
           if (op.entity === ROLLBACK_GAP) return
-          touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node })
+          touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
           if (this.projectField(op, json)) report.conflicts += 1
         }, { thresholdMs: 100 })
       }
@@ -1342,6 +1358,11 @@ export class Oplog extends Service {
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     return this.log.authored(scope, entity, entityId, node, fields)
+  }
+
+  /** See `OpLog.replaced`. */
+  replaced(id: string): { value: unknown; base: unknown } | undefined {
+    return this.log.replaced(id)
   }
 
   since(scope: string, vector: Vector, limit?: number): Op[] {

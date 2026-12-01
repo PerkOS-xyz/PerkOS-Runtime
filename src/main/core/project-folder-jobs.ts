@@ -99,6 +99,12 @@ export class ProjectFolderJobs {
     return { ...preview, consent: consent.token }
   }
 
+  /** @returns where a folder setup with this consent would put the project, or undefined when the consent is unknown. */
+  destination(id: string, token: string, caller: string): string | undefined {
+    const consent = this.consents.get(JSON.stringify([id, caller]))
+    return consent?.token === token ? consent.proposal.destination : undefined
+  }
+
   status(id: string): ProjectFolderJob | undefined {
     const active = this.active.get(id)
     return active === undefined ? this.load(id)?.job : { ...active.job }

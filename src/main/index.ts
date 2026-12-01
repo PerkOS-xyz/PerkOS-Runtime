@@ -38,6 +38,7 @@ import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
 import { runtimeDataPaths } from './runtime-data-path'
+import { confirmReach } from './reach-confirm'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -287,6 +288,18 @@ async function main(): Promise<void> {
     })
     return choice.response === 1
   }
+  // Each part of a long change is shown in full; Return, Esc and a window that goes away decide nothing.
+  remote.confirmReachAtWindow = async (request, signal) => {
+    if (window.isDestroyed() || signal.aborted) return undefined
+    if (!window.isVisible() || window.isMinimized()) showPrimary()
+    return confirmReach(request, async message => {
+      if (window.isDestroyed() || signal.aborted) return undefined
+      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal })
+      return window.isDestroyed() || signal.aborted ? undefined : response
+    })
+  }
+  // Commands another computer allowed while this one was closed wait for the person here.
+  remote.askSharedAllowed()
   startLinks()
   void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.
@@ -438,7 +451,35 @@ async function main(): Promise<void> {
       ? { label: item.label ?? `About ${MENU_NAME}`, click: () => void showAbout(BrowserWindow.getFocusedWindow() ?? primaryWindow) }
       : item)
   }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(menu))
+  let lastReachLinks: string | undefined
+  const refreshReachMenu = (): void => {
+    const links = remote.agentReachLinks()
+    const key = JSON.stringify(links)
+    if (lastReachLinks === key) return
+    const computers: Electron.MenuItemConstructorOptions = {
+      label: 'Linked Computers',
+      submenu: links.length === 0 ? [{ label: 'No active incoming links', enabled: false }] : links.map(link => ({
+        label: link.name,
+        submenu: [{
+          label: 'May change agent access and instructions without asking',
+          type: 'checkbox',
+          checked: link.delegated,
+          click: item => {
+            try {
+              remote.setLinkReach(link.id, item.checked)
+            } catch (error) {
+              item.checked = link.delegated
+              dialog.showErrorBox('Could not change link permission', error instanceof Error ? error.message : String(error))
+            }
+          },
+        }],
+      })),
+    }
+    Menu.setApplicationMenu(Menu.buildFromTemplate([...menu.slice(0, -1), computers, ...menu.slice(-1)]))
+    lastReachLinks = key
+  }
+  refreshReachMenu()
+  const stopReachMenu = ctx.on('remote/changed', refreshReachMenu)
 
   keepRunning(window, {
     icon,
@@ -451,6 +492,7 @@ async function main(): Promise<void> {
     dispose: async () => {
       noteStopping(ctx, 'quit')
       stopNotices()
+      stopReachMenu()
       stopSpeech()
       disconnect()
       await remote.dispose()

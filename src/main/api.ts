@@ -13,7 +13,7 @@ import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-fi
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
-import { serializeDeskForPublish } from '../shared/desks'
+import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
@@ -52,7 +52,7 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
-import { grantedTaskChat, guestGrant, linkCall, linkGrants } from './link-permission'
+import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { CHECKPOINT_SYNC, cleanVector } from './core/oplog'
@@ -69,6 +69,7 @@ import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
+import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
@@ -135,9 +136,9 @@ export type Handler = (...args: unknown[]) => unknown
 /**
  * Calls that widen what an agent can reach or change who the agents are: how far a chat or a project reaches, the
  * commands a project allows without asking, and the agents themselves. So is the folder an agent works in, which
- * decides what it can write, and what a project's repository keeps and sends to GitHub. A computer makes them, from
- * its own window or from a linked computer; a paired phone or browser never does, since whoever holds it would hold
- * the computer. It still reads the repository: its status, its diff and its pull request.
+ * decides what it can write, and what a project's repository keeps and sends to GitHub. A linked computer needs
+ * the affected window's confirmation for reach changes unless the person delegated that decision to its link.
+ * A paired phone or browser can still read the repository's status, diff and pull request.
  */
 export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
   'bots.create', 'bots.update', 'bots.remove', 'bots.copy', 'bots.checkAccess', 'tasks.writeFile', 'tasks.finishEditing', 'tasks.runFreshChecks',
@@ -155,7 +156,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder',
-  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -480,9 +481,12 @@ function remoteOf(host: ApiHost): RemoteAccess {
  * The handlers for one client.
  * @param ctx - the core context.
  * @param host - what the client's transport can do on this computer.
+ * @param confirmLinkReach - the authenticated link transport's confirmation gate.
  * @returns the handlers by name, and a disposer that ends what the client opened (its terminals).
  */
-export function createApi(ctx: Context, host: ApiHost): { handlers: Record<string, Handler>; dispose(): void } {
+export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
+  method: string, args: unknown[], change: LinkReachChange,
+) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -491,6 +495,22 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   // Models, subscriptions and keys are set up by the person at the computer itself, never from another device.
   const onThisComputer = (): void => {
     if (!host.local) throw new Error('Set up models and subscriptions in PerkOS Runtime on the computer itself.')
+  }
+  const withLinkReach = <T>(method: string, args: unknown[], change: LinkReachChange | undefined, apply: () => T | Promise<T>): T | Promise<T> => {
+    if (change === undefined || confirmLinkReach === undefined) return apply()
+    const pending = confirmLinkReach(method, args, change)
+    return pending === undefined ? apply() : pending.then<T>(apply)
+  }
+  const instructionsChange = (bot: Bot, input: string): LinkReachChange | undefined => {
+    const instructions = input.trim().slice(0, 8000)
+    return instructions === bot.instructions ? undefined : {
+      summary: `Change instructions for ${JSON.stringify(bot.name)}?`,
+      detail: instructions || 'Clear the instructions.',
+    }
+  }
+  const newInstructions = (name: string, input: string): LinkReachChange | undefined => {
+    const instructions = input.trim().slice(0, 8000)
+    return instructions === '' ? undefined : { summary: `Create ${JSON.stringify(name)} with these instructions?`, detail: instructions }
   }
   // Who is at the far end, when a linked computer says so with its call.
   const behind = host.peer === undefined ? undefined : host.asking
@@ -754,19 +774,27 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
   /** Create an agent here for a coordinator the person let manage agents. */
   const coordinatorCreate = async (value: unknown): Promise<Bot> => {
     const patch = await coordinatorAgentFields(value)
-    const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
-    journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
-    return bot
+    return withLinkReach('bots.create', [value], newInstructions(patch.name ?? '', patch.instructions ?? ''), () => {
+      const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
+      journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
+      return bot
+    })
   }
   /** Edit an agent here for a coordinator the person let manage agents. */
   const coordinatorUpdate = async (id: unknown, value: unknown): Promise<Bot> => {
-    const current = ctx.bots.get(text(id, 'agent'))
+    const botId = text(id, 'agent')
+    const before = ctx.bots.get(botId)
+    if (before === undefined) throw new Error('That agent no longer exists.')
+    const patch = await coordinatorAgentFields(value, before)
+    const current = ctx.bots.get(botId)
     if (current === undefined) throw new Error('That agent no longer exists.')
-    const patch = await coordinatorAgentFields(value, current)
     const changed = (Object.keys(patch) as Array<keyof typeof patch>).filter(key => patch[key] !== current[key])
-    const bot = ctx.bots.update(current.id, patch)
-    journalAgent('agent.updated', bot, changed, thisComputer())
-    return bot
+    const reach = patch.instructions === undefined ? undefined : instructionsChange(current, patch.instructions)
+    return withLinkReach('bots.update', [id, value], reach, () => {
+      const bot = ctx.bots.update(current.id, patch)
+      journalAgent('agent.updated', bot, changed, thisComputer())
+      return bot
+    })
   }
   /** Start a terminal tied to this client, so it ends with the client's session. */
   const openTerminal = (cwd: string | undefined, cols: unknown, rows: unknown): string => {
@@ -1001,7 +1029,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       if (project && !visibleToCaller(project.id)) throw new Error('That project is unavailable on this link.')
       ctx.work.checkAgentAccess(text(id, 'agent'), project)
     },
-    'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.create': value => {
+      const bot = draft(value)
+      return withLinkReach('bots.create', [value], newInstructions(bot.name, bot.instructions), () => ctx.bots.create(bot))
+    },
     'bots.copy': (id, names) => {
       if (!host.local && behind?.for.kind !== 'person') throw new Error(NOT_FROM_A_DEVICE)
       const copies = ctx.bots.copy(text(id, 'source agent'), names)
@@ -1009,7 +1040,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return copies
     },
     'bots.creationOptions': () => ({ avatar: true, effort: true }),
-    'bots.update': (id, patch) => ctx.bots.update(text(id, 'id'), { ...draft({ ...ctx.bots.get(text(id, 'id')), ...(patch as object) }) }),
+    'bots.update': (id, patch) => {
+      const botId = text(id, 'id')
+      const current = ctx.bots.get(botId)
+      const update = draft({ ...current, ...(patch as object) })
+      const reach = current === undefined ? undefined : instructionsChange(current, update.instructions)
+      return withLinkReach('bots.update', [id, patch], reach, () => {
+        const latest = ctx.bots.get(botId)
+        return ctx.bots.update(botId, latest === current ? update : draft({ ...latest, ...(patch as object) }))
+      })
+    },
     'bots.remove': id => ctx.bots.remove(text(id, 'id')),
     'runtimes.list': () => ctx.runtimes.statuses(),
     'runtimes.act': (runtimeId, actionId) => {
@@ -1051,8 +1091,35 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const version = field(value, 'version')
       const selected = field(value, 'release')
       const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
-      return ctx.desks.create({ deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
-        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined })
+      const input = { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
+        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined }
+      if (confirmLinkReach === undefined) return ctx.desks.create(input)
+      return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
+        const pinnedRelease = typeof desk.release === 'object' ? desk.release : undefined
+        if ((input.version !== undefined && input.version !== desk.version) ||
+          (input.release !== undefined && (input.release.tag !== pinnedRelease?.tag || input.release.commit !== pinnedRelease?.commit))) {
+          throw new Error('This desk has changed. Open the desk again to start a project.')
+        }
+        if (desk.columns) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
+        const answers = checkAnswers(desk, input.answers)
+        const merger = answers.power['project.merger']
+        if (merger != null || answers.power['project.mergeAfterApproval'] === true || answers.power['project.selfRepair'] === false) throw new Error(AT_THE_COMPUTER)
+        const folder = answerFor(desk, answers, 'project.folder')
+        const details = [
+          ...(folder === undefined ? [] : [`Folder ${JSON.stringify(folder)}`]),
+          ...(answers.power['project.access'] === 'full' ? ['Full access'] : []),
+          ...(answers.power['project.allow']?.length ? [`Allowed commands ${JSON.stringify(answers.power['project.allow'])}`] : []),
+          ...Object.values(answers.seats).flatMap(answer => {
+            if (!('create' in answer)) return []
+            const instructions = answer.create.instructions?.trim().slice(0, 8000)
+            return instructions ? [`Instructions for ${JSON.stringify(answer.create.name)}:\n${instructions}`] : []
+          }),
+        ]
+        const reach = details.length === 0 ? undefined : {
+          summary: `Set agent access and instructions while creating a project from ${JSON.stringify(desk.name)}?`, detail: details.join('\n'),
+        }
+        return withLinkReach('desks.create', [value], reach, () => ctx.desks.create({ ...input, version: desk.version, release: pinnedRelease }))
+      })
     },
     'projects.exportAudit': async id => {
       if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
@@ -1186,7 +1253,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'projects.folderStart': (id, consent) => {
       const caller = desktopCaller()
-      return ctx.projects.startProjectFolder(text(id, 'project'), text(consent, 'folder consent'), caller)
+      const projectId = text(id, 'project'), token = text(consent, 'folder consent')
+      // An unknown consent is refused by the start itself, before anything is set up.
+      const destination = ctx.projects.projectFolderDestination(projectId, token, caller)
+      return withLinkReach('projects.folderStart', [id, consent], destination === undefined ? undefined : {
+        summary: `Set up a project folder for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)}?`,
+        detail: JSON.stringify(destination),
+      }, () => ctx.projects.startProjectFolder(projectId, token, caller))
     },
     'projects.folderJob': id => {
       desktopCaller()
@@ -1199,7 +1272,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     'projects.folderDecide': (id, proposalId, accept) => {
       desktopCaller()
       if (typeof accept !== 'boolean') throw new Error('Choose Do it or Cancel.')
-      return ctx.sparkyDesk.decideFolderProposal(text(id, 'project'), text(proposalId, 'proposal'), accept)
+      const projectId = text(id, 'project'), proposal = text(proposalId, 'proposal')
+      return withLinkReach('projects.folderDecide', [id, proposalId, accept], accept ? {
+        summary: `Approve the proposed project folder for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)}?`,
+      } : undefined, () => ctx.sparkyDesk.decideFolderProposal(projectId, proposal, accept))
     },
     'projects.pickFolder': async (id, preview) => {
       const projectId = text(id, 'project')
@@ -1209,11 +1285,13 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return folder
     },
     'projects.setFolderPath': (id, path, picked) => {
-      const projectId = text(id, 'project')
-      if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
-      const folder = text(path, 'folder')
+      const project = projectForAction(id)
+      const typed = text(path, 'folder')
       if (picked === true) onThisComputer()
-      return setProjectFolder(projectId, picked === true ? folder : checkFolderPath(folder)).folder
+      const folder = picked === true ? typed : checkFolderPath(typed)
+      return withLinkReach('projects.setFolderPath', [id, path, picked], folder === project.folder ? undefined : {
+        summary: `Set the project folder for ${JSON.stringify(project.name)}?`, detail: JSON.stringify(folder),
+      }, () => setProjectFolder(project.id, folder).folder)
     },
     'projects.clearFolder': id => {
       ctx.projects.setFolder(text(id, 'project'), undefined)
@@ -1287,9 +1365,32 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       ctx.get('log')?.write('info', 'project.cycle_closed', { projectId: project.id, by, data: { cycle: number } })
       return { closedCycle: number, currentCycle: currentOpenCycle(updated)?.number ?? null }
     },
-    'projects.setAllowed': (id, commands) => ctx.projects.setAllowed(text(id, 'project'), Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
+    'projects.setAllowed': (id, commands) => {
+      const project = projectForAction(id)
+      const list = Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []
+      const normalized = [...new Set(list.map(command => command.trim().replace(/\s+/g, ' ')).filter(Boolean))]
+      // Only what widens reach is asked about, and the person sees exactly that: the commands not in effect here yet.
+      const inEffect = project.allow ?? []
+      const added = normalized.filter(command => !inEffect.includes(command))
+      const reach = added.length === 0 ? undefined : {
+        summary: `Add ${added.length === 1 ? 'this command' : `these ${added.length} commands`} to the allowed commands for ${JSON.stringify(project.name)}?`,
+        detail: added.join('\n'),
+      }
+      return withLinkReach('projects.setAllowed', [id, commands], reach, () => ctx.projects.setAllowed(project.id, list))
+    },
+    'projects.decideAllowed': (id, commands, approved) => {
+      if (typeof approved !== 'boolean') throw new Error('Choose Approve or Decline.')
+      const project = projectForAction(id)
+      ctx.projects.decideAllowed(project.id, Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : [], approved)
+      return ctx.projects.project(project.id)
+    },
+    'projects.removeAllowed': (id, commands) => ctx.projects.removeAllowed(projectForAction(id).id,
+      Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
-      ctx.projects.setAccess(text(id, 'project'), access === 'full' ? 'full' : 'ask')
+      const project = projectForAction(id)
+      return withLinkReach('projects.setAccess', [id, access], access === 'full' && project.access !== 'full' ? {
+        summary: `Give agents working on ${JSON.stringify(project.name)} Full access?`,
+      } : undefined, () => { ctx.projects.setAccess(project.id, access === 'full' ? 'full' : 'ask') })
     },
     'projects.chat.history': (id, botId) => ctx.projectChat.history(text(id, 'project'), optionalText(botId, 'agent')),
     'projects.chat.send': (id, message, botId) => ctx.projectChat.send(text(id, 'project'), text(message, 'message'), optionalText(botId, 'agent'), guest() !== undefined),
@@ -1808,14 +1909,24 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     },
     'chats.setFolderPath': async (botId, path) => {
       const folder = checkFolderPath(text(path, 'folder'))
-      await ctx.chats.setFolder(text(botId, 'agent'), folder)
-      return folder
+      const chatId = text(botId, 'agent')
+      return withLinkReach('chats.setFolderPath', [botId, path], ctx.chats.folder(chatId) === folder ? undefined : {
+        summary: `Set the chat folder for ${JSON.stringify(ctx.bots.get(chatId)?.name ?? chatId)}?`, detail: JSON.stringify(folder),
+      }, async () => {
+        await ctx.chats.setFolder(chatId, folder)
+        return folder
+      })
     },
     'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
     'chats.answer': (approvalId, allow) => ctx.chats.answer(text(approvalId, 'approval'), allow === true),
     'chats.live': () => ctx.live.list(),
     'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
-    'chats.setAccess': (botId, access) => ctx.chats.setAccess(text(botId, 'agent'), access === 'full' ? 'full' : 'ask'),
+    'chats.setAccess': (botId, access) => {
+      const chatId = text(botId, 'agent')
+      return withLinkReach('chats.setAccess', [botId, access], access === 'full' && ctx.chats.access(chatId) !== 'full' ? {
+        summary: `Give ${JSON.stringify(ctx.bots.get(chatId)?.name ?? chatId)} Full access in chat?`,
+      } : undefined, () => ctx.chats.setAccess(chatId, access === 'full' ? 'full' : 'ask'))
+    },
     'terminal.open': (botId, cols, rows) => openTerminal(ctx.chats.folder(text(botId, 'agent')), cols, rows),
     // In the project's folder, or the home folder while it has none.
     'terminal.openProject': (id, cols, rows) => {

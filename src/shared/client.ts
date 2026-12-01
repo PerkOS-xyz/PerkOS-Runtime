@@ -117,6 +117,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
+      decideAllowed: (id, commands, approved) => call('projects.decideAllowed', id, commands, approved),
+      removeAllowed: (id, commands) => call('projects.removeAllowed', id, commands),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),

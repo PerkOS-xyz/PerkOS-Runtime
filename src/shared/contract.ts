@@ -241,8 +241,13 @@ export interface Project {
   /**
    * Commands the person lets the project's agents run in Ask first besides
    * the build and test ones, such as `npm run e2e`; shared by every computer.
+   * Only the commands in effect on this computer: approved here, or written here.
    */
   allow?: string[]
+  /** Commands another computer allowed that wait for this computer's person. */
+  allowWaiting?: string[]
+  /** Commands another computer allowed that this computer's person declined; kept out of effect here. */
+  allowDeclined?: string[]
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
@@ -2215,6 +2220,10 @@ export interface PerkosApi {
     setRouter(id: string, router: true | { here?: true; moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
+    /** Put commands another computer allowed in effect on this computer, or keep them out. From this computer's window. */
+    decideAllowed(id: string, commands: string[], approved: boolean): Promise<Project>
+    /** Take commands off the shared list, on every computer. From this computer's window. */
+    removeAllowed(id: string, commands: string[]): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a
      * branch, and the base branch (main) is never pushed from here.
