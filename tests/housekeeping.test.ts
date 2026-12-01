@@ -13,6 +13,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { readDiskUsage, tempRoot, withTaskStep } from '../src/main/core/run-temp'
+import { writeJson } from '../src/main/core/store'
 import { Work } from '../src/main/core/work'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { sharedData } from './shared-data'
@@ -91,6 +92,15 @@ function make(over: Partial<HousekeepingOptions> = {}, state = { now: Date.now()
 }
 
 const KINDS = ['review', 'node-key', 'agent-gh', 'agent-work', 'train-push']
+
+function syncObject(hex: string): { hash: string; path: string } {
+  const hash = hex.repeat(64)
+  const folder = join(data, 'knowledge-sync', 'objects', hash.slice(0, 2))
+  mkdirSync(folder, { recursive: true })
+  const path = join(folder, hash)
+  writeFileSync(path, 'Cached note text')
+  return { hash, path }
+}
 
 describe('housekeeping', () => {
   it('only reports on its first run, then removes the next day', async () => {
@@ -502,6 +512,103 @@ describe('housekeeping', () => {
     expect(await restarted.run()).toMatchObject({ dryRun: false, trashDryRun: false, trashFiles: 4 })
     for (const path of expired) expect(existsSync(path)).toBe(false)
     for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
+  })
+
+  it('reports unreferenced sync objects on the first run and removes only those objects the next day', async () => {
+    const orphan = syncObject('a')
+    const base = syncObject('b')
+    const received = syncObject('c')
+    const discarded = syncObject('d')
+    const sync = join(data, 'knowledge-sync')
+    writeJson(join(sync, 'peers', 'offline-peer', 'project-kitchen.json'), {
+      recipe: { id: 'recipe', path: 'Recipe.md', hash: base.hash },
+    })
+    writeJson(join(sync, 'reviews', 'scope.json'), {
+      received: { received: { path: 'Received.md', hash: received.hash, changedAt: 123 } },
+      discarded: { discarded: { id: 'discarded', path: 'Discarded.md', hash: discarded.hash } },
+    })
+    const { housekeeping, log, state } = make()
+    expect(await housekeeping.run()).toMatchObject({ dryRun: true, syncObjectsDryRun: true, syncObjects: 1 })
+    expect(log).toHaveBeenCalledWith('housekeeping.reported', expect.stringContaining('Would remove 1 old note versions from the sync cache'), expect.objectContaining({ syncObjects: 1 }))
+    expect(existsSync(orphan.path)).toBe(true)
+
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(false)
+    for (const kept of [base, received, discarded]) expect(existsSync(kept.path), kept.hash).toBe(true)
+  })
+
+  it('previews sync object pruning on a computer that already ran housekeeping', async () => {
+    const { housekeeping, log, state } = make()
+    const firstAt = state.now - 2 * DAY
+    writeJson(join(data, 'housekeeping.json'), { firstAt, lastAt: firstAt, last: { trashFiles: 0 } })
+    const orphan = syncObject('a')
+
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, syncObjectsDryRun: true, syncObjects: 1 })
+    expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.stringContaining('Would remove 1 old note versions from the sync cache'), expect.any(Object))
+    expect(existsSync(orphan.path)).toBe(true)
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(false)
+  })
+
+  it('a manual run previews sync object pruning first, then removes on the next manual run', async () => {
+    const { housekeeping, state } = make()
+    const report = join(data, 'housekeeping.json')
+    writeJson(report, { firstAt: state.now - 10 * DAY, lastAt: state.now - 60_000, last: { trashFiles: 0 } })
+    const orphan = syncObject('a')
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).toMatchObject({ dryRun: false, syncObjectsDryRun: true, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(true)
+
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(false)
+  })
+
+  it('journals a sync prune that cannot read its references, keeps every object, and still only reports on the next pass', async () => {
+    const { housekeeping, log, state } = make()
+    const report = join(data, 'housekeeping.json')
+    writeJson(report, { firstAt: state.now - 2 * DAY, lastAt: state.now - 2 * DAY, last: { trashFiles: 0 } })
+    const orphan = syncObject('a')
+    const peer = join(data, 'knowledge-sync', 'peers', 'peer')
+    mkdirSync(peer, { recursive: true })
+    writeFileSync(join(peer, 'scope.json'), '{ half written')
+
+    const failed = await housekeeping.run()
+    expect(failed).toMatchObject({ dryRun: false, syncObjectsDryRun: true, proofImages: 1, tasks: 1 })
+    expect(failed).not.toHaveProperty('syncObjects')
+    expect(log).toHaveBeenCalledWith('housekeeping.sync_prune_skipped', expect.any(String), { reason: expect.stringContaining('JSON') })
+    expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.stringContaining('Skipped the sync cache'), expect.not.objectContaining({ syncObjects: expect.anything() }))
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).not.toHaveProperty('syncObjects')
+    expect(existsSync(orphan.path)).toBe(true)
+
+    rmSync(join(peer, 'scope.json'))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: true, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(true)
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(false)
+  })
+
+  it('prunes the sync folder it is given, beside a knowledge folder outside the data folder', async () => {
+    const elsewhere = join(dir, 'server', 'knowledge-sync')
+    const hash = 'e'.repeat(64)
+    const moved = join(elsewhere, 'objects', 'ee', hash)
+    mkdirSync(dirname(moved), { recursive: true })
+    writeFileSync(moved, 'Cached note text')
+    const untouched = syncObject('a')
+    const { housekeeping, state } = make({ knowledgeSyncDir: () => elsewhere })
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: true, syncObjects: 1 })
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(moved)).toBe(false)
+    expect(existsSync(untouched.path)).toBe(true)
   })
 
   it('keeps a newly trashed note whose contents were last edited 60 days ago', async () => {

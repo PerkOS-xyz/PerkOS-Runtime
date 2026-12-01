@@ -8,7 +8,7 @@ import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
-import { KnowledgeSync } from '../src/main/core/knowledge-sync'
+import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
 import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
 import { Nodes } from '../src/main/core/nodes'
@@ -108,9 +108,59 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
     rmSync(each.dataDir, { recursive: true, force: true })
   }
+  vi.restoreAllMocks()
 })
 
 describe('knowledge between two nodes', () => {
+  it('keeps the old object through an in-flight sync and an unconfirmed update', async () => {
+    const { laptop, home, homeId } = await pair()
+    const { knowledge, knowledgeSync } = laptop.ctx
+    const note = knowledge.write('global', { title: 'Runbook', body: 'Previous instructions.' })
+    await knowledgeSync.sync(homeId)
+    const hash = hashOf(readFileSync(join(knowledge.dir, note.path), 'utf8'))
+    const object = join(knowledge.syncDir, 'objects', hash.slice(0, 2), hash)
+    expect(existsSync(object)).toBe(true)
+
+    const newer = knowledge.write('global', { id: note.id, title: 'Runbook', body: 'New instructions.' })
+    let markStarted!: () => void
+    let releaseApply!: () => void
+    const started = new Promise<void>(resolve => { markStarted = resolve })
+    const release = new Promise<void>(resolve => { releaseApply = resolve })
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    const skipApply = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, initiator) => {
+      if (method !== 'knowledge.sync.apply') return call(nodeId, method, args, initiator)
+      markStarted()
+      await release
+    })
+    const pending = knowledgeSync.sync(homeId)
+    try {
+      expect(await Promise.race([started, pending])).toBeUndefined()
+      expect(pruneKnowledgeSyncObjects(knowledge.syncDir, false)).toBe(0)
+      expect(existsSync(object)).toBe(true)
+    } finally {
+      releaseApply()
+      skipApply.mockRestore()
+      await pending
+    }
+    expect(bodyOf(home, 'global', 'Runbook')).toBe('Previous instructions.\n')
+    expect(pruneKnowledgeSyncObjects(knowledge.syncDir, false)).toBe(0)
+    expect(existsSync(object)).toBe(true)
+
+    await knowledgeSync.sync(homeId)
+    expect(bodyOf(home, 'global', 'Runbook')).toBe('New instructions.\n')
+    expect(pruneKnowledgeSyncObjects(knowledge.syncDir, false)).toBe(1)
+    expect(existsSync(object)).toBe(false)
+    const newHash = hashOf(readFileSync(join(knowledge.dir, newer.path), 'utf8'))
+    const newObject = join(knowledge.syncDir, 'objects', newHash.slice(0, 2), newHash)
+    expect(existsSync(newObject)).toBe(true)
+
+    knowledge.remove('global', note.id)
+    await knowledgeSync.sync(homeId)
+    expect(titles(home, 'global')).toEqual([])
+    expect(pruneKnowledgeSyncObjects(knowledge.syncDir, false)).toBe(1)
+    expect(existsSync(newObject)).toBe(false)
+  })
+
   it('holds a seed phrase added in another editor without deleting the last shared copy', async () => {
     const { laptop, home, homeId } = await pair()
     const note = home.ctx.knowledge.write('global', { title: 'Runbook', body: 'Previous instructions.' })
@@ -242,6 +292,8 @@ describe('knowledge between two nodes', () => {
   })
 
   it.each([false, true])('unlinks with removal set to %s without disturbing other computers’ copies', async removeNotes => {
+    // Keep both links on the laptop so Home and Studio do not sync directly during this test.
+    vi.spyOn(Nodes.prototype, 'checkOwnedLinks').mockImplementation(() => undefined)
     const { laptop, home, homeId } = await pair()
     const studio = await machine(true)
     const { id: studioId } = await linkComputers(laptop.ctx.nodes, studio.remote!)
