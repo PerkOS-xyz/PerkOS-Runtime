@@ -240,7 +240,10 @@ function reviewSource(task: Task): string {
 }
 
 // Persist the sharing restriction before any project or board change is published.
-type SavedProject = Project & { localWorkflow?: true; adopted?: true }
+/** `lender`: the linked computer an adopted project came from, kept on this computer only, never in the shared log. */
+type SavedProject = Project & { localWorkflow?: true; adopted?: true; lender?: string }
+
+const isNodeId = (value: unknown): value is string => typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)
 
 function readProject(value: unknown): SavedProject | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
@@ -256,6 +259,7 @@ function readProject(value: unknown): SavedProject | undefined {
     ...(folder === undefined || folder === '' ? {} : { folder }),
     ...(field(value, 'localWorkflow') === true ? { localWorkflow: true as const } : {}),
     ...(field(value, 'adopted') === true ? { adopted: true as const } : {}),
+    ...(isNodeId(field(value, 'lender')) ? { lender: field(value, 'lender') as string } : {}),
     ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
@@ -725,7 +729,7 @@ export class Projects extends Service {
   }
 
   /** A project with its board's shared settings. */
-  private readProjectSettings({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): BoardProject & { boardColumns?: BoardColumn[] } {
+  private readProjectSettings({ localWorkflow: _localWorkflow, adopted: _adopted, lender: _lender, ...saved }: SavedProject): BoardProject & { boardColumns?: BoardColumn[] } {
     const plainFolderHost = this.plainFolderHost(saved.id)
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
@@ -887,6 +891,11 @@ export class Projects extends Service {
       })
       : undefined
     return { ...(origin === undefined ? {} : { desk: origin }), ...(team === undefined || team.length === 0 ? {} : { team }) }
+  }
+
+  /** The linked computer this adopted project came from, if it was adopted with one. See `adopt`. */
+  lender(id: string): string | undefined {
+    return this.items.find(project => project.id === id)?.lender
   }
 
   isLocalOnly(id: string): boolean {
@@ -1532,10 +1541,15 @@ export class Projects extends Service {
    * the same name here, creating it when needed; its folder here is chosen here.
    * Repeat adoption preserves local settings and can bring a newer repository revision.
    * @param shared - project metadata from the source computer.
+   * @param lender - the linked computer that asked for the adoption. Only it, besides this person's own
+   *   computers, may vouch for other computers' compacted changes of the project. It is kept once saved: a
+   *   repeat adoption only fills it in for a project adopted before lenders were saved.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown; plainFolderHost?: string }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown; plainFolderHost?: string },
+    lender?: string): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
+    if (lender !== undefined && (!isNodeId(lender) || lender === this.ctx.nodes.self().id)) throw new Error('Invalid lending computer.')
     if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
     const business = shared.business?.trim() || this.sharedBusiness(shared.id)
@@ -1547,11 +1561,17 @@ export class Projects extends Service {
       fields.plainFolderHost = shared.plainFolderHost
     }
     if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
-    if (known !== undefined) return this.withBoard(known)
+    if (known !== undefined) {
+      // Only an adopted project has a lender: a link never becomes the lender of a project made here.
+      if (lender === undefined || known.lender !== undefined || known.adopted !== true) return this.withBoard(known)
+      this.change(shared.id, project => ({ ...project, lender }))
+      return this.withBoard(this.items.find(project => project.id === shared.id)!)
+    }
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
-    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true }
+    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true,
+      ...(lender === undefined ? {} : { lender }) }
     this.items.push(project)
     this.saveProjects()
     const scope = projectScope(project.id)
@@ -1762,7 +1782,7 @@ export class Projects extends Service {
       this.items[index] = current
       throw error
     }
-    const { adopted: _adopted, ...project } = next
+    const { adopted: _adopted, lender: _lender, ...project } = next
     return project
   }
 
