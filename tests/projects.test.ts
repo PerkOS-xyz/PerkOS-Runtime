@@ -1176,3 +1176,33 @@ it.each([
     expect(decided.status).toBe(status ?? 'Review')
   } finally { await ctx.fiber.dispose() }
 })
+
+it('keeps the whole shared allowed list in effect after the update, and asks only about later changes', async () => {
+  const allowOp = (projectId: string, seq: number, value: string[], base: string | null = null) => ({
+    id: `allow-studio-${seq}`, scope: `project:${projectId}`, node: 'studio', seq, lamport: 100 + seq,
+    entity: 'project', entityId: projectId, field: 'allow', value, base, at: new Date().toISOString(),
+  })
+  const ctx = await core()
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+  ctx.projects.setAllowed(project.id, ['npm test'])
+  // Another computer's list, in effect everywhere before this computer kept decisions.
+  const first = allowOp(project.id, 1, ['npm test', 'npm run lint'])
+  expect(ctx.oplog.apply(`project:${project.id}`, [first], 'studio')).toMatchObject({ applied: 1 })
+  await ctx.fiber.dispose()
+  rmSync(join(dataDir, 'allowed-commands.json'))
+
+  const updated = await core()
+  try {
+    expect(updated.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
+    expect(updated.projects.pendingAllowed(project.id)).toEqual([])
+    expect(existsSync(join(dataDir, 'allowed-commands.json'))).toBe(true)
+    updated.oplog.apply(`project:${project.id}`, [allowOp(project.id, 2, ['npm test', 'npm run lint', 'npm run e2e'], first.id)], 'studio')
+    expect(updated.projects.project(project.id)).toMatchObject({ allow: ['npm test', 'npm run lint'], allowWaiting: ['npm run e2e'] })
+  } finally { await updated.fiber.dispose() }
+
+  // Decisions kept from then on: a restart does not approve what waits.
+  const restarted = await core()
+  try {
+    expect(restarted.projects.project(project.id)).toMatchObject({ allow: ['npm test', 'npm run lint'], allowWaiting: ['npm run e2e'] })
+  } finally { await restarted.fiber.dispose() }
+})

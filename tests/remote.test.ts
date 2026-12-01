@@ -33,6 +33,7 @@ import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
+import { createApi } from '../src/main/api'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -590,6 +591,110 @@ describe('remote access', () => {
 
     expect(await call('bots.create', [{ name: 'Plain', runtime: 'echo' }])).toMatchObject({ result: { name: 'Plain' } })
     expect(confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('approves without asking only the commands a switched-on link added in its own change', async () => {
+    const { peer, confirm, decisions, project } = await reachFixture()
+    legacyComputer(dataDir, 'Laptop', 'laptop')
+    remote.setLinkReach(peer.deviceId, true)
+    const scope = `project:${project.id}`
+    // One batch: the switched-on link writes [npm test], then a link without the switch writes [npm test, npm run deploy].
+    const studio = allowOp(scope, project.id, 'studio', 1, ['npm test'])
+    const laptop = { ...allowOp(scope, project.id, 'laptop', 1, ['npm test', 'npm run deploy'], studio.id), lamport: 110 }
+    expect(ctx.oplog.apply(scope, [studio, laptop])).toMatchObject({ applied: 2 })
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0]).toMatchObject({ computer: 'Laptop', kept: true, change: { detail: 'npm run deploy' } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(ctx.projects.pendingAllowed(project.id)).toEqual(['npm run deploy'])
+    decisions[0]!(false)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allowDeclined).toEqual(['npm run deploy']))
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+
+    // The switched-on link carrying another computer's command along does not approve it: it did not add it.
+    const carried = allowOp(scope, project.id, 'laptop', 2, ['npm test', 'npm run deploy', 'npm run e2e'], laptop.id)
+    const again = { ...allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run deploy', 'npm run e2e', 'npm run lint'], carried.id), lamport: 120 }
+    ctx.oplog.apply(scope, [carried, again])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(confirm.mock.calls[1]?.[0]).toMatchObject({ computer: 'Laptop', change: { detail: 'npm run e2e' } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
+    decisions[1]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run e2e', 'npm run lint']))
+  })
+
+  it('shows a linked computer only the commands it adds, all of them', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    ctx.projects.setAllowed(project.id, ['npm test'])
+    const added = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
+    const pending = call('projects.setAllowed', [project.id, ['npm test', ...added]])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toBe(added.join('\n'))
+    expect(confirm.mock.calls[0]?.[0].change.detail).toContain('npm run step13')
+    decisions[0]!(true)
+    expect(await pending).toHaveProperty('result')
+    // Taking commands away does not widen reach: it is not asked about.
+    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves allowed commands undecided when the question is put off, and lets the window approve or remove them', async () => {
+    const { call, confirm, decisions, project } = await reachFixture()
+    const scope = `project:${project.id}`
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test', 'npm run e2e'])], 'studio')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    // Return, Esc, Decide later or a window that went away: nothing is stored.
+    decisions[0]!(undefined as unknown as boolean)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allowWaiting).toEqual(['npm test', 'npm run e2e']))
+    expect(ctx.projects.project(project.id)?.allowDeclined).toBeUndefined()
+    // Not asked again until something new comes.
+    ctx.projects.setAccess(project.id, 'full')
+    remote.askSharedAllowed()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+    await window['projects.decideAllowed']!(project.id, ['npm run e2e'], false)
+    expect(ctx.projects.project(project.id)).toMatchObject({ allowWaiting: ['npm test'], allowDeclined: ['npm run e2e'] })
+    // A Decline can be taken back.
+    await window['projects.decideAllowed']!(project.id, ['npm run e2e', 'npm test'], true)
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run e2e'])
+    await window['projects.removeAllowed']!(project.id, ['npm run e2e'])
+    expect(ctx.oplog.get(scope, 'project', project.id)?.['allow']).toEqual(['npm test'])
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    // Only this computer's window decides.
+    expect(await call('projects.decideAllowed', [project.id, ['npm run e2e'], true])).toHaveProperty('error')
+    expect(await call('projects.removeAllowed', [project.id, ['npm test']])).toHaveProperty('error')
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('never holds a link request behind an allowed-commands question, and drops expired requests from the limit', async () => {
+    const { peer, call, connect, confirm, decisions, project, bot } = await reachFixture()
+    const scope = `project:${project.id}`
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+    const first = call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+    expect(confirm.mock.calls[1]?.[0].kept).toBeUndefined()
+
+    // Seven more wait behind it, from a connection that then goes away.
+    const { call: other, socket: otherSocket } = await connect(peer.token)
+    for (let index = 0; index < 7; index += 1) void other('chats.setAccess', [bot.id, 'full'])
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(8))
+    expect(await call('chats.setAccess', [bot.id, 'full'])).toHaveProperty('error', expect.stringContaining('too many'))
+    otherSocket.close()
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(1))
+    const next = call('chats.setAccess', [bot.id, 'full'])
+    await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(2))
+    decisions[1]!(true)
+    expect(await first).toHaveProperty('result')
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(3))
+    decisions[2]!(true)
+    expect(await next).toHaveProperty('result')
+    expect(ctx.chats.access(bot.id)).toBe('full')
+    // The allowed-commands question was waiting all along, apart.
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+    decisions[0]!(true)
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test']))
   })
 
   it('delivers a reply before an earlier large event finishes on the same link', async () => {

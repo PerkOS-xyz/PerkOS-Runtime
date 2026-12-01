@@ -37,6 +37,7 @@ import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
 import { runtimeDataPaths } from './runtime-data-path'
+import { confirmReach } from './reach-confirm'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -281,23 +282,15 @@ async function main(): Promise<void> {
     })
     return choice.response === 1
   }
-  remote.confirmReachAtWindow = async ({ computer, change }, signal) => {
-    if (window.isDestroyed() || signal.aborted) return false
+  // Each part of a long change is shown in full; Return, Esc and a window that goes away decide nothing.
+  remote.confirmReachAtWindow = async (request, signal) => {
+    if (window.isDestroyed() || signal.aborted) return undefined
     if (!window.isVisible() || window.isMinimized()) showPrimary()
-    const visible = (value: string): string => value.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' ? char : '')
-    const detail = visible(change.detail ?? '')
-    const preview = detail.split('\n', 12).join('\n').slice(0, 1200)
-    const response = await dialog.showMessageBox(window, {
-      type: 'question',
-      title: 'Confirm agent access',
-      message: `${visible(computer)} is asking to change agent access`,
-      detail: [visible(change.summary), preview === detail ? preview : preview + '\n… (preview)'].filter(Boolean).join('\n\n'),
-      buttons: ['Decline', 'Allow change'],
-      defaultId: 0,
-      cancelId: 0,
-      signal,
+    return confirmReach(request, async message => {
+      if (window.isDestroyed() || signal.aborted) return undefined
+      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal })
+      return window.isDestroyed() || signal.aborted ? undefined : response
     })
-    return response.response === 1
   }
   // Commands another computer allowed while this one was closed wait for the person here.
   remote.askSharedAllowed()

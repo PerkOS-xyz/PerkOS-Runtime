@@ -155,7 +155,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder',
-  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -1365,12 +1365,23 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const project = projectForAction(id)
       const list = Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []
       const normalized = [...new Set(list.map(command => command.trim().replace(/\s+/g, ' ')).filter(Boolean))]
-      const reach = JSON.stringify(normalized) === JSON.stringify(project.allow ?? []) ? undefined : {
-        summary: `Change the allowed commands for ${JSON.stringify(project.name)}?`,
-        detail: normalized.length === 0 ? 'Clear the allowed commands.' : normalized.join('\n'),
+      // Only what widens reach is asked about, and the person sees exactly that: the commands not in effect here yet.
+      const inEffect = project.allow ?? []
+      const added = normalized.filter(command => !inEffect.includes(command))
+      const reach = added.length === 0 ? undefined : {
+        summary: `Add ${added.length === 1 ? 'this command' : `these ${added.length} commands`} to the allowed commands for ${JSON.stringify(project.name)}?`,
+        detail: added.join('\n'),
       }
       return withLinkReach('projects.setAllowed', [id, commands], reach, () => ctx.projects.setAllowed(project.id, list))
     },
+    'projects.decideAllowed': (id, commands, approved) => {
+      if (typeof approved !== 'boolean') throw new Error('Choose Approve or Decline.')
+      const project = projectForAction(id)
+      ctx.projects.decideAllowed(project.id, Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : [], approved)
+      return ctx.projects.project(project.id)
+    },
+    'projects.removeAllowed': (id, commands) => ctx.projects.removeAllowed(projectForAction(id).id,
+      Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
       const project = projectForAction(id)
       return withLinkReach('projects.setAccess', [id, access], access === 'full' && project.access !== 'full' ? {

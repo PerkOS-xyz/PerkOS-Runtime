@@ -46,6 +46,8 @@ import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network
 import { forOthers, forwardEvents } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
+import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
+import type { AllowWriter } from './core/projects'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -260,10 +262,7 @@ export interface RemoteOptions {
   recentEvents?: number
 }
 
-export interface LinkReachRequest {
-  computer: string
-  change: LinkReachChange
-}
+export type { LinkReachRequest } from './reach-confirm'
 
 /**
  * What a linked computer is told when what it says of who is behind a call cannot be read. It is shown at that
@@ -352,10 +351,18 @@ export class RemoteAccess {
   private updatingAgentProjects = false
   /** Stops listening to the account, for the computers let in by it. */
   private readonly stopAccount: Array<() => void>
-  confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean>
-  private reachRequests = 0
-  private reachQueue = Promise.resolve()
+  /**
+   * Ask the person at this computer's window. True approves, false declines, and undefined leaves it undecided:
+   * the question was put off or dismissed, or the window went away.
+   */
+  confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
+  /** Link requests waiting for the window: a linked computer waits on each one. */
+  private readonly reachQueue = new QuestionQueue()
+  /** Questions about commands another computer allowed, apart so they never hold a link request back. */
+  private readonly allowQueue = new QuestionQueue()
   private reachLifetime = new AbortController()
+  /** Per project, the commands the person left for later; they are not asked about again until something new comes. */
+  private readonly allowLater = new Map<string, Set<string>>()
   // API handlers are shared across reconnects, but each request belongs to the socket that sent it.
   private readonly linkCallSignal = new AsyncLocalStorage<AbortSignal>()
   /** Projects whose commands allowed on another computer are being asked about at the window. */
@@ -420,7 +427,7 @@ export class RemoteAccess {
         this.changed()
       }),
       ctx.on('account/listed', (listed, asked) => this.accountListed(listed, asked)),
-      ctx.on('projects/allowPending', (projectId, writer) => this.askSharedAllowed(projectId, writer)),
+      ctx.on('projects/allowPending', (projectId, writers) => this.askSharedAllowed(projectId, writers)),
       ctx.on('account/changed', account => {
         if (account !== undefined) return
         this.linking.clear()
@@ -827,69 +834,88 @@ export class RemoteAccess {
     if (device.decideAgentReach === true) return
     const confirm = this.confirmReachAtWindow
     if (confirm === undefined) throw new Error(REACH_NEEDS_WINDOW)
-    if (this.reachRequests >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
+    // Only requests still waiting count: one whose signal aborted has already left the queue.
+    if (this.reachQueue.size >= 8) throw new Error('There are too many requests waiting for confirmation on the affected computer.')
     const computer = sayable(device.name) || 'A linked computer'
     const signal = AbortSignal.any([connection, AbortSignal.timeout(50_000)])
-    const answer = this.reachQueue.then(async () => {
+    return this.reachQueue.run(async () => {
       if (signal.aborted) throw new Error(REACH_NEEDS_WINDOW)
       currentDevice()
-      let dismiss!: (approved: boolean) => void
-      const cancelled = new Promise<boolean>(resolve => { dismiss = resolve })
-      using abort = addAbortListener(signal, () => dismiss(false))
+      let dismiss!: (approved: undefined) => void
+      const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
+      using abort = addAbortListener(signal, () => dismiss(undefined))
       const approved = await Promise.race([confirm({ computer, change }, signal), cancelled])
-      if (signal.aborted || !approved) throw new Error('The affected computer did not approve the change.')
+      if (signal.aborted || approved !== true) throw new Error('The affected computer did not approve the change.')
       currentDevice()
-    }).finally(() => { this.reachRequests -= 1 })
-    this.reachRequests += 1
-    // Silent: a declined or expired request releases the window for the next one.
-    this.reachQueue = answer.catch(() => undefined)
-    return answer
+    }, signal).catch(error => {
+      throw signal.aborted && error === signal.reason ? new Error(REACH_NEEDS_WINDOW) : error
+    })
   }
 
   /**
    * Ask this computer's person about the commands another computer allowed on a shared project. They are not in
    * effect here until approved; the shared log applies them either way, so the project keeps syncing, and the
-   * decision is kept here, so a Decline is not asked again.
+   * decision is kept here, so a Decline is not asked again. These questions wait in their own queue: a link request
+   * never waits behind one.
    * @param projectId - one project, or every project when left out.
-   * @param writer - the computer that wrote the change, when known: a link whose switch is on decides for the person.
+   * @param writers - the changes that came in and what each computer added in its own change. A link whose switch
+   * is on decides for the person only about the commands it added itself; everything else is asked about.
    */
-  askSharedAllowed(projectId?: string, writer?: string): void {
+  askSharedAllowed(projectId?: string, writers: readonly AllowWriter[] = []): void {
     const projects = this.ctx.get('projects')
     if (projects === undefined) return
+    const linkOf = (node: string) => this.devices().find(each => each.nodeId === node)
+    const decides = (node: string) => {
+      const device = linkOf(node)
+      return device !== undefined && device.decideAgentReach === true && this.canDelegateReach(device)
+    }
+    const delegated = new Set(writers.flatMap(writer => (decides(writer.node) ? writer.added : [])))
     for (const id of projectId === undefined ? projects.list().map(project => project.id) : [projectId]) {
-      if (this.allowAsks.has(id) || projects.pendingAllowed(id).length === 0) continue
-      const device = writer === undefined ? undefined : this.devices().find(each => each.nodeId === writer)
-      if (device !== undefined && device.decideAgentReach === true && this.canDelegateReach(device)) {
-        projects.decideAllowed(id, projects.pendingAllowed(id), true)
-        continue
-      }
+      const own = projects.pendingAllowed(id).filter(command => delegated.has(command))
+      if (own.length > 0 && !this.allowAsks.has(id)) {
+        // The decision announces the project; the question about the rest, with its writer, is asked here.
+        this.allowAsks.add(id)
+        try { projects.decideAllowed(id, own, true) } finally { this.allowAsks.delete(id) }
+      } else if (own.length > 0) projects.decideAllowed(id, own, true)
+      const pending = projects.pendingAllowed(id)
+      if (this.allowAsks.has(id) || pending.length === 0) continue
+      // Left for later: asked again only when a command the person has not put off comes in.
+      const later = this.allowLater.get(id)
+      if (later !== undefined && pending.every(command => later.has(command))) continue
       const confirm = this.confirmReachAtWindow
       // Without a window the commands stay out of effect; the next window asks.
       if (confirm === undefined) continue
-      const named = device?.name ?? this.ctx.get('nodes')?.list().find(node => node.id === writer)?.name
-      const computer = sayable(named ?? '') || 'A linked computer'
+      const askers = [...new Set(writers.filter(writer => !decides(writer.node)).map(writer =>
+        sayable(linkOf(writer.node)?.name ?? this.ctx.get('nodes')?.list().find(node => node.id === writer.node)?.name ?? '')))]
+      const computer = (askers.length === 1 ? askers[0] : '') || 'A linked computer'
       const signal = this.reachLifetime.signal
       this.allowAsks.add(id)
       let decided = false
-      const asked = this.reachQueue.then(async () => {
-        const pending = projects.pendingAllowed(id)
-        if (signal.aborted || pending.length === 0) return
-        let dismiss!: (approved: boolean | undefined) => void
-        const cancelled = new Promise<boolean | undefined>(resolve => { dismiss = resolve })
+      void this.allowQueue.run(async () => {
+        const shown = projects.pendingAllowed(id)
+        if (signal.aborted || shown.length === 0) return
+        let dismiss!: (approved: undefined) => void
+        const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
         using abort = addAbortListener(signal, () => dismiss(undefined))
-        const approved = await Promise.race([confirm({ computer, change: {
-          summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run commands allowed on another computer?`,
-          detail: pending.join('\n'),
+        const approved = await Promise.race([confirm({ computer, kept: true, change: {
+          summary: `Let agents working on ${JSON.stringify(projects.project(id)?.name ?? id)} run ${shown.length === 1 ? 'this command' : `these ${shown.length} commands`} allowed on another computer?`,
+          detail: shown.join('\n'),
         } }, signal), cancelled])
-        if (signal.aborted || approved === undefined) return
-        projects.decideAllowed(id, pending, approved)
+        if (signal.aborted) return
+        if (approved === undefined) {
+          // Not decided: it waits in Project settings, and is not asked about again until something new comes.
+          this.allowLater.set(id, new Set([...(this.allowLater.get(id) ?? []), ...shown]))
+          return
+        }
+        // Only what is still undecided: a link with its switch on may have approved some meanwhile.
+        const open = projects.pendingAllowed(id)
+        projects.decideAllowed(id, shown.filter(command => open.includes(command)), approved)
         decided = true
       }).catch(error => this.ctx.get('log')?.error('remote.call', 'remote.ts allowed commands', error)).finally(() => {
         this.allowAsks.delete(id)
         // Commands that arrived while the person was deciding are asked about next.
         if (decided) this.askSharedAllowed(id)
       })
-      this.reachQueue = asked.then(() => undefined)
     }
   }
 
