@@ -236,6 +236,7 @@ it('waits for the work disk in a review, a merge check for another computer and 
     expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000, input)).toBe('running')
     await until(() => check.mock.calls.length === 1)
     origin.mockRestore()
+    check.mockRestore()
     renameSync(disk, parked)
     expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000)).toBe('running')
     finish(true)

@@ -9,7 +9,7 @@ import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 import { journalTempNotRemoved } from './perf'
-import { isTaskTempFolder, WorkFolder } from './work-folder'
+import { isTaskTempFolder, WORK_TMP, WorkFolder } from './work-folder'
 
 /*
  * Where the app's temporary folders go. This module is the one place that reads the system's temporary folder:
@@ -415,47 +415,57 @@ function ownerIsAlive(pid: string): boolean {
 const mergeTempName = /^perkos-(?:merge-(?:(?:peer|base|group|turn)-)?|(?:base-recheck|approved-merge)-)(?:([1-9][0-9]{0,9})-)?[a-zA-Z0-9]{6}$/
 const legacyMergeTempName = /^perkos-approved-merge-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 
+export const isRuntimeTemporary = (name: string): boolean => name.startsWith('perkos-')
+
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
-export async function readDiskUsage(dataDir: string, roots: string | readonly string[] = tempRoots(), signal?: AbortSignal): Promise<NodeDiskUsage> {
-  const missing = (error: NodeJS.ErrnoException): undefined => {
-    if (error.code !== 'ENOENT') throw error
+export async function readDiskUsage(dataDir: string, roots: string | readonly string[] = tempRoots(), signal?: AbortSignal, workFolder?: WorkFolder): Promise<NodeDiskUsage> {
+  const unavailable = (error: NodeJS.ErrnoException): undefined => {
+    if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'EPERM') throw error
     return undefined
   }
+  const uid = process.getuid?.()
   const linked = new Set<string>()
-  const size = async (path: string): Promise<number> => {
+  let worktrees = 0
+  /** `owned`: a temporary entry, counted only when it is this user's, and when `folder`, only as a folder. */
+  const size = async (path: string, taskDepth = -1, owned?: 'folder' | 'entry'): Promise<number> => {
     signal?.throwIfAborted()
-    const entry = await lstat(path).catch(missing)
+    const entry = await lstat(path).catch(unavailable)
     if (entry === undefined) return 0
+    if (owned !== undefined && ((owned === 'folder' && !entry.isDirectory()) || (uid !== undefined && entry.uid !== uid))) return 0
     if (entry.isFile() && entry.nlink > 1) {
       const key = `${entry.dev}:${entry.ino}`
       if (linked.has(key)) return 0
       linked.add(key)
     }
     const bytes = entry.blocks === undefined ? entry.size : entry.blocks * 512
-    return entry.isDirectory() ? bytes + await sum(path, await readdir(path).catch(missing) ?? []) : bytes
+    if (!entry.isDirectory()) return bytes
+    if (taskDepth === 0) worktrees += 1
+    return bytes + await sum(path, await readdir(path).catch(unavailable) ?? [], taskDepth - 1)
   }
-  const sum = async (dir: string, names: string[]): Promise<number> => {
+  const sum = async (dir: string, names: string[], taskDepth = -1): Promise<number> => {
     let bytes = 0
-    for (const name of names) bytes += await size(join(dir, name))
+    for (const name of names) bytes += await size(join(dir, name), taskDepth)
     return bytes
   }
   const data = await realpath(dataDir)
-  const workFolder = new WorkFolder(data)
+  const folder = workFolder ?? new WorkFolder(data)
+  const worktreeRoots = folder.worktreeRoots.filter(root => folder.worktreeRootAvailable(root))
   let worktreesBytes = 0
-  for (const path of workFolder.worktreeRoots) {
-    if (workFolder.worktreeRootAvailable(path)) worktreesBytes += await size(path)
-  }
-  worktreesBytes += await size(join(data, 'worktrees'))
+  for (const path of new Set([...worktreeRoots, join(data, 'worktrees')])) worktreesBytes += await size(path, 2)
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
   let temporaryBytes = await size(join(data, 'host-git'))
+  const system = systemTempRoot()
   for (const root of new Set(typeof roots === 'string' ? [roots] : roots)) {
-    const copies = (await readdir(root).catch(missing) ?? []).filter(name =>
-      mergeTempName.test(name) || legacyMergeTempName.test(name) || /^perkos-(?:main-test|review-index|update)-[a-zA-Z0-9]{6}$/.test(name)
-      || isTaskTempFolder(join(root, name)))
-    temporaryBytes += await sum(root, copies)
+    // The work folder's `.perkos-tmp` is the app's alone; elsewhere only the app's own `perkos-` folders count.
+    const everything = basename(root) === WORK_TMP && root !== system
+    for (const entry of await readdir(root, { withFileTypes: true }).catch(unavailable) ?? []) {
+      if (everything || (entry.isDirectory() && isRuntimeTemporary(entry.name))) {
+        temporaryBytes += await size(join(root, entry.name), -1, everything ? 'entry' : 'folder')
+      }
+    }
   }
-  return { worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
+  return { worktrees, worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
 }
 
 /** Reclaim legacy copies and copies whose app process has exited. */
