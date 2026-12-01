@@ -19,6 +19,8 @@ export interface HousekeepingResult {
   proofImages: number
   tasks: number
   compactedChanges: number
+  /** Compaction came after the other passes, so its first sweep on a computer only reports, also after an update. */
+  compactReportOnly: boolean
 }
 
 export interface HousekeepingOptions {
@@ -33,7 +35,7 @@ export interface HousekeepingOptions {
   expiredProofImages: (now: number) => string[]
   /** The existing pass that removes folders of finished tasks. */
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
-  /** Move old acknowledged shared changes out of the live log. */
+  /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
   compact?: (now: number, dryRun: boolean) => Promise<number>
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
   now?: () => number
@@ -83,12 +85,14 @@ export class Housekeeping {
 
   private async sweep(): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
     const dryRun = typeof saved.firstAt !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, compactedChanges: 0 }
+    // Its own first-run key: a computer that already swept before compaction existed still only reports once.
+    const compactReportOnly = dryRun || typeof saved.compactFirstAt !== 'number'
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, compactedChanges: 0, compactReportOnly }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
@@ -101,11 +105,17 @@ export class Housekeeping {
     result.proofImages = await this.proofImages(now, dryRun)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
     if (!current()) return
-    result.compactedChanges = await this.options.compact?.(now, dryRun) ?? 0
-    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
-    const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks + result.compactedChanges
+    result.compactedChanges = await this.options.compact?.(now, compactReportOnly) ?? 0
+    const compactFirstAt = typeof saved.compactFirstAt === 'number' ? saved.compactFirstAt : this.options.compact ? now : undefined
+    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, ...(compactFirstAt === undefined ? {} : { compactFirstAt }),
+      lastAt: now, last: { at: now, ...result } })
+    const removed = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
+    const total = removed + result.compactedChanges
+    const compactNote = !dryRun && compactReportOnly && result.compactedChanges > 0
+      ? `; it would compact ${result.compactedChanges} old shared changes and compacts them from the next day` : ''
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',
-      dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day` : `Housekeeping removed ${total} leftovers`, { ...result })
+      dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day`
+        : `Housekeeping removed ${compactReportOnly ? removed : total} leftovers${compactNote}`, { ...result })
     return result
   }
 

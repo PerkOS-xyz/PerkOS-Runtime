@@ -146,10 +146,11 @@ async function main(): Promise<void> {
       return [...expired].filter(id => !live.has(id))
     },
     tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
+    // Compaction and the one-time rewrite of the file run on the main thread: only with no work and no live turn.
     compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
       const grant = linkGrants.get(ctx.root)?.(peer)
       return grant === undefined || sharesLog(grant, scope)
-    }),
+    }, () => !ctx.work.computerBusy() && ctx.live.list().length === 0),
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
   })
   ctx.effect(() => housekeeping.start())

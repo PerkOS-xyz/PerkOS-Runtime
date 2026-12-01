@@ -79,6 +79,7 @@ describe('housekeeping', () => {
     expect(tidy).toHaveBeenCalledWith(expect.any(Number), true)
     expect(first!.tasks).toBe(1)
     expect(first!.compactedChanges).toBe(2)
+    expect(first!.compactReportOnly).toBe(true)
     expect(compact).toHaveBeenCalledWith(state.now, true)
     expect(await housekeeping.run()).toBeUndefined()
 
@@ -99,6 +100,19 @@ describe('housekeeping', () => {
     expect(sh(repo, 'worktree', 'list')).not.toContain('dead')
     expect(branches()).toContain('perkos/in-use')
     expect(branches()).not.toContain('perkos/merged')
+  })
+
+  it('only reports compaction on the first sweep after an update, on a computer that swept before', async () => {
+    const compact = vi.fn(async () => 3)
+    const { housekeeping, log, state } = make({ compact })
+    writeFileSync(join(data, 'housekeeping.json'), JSON.stringify({ firstAt: state.now - 10 * DAY, lastAt: state.now - 2 * DAY }))
+    const first = await housekeeping.run()
+    expect(first).toMatchObject({ dryRun: false, compactedChanges: 3, compactReportOnly: true })
+    expect(compact).toHaveBeenCalledWith(state.now, true)
+    expect(log).toHaveBeenLastCalledWith('housekeeping.swept', expect.stringContaining('would compact 3'), expect.objectContaining({ compactReportOnly: true }))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, compactReportOnly: false })
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
   })
 
   it('keeps a branch with unmerged work and a branch whose task is not finished', async () => {

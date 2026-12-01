@@ -281,9 +281,18 @@ describe('the database', () => {
       for (let index = 0; index < 100; index++) writer.write(scope, 'setting', 'theme', { notes: `${round}-${index}-${'x'.repeat(4000)}` })
     })
     fill(1)
-    expect(await writer.compact(Date.now(), () => [])).toBe(100)
+    // Nothing moves, and the file is not rewritten, while the computer is busy.
+    expect(await writer.compact(Date.now(), () => [], false, { idle: () => false })).toBe(0)
+    let chunks = 0
+    expect(await writer.compact(Date.now(), () => [], false, { chunk: 30, idle: () => chunks++ < 1 })).toBe(30)
+    expect(await writer.compact(Date.now(), () => [])).toBe(70)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    await writer.reclaim()
+    expect(await writer.reclaim({ idle: () => false })).toEqual({})
+    expect(pragma('auto_vacuum')).toBe(0)
+    // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
+    expect(pragma('temp_store')).toBe(2)
+    expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
+    expect(pragma('temp_store')).toBe(2)
     expect(pragma('auto_vacuum')).toBe(2)
     expect(pragma('freelist_count')).toBe(0)
     fill(2)

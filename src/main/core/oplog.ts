@@ -722,10 +722,11 @@ export class OpLog {
    * yielding between chunks. Versions, ancestry, current values, task history and conflicts stay, and each
    * chunk lands whole or not at all, so a stop between chunks loses nothing.
    * @param peersFor - the links that must have acknowledged a change before it moves.
+   * @param options.idle - checked before every chunk: once the computer is busy, the sweep stops where it is.
    * @returns how many changes moved, or would move on a dry run.
    */
   async compact(now: number, peersFor: (scope: string) => readonly string[], dryRun = false,
-    options: { chunk?: number; rest?: () => Promise<void> } = {}): Promise<number> {
+    options: { chunk?: number; rest?: () => Promise<void>; idle?: () => boolean } = {}): Promise<number> {
     if (!this.hasCheckpoints || this.insertSignature === undefined) return 0
     const chunk = Math.max(1, Math.trunc(options.chunk ?? COMPACT_CHUNK))
     const rest = options.rest ?? pause
@@ -762,6 +763,7 @@ export class OpLog {
         continue
       }
       for (;;) {
+        if (options.idle?.() === false) return moved
         const step = this.transaction(() => {
           const floor = floorOf(scope)
           if (floor === undefined) return 0
@@ -784,23 +786,37 @@ export class OpLog {
   /**
    * Give the pages a sweep freed back to the disk. The first time it switches the file to incremental
    * vacuum, which takes one full rewrite; afterwards it frees a few pages at a time, yielding between steps.
+   * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
+   * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
+   * @returns how long the full rewrite took, when it ran.
    */
-  async reclaim(rest: () => Promise<void> = pause): Promise<void> {
-    const mode = this.database.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum: number }
-    if (Number(mode.auto_vacuum) !== 2) {
-      this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
-      this.database.exec('VACUUM')
-      return
+  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean } = {}): Promise<{ vacuumMs?: number }> {
+    const rest = options.rest ?? pause
+    const idle = options.idle ?? (() => true)
+    if (!idle()) return {}
+    const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
+    if (pragma('auto_vacuum') !== 2) {
+      const store = pragma('temp_store')
+      const started = performance.now()
+      this.database.exec('PRAGMA temp_store = FILE')
+      try {
+        this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
+        this.database.exec('VACUUM')
+      } finally {
+        this.database.exec(`PRAGMA temp_store = ${Number.isInteger(store) ? store : 0}`)
+      }
+      return { vacuumMs: Math.round(performance.now() - started) }
     }
-    const free = (): number => Number((this.database.prepare('PRAGMA freelist_count').get() as { freelist_count: number }).freelist_count)
-    let left = free()
+    let left = pragma('freelist_count')
     while (left > 0) {
       this.database.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`)
-      const after = free()
+      const after = pragma('freelist_count')
       if (after >= left) break
       left = after
       await rest()
+      if (!idle()) break
     }
+    return {}
   }
 
   /**
@@ -1336,9 +1352,11 @@ export class Oplog extends Service {
   /**
    * Compact old changes every linked computer has, then give the freed space back to the disk.
    * @param reads - whether a linked computer may read a scope here; one that may not holds no copy to wait for.
+   * @param idle - whether the computer is idle: checked before every chunk and before the space is given back,
+   *   so neither the sweep nor the one-time rewrite of the file holds up work.
    * @returns how many changes moved, or would move on a dry run.
    */
-  async compact(now: number, dryRun = false, reads?: (peer: string, scope: string) => boolean): Promise<number> {
+  async compact(now: number, dryRun = false, reads?: (peer: string, scope: string) => boolean, idle?: () => boolean): Promise<number> {
     const { dataDir } = this.ctx.db
     if (dataDir === undefined) return 0
     const peers = [...savedNodeLinks(dataDir).keys()].filter(peer => peer !== this.log.node)
@@ -1346,10 +1364,17 @@ export class Oplog extends Service {
       const project = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
       if (project !== undefined && this.ctx.get('projects')?.isLocalOnly?.(project)) return []
       return reads === undefined ? peers : peers.filter(peer => reads(peer, scope))
-    }, dryRun)
+    }, dryRun, { idle })
     if (!dryRun && moved > 0) {
-      // Silent: the space comes back on the next sweep; the compacted log is already consistent.
-      await this.log.reclaim().catch((error: unknown) => this.ctx.get('log')?.error('sync.oplog', 'oplog.ts reclaim', error, { expected: true }))
+      try {
+        const { vacuumMs } = await this.log.reclaim({ idle })
+        if (vacuumMs !== undefined) {
+          this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
+        }
+      } catch (error) {
+        // Silent: the space comes back on the next sweep; the compacted log is already consistent.
+        this.ctx.get('log')?.error('sync.oplog', 'oplog.ts reclaim', error, { expected: true })
+      }
     }
     return moved
   }
