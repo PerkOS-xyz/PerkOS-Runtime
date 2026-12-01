@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import type { Project, Task } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
@@ -145,7 +145,7 @@ function readScopeStop(answer: string): unknown {
 }
 
 /** An existing or new file path inside the folder, with no symbolic links. */
-export function scopePath(folder: string, path: unknown, { existingOnly = false } = {}): string | undefined {
+export function scopePath(folder: string, path: unknown, mode?: 'mention' | 'file-list' | 'existing'): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
   let current = resolve(folder)
   const parts = path.split('/')
@@ -153,7 +153,13 @@ export function scopePath(folder: string, path: unknown, { existingOnly = false 
     current = join(current, part)
     try {
       const stat = lstatSync(current, { throwIfNoEntry: false })
-      if (stat === undefined) return existingOnly ? undefined : path
+      if (stat === undefined) {
+        if (mode === 'existing') return
+        // An explicit Files list can name new files in the checkout root too.
+        const knownFolder = index > 0 || (mode === 'file-list' && parts.length === 1)
+        if (mode === undefined || (knownFolder && /^\.[\p{L}\p{N}_-]+$/u.test(extname(path)))) return path
+        return
+      }
       if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) return
     // Silent: an inaccessible path cannot be added automatically.
     } catch { return undefined }
@@ -192,13 +198,13 @@ export function requestedTestImports(asked: readonly unknown[], folder: string, 
     const inherited = directory === root ? rootResolver : resolver(dirname(directory))
     const config = join(directory, 'tsconfig.json')
     const local = relative(root, config).split(sep).join('/')
-    const resolved = scopePath(root, local, { existingOnly: true }) ? configResolver(root, config, inherited) : inherited
+    const resolved = scopePath(root, local, 'existing') ? configResolver(root, config, inherited) : inherited
     resolvers.set(directory, resolved)
     return resolved
   }
   const imports = new Map<string, Set<string>>()
   for (const path of request.added) {
-    if (!scopePath(root, path, { existingOnly: true })) return
+    if (!scopePath(root, path, 'existing')) return
     const full = join(root, path)
     let code: string
     // Silent: without readable imports, leave the whole request to the existing check.
@@ -232,11 +238,11 @@ function prosePaths(text: string): string[] {
 /** Include existing paths from inline code as well as the brief's Files line. */
 export function suggestedScopeFiles(prompt: string, folder: string, project?: Project, { existingOnly = false } = {}): string[] {
   const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
-  const allowed = (path: string, mustExist: boolean) => scopePath(folder, path, { existingOnly: mustExist }) !== undefined
+  const allowed = (path: string, mode: 'existing' | 'file-list') => scopePath(folder, path, mode) !== undefined
     && (project === undefined || !sensitiveMergePath(project, path))
-  const files = new Set(prosePaths(line ?? '').filter(path => allowed(path, existingOnly)))
+  const files = new Set(prosePaths(line ?? '').filter(path => allowed(path, existingOnly ? 'existing' : 'file-list')))
   for (const [, path] of prompt.matchAll(/`([^`\r\n]+)`/g)) {
-    if (path !== undefined && allowed(path, true)) files.add(path)
+    if (path !== undefined && allowed(path, 'existing')) files.add(path)
   }
   return [...files]
 }

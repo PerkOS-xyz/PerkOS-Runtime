@@ -2121,8 +2121,10 @@ export async function removePublishedWorktree(options: {
   expectedBranch?: string
   current: () => boolean
   kept: (reason: string) => void
+  /** Run every safety check, but leave the folder in place. */
+  dryRun?: boolean
 }): Promise<{ bytes: number } | undefined> {
-  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept } = options
+  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept, dryRun } = options
   const keep = (reason: string): undefined => {
     kept(reason)
     return undefined
@@ -2159,6 +2161,7 @@ export async function removePublishedWorktree(options: {
       return
     }
   }
+  if (dryRun) return { bytes: 0 }
   const bytes = await folderBytes(worktreePath)
   const removed = await worktreeRemove({
     repoPath, worktreePath,
@@ -2184,7 +2187,7 @@ export async function removePublishedWorktree(options: {
 }
 
 /** Delete only the verified tip of a merged task branch, provided no checkout is using it. */
-export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
+export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean, dryRun = false): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
   const ref = `refs/heads/${branch}`
   if (branch === 'main' || branch === await baseBranch(repoPath) || (await git(repoPath, ['check-ref-format', ref])).code !== 0) return 'in use'
   return serialized(repoPath, async () => {
@@ -2196,6 +2199,7 @@ export async function removeMergedTaskBranch(repoPath: string, branch: string, m
     const checkouts = await gitFresh(repoPath, ['worktree', 'list', '--porcelain', '-z'])
     if (checkouts.code !== 0 || checkouts.stdout.split('\0').includes(`branch ${ref}`)) return 'in use'
     if (!current()) return
+    if (dryRun) return 'removed'
     const removed = await git(repoPath, ['update-ref', '--no-deref', '-d', ref, oid])
     if (removed.code !== 0) throw failure(removed, 'Git could not delete the verified task branch.')
     // Branch setup stores the initial comparison points here. The task has saved them by now.

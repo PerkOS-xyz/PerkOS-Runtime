@@ -1,6 +1,6 @@
 import { Home } from '../src/main/core/home'
 import { approvePending, linkComputers } from './link-fixture'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -102,6 +102,9 @@ it('queues a send-back for an away owner, reuses its request ID and reports a re
   try {
     await studio.remote!.stop()
     await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline'))
+    await expect(callTool(client, 'task_start', { project: project.id, task: task.code })).resolves.toEqual({
+      status: 'refused', reason: expect.stringContaining('Mac Studio is offline.'),
+    })
     const queued = await send() as { request_id: string }
     expect(queued).toEqual({ status: 'queued', request_id: expect.any(String), message: 'Queued for Mac Studio, will be applied when it answers.' })
     await expect(send()).resolves.toEqual(queued)
@@ -289,10 +292,70 @@ it('refuses assignment and start without a checked project folder in the app and
   await expect(window['tasks.buildWaits']!(project.id)).resolves.toMatchObject({
     [assigned.id]: { ownerNode: computer, notice: expect.stringContaining(reason) },
   })
-  await expect(callTool(client, 'task_start', { project: project.id, task: assigned.id })).rejects.toThrow(reason)
+  await expect(callTool(client, 'task_start', { project: project.id, task: assigned.id })).resolves.toEqual({
+    status: 'refused', reason: expect.stringContaining(reason),
+  })
   await expect(window['tasks.start']!(assigned.id)).rejects.toThrow(reason)
   expect(ctx.projects.task(assigned.id)).toMatchObject({ status: 'Backlog', waitNotice: expect.stringContaining(reason) })
   expect(ctx.work.states()).toEqual([])
+})
+
+it('reports a queued start for an undispatched task and a held start for a prerequisite', async () => {
+  const { ctx } = await machine()
+  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Checkout' })
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Sent back', agentId: builder.id })
+  const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Wait for changes', agentId: builder.id, parents: [task.id] })
+  ctx.projects.recordBuild(task.id, { status: 'In progress', dispatchState: null, reviewNotice: 'Sent back by the person.', sendBackNotes: [] })
+  const { handlers, dispose } = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate', device: 'Helper' })
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  try {
+    await expect(callTool(client, 'task_start', { project: project.id, task: task.code })).resolves.toEqual({ status: 'queued' })
+    expect(ctx.projects.task(task.id)).toMatchObject({
+      status: 'In progress', dispatchState: 'queued', startedBy: 'coordinator:Helper',
+    })
+    await expect(callTool(client, 'task_start', { project: project.id, task: waiting.code })).resolves.toEqual({
+      status: 'held', reason: `Waits for ${task.code}; it starts when that one is Done.`,
+    })
+  } finally { dispose() }
+})
+
+it('reports the start state from the linked computer that owns the task', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = projectWithCheckout(studio.ctx, folders.at(-1)!, { orgId: studio.ctx.orgs.active(), name: 'Linked checkout' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const builder = studio.ctx.bots.create({ ...agent, name: 'Builder' })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Sent back', ownerNode: owner.id, agentId: builder.id })
+  studio.ctx.projects.recordBuild(task.id, { status: 'In progress', dispatchState: null })
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const { handlers, dispose } = createApi(laptop.ctx, { ...apiHost, local: false, scope: 'coordinate', device: 'Helper' })
+  const window = createApi(laptop.ctx, { ...apiHost, local: true })
+  const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
+  let finishCheck!: (ready: boolean) => void
+  const check = new Promise<boolean>(resolve => { finishCheck = resolve })
+  const readiness = vi.spyOn(laptop.ctx.projects, 'computerFolderReadiness').mockReturnValueOnce(check)
+  try {
+    const start = () => callTool(client, 'task_start', { project: project.id, task: task.code })
+    const reason = laptop.ctx.projects.folderWait(project.id, owner.id)
+    const refused = expect(start()).resolves.toEqual({ status: 'refused', reason })
+    await vi.waitFor(() => expect(readiness).toHaveBeenCalledOnce())
+    const windowRefused = expect(window.handlers['tasks.start']!(task.id)).rejects.toThrow(reason)
+    finishCheck(false)
+    await Promise.all([refused, windowRefused])
+
+    await expect(start()).resolves.toEqual({ status: 'queued' })
+    expect(studio.ctx.projects.task(task.id)).toMatchObject({
+      status: 'In progress', dispatchState: expect.stringMatching(/^(queued|working)$/), startedBy: `computer:${laptop.ctx.nodes.self().id}/coordinator:Helper`,
+    })
+  } finally {
+    finishCheck(false)
+    readiness.mockRestore()
+    window.dispose()
+    dispose()
+  }
 })
 
 it('leaves agents and computers kept out of building off the team Sparky chooses from', async () => {
@@ -468,7 +531,9 @@ it('lets a coordinator replace or clear the allowed files explicitly', async () 
 
 it('refreshes the allowed files from the edited task text and preserves them on other updates', async () => {
   const { ctx } = await machine()
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Checkout' }).id
+  const { id: project, folder } = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Checkout' })
+  mkdirSync(join(folder!, 'src'))
+  mkdirSync(join(folder!, 'tests'))
   const task = ctx.projects.createTask({
     projectId: project, name: 'Fix checkout', prompt: 'Update src/old.ts',
     acceptance: 'Run tests/checkout.test.ts.', files: ['src/old.ts'],
@@ -480,7 +545,7 @@ it('refreshes the allowed files from the edited task text and preserves them on 
   await callTool(client, 'task_update', { ...reference, priority: 'High' })
   expect(ctx.projects.task(task.id)?.files).toEqual(['src/old.ts'])
 
-  await callTool(client, 'task_update', { ...reference, prompt: 'Update `src/checkout.ts` and src/cart.ts.' })
+  await callTool(client, 'task_update', { ...reference, prompt: 'Update `src/checkout.ts` and src/cart.ts using `node/event`.' })
   expect(ctx.projects.task(task.id)?.files).toEqual(['src/checkout.ts', 'src/cart.ts', 'tests/checkout.test.ts'])
 
   await callTool(client, 'task_update', { ...reference, prompt: 'Describe the fix', acceptance: '' })
@@ -489,14 +554,16 @@ it('refreshes the allowed files from the edited task text and preserves them on 
 
 it('sets the allowed files from the text of a task created by a coordinator', async () => {
   const { ctx } = await machine()
-  const project = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Checkout' }).id
+  const { id: project, folder } = projectWithCheckout(ctx, folders.at(-1)!, { orgId: ctx.orgs.active(), name: 'Checkout' })
+  for (const directory of ['src', 'docs', 'scripts', 'tests', 'node']) mkdirSync(join(folder!, directory))
+  for (const path of ['package.json', 'scripts/update-checkout']) writeFileSync(join(folder!, path), '')
   const handlers = createApi(ctx, { ...apiHost, local: false, scope: 'coordinate' }).handlers
   const client = { call: async (method: string, args: unknown[] = []) => handlers[method]!(...args) } as CoordinatorClient
 
   const created = await callTool(client, 'task_create', {
     project, name: 'Update package.json', computer: ctx.nodes.self().id,
-    prompt: 'Edit `./src/checkout.ts`, `docs/Checkout setup.md` and `scripts/update-checkout`. See https://example.com/docs/setup.md for context.',
-    acceptance: 'Cover `cart.submit` in `tests/checkout.test.ts` for src/checkout.ts. Omit `../outside/Other checkout.md`.',
+    prompt: 'Edit `./src/checkout.ts`, `docs/Checkout setup.md` and scripts/update-checkout. See https://example.com/docs/setup.md and node/event for context.',
+    acceptance: 'Cover `cart.submit` and `node/event` in `tests/checkout.test.ts` for src/checkout.ts. Omit `../outside/Other checkout.md` and `unknown/new.ts`.',
   }) as { id: string }
 
   expect(ctx.projects.task(created.id)?.files).toEqual([

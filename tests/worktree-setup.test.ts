@@ -32,6 +32,7 @@ function gitPackageFixture(fails: boolean): void {
   const write = (folder: string, name: string, data: unknown) => writeFileSync(join(folder, name), JSON.stringify(data))
   const run = (cwd: string, file: string, ...args: string[]) => execFileSync(file, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   vi.stubEnv('npm_config_cache', join(dir, 'npm-cache'))
+  vi.stubEnv('npm_config_offline', 'true')
   vi.stubEnv('FIXTURE_API_TOKEN', 'should not reach setup')
   const failScript = 'node -e "process.exit(42)"'
   const lifecycle = { preinstall: failScript, install: failScript, postinstall: failScript, prepare: failScript }
@@ -68,6 +69,8 @@ function gitPackageFixture(fails: boolean): void {
   run(source, 'git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com', 'commit', '-qm', 'Git package')
   const resolved = 'git+' + pathToFileURL(source).href + '#' + run(source, 'git', 'rev-parse', 'HEAD')
   const dependencies = { '@perkos/shared-types': resolved, 'fixture-tool': '1.0.0' }
+  // npm 12 requires projects to opt in to fetching Git dependencies.
+  writeFileSync(join(worktreePath, '.npmrc'), 'allow-git=root\n')
   write(worktreePath, 'package.json', { dependencies, scripts: { ...lifecycle, test: 'node fixture.cjs' } })
   write(worktreePath, 'package-lock.json', {
     lockfileVersion: 3, packages: { '': { dependencies },
