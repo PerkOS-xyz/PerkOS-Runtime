@@ -430,6 +430,8 @@ function retryTimedOutCheck(checks: TaskProof[], phase: string): void {
 
 /** Pauses before asking GitHub again when it declines a merge as out of date while main has not moved. */
 const GITHUB_DECLINED_PAUSES_MS = [5_000, 20_000] as const
+const GITHUB_MERGED_REF_RETRIES = 3
+const GITHUB_MERGED_REF_PAUSE_MS = 2_000
 
 /**
  * Reasons a merge stops that pass by themselves, so the merge is tried again here instead of handed to the person:
@@ -1417,7 +1419,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           try {
             const result = JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
               github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
-            if (result.merged === true) mergeCommit = result.sha
+            if (result.merged === true) mergeCommit = typeof result.sha === 'string' && /^[a-f0-9]{40,64}$/.test(result.sha) ? result.sha : undefined
             else if (typeof result.message === 'string' && isMergeBaseMoved(result.message)) declined = result.message
             else wait('GitHub refused the merge')
           } catch (error) {
@@ -1451,13 +1453,24 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       let mergedTree: string | undefined
       let readError: string | undefined
       try {
-        const activeSignal = turn?.signal ?? signal
-        actual = await hostBase()
-        if (actual === base) {
+        for (let retry = 0; ; retry++) {
+          actual = await hostBase(activeSignal)
+          if (actual !== base) break
           // Confirm an unchanged API ref with Git before treating it as the post-merge snapshot.
           const remote = await command(['ls-remote', 'origin', `refs/heads/${baseName}`], folder, true, activeSignal)
           actual = remote.split('\t', 1)[0]
-          if (actual === base && !checkedCommit && !mergeCommit) throw new Error('Main still reports the pre-merge commit')
+          if (actual !== base) break
+          if (!mergeCommit) {
+            if (!checkedCommit) throw new Error('Main still reports the pre-merge commit')
+            break
+          }
+          if (retry === GITHUB_MERGED_REF_RETRIES) {
+            // Neither ref shows the merge yet. Compare the commit GitHub confirmed it created.
+            actual = mergeCommit
+            break
+          }
+          const pause = options.pause!(GITHUB_MERGED_REF_PAUSE_MS)
+          await (activeSignal ? untilStopped(pause, activeSignal) : pause)
         }
         if (!actual || !/^[a-f0-9]{40,64}$/.test(actual)) throw new Error('GitHub did not return the main commit')
         await command(['fetch', 'origin', actual], folder, true, activeSignal)

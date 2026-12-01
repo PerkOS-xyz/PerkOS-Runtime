@@ -88,10 +88,20 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
 
-it.each(['matching tree', 'matching tree and a stale GitHub ref', 'different tree', 'different tree with a failing check', 'different tree after person approval'])('verifies main after a single merge with a %s', async scenario => {
+it.each([
+  'matching tree',
+  'matching tree and a stale GitHub ref',
+  'matching tree after two stale reads from both refs',
+  'matching tree with both refs still stale after all retries',
+  'different tree',
+  'different tree with a failing check',
+  'different tree after person approval',
+  'different tree with both refs still stale after all retries',
+])('verifies main after a single merge with a %s', async scenario => {
   const moved = scenario.startsWith('different tree')
   const fails = scenario === 'different tree with a failing check'
   const personApproved = scenario === 'different tree after person approval'
+  const staleReads = scenario.includes('all retries') ? Infinity : scenario.includes('two stale reads') ? 2 : 0
   const checkedBase = base
   const checkedTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   task.reviewTree = checkedTree
@@ -101,11 +111,22 @@ it.each(['matching tree', 'matching tree and a stale GitHub ref', 'different tre
     response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
   }
   const commandOnMain = `node -e "process.exit(${fails ? 1 : 0})" -- main`
+  let postMergeReads = 0
   const host = vi.fn(async (args: string[]) => {
     // Another merge lands after the last pre-merge read of main.
     if (moved && args.includes('PUT')) advance('perkos.json', JSON.stringify({ checks: [commandOnMain] }))
-    if (merged && scenario.includes('stale') && args[1]?.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: checkedBase } })
+    if (merged && args[1]?.endsWith('/git/ref/heads/main')) {
+      postMergeReads += 1
+      if (postMergeReads <= staleReads || scenario.includes('stale GitHub ref')) return JSON.stringify({ object: { sha: checkedBase } })
+    }
     return github(args)
+  })
+  const git = gitModule.git
+  vi.spyOn(gitModule, 'git').mockImplementation(async (folder, args, ...options) => {
+    const result = await git(folder, args, ...options)
+    return merged && postMergeReads <= staleReads && args[0] === 'ls-remote'
+      ? { ...result, stdout: `${checkedBase}\trefs/heads/main\n` }
+      : result
   })
   let holdingTurn = false
   const runs: { head: string; tree: string; command: string; afterMerge: boolean }[] = []
@@ -126,6 +147,9 @@ it.each(['matching tree', 'matching tree and a stale GitHub ref', 'different tre
   const main = sh(join(dir, 'origin'), 'rev-parse', 'main')
   const mainTree = sh(join(dir, 'origin'), 'rev-parse', 'main^{tree}')
   expect(main).not.toBe(head)
+  const retries = Math.min(staleReads, 3)
+  expect(postMergeReads).toBe(1 + retries)
+  expect(pauses).toEqual(Array(retries).fill(2_000))
   expect(host.mock.calls.at(-1)?.[0]).toContain('repos/a/b/git/ref/heads/main')
   expect(runs).toEqual([
     { head: checkedBase, tree: checkedTree, command: 'node -e "process.exit(0)"', afterMerge: false },
