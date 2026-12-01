@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
@@ -918,10 +918,17 @@ it('runs an update\'s npm with the cache in the work folder', async () => {
   await writeFile(join(bin, 'npm'), '#!/bin/sh\nprintf %s "$npm_config_cache"\n')
   await chmod(join(bin, 'npm'), 0o755)
   vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  vi.stubEnv('npm_config_cache', undefined)
   const storage = new WorkFolder(join(root, 'data'))
   useWorkFolderTemp(storage)
   try {
-    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, 'cache', 'npm'))
+    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, '.perkos-cache', 'npm'))
+    // npm's own default, which npm sets for any app it starts, is not the person's choice.
+    vi.stubEnv('npm_config_cache', join(homedir(), '.npm'))
+    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, '.perkos-cache', 'npm'))
+    // With a cache the person set, the work folder's is not imposed: the update's npm reads its own settings as before.
+    vi.stubEnv('npm_config_cache', join(root, 'own npm cache'))
+    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe('')
   } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
 })
 

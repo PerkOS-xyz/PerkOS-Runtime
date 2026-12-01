@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
 import { lstat, readdir, rm, stat } from 'node:fs/promises'
-import { join } from 'node:path'
-import { systemTempRoot, workTempRoot } from './run-temp'
+import { basename, join } from 'node:path'
+import { legacyWorkTempRoots, systemTempRoot, workTempRoot } from './run-temp'
+import { WORK_TMP } from './work-folder'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
 
@@ -36,8 +37,13 @@ export interface HousekeepingOptions {
   now?: () => number
   /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
-  /** The work folder's temporary folder, or undefined while it cannot be used. Everything in it is the app's or a program's it started. */
+  /**
+   * The work folder's `.perkos-tmp`, or undefined while it cannot be used. Everything in it is the app's or a
+   * program's it started; a folder by any other name is swept like the system's.
+   */
   workTemporaryFolder?: () => string | undefined
+  /** The generic `tmp` folders earlier versions made in work folders, where only the app's own `perkos-` folders are swept. */
+  legacyTemporaryFolders?: () => readonly string[]
   /** Whether any process has the folder or file open. Unknown counts as open. */
   inUse?: (path: string) => Promise<boolean>
 }
@@ -110,15 +116,19 @@ export class Housekeeping {
   }
 
   /**
-   * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's, and in the work
-   * folder's every folder and file, since builders, checks and tools write their temporary files there too.
-   * Each is a day old and open in no process.
+   * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's and in the `tmp` of
+   * earlier versions, and in the work folder's `.perkos-tmp` every folder and file, since builders, checks and
+   * tools write their temporary files there too. Each is a day old and open in no process.
    */
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const system = this.options.temporaryFolder ?? systemTempRoot()
     const work = (this.options.workTemporaryFolder ?? workTempRoot)()
-    let count = await this.sweepTemporary(system, false, now, dryRun, current)
-    if (work !== undefined && work !== system && current()) count += await this.sweepTemporary(work, true, now, dryRun, current)
+    const legacy = (this.options.legacyTemporaryFolders ?? legacyWorkTempRoots)()
+    // Only a folder named for the app is the app's alone: anywhere else other programs' files can sit beside its own.
+    const roots = new Map<string, boolean>([[system, false], ...legacy.map(root => [root, false] as const)])
+    if (work !== undefined) roots.set(work, basename(work) === WORK_TMP && work !== system)
+    let count = 0
+    for (const [root, everything] of roots) if (current()) count += await this.sweepTemporary(root, everything, now, dryRun, current)
     return count
   }
 

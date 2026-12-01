@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
@@ -15,14 +15,14 @@ import type { WorkFolder } from './work-folder'
 
 let workFolder: WorkFolder | undefined
 
-/** Put the app's temporary folders in this work folder's `tmp` from now on. */
+/** Put the app's temporary folders in this work folder's `.perkos-tmp` from now on. */
 export function useWorkFolderTemp(folder: WorkFolder): void { workFolder = folder }
 
 /** Stop using this work folder, if it is still the one in use. */
 export function releaseWorkFolderTemp(folder: WorkFolder): void { if (workFolder === folder) workFolder = undefined }
 
 /**
- * Where work makes a temporary folder: the work folder's `tmp`. Before the work service starts, and in tests
+ * Where work makes a temporary folder: the work folder's `.perkos-tmp`. Before the work service starts, and in tests
  * without one, the system's temporary folder.
  * @throws WorkFolderUnavailable while the work folder's disk is missing: the work that asked waits for it, and
  * no folder is made where the disk was mounted.
@@ -31,7 +31,7 @@ export function tempRoot(): string {
   return workFolder?.workTmp() ?? tmpdir()
 }
 
-/** The work folder's `tmp` while it can be used; undefined before the work service starts or while its disk is missing. */
+/** The work folder's `.perkos-tmp` while it can be used; undefined before the work service starts or while its disk is missing. */
 export function workTempRoot(): string | undefined {
   try { return workFolder?.workTmp() }
   catch { /* Silent: An unavailable work folder leaves the inherited temporary folder in place. */ return undefined }
@@ -45,6 +45,14 @@ export function tempRootOrSystem(): string {
 /** The system's temporary folder: only to sweep what earlier versions of the app left there. */
 export function systemTempRoot(): string {
   return tmpdir()
+}
+
+/**
+ * The `tmp` folders earlier versions made in the work folders. They can be the person's or another program's,
+ * so only the app's own `perkos-` leftovers are swept there.
+ */
+export function legacyWorkTempRoots(): string[] {
+  return workFolder?.legacyTmpFolders ?? []
 }
 
 /** Every folder the app's temporary folders can be in: the system's, for leftovers of earlier versions, and the work folder's. */
@@ -92,14 +100,26 @@ export async function makeTempOnDiskOf(path: string, prefix: string): Promise<st
   return mkdtemp(join(tmpdir(), prefix))
 }
 
-/** What TMPDIR, TMP and TEMP say to a program the app starts: the work folder's `tmp`, or nothing to keep its own. */
+/** What TMPDIR, TMP and TEMP say to a program the app starts: the work folder's `.perkos-tmp`, or nothing to keep its own. */
 export function tempEnvironment(): Record<string, string> {
   const work = workTempRoot()
   return work === undefined ? {} : { TMPDIR: work, TMP: work, TEMP: work }
 }
 
-/** The npm cache for installs the app runs: in the work folder, or nothing to keep npm's own while that cannot be used. */
-export function npmCacheEnvironment(): Record<string, string> {
+/** npm's own default cache, which npm also puts in `npm_config_cache` for every script it runs. */
+function npmDefaultCache(): string {
+  return process.platform === 'win32' ? join(process.env['LOCALAPPDATA'] ?? homedir(), 'npm-cache') : join(homedir(), '.npm')
+}
+
+/**
+ * The npm cache for installs the app runs: in the work folder, or nothing to keep npm's own while that cannot be
+ * used. A cache the person set in the environment is kept; npm's default, which npm sets for any app it starts,
+ * is not a choice of the person's.
+ * @param source - the environment the install inherits.
+ */
+export function npmCacheEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const own = Object.entries(source).find(([name, value]) => name.toLowerCase() === 'npm_config_cache' && value)?.[1]
+  if (own !== undefined && own !== npmDefaultCache()) return {}
   try {
     const cache = workFolder?.workCache('npm')
     return cache === undefined ? {} : { npm_config_cache: cache }

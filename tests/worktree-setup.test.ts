@@ -129,12 +129,29 @@ it('installs with the npm cache in the work folder', async () => {
   mkdirSync(data)
   const storage = new WorkFolder(data)
   useWorkFolderTemp(storage)
+  vi.stubEnv('npm_config_cache', undefined)
   try {
     config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
     await run()
-    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(join(realpathSync(dir), 'cache', 'npm'))
-    expect(existsSync(join(realpathSync(dir), 'cache', 'npm'))).toBe(true)
-  } finally { releaseWorkFolderTemp(storage) }
+    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(join(realpathSync(dir), '.perkos-cache', 'npm'))
+    expect(existsSync(join(realpathSync(dir), '.perkos-cache', 'npm'))).toBe(true)
+    // No generic `cache` folder is made in the work folder: it could be the person's or another program's.
+    expect(existsSync(join(realpathSync(dir), 'cache'))).toBe(false)
+  } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
+})
+
+it('keeps the npm cache the person set', async () => {
+  const data = join(dir, 'data')
+  mkdirSync(data)
+  const storage = new WorkFolder(data)
+  useWorkFolderTemp(storage)
+  const own = join(dir, 'own npm cache')
+  vi.stubEnv('npm_config_cache', own)
+  try {
+    config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
+    await run()
+    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(own)
+  } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
 })
 
 it('falls back to the project config', async () => {

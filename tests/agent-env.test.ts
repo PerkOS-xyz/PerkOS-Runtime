@@ -286,7 +286,7 @@ it('starts builders, checks and git with TMPDIR, TMP and TEMP in the work folder
     return lines[0] as Record<string, string>
   }
   try {
-    const temp = join(chosen, 'tmp')
+    const temp = join(chosen, '.perkos-tmp')
     const seen = await builder()
     expect(seen).toMatchObject({ tmpdir: temp, tmp: temp, temp })
     expect(dirname(seen['gh']!)).toBe(temp)

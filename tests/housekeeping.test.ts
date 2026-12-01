@@ -109,7 +109,7 @@ describe('housekeeping', () => {
   })
 
   it('also sweeps everything old and closed in the work folder\'s temporary folder', async () => {
-    const work = join(dir, 'work-tmp')
+    const work = join(dir, '.perkos-tmp')
     mkdirSync(work)
     mkdirSync(join(work, 'vitest-old'))
     writeFileSync(join(work, 'npm-old.log'), 'x')
@@ -128,6 +128,31 @@ describe('housekeeping', () => {
     expect(existsSync(join(work, 'fresh'))).toBe(true)
     // In the system's temporary folder only the app's own folders go.
     expect(existsSync(join(temp, 'unrelated'))).toBe(true)
+  })
+
+  it('never sweeps another program\'s files in a generic tmp folder, only the app\'s own old leftovers', async () => {
+    // A work folder like ~/Library/Application Support: its `tmp` was made by earlier versions or belongs to another program.
+    const support = join(dir, 'Application Support')
+    const generic = join(support, 'tmp')
+    mkdirSync(generic, { recursive: true })
+    mkdirSync(join(generic, 'other-program-cache'))
+    writeFileSync(join(generic, 'other-program.lock'), 'x')
+    mkdirSync(join(generic, 'perkos-review-old'))
+    for (const name of ['other-program-cache', 'other-program.lock', 'perkos-review-old']) age(join(generic, name), 9)
+    // Even given as the work folder's temporary folder, a folder not named for the app is swept only for the app's own.
+    for (const over of [{ legacyTemporaryFolders: () => [generic] }, { workTemporaryFolder: () => generic }]) {
+      const state = { now: Date.now() }
+      const { housekeeping } = make(over, state)
+      await housekeeping.run()
+      state.now += DAY + 1
+      await housekeeping.run()
+      expect(existsSync(join(generic, 'other-program-cache'))).toBe(true)
+      expect(existsSync(join(generic, 'other-program.lock'))).toBe(true)
+      expect(existsSync(join(generic, 'perkos-review-old'))).toBe(false)
+      mkdirSync(join(generic, 'perkos-review-old'))
+      age(join(generic, 'perkos-review-old'), 9)
+      rmSync(join(data, 'housekeeping.json'), { force: true })
+    }
   })
 
   it('leaves the work folder\'s temporary folder alone while its disk is missing', async () => {
