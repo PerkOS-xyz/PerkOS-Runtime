@@ -146,6 +146,7 @@ it('reports builder capacity using executing builds while queued work waits', ()
 
 it('counts executing reviews once even while their dispatch is finishing', () => {
   const work: Work = Object.assign(Object.create(Work.prototype), {
+    accessChecks: new Map(),
     reviewing: new Set(['task-review', 'still-preparing']),
     runs: new Map([
       ['review-record', { review: true, state: { state: 'working' } }],

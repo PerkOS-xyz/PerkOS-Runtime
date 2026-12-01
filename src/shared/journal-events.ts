@@ -94,6 +94,8 @@ export const journalEvents = {
   'merge.turn_store_failed': ['operation', 'error'],
   'node.check-failed': ['reason'],
   'node.closed': ['peerNodeId', 'why'],
+  'node.encryption_key_changed': ['nodeId', 'oldFingerprint', 'newFingerprint'],
+  'node.encryption_key_refused': ['nodeId', 'fingerprint', 'reason'],
   'node.key_created': ['fingerprint'],
   'node.key_learned': ['fingerprint'],
   'node.key_mismatch': ['fingerprint'],
