@@ -1112,6 +1112,7 @@ it('explains Ask first and Full access in This computer settings', async () => {
   await SettingsView.withImplementation(RealSettingsView, async () => {
     await start()
     window.perkos.nodes.builderLimit = async () => 'auto'
+    window.perkos.nodes.workFolder = async () => ({ path: '/data', defaultPath: '/data', available: true, disks: [] })
     window.perkos.router = { takes: async () => true }
     await act(async () => go('settings'))
     const sections = container.querySelector('nav[aria-label="Settings sections"]')
