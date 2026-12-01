@@ -142,6 +142,18 @@ it.skipIf(process.platform === 'win32')('stops waiting for an npm that does not 
   } finally { vi.useRealTimers() }
 })
 
+it('caps the whole npm lookup, finding npm on the PATH included', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  // A PATH folder on a network disk that never answers.
+  const find = vi.spyOn(npmProbe, 'find').mockImplementation(() => new Promise(() => {}))
+  try {
+    const answer = npmProbe.read(root, { PATH: '/Volumes/Gone/bin' })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(await answer).toBeUndefined()
+    expect(find).toHaveBeenCalledOnce()
+  } finally { vi.restoreAllMocks(); vi.useRealTimers() }
+})
+
 it('refuses work folder changes from a linked computer, phone, or coordinator', () => {
   const ctx = new Context()
   const pickFolder = vi.fn(async () => root)

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
-import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs'
-import { lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
+import { constants, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { access, lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
@@ -149,51 +149,58 @@ function isInside(path: string, root: string): boolean {
   return fromRoot === '' || (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep))
 }
 
-function runnable(path: string, windows: boolean): boolean {
+async function runnable(path: string, windows: boolean): Promise<boolean> {
   try {
-    if (!statSync(path).isFile()) return false
-    if (!windows) accessSync(path, constants.X_OK)
+    if (!(await stat(path)).isFile()) return false
+    if (!windows) await access(path, constants.X_OK)
     return true
   } catch { /* Silent: A missing or unusable program is looked for in the next folder. */ return false }
 }
 
-/**
- * The npm to ask, and the PATH to give it: only absolute PATH folders outside `cwd`, so a project's own `npm`,
- * `node` or `npm.cmd` is never run. On Windows npm's script is run by the `node.exe` beside it, without cmd.exe.
- */
-function npmProgram(cwd: string, env: NodeJS.ProcessEnv): { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined {
-  const windows = process.platform === 'win32'
-  const pathName = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH'
-  const folders = (env[pathName] ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !isInside(resolve(folder), resolve(cwd)))
-  const safe: NodeJS.ProcessEnv = { ...env, [pathName]: folders.join(delimiter), ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) }
-  for (const folder of folders) {
-    if (windows) {
-      const node = join(folder, 'node.exe'), cli = join(folder, 'node_modules', 'npm', 'bin', 'npm-cli.js')
-      if (runnable(node, true) && runnable(cli, true)) return { file: node, args: [cli], env: safe }
-    } else if (runnable(join(folder, 'npm'), false)) return { file: join(folder, 'npm'), args: [], env: safe }
-  }
-  return undefined
-}
+/** How `npm config get cache` is run: a program, its arguments, and the environment it gets. */
+interface NpmProgram { file: string; args: string[]; env: NodeJS.ProcessEnv }
 
-/** Asks npm where its cache is. A seam for tests that must not wait on the real npm. */
+/** Asks npm where its cache is. Seams for tests that must not wait on the real npm or the real PATH. */
 export const npmProbe = {
   /**
-   * `npm config get cache` in `cwd`, without a shell; undefined when npm cannot be found or does not answer in time.
+   * The npm to ask, and the PATH to give it: only absolute PATH folders outside `cwd`, so a project's own `npm`,
+   * `node` or `npm.cmd` is never run. On Windows npm's script is run by the `node.exe` beside it, without cmd.exe.
+   * The search never blocks the app: a PATH folder on a dead network disk only delays this answer.
+   */
+  async find(cwd: string, env: NodeJS.ProcessEnv): Promise<NpmProgram | undefined> {
+    const windows = process.platform === 'win32'
+    const pathName = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH'
+    const folders = (env[pathName] ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !isInside(resolve(folder), resolve(cwd)))
+    const safe: NodeJS.ProcessEnv = { ...env, [pathName]: folders.join(delimiter), ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) }
+    for (const folder of folders) {
+      if (windows) {
+        const node = join(folder, 'node.exe'), cli = join(folder, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+        if (await runnable(node, true) && await runnable(cli, true)) return { file: node, args: [cli], env: safe }
+      } else if (await runnable(join(folder, 'npm'), false)) return { file: join(folder, 'npm'), args: [], env: safe }
+    }
+    return undefined
+  },
+
+  /**
+   * `npm config get cache` in `cwd`, without a shell; undefined when npm cannot be found or does not answer in
+   * time. The time limit covers finding npm too.
    * @param env - an environment already without the app's secrets.
    */
   read(cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-    const program = npmProgram(cwd, env)
-    if (program === undefined) return Promise.resolve(undefined)
     return new Promise(done => {
       let settled = false
+      let child: ReturnType<typeof execFile> | undefined
       const finish = (path: string | undefined) => { if (!settled) { settled = true; clearTimeout(timer); done(path) } }
-      const child = execFile(program.file, [...program.args, 'config', 'get', 'cache'], { cwd, env: program.env, windowsHide: true }, (error, stdout) => {
-        // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
-        const path = error === null ? String(stdout).trim() : ''
-        finish(path === '' ? undefined : path)
-      })
-      // A stuck npm, or a child holding its pipes open, never holds the install up beyond this.
-      const timer = setTimeout(() => { child.kill('SIGKILL'); finish(undefined) }, NPM_CACHE_READ_MS)
+      // A slow PATH folder, a stuck npm, or a child holding its pipes open never holds the install up beyond this.
+      const timer = setTimeout(() => { child?.kill('SIGKILL'); finish(undefined) }, NPM_CACHE_READ_MS)
+      npmProbe.find(cwd, env).then(program => {
+        if (settled || program === undefined) return finish(undefined)
+        child = execFile(program.file, [...program.args, 'config', 'get', 'cache'], { cwd, env: program.env, windowsHide: true }, (error, stdout) => {
+          // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
+          const path = error === null ? String(stdout).trim() : ''
+          finish(path === '' ? undefined : path)
+        })
+      }, () => finish(undefined)) // Silent: npm that cannot be found keeps its own cache.
     })
   },
 }
