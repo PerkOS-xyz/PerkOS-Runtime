@@ -155,7 +155,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -243,7 +243,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
-  'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
+  'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
@@ -2030,6 +2030,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
       body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
     }),
+    'knowledge.privacy': () => ctx.knowledge.privacy(),
+    // Window only (see `WINDOW_ONLY`): a label says where this computer's notes may go, so only the person at it sets one.
+    'knowledge.setPrivacy': (target, label) => {
+      const kind = field(target, 'kind')
+      if (kind !== 'scope' && kind !== 'note') throw new Error('Choose a knowledge scope or note.')
+      return ctx.knowledge.setPrivacy({ kind, id: text(field(target, 'id'), kind) }, label)
+    },
     'knowledge.accept': (scopeId, noteId, revision) => {
       if (!host.local || host.peer !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.knowledge.accept(text(scopeId, 'scope'), text(noteId, 'note'), text(revision, 'revision'))

@@ -90,6 +90,8 @@ export interface HousekeepingOptions {
 /** What giving the database's free pages back did: see `OpLog.reclaim`. */
 export interface ReclaimOutcome {
   vacuumMs?: number
+  /** How much smaller the database file and its write-ahead log are after the checkpoint that ends the pass. */
+  freedBytes?: number
   skippedBytes?: number
   limitBytes?: number
   freeBytes?: number
@@ -311,8 +313,8 @@ export class Housekeeping {
     }
     log('housekeeping.vacuumed', outcome.skippedBytes !== undefined
       ? `Weekly database upkeep kept the ${megabytes(outcome.skippedBytes)} MB database file as it is: rewriting it would take too long; SQLite reuses its free space`
-      : outcome.vacuumMs !== undefined ? `Weekly database upkeep rewrote the database file in ${outcome.vacuumMs} ms to give its free space back to the disk`
-        : `Weekly database upkeep gave the database's free pages back to the disk in ${durationMs} ms`, data)
+      : outcome.vacuumMs !== undefined ? `Weekly database upkeep rewrote the database file in ${outcome.vacuumMs} ms and gave ${megabytes(outcome.freedBytes ?? 0)} MB back to the disk`
+        : `Weekly database upkeep gave ${megabytes(outcome.freedBytes ?? 0)} MB of free pages back to the disk in ${durationMs} ms`, data)
     if (outcome.skippedBytes === undefined) this.options.diskChanged?.()
     return { lastVacuumAt: now, lastVacuumAttemptAt: now }
   }

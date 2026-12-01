@@ -322,17 +322,28 @@ describe('the database', () => {
       .toEqual({ skippedBytes: size, freeBytes: size - 1, neededBytes: size, tempFolder })
     expect(await writer.reclaim(room(roomy, undefined))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: size, tempFolder })
     expect(pragma('auto_vacuum')).toBe(0)
-    // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
+    // Nor when the computer got busy during those checks: the rewrite would hold the app up.
+    let checks = 0
+    expect(await writer.reclaim({ idle: () => checks++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // The one-time rewrite leaves the live connection's temporary storage in memory.
     expect(pragma('temp_store')).toBe(2)
-    expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
+    // The rewrite goes through the write-ahead log; a checkpoint then shrinks the file and empties the log.
+    const rewritten = await writer.reclaim()
+    expect(rewritten).toEqual({ vacuumMs: expect.any(Number), freedBytes: expect.any(Number) })
+    expect(rewritten.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('temp_store')).toBe(2)
     expect(pragma('auto_vacuum')).toBe(2)
     expect(pragma('freelist_count')).toBe(0)
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    // Giving pages back in steps rewrites nothing, so it needs no free space.
-    expect(await writer.reclaim({ diskSpace: () => undefined })).toEqual({})
+    // Giving pages back in steps rewrites nothing, so it needs no free space; the checkpoint shrinks the file.
+    const stepped = await writer.reclaim({ diskSpace: () => undefined })
+    expect(stepped).toEqual({ freedBytes: expect.any(Number) })
+    expect(stepped.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
   })

@@ -18,7 +18,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, statfsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
-import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { nextOwnerCounter, staleTaskWrite, TASK_LEASE } from '../../shared/routing'
@@ -102,6 +102,18 @@ function diskSpace(folder: string): DiskSpace | undefined {
     // Silent: unknown free space skips the rewrite, which is what the caller is told.
     return undefined
   }
+}
+
+/** Bytes the database file and its write-ahead log take on disk; a missing log counts as empty. */
+function fileBytes(file: string): number {
+  return [file, `${file}-wal`].reduce((sum, path) => {
+    try {
+      return sum + statSync(path).size
+    } catch {
+      // Silent: the log is absent after a clean close.
+      return sum
+    }
+  }, 0)
 }
 
 /**
@@ -879,20 +891,28 @@ export class OpLog {
     rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number
     diskSpace?: (folder: string) => DiskSpace | undefined; tempFolder?: string
   } = {}): Promise<{
-    vacuumMs?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; neededBytes?: number; tempFolder?: string; stopped?: true
+    vacuumMs?: number; freedBytes?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; neededBytes?: number
+    tempFolder?: string; stopped?: true
   }> {
     const rest = options.rest ?? pause
     const idle = options.idle ?? (() => true)
     if (!idle()) return { stopped: true }
     const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
+    const file = this.database.location() || undefined
+    const before = file === undefined ? 0 : fileBytes(file)
+    // In WAL mode the file only shrinks once a checkpoint copies the log back and truncates both.
+    const giveBack = <T extends object>(outcome: T): T & { freedBytes?: number } => {
+      this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      return file === undefined ? outcome : { ...outcome, freedBytes: Math.max(0, before - fileBytes(file)) }
+    }
     if (pragma('auto_vacuum') !== 2) {
+      if (file === undefined) return {}
       const bytes = pragma('page_count') * pragma('page_size')
       const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
       if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
       const space = options.diskSpace ?? diskSpace
       // Beside the file the rewrite needs room for a copy of it and for the write-ahead log that grows as it copies.
-      const file = this.database.location()
-      const disk = file === null ? undefined : space(dirname(file))
+      const disk = space(dirname(file))
       const neededBytes = 2 * bytes + Math.max(VACUUM_MARGIN_BYTES, Math.ceil((disk?.totalBytes ?? 0) * VACUUM_MARGIN_SHARE))
       if (disk === undefined || disk.freeBytes < neededBytes) return { skippedBytes: bytes, freeBytes: disk?.freeBytes ?? 0, neededBytes }
       // With temp_store = FILE the temporary copy goes to SQLite's temporary folder, which can be another disk.
@@ -901,16 +921,17 @@ export class OpLog {
       if (tempFolder === undefined || temp === undefined || temp.freeBytes < bytes) {
         return { skippedBytes: bytes, freeBytes: temp?.freeBytes ?? 0, neededBytes: bytes, ...(tempFolder === undefined ? {} : { tempFolder }) }
       }
-      const store = pragma('temp_store')
+      // The rewrite holds the main thread, up to the busy timeout while another connection writes: ask once more.
+      if (!idle()) return { stopped: true }
+      // Changing temp_store drops the connection's temporary tables, including the knowledge search index.
       const started = performance.now()
-      this.database.exec('PRAGMA temp_store = FILE')
-      try {
-        this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
-        this.database.exec('VACUUM')
-      } finally {
-        this.database.exec(`PRAGMA temp_store = ${Number.isInteger(store) ? store : 0}`)
+      {
+        using rewrite = new DatabaseSync(file, { timeout: pragma('busy_timeout') })
+        rewrite.exec('PRAGMA temp_store = FILE; PRAGMA auto_vacuum = INCREMENTAL; VACUUM')
       }
-      return { vacuumMs: Math.round(performance.now() - started) }
+      // Read the rewritten header so the live connection sees the new auto_vacuum mode.
+      pragma('main.schema_version')
+      return giveBack({ vacuumMs: Math.round(performance.now() - started) })
     }
     let left = pragma('freelist_count')
     while (left > 0) {
@@ -919,9 +940,9 @@ export class OpLog {
       if (after >= left) break
       left = after
       await rest()
-      if (!idle()) return after > 0 ? { stopped: true } : {}
+      if (!idle()) return giveBack(after > 0 ? { stopped: true as const } : {})
     }
-    return {}
+    return giveBack({})
   }
 
   /**
@@ -1480,12 +1501,15 @@ export class Oplog extends Service {
     }, dryRun, { idle })
     if (!dryRun && moved > 0) {
       try {
-        const { vacuumMs, skippedBytes, limitBytes, freeBytes, neededBytes, tempFolder } = await this.log.reclaim({ idle })
+        const { vacuumMs, freedBytes, skippedBytes, limitBytes, freeBytes, neededBytes, tempFolder } = await this.log.reclaim({ idle })
+        const mb = (bytes: number): number => Math.round(bytes / 1024 / 1024)
         if (vacuumMs !== undefined) {
-          this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
+          this.ctx.get('log')?.write('info', 'oplog.vacuumed', {
+            msg: `Gave ${mb(freedBytes ?? 0)} MB of compacted changes back to the disk in ${vacuumMs} ms`,
+            data: { durationMs: vacuumMs, ...(freedBytes === undefined ? {} : { freedBytes }) },
+          })
         }
         if (skippedBytes !== undefined) {
-          const mb = (bytes: number): number => Math.round(bytes / 1024 / 1024)
           this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', limitBytes !== undefined ? {
             msg: `Kept the database file as it is: at ${mb(skippedBytes)} MB, rewriting it would take too long; SQLite reuses the freed space`,
             data: { bytes: skippedBytes, limitBytes },

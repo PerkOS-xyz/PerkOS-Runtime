@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { WebSocket } from 'ws'
 import type { CoreEvent } from '../shared/contract'
-import { linkedTimeout } from '../shared/linked-timeout'
+import { linkedTimeout, waitsForLinkReach } from '../shared/linked-timeout'
 
 type Milestone = Extract<CoreEvent, { type: 'task/milestone' }>
 const PAIR = 'Pair first using the invitation prompt from Settings → Devices.'
@@ -17,7 +17,7 @@ export class Coordinator {
   private retry?: NodeJS.Timeout
   private delay = 500
   private unauthorized = false
-  private pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
+  private pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; reachProgress?: () => void }>()
   private events: Milestone[] = []
   private listeners = new Set<() => void>()
   private reset = 0
@@ -92,6 +92,7 @@ export class Coordinator {
           if (this.events.length > 4000) { this.events.shift(); this.reset++ }
           for (const listener of this.listeners) listener()
         }
+        if (typeof msg.reachWaiting === 'number') this.pending.get(msg.reachWaiting)?.reachProgress?.()
         if (typeof msg.id === 'number') {
           const p = this.pending.get(msg.id)
           this.pending.delete(msg.id)
@@ -118,6 +119,7 @@ export class Coordinator {
     this.unauthorized = false
     await this.connect()
     let computer = method === 'nodes.call' && typeof args[0] === 'string' ? args[0] : undefined
+    const reachProgress = computer !== undefined && waitsForLinkReach(args[1])
     const id = ++this.id
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -126,8 +128,12 @@ export class Coordinator {
           ? 'PerkOS did not answer in time. The request may still have been applied. Read the board before retrying.'
           : linkedTimeout(computer)))
       }, timeoutMs)
-      this.pending.set(id, { resolve: value => { clearTimeout(timer); resolve(value as T) }, reject: error => { clearTimeout(timer); reject(error) } })
-      this.socket!.send(JSON.stringify({ id, method, args }))
+      this.pending.set(id, {
+        resolve: value => { clearTimeout(timer); resolve(value as T) },
+        reject: error => { clearTimeout(timer); reject(error) },
+        reachProgress: reachProgress ? () => { timer.refresh() } : undefined,
+      })
+      this.socket!.send(JSON.stringify({ id, method, args, reachProgress: reachProgress || undefined }))
       if (computer !== undefined) {
         void this.call<Array<{ id: string; name: string }>>('nodes.list').then(nodes => {
           computer = nodes.find(node => node.id === args[0])?.name ?? computer

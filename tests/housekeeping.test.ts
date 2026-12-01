@@ -106,7 +106,7 @@ describe('housekeeping', () => {
   it('gives free database pages back weekly after the compaction, also when nothing moved, never on a first or manual run', async () => {
     const order: string[] = []
     const compact = vi.fn(async () => { order.push('compact'); return 0 })
-    const reclaim = vi.fn(async (current: () => boolean) => { order.push(current() ? 'reclaim' : 'reclaim while busy'); return { vacuumMs: 5 } })
+    const reclaim = vi.fn(async (current: () => boolean) => { order.push(current() ? 'reclaim' : 'reclaim while busy'); return { vacuumMs: 5, freedBytes: 3 * 1024 * 1024 } })
     const diskChanged = vi.fn()
     const { housekeeping, log, state } = make({ compact, reclaim, diskChanged, repos: () => [] })
     const report = join(data, 'housekeeping.json')
@@ -116,7 +116,7 @@ describe('housekeeping', () => {
     state.now += DAY + 1
     expect(await housekeeping.run()).toMatchObject({ dryRun: false, compactedChanges: 0 })
     expect(order).toEqual(['compact', 'compact', 'reclaim'])
-    expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('rewrote the database file in 5 ms'), expect.objectContaining({ vacuumMs: 5, durationMs: expect.any(Number) }))
+    expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('rewrote the database file in 5 ms and gave 3 MB back'), expect.objectContaining({ vacuumMs: 5, freedBytes: 3 * 1024 * 1024, durationMs: expect.any(Number) }))
     expect(diskChanged).toHaveBeenCalledTimes(1)
     const vacuumedAt = state.now
     expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ lastVacuumAt: vacuumedAt, lastVacuumAttemptAt: vacuumedAt, lastAt: vacuumedAt })
