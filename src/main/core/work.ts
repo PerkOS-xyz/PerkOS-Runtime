@@ -69,7 +69,7 @@ import { wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
-import { projectWorktreeRoots, taskWorktreePaths } from './git'
+import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { isShotManifestPath, MAX_SHOTS, SHOT_MANIFEST_DIR } from './proof-manifest'
@@ -6751,11 +6751,16 @@ export class Work extends Service {
       const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id, this.workFolder).includes(latest.worktree) && !existsSync(latest.worktree)
       if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
       const recovering = latest.worktree === undefined && latest.route?.last.at(-1)?.rule === EXPIRED_TASK_LEASE_RULE
-      const { worktreePath: worktree, branch, startCommit, retained } = await worktreeAdd({
+      const { worktreePath: worktree, branch, startCommit, retained, moved } = await worktreeAdd({
         repoPath: folder, dataDir: this.dataDir, workFolder: this.workFolder, projectId, taskId: id, shortId: id.slice(0, 8), name: latest.name, branch: latest.branch,
-        ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base,
+        ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base, restart: signal,
         ...(recovering ? { recover: signal } : {}),
       })
+      // The old folder is gone once Git moved it: record the new one even if the run stopped or the task changed meanwhile.
+      if (moved) {
+        const still = this.ctx.projects.task(id)
+        if (still && this.ctx.projects.owns(still)) this.ctx.projects.record(id, { worktree })
+      }
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
         ? await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined, diffStart: startCommit }, worktree)
@@ -6953,7 +6958,7 @@ export class Work extends Service {
     previous?.stop.abort()
     const stop = new AbortController()
     this.accessChecks.set(id, { stop, ...(project && { project }) })
-    void runAgentAccess(project, join(this.dataDir, 'access-checks'), stop.signal, async (prompt, workspace, signal, onTool) => {
+    void Promise.resolve().then(() => runAgentAccess(project, prepareAgentWorkspace(this.dataDir, 'access-checks', this.workFolder), stop.signal, async (prompt, workspace, signal, onTool) => {
       const journal = new RunJournal(this.ctx, 'build', { agentId: id })
       try {
         // Agent management can be delegated without granting execution of arbitrary instructions.
@@ -6962,7 +6967,7 @@ export class Work extends Service {
       } finally {
         journal.finish(signal)
       }
-    }).then(result => {
+    })).then(result => {
       if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, result)
     }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
     }).finally(() => {

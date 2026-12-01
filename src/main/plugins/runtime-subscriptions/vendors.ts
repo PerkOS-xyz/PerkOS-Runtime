@@ -14,6 +14,7 @@ import type { RuntimeChunk } from '../../core/runtime'
 import { describeTool, shortOutput } from '../../engine/tools'
 import { RECONNECT_LINE } from '../../../shared/runtime-exits'
 import { runCli } from '../../core/cli'
+import { folderContains } from '../../core/git'
 
 export interface Account {
   signedIn: boolean
@@ -34,6 +35,8 @@ export interface ChatInput {
   model: string
   effort?: string
   cwd: string
+  /** Both the configured and canonical paths to the app's private data. */
+  protectedData?: readonly string[]
 }
 
 /** One turn of the vendor's own agent, working in a folder with its tools. */
@@ -403,8 +406,9 @@ export function allowList(allow: readonly string[] = []): string[] {
  * @param approvals - the host's MCP endpoint, when a person can answer.
  * @returns the extra CLI arguments.
  */
-export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['approvals'], allow: readonly string[] = []): string[] {
-  if (access === 'full') return ['--permission-mode', 'bypassPermissions']
+export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['approvals'], allow: readonly string[] = [], protection: ClaudeDataPermissions = {}): string[] {
+  const settingsArgs = (permissions: object) => ['--settings', JSON.stringify({ permissions: { ...permissions, ...protection } })]
+  if (access === 'full') return ['--permission-mode', 'bypassPermissions', ...(Object.keys(protection).length ? settingsArgs({}) : [])]
   if (approvals !== undefined) {
     // The host matches every tool on `CLAUDE_ASK_TOOLS` and asks the person
     // for anything else. `ask: CLAUDE_ASK_FROM_HOST` wins over `allow`, so
@@ -412,17 +416,43 @@ export function claudePermissionArgs(access: AccessMode, approvals: AgentInput['
     // `allow` and run free.
     // Neither endpoint's token is written here: arguments show in the computer's process list. The CLI reads
     // them from its environment, where the host puts them for this one turn.
-    const settings = { permissions: { allow: [...CLAUDE_SAFE_ALLOW, ...(approvals.github ? ['mcp__perkos_github__github_status', 'mcp__perkos_github__pr_status', 'mcp__perkos_github__pr_threads'] : [])], ask: CLAUDE_ASK_FROM_HOST as unknown as string[] } }
+    const permissions = { allow: [...CLAUDE_SAFE_ALLOW, ...(approvals.github ? ['mcp__perkos_github__github_status', 'mcp__perkos_github__pr_status', 'mcp__perkos_github__pr_threads'] : [])], ask: CLAUDE_ASK_FROM_HOST }
     const mcp = { mcpServers: { ...(approvals.github ? { perkos_github: { type: 'http', url: approvals.github.url, headers: { authorization: 'Bearer ${PERKOS_GITHUB_MCP_BEARER}' } } } : {}), perkos: { type: 'http', url: approvals.url, headers: { authorization: 'Bearer ${PERKOS_APPROVAL_MCP_BEARER}' } } } }
     return [
       '--permission-mode', 'default',
-      '--settings', JSON.stringify(settings),
+      ...settingsArgs(permissions),
       '--mcp-config', JSON.stringify(mcp),
       '--permission-prompt-tool', approvals.toolName,
     ]
   }
   // dontAsk refuses every tool not allowed beforehand; --allowedTools splits on spaces and breaks "Bash(npm test:*)".
-  return ['--permission-mode', 'dontAsk', '--settings', JSON.stringify({ permissions: { allow: allowList(allow) } })]
+  return ['--permission-mode', 'dontAsk', ...settingsArgs({ allow: allowList(allow) })]
+}
+
+type ClaudeDataPermissions = { deny?: string[]; blockReadsOutsideWorkingDirectories?: true; blockWritesOutsideWorkingDirectories?: true }
+
+function claudeDataPermissions(input: Pick<ChatInput, 'protectedData' | 'cwd'>): ClaudeDataPermissions {
+  if (!input.protectedData) return {}
+  const cwd = canonicalFolder(input.cwd)
+  // Claude's absolute deny cannot reopen a descendant. Scope file tools to the retained legacy checkout instead.
+  if (input.protectedData.some(path => relative(path, cwd) !== '' && folderContains(path, cwd))) {
+    return { blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true }
+  }
+  const deny = input.protectedData.flatMap(path => {
+    const absolute = process.platform === 'win32' ? path.replaceAll('\\', '/').replace(/^([A-Z]):/i, (_, drive: string) => `/${drive.toLowerCase()}`) : path
+    const pattern = '/' + absolute.replace(/[\\*?\[\]]/g, '\\$&')
+    return ['Read', 'Edit'].flatMap(tool => [`${tool}(${pattern})`, `${tool}(${pattern}/**)`])
+  })
+  return { deny }
+}
+
+function canonicalFolder(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    // Silent: The absolute path is the available spelling when the workspace cannot be resolved on disk.
+    return resolve(path)
+  }
 }
 
 /** Whether a switch of the environment is on: set, and not to a word for off. */
@@ -501,7 +531,7 @@ export const CLAUDE_CODE: Vendor = {
     stdin: prompt,
   }),
   // Claude Code as the coding agent it is, in the folder: its own system prompt with the agent's added.
-  agent: ({ system, prompt, model, access, approvals, allow, effort }) => ({
+  agent: ({ system, prompt, model, access, approvals, allow, effort, protectedData, cwd }) => ({
     args: [
       '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
       '--strict-mcp-config', '--no-session-persistence',
@@ -510,7 +540,7 @@ export const CLAUDE_CODE: Vendor = {
       `--append-system-prompt=${system}`,
       ...(model === '' ? [] : ['--model', model]),
       ...(effort ? ['--effort', effort] : []),
-      ...claudePermissionArgs(access, approvals, allow),
+      ...claudePermissionArgs(access, approvals, allow, claudeDataPermissions({ protectedData, cwd })),
     ],
     stdin: prompt,
   }),
@@ -535,6 +565,30 @@ const CODEX_FEATURE_FLAGS: string[] = [
   '-c', 'features.remote_plugin=false',
   '-c', 'features.skill_mcp_dependency_install=false',
 ]
+
+function codexDataArgs(cwd: string, protectedData: readonly string[], access: 'read-only' | 'ask' | 'full'): string[] {
+  const workspace = canonicalFolder(cwd)
+  const filesystem = Object.fromEntries(protectedData.map(path => [path, 'deny']))
+  if (access === 'full') filesystem[':root'] = 'write'
+  // The host always sets TMPDIR to a per-turn folder in cwd for Ask first. Retain that grant only.
+  if (access === 'ask') filesystem[':slash_tmp'] = 'read'
+  // A legacy checkout may stay in the data folder while it has unsaved work. Reopen only its subtree.
+  if (protectedData.some(path => relative(path, workspace) !== '' && folderContains(path, workspace))) {
+    filesystem[workspace] = access === 'read-only' ? 'read' : 'write'
+  }
+  // A scoped dot rule makes Codex treat directory names containing glob characters as literal paths.
+  const rules = Object.entries(filesystem).map(([path, mode]) => {
+    const value = JSON.stringify(mode)
+    return `${JSON.stringify(path)} = ${path.startsWith(':') ? value : `{ "." = ${value} }`}`
+  })
+  return [
+    '-c', 'default_permissions="perkos-data"',
+    ...(access === 'full' ? [] : ['-c', `permissions.perkos-data.extends="${access === 'ask' ? ':workspace' : ':read-only'}"`]),
+    '-c', `permissions.perkos-data.filesystem={ ${rules.join(', ')} }`,
+    '-c', `permissions.perkos-data.network.enabled=${access !== 'read-only'}`,
+    '-c', 'approval_policy="never"',
+  ]
+}
 
 async function codexModelCatalog(binary: string, env?: NodeJS.ProcessEnv): Promise<RuntimeModel[]> {
   try {
@@ -606,12 +660,12 @@ export const CODEX: Vendor = {
       ...(modelCatalog.length === 0 ? {} : { modelCatalog }),
     }
   },
-  chat: ({ system, prompt, model, cwd, effort }) => ({
+  chat: ({ system, prompt, model, cwd, effort, protectedData }) => ({
     args: [
       'exec', '--json', '--skip-git-repo-check', '--ephemeral',
       '--ignore-user-config', '--ignore-rules',
       ...CODEX_FEATURE_FLAGS,
-      '--sandbox', 'read-only', '-C', cwd,
+      ...(protectedData ? codexDataArgs(cwd, protectedData, 'read-only') : ['--sandbox', 'read-only']), '-C', cwd,
       ...(model === '' ? [] : ['-m', model]),
       ...(effort ? ['-c', `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
       '-',
@@ -622,13 +676,13 @@ export const CODEX: Vendor = {
   // Non-Full runs use workspace-write with network access and no escalation.
   // Exclude the default system temp grants; the host supplies a per-turn temp folder inside cwd.
   // This governs agent tools; the CLI still keeps its own state in CODEX_HOME.
-  agent: ({ system, prompt, model, cwd, access, effort }) => ({
+  agent: ({ system, prompt, model, cwd, access, effort, protectedData }) => ({
     args: [
       'exec', '--json', '--skip-git-repo-check', '--ephemeral',
       '--ignore-user-config', '--ignore-rules',
       ...CODEX_FEATURE_FLAGS,
       '-C', cwd,
-      ...(access === 'full'
+      ...(protectedData ? codexDataArgs(cwd, protectedData, access) : access === 'full'
         ? ['--dangerously-bypass-approvals-and-sandbox']
         : ['--sandbox', 'workspace-write', '-c', 'sandbox_workspace_write.network_access=true',
           '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
@@ -990,7 +1044,7 @@ export function addSeatMcpArgs(runtime: string, args: string[], servers: Record<
 export function reviewArgs(vendor: Vendor, input: ChatInput, folderReview = false): { args: string[]; stdin?: string } {
   if (vendor.id === 'codex') {
     const request = vendor.chat(input)
-    request.args.splice(1, 0, '-c', 'approval_policy="never"')
+    if (!input.protectedData) request.args.splice(1, 0, '-c', 'approval_policy="never"')
     return request
   }
   if (vendor.id === 'claude-code' && !folderReview) return vendor.chat(input)
@@ -998,7 +1052,7 @@ export function reviewArgs(vendor: Vendor, input: ChatInput, folderReview = fals
     const request = vendor.chat(input)
     request.args[request.args.indexOf('--tools') + 1] = 'Read'
     request.args.push('--allowedTools', 'Read(/**)', '--permission-mode', 'dontAsk', '--setting-sources', '',
-      '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true } }))
+      '--settings', JSON.stringify({ permissions: { blockReadsOutsideWorkingDirectories: true, ...claudeDataPermissions(input) } }))
     return request
   }
   if (vendor.id !== 'grok') throw new Error(`${vendor.label} cannot guarantee a review without commands or writes.`)

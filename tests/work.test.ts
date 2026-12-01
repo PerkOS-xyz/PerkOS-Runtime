@@ -3634,7 +3634,52 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('isolates a new task from a legacy worktree and keeps the legacy task working through approval', async () => {
+  it('records the moved task folder when a restart is requested while the legacy checkout moves', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    const realAdd = gitOperations.worktreeAdd
+    const add = vi.spyOn(gitOperations, 'worktreeAdd')
+    try {
+      const { task } = setup(ctx, false)
+      const item = task('Move during restart')
+      ctx.projects.setFolder(item.projectId, repo)
+      const legacy = join(dataDir, 'worktrees', item.projectId, item.id)
+      const { worktreePath, branch, startCommit } = await realAdd({
+        repoPath: repo, dataDir, projectId: item.projectId, taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+      })
+      mkdirSync(dirname(legacy), { recursive: true })
+      git(repo, 'worktree', 'move', worktreePath, legacy)
+      ctx.projects.record(item.id, { worktree: legacy, branch, diffStart: startCommit })
+      const saved: (string | undefined)[] = []
+      add.mockImplementation(async options => {
+        saved.push(options.savedPath)
+        const result = await realAdd(options)
+        // A restart is requested while Git finishes moving the folder.
+        if (saved.length === 1) ctx.work.sendBack(item.id, 'Restart now', 'reviewer')
+        return result
+      })
+      reply = async function* () { yield 'Finished' }
+      ctx.work.start(item.id)
+      await until(() => saved.length >= 2)
+      expect(existsSync(legacy)).toBe(false)
+      expect(saved).toEqual([legacy, worktreePath])
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(item.id)?.worktree).toBe(worktreePath)
+    } finally {
+      add.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['clean', 'dirty'])('isolates new work and keeps a legacy task working through a %s restart and approval', async restart => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -3664,6 +3709,7 @@ describe('agents working their tasks', () => {
       mkdirSync(dirname(legacy), { recursive: true })
       git(repo, 'worktree', 'move', worktreePath, legacy)
       ctx.projects.record(first.id, { worktree: legacy, branch, diffStart: startCommit })
+      writeFileSync(join(legacy, 'shared.txt'), 'first task change')
       const requests: RuntimeChatRequest[] = []
       const releases: (() => void)[] = []
       reply = async function* (request) {
@@ -3689,7 +3735,6 @@ describe('agents working their tasks', () => {
         expect(request?.workspace?.access).toBe('full')
         expect(request?.messages.at(-1)?.content).toContain(saved.worktree)
       }
-      writeFileSync(join(a.worktree!, 'shared.txt'), 'first task change')
       expect(readFileSync(join(b.worktree!, 'shared.txt'), 'utf8')).toBe('original')
       expect(readFileSync(join(repo, 'shared.txt'), 'utf8')).toBe('original')
       releases.forEach(release => release())
@@ -3703,6 +3748,11 @@ describe('agents working their tasks', () => {
       await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
+        if (restart === 'clean') {
+          git(legacy, 'add', 'shared.txt')
+          git(legacy, 'commit', '-qm', 'Save the task’s work')
+        }
+        const restarted = restart === 'clean' ? worktreePath : legacy
         const reviewer = reloaded.nodes.self()
         const review = (round: number, state: 'sent back' | 'approved'): void => {
           const record: ReviewRecord = {
@@ -3718,15 +3768,16 @@ describe('agents working their tasks', () => {
         review(1, 'sent back')
         reloaded.work.sendBack(a.id, 'Keep going', 'reviewer')
         await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
-        expect(requests[2]?.workspace?.folder).toBe(a.worktree)
-        expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(requests[2]?.workspace?.folder).toBe(restarted)
+        expect(readFileSync(join(restarted, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(existsSync(legacy)).toBe(restart === 'dirty')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
         review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
-        expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved).toMatchObject({ branch: a.branch, worktree: restarted, status: 'Done' })
         expect(approved.proof).toContainEqual(expect.objectContaining({
-          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+          label: command, status: 'passed', tree: git(restarted, 'rev-parse', 'HEAD^{tree}'),
         }))
         const secondAttempt = approved.attempt!
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
@@ -3765,11 +3816,11 @@ describe('agents working their tasks', () => {
           ]))
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
-            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(restarted, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
             expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
           ])
         }
-        expect(existsSync(a.worktree!)).toBe(true)
+        expect(existsSync(restarted)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
         await reloaded.fiber.dispose()
