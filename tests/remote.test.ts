@@ -26,7 +26,7 @@ import { AT_THE_WINDOW, type Asking } from '../src/shared/initiator'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
-import { NodeLink } from '../src/main/core/node-link'
+import { linkedReachProgress, NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
@@ -605,6 +605,91 @@ describe('remote access', () => {
       link.stop()
       await remote.stop()
       vi.useRealTimers()
+      forward.mockRestore()
+    }
+  })
+
+  it('refuses a multi-part NodeLink change after 50 seconds total when the caller omits reachProgress', async () => {
+    const { peer, bot } = await reachFixture()
+    const link = new NodeLink(base, peer.token, { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() })
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(done => { resolve = done })
+      return { promise, resolve }
+    }
+    const first = deferred<ReachMessage>()
+    const second = deferred<AbortSignal>()
+    const next = deferred<number>()
+    const show = vi.fn((_message: ReachMessage, signal: AbortSignal) => new Promise<number | undefined>(resolve => {
+      signal.addEventListener('abort', () => resolve(undefined), { once: true })
+      second.resolve(signal)
+    })).mockImplementationOnce(message => {
+      first.resolve(message)
+      return next.promise
+    })
+    remote.confirmReachAtWindow = (request, signal) => confirmReach(request, show, signal)
+    const timeout = vi.spyOn(AbortSignal, 'timeout')
+    link.start()
+    try {
+      await vi.waitFor(() => expect(link.open).toBe(true))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      // Node's AbortSignal.timeout uses native timers, so connect it to the test clock.
+      timeout.mockImplementation(ms => {
+        const controller = new AbortController()
+        setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), ms).unref()
+        return controller.signal
+      })
+      const pending = linkedReachProgress.run(false, () =>
+        link.call('bots.update', [bot.id, { instructions: 'x'.repeat(1201) }], AT_THE_WINDOW),
+      ).catch((error: unknown) => error)
+      expect((await first.promise).message).toContain('part 1 of 2')
+      await vi.advanceTimersByTimeAsync(30_000)
+      next.resolve(1)
+      const reading = await second.promise
+      expect(show.mock.calls[1]?.[0].message).toContain('part 2 of 2')
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(reading.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reading.aborted).toBe(true)
+      expect(await pending).toEqual(new Error('The affected computer did not approve the change.'))
+      expect(ctx.bots.get(bot.id)?.instructions).toBe(bot.instructions)
+    } finally {
+      timeout.mockRestore()
+      link.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('omits reachProgress on a forwarded reach change from an MCP socket that omitted it', async () => {
+    const { peer, bot, connect, confirm, decisions } = await reachFixture()
+    const paired = await redeem(remote.pairAgent('coordinate').code)
+    expect(paired.status).toBe(200)
+    const { token, deviceId } = await paired.json() as { token: string; deviceId: string }
+    remote.setManageAgents(deviceId, true)
+    const { call, socket } = await connect(token, true)
+    const connected = new Set(remote['sockets'].clients)
+    const link = new NodeLink(base, peer.token, { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() })
+    const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation((_node, method, args, asking) => link.call(method, args, asking))
+    link.start()
+    try {
+      await vi.waitFor(() => expect(link.open).toBe(true))
+      const affected = [...remote['sockets'].clients].find(client => !connected.has(client))!
+      const received = vi.fn()
+      affected.on('message', raw => {
+        const message = JSON.parse(String(raw))
+        if (message.method === 'bots.update') received(message)
+      })
+      const instructions = 'Check the menu.'
+      const pending = call('nodes.call', ['studio', 'bots.update', [bot.id, { instructions }]])
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+      expect(received).toHaveBeenCalledTimes(1)
+      expect(received.mock.calls[0]?.[0]).not.toHaveProperty('reachProgress')
+      decisions[0]!(true)
+      expect(await pending).toMatchObject({ result: { instructions } })
+    } finally {
+      decisions[0]?.(false)
+      socket.terminate()
+      link.stop()
       forward.mockRestore()
     }
   })
