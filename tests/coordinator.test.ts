@@ -528,9 +528,11 @@ it('keeps linking and router permission off until this computer’s window saves
     const code = remote!.pair().pairing?.code
     const response = await fetch(`http://127.0.0.1:${port}/pair`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code, name, scope: 'coordinate' }),
+      body: JSON.stringify({ code, name }),
     })
     expect(response.status).toBe(200)
+    const { deviceId } = await response.json() as { deviceId: string }
+    remote!.setScope(deviceId, 'coordinate')
   }
   await pair('Helper')
   await pair('Planner')

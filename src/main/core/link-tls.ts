@@ -1,6 +1,7 @@
 import { X509Certificate, randomBytes } from 'node:crypto'
 import { Agent, request } from 'node:https'
 import { connect } from 'node:tls'
+import { nodeFingerprint } from '../../shared/key'
 import { publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 
 export const TLS_DISCOVERY = '/link/tls'
@@ -11,9 +12,9 @@ export class WrongComputer extends Error {
   constructor(readonly shown?: PublicJwk) { super(WRONG_COMPUTER) }
 }
 
-/** Release the socket to HTTP only after the handshake has proved the pinned key. */
+/** Release the socket after verifying its pin. A null pin is for the first message of a signed pairing exchange. */
 export class PinnedLinkAgent extends Agent {
-  constructor(private readonly expected: PublicJwk) { super({ maxSockets: 32 }) }
+  constructor(private readonly expected: PublicJwk | string | null) { super({ maxSockets: 32 }) }
 
   override createConnection(options: Parameters<Agent['createConnection']>[0], callback?: Parameters<Agent['createConnection']>[1]): undefined {
     if (callback === undefined) throw new Error('Pinned TLS requires an asynchronous connection.')
@@ -33,7 +34,10 @@ export class PinnedLinkAgent extends Agent {
       } catch {
         // An unreadable public key cannot match the pin.
       }
-      if (shown === undefined || thumbprintOf(shown) !== thumbprintOf(this.expected)) {
+      const matches = shown !== undefined && (typeof this.expected === 'string'
+        ? nodeFingerprint(shown) === this.expected
+        : this.expected === null || thumbprintOf(shown) === thumbprintOf(this.expected))
+      if (!matches) {
         socket.destroy(new WrongComputer(shown))
         return
       }
@@ -56,12 +60,24 @@ export function tlsAddress(base: string, port: number): string {
   return address.origin
 }
 
+export function encryptedPort(plain: number): number {
+  return plain === 65535 ? 65534 : plain === 0 ? 0 : plain + 1
+}
+
+/** The encrypted address corresponding to a saved HTTP address. */
+export function encryptedAddress(base: string): string {
+  const url = new URL(base)
+  return url.protocol === 'https:' ? url.origin : tlsAddress(base, encryptedPort(Number(url.port || 80)))
+}
+
 /** Discover a port without sending any credentials. Older servers answer 405. */
 export async function discoverTls(base: string, expected: PublicJwk): Promise<number | undefined> {
   const nonce = randomBytes(24).toString('base64url')
   const page = new URL(TLS_DISCOVERY, base)
   page.searchParams.set('nonce', nonce)
-  const answer = await fetch(page, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000) })
+  const secure = (): Promise<Response> => pinnedPost(new URL(page.pathname + page.search, encryptedAddress(base)), new PinnedLinkAgent(expected), {})
+  const answer = page.protocol === 'https:' ? await secure()
+    : await fetch(page, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000) }).catch(secure)
   if (answer.status === 405) return undefined
   if (!answer.ok) throw new Error('Could not discover the encrypted link port.')
   const body = await answer.json() as { key?: unknown; proof?: unknown }
@@ -73,9 +89,9 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
 }
 
 /** Send a small JSON request over a pinned connection, with no redirects. */
-export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string): Promise<Response> {
+export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string, timeout = 15_000): Promise<Response> {
   return new Promise((resolve, reject) => {
-    const outgoing = request(url, { method: 'POST', agent, headers, signal: AbortSignal.timeout(15_000) }, incoming => {
+    const outgoing = request(url, { method: 'POST', agent, headers, signal: AbortSignal.timeout(timeout) }, incoming => {
       const chunks: Buffer[] = []
       let length = 0
       incoming.on('error', reject)
@@ -90,7 +106,11 @@ export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<str
       incoming.on('end', () => {
         const status = incoming.statusCode ?? 502
         const body = status === 204 || status === 205 || status === 304 ? null : new Uint8Array(Buffer.concat(chunks))
-        resolve(new Response(body, { status }))
+        const headers = new Headers()
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (typeof value === 'string') headers.set(name, value)
+        }
+        resolve(new Response(body, { status, headers }))
       })
     })
     outgoing.on('error', reject)
