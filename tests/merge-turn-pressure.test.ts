@@ -4,13 +4,13 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
-import { MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, type MergeTurnStore } from '../src/main/core/merge-turn'
+import { MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_TURN_POLL_MS, type MergeTurnStore } from '../src/main/core/merge-turn'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
-import type { Task } from '../src/shared/contract'
+import { diskFreeLine, diskLevel } from '../src/shared/computer-watch'
+import { mergeTurnWaitNotice } from '../src/shared/merges'
 import { sharedData } from './shared-data'
 
 // The merge turn polls with node:timers/promises, which fake timers do not reach: route it through the global timer.
@@ -36,10 +36,7 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each([
-  { hold: 'cooling', notices: () => MERGE_COOLING_NOTICE, saved: MERGE_COOLING_NOTICE },
-  { hold: 'low disk space', notices: (call: number) => `${MERGE_DISK_NOTICE} ${call} GB free.`, saved: `${MERGE_DISK_NOTICE} 0 GB free.` },
-])('writes a $hold merge wait once across ten minutes of polls', async ({ notices, saved }) => {
+async function pressureWork(approvalBy: 'person' | 'reviewer' = 'reviewer') {
   dir = mkdtempSync(join(tmpdir(), 'perkos-merge-pressure-writes-'))
   ctx = new Context()
   await ctx.plugin(Runtimes)
@@ -50,24 +47,42 @@ it.each([
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for a cool computer', status: 'Review' })
   const since = Date.now()
-  const approved = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'reviewer',
-    pushRepo: 'a/b', mergeApproval: { at: since } })
+  ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy,
+    pr: 'https://github.com/a/b/pull/1', approvedHead: 'head', pushRepo: 'a/b', mergeApproval: { at: since } })
+  const current = () => ctx!.projects.task(task.id)!
+  if (approvalBy === 'person') {
+    ctx.projects.setMerger(project.id, { nodeId: ctx.nodes.self().id, agentId: 'merger', name: 'Merger' })
+    ctx.projects.recordMerge(current(), { id: 'card', head: 'head', pr: current().pr!, state: 'merging', summary: '', reason: '' })
+  }
   const scope = `project:${project.id}`
   const vector = ctx.oplog.vector(scope)
   const ops = (field: string) => ctx!.oplog.since(scope, vector)
     .filter(op => op.entity === 'task' && op.entityId === task.id && op.field === field).map(op => op.value)
   const store: MergeTurnStore = { take: vi.fn(async () => undefined), release: async () => {} }
-  let calls = 0
   const mergeCheckStops = new Map<string, Set<AbortController>>()
-  const work = Object.assign(Object.create(Work.prototype), {
+  const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx, mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops,
     waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), workFinished: vi.fn(),
     mergeTurnStore: () => store, mergeCheckComputer: async () => ({ id: ctx!.nodes.self().id, name: 'Here', cpuBusy: 0 }),
-    recentMergeCheckTime: async () => undefined, mergePressure: () => notices(calls++),
-  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+    recentMergeCheckTime: async () => undefined,
+  })
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
   vi.setSystemTime(since)
-  const merged = work.inMergeLine(approved, options => options.runAttempt!(async () => 'merged', () => {}, options.waitingToRetry))
+  const stop = () => { for (const controller of mergeCheckStops.get(task.id) ?? []) controller.abort() }
+  return { work, current, since, ops, store, stop }
+}
+
+it.each(['cooling', 'low disk space'])('writes a %s merge wait once across ten minutes of polls', async hold => {
+  const { work, current, since, ops, store, stop } = await pressureWork()
+  const saved = hold === 'cooling' ? MERGE_COOLING_NOTICE : MERGE_DISK_NOTICE
+  let calls = 0
+  let freeBytes = 9_000_000_000
+  if (hold === 'cooling') work['mergePressure'] = () => { calls++; return MERGE_COOLING_NOTICE }
+  else Object.defineProperty(work, 'diskHold', { get: () => {
+    const disk = { diskFreeBytes: freeBytes - calls++ * 10_000_000, diskTotalBytes: 100_000_000_000 }
+    return diskLevel(disk) === 'critical' ? diskFreeLine(disk.diskFreeBytes, disk.diskTotalBytes) : undefined
+  } })
+  const merged = work['inMergeLine'](current(), options => options.runAttempt!(async () => 'merged', () => {}, options.waitingToRetry))
   const stopped = expect(merged).rejects.toBeDefined()
   try {
     await vi.advanceTimersByTimeAsync(600_000)
@@ -75,8 +90,38 @@ it.each([
     expect(store.take).not.toHaveBeenCalled()
     expect(ops('reviewNotice')).toEqual([saved])
     expect(ops('mergeTurnWait')).toEqual([{ since }])
+    if (hold === 'low disk space') {
+      freeBytes = 12_000_000_000
+      await vi.advanceTimersByTimeAsync(MERGE_TURN_POLL_MS)
+      expect(store.take).toHaveBeenCalledOnce()
+      expect(ops('reviewNotice')).toEqual([saved, mergeTurnWaitNotice(ctx!.nodes.self().name)])
+    }
   } finally {
-    for (const stop of mergeCheckStops.get(task.id) ?? []) stop.abort()
+    stop()
     await stopped
+  }
+})
+
+it.each(['person', 'reviewer'] as const)('clears the %s cooling wait before local checks begin', async approvalBy => {
+  const { work, current, since, ops, stop } = await pressureWork(approvalBy)
+  let hot = true
+  work['mergePressure'] = () => hot ? MERGE_COOLING_NOTICE : undefined
+  const notice = () => approvalBy === 'person' ? current().mergeRequest?.reason : current().reviewNotice
+  const checks = work['inMergeLine'](current(), async options => {
+    expect(await options.peerChecks!({ base: 'base', head: 'head', tree: 'tree', full: false }, undefined)).toBe(false)
+    expect(notice()).toBe(approvalBy === 'person' ? '' : undefined)
+    expect(current().mergeTurnWait).toBeUndefined()
+  })
+  try {
+    await vi.advanceTimersByTimeAsync(0)
+    expect(notice()).toBe(MERGE_COOLING_NOTICE)
+    expect(current().mergeTurnWait).toEqual({ since })
+    hot = false
+    await vi.advanceTimersByTimeAsync(MERGE_TURN_POLL_MS)
+    await checks
+    expect(ops('mergeTurnWait')).toEqual([{ since }, null])
+  } finally {
+    stop()
+    await checks.catch(() => {})
   }
 })

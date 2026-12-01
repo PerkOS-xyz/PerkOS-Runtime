@@ -1702,8 +1702,7 @@ export class Work extends Service {
 
   /** Why this computer cannot run a merge check now: low disk space, heat or memory pressure. */
   private mergePressure(): string | undefined {
-    const disk = this.diskHold
-    if (disk !== undefined) return `${MERGE_DISK_NOTICE} ${disk}.`
+    if (this.diskHold !== undefined) return MERGE_DISK_NOTICE
     if (this.gone()) return undefined
     const load = this.ctx?.get?.('nodeLoad')
     if (load?.thermalPressure) return MERGE_COOLING_NOTICE
@@ -2199,13 +2198,7 @@ export class Work extends Service {
       let lastNotice: string | undefined
       let capacityWait: string | undefined
       const unavailable = new Set<string>()
-      // The free-space figure changes all the time: keep this attempt's first text so the notice is written once.
-      let diskNotice: string | undefined
-      const pressure = (): string | undefined => {
-        const notice = this.mergePressure()
-        diskNotice = notice?.startsWith(MERGE_DISK_NOTICE) ? diskNotice ?? notice : undefined
-        return diskNotice ?? notice
-      }
+      const pressure = () => this.mergePressure()
       let lastWait: Task['mergeTurnWait']
       const sameWait = (wait: Task['mergeTurnWait']) => wait?.since === lastWait?.since
         && wait?.holder === lastWait?.holder && wait?.holderSince === lastWait?.holderSince
@@ -2516,7 +2509,23 @@ export class Work extends Service {
             const self = this.ctx.nodes.self()
             const waitSignal = turn?.signal ?? AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
             let selected = turn ? computer : await chooseComputer(waitSignal, this.skippedCheckComputers(task))
-            let held = false
+            let hold: { notice: string; since: number; requestId?: string } | undefined
+            const clearHold = () => {
+              if (!hold || this.gone()) return
+              const { notice, since, requestId } = hold
+              hold = undefined
+              const current = this.ctx.projects.task(task.id)
+              if (current?.mergeTurnWait?.since !== since || current.mergeTurnWait.holder !== undefined) return
+              if (requestId === undefined) {
+                if (current.reviewNotice === notice) this.noteMerge(task.id, null)
+              } else {
+                const card = current.mergeRequest
+                if (card?.id === requestId && card.state === 'merging' && card.reason === notice
+                  && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
+                  this.ctx.projects.recordMerge(current, { ...card, reason: '' }, fields.by)
+                }
+              }
+            }
             for (;;) {
               controller.signal.throwIfAborted()
               turn?.assertHeld()
@@ -2533,6 +2542,7 @@ export class Work extends Service {
                 controller.signal.throwIfAborted()
                 turn?.assertHeld()
                 if (result === 'passed') {
+                  clearHold()
                   turn?.progress?.()
                   return true
                 }
@@ -2550,18 +2560,20 @@ export class Work extends Service {
               }
               const pressure = this.mergePressure()
               if (pressure === undefined) {
+                clearHold()
                 unpark()
                 // This computer runs the checks now and reports their result.
                 this.mergeCheckSkips?.delete(task.id)
                 return false
               }
               if (turn) throw new MergeTurnDeferred(pressure)
-              if (!held) {
-                held = true
+              if (!hold) {
                 const wait = { since: Date.now() }
+                hold = { notice: pressure, since: wait.since }
                 const current = this.ctx.projects.task(task.id)
                 if (current?.mergeRequest?.state === 'merging' && current.mergeRequest.id === task.mergeRequest?.id
                   && this.ctx.projects.project(task.projectId)?.merger?.nodeId === self.id) {
+                  hold.requestId = current.mergeRequest.id
                   this.ctx.projects.recordMerge(task, { ...current.mergeRequest, reason: pressure }, fields.by, undefined, wait)
                 } else {
                   this.noteMerge(task.id, pressure, wait)
@@ -2730,7 +2742,7 @@ export class Work extends Service {
    * Show a merge's progress on its own task. A merge parked in the check line can start after this computer has
    * stopped (its projects are gone): the notice is then dropped instead of failing the merge.
    */
-  private noteMerge(taskId: string, reviewNotice: string, mergeTurnWait?: Task['mergeTurnWait']): void {
+  private noteMerge(taskId: string, reviewNotice: string | null, mergeTurnWait?: Task['mergeTurnWait']): void {
     if (this.disposed) return
     try {
       const current = this.ctx.projects.task(taskId)
