@@ -3,7 +3,7 @@ import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../node
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind } from '../../../shared/notice-prefs'
 import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, NoticeSettings, Profile, RouteClass, RuntimeStatus } from '../../../shared/contract'
-import { ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
+import { isTrustedRoute, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -241,7 +241,7 @@ function TrustedRoutesSetting() {
     <header><h3 id="trusted-routes-title">Trusted routes</h3></header>
     {onDevice && <p className="hint">Change trusted routes at this computer’s window.</p>}
     {ROUTE_CLASSES.map(route => <SettingRow key={route} label={ROUTE_CLASS_LABELS[route]} help={ROUTE_HELP[route]}>
-      <SettingSwitch label={ROUTE_CLASS_LABELS[route]} checked={routes?.includes(route)} disabled={onDevice || saving}
+      <SettingSwitch label={ROUTE_CLASS_LABELS[route]} checked={routes === undefined ? undefined : isTrustedRoute(route, routes)} disabled={onDevice || saving}
         onChange={trusted => void change(route, trusted)} />
     </SettingRow>)}
     {error && <p className="hint" role="alert">{error}</p>}
