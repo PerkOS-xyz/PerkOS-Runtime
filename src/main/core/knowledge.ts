@@ -23,11 +23,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgeScope, Project, Task } from '../../shared/contract'
+import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
-import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from './knowledge/note'
+import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
 
@@ -38,6 +39,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** Notes in a scope changed, through the app or in the folder; `*` when it is not known which. */
     'knowledge/changed'(scopeId: string): void
+    'knowledge/personal'(notice: Extract<CoreEvent, { type: 'knowledge/personal' }>): void
   }
 }
 
@@ -64,7 +66,23 @@ export type KnowledgeSyncEntry = SyncEntry & { discarded?: true }
 interface NoteReview {
   computer?: SyncComputer
   acceptedRevision?: string
+  /** The last copy received directly from the sole source, while eligible for unlink cleanup. */
+  received?: Pick<SyncEntry, 'path' | 'hash'> & { changedAt: number }
   discarded?: SyncEntry
+}
+
+interface RemovableNote {
+  scopeId: string
+  scope: string
+  title: string
+  file: string
+  entry: SyncEntry
+  changedAt: number
+}
+
+function matchesReceived(received: NoteReview['received'], path: string, content: string, absolute: string): boolean {
+  return received?.path === path && received.hash === hashOf(content)
+    && received.changedAt === statSync(absolute, { throwIfNoEntry: false })?.ctimeMs
 }
 
 function lessonKey(text: string): string {
@@ -89,10 +107,30 @@ function taskWaits(task: Task): Array<{ projectId: string; taskId: string }> {
   return [...(task.parents ?? []).map(taskId => ({ projectId: task.projectId, taskId })), ...(task.outsideWaits ?? [])]
 }
 
-function requireSafeText(text: string): void {
-  if (looksSecret(text)) {
-    throw new Error('This note looks like it has a key, a token or a password in it. Keep those in Settings, under Models, where they stay encrypted: notes are plain files that can travel to your other computers.')
+function noteParts(path: string, content: string): string[] {
+  const name = path.replace(/\.md$/i, '')
+  return name.includes('/') ? [name, ...name.split('/'), content] : [name, content]
+}
+
+export function secretInNote(path: string, content: string): string | undefined {
+  for (const part of noteParts(path, content)) {
+    const reason = looksSecret(part)
+    if (reason !== undefined) return reason
   }
+  return undefined
+}
+
+function requireSafeText(text: string): void {
+  const reason = looksSecret(text)
+  if (reason !== undefined) {
+    throw new Error(`This note looks like it has a key, a token or a password in it. Detected ${reason}. Remove it before saving. Notes are plain files that can travel to your other computers.`)
+  }
+}
+
+function checkNote(path: string, content: string, ...original: string[]): PersonalData[] {
+  const parts = [...original, ...noteParts(path, content)]
+  for (const part of parts) requireSafeText(part)
+  return [...new Set(parts.flatMap(looksPersonal))]
 }
 /** The most notes one scope lists. */
 const MOST_NOTES = 2000
@@ -550,7 +588,6 @@ export class Knowledge extends Service {
   write(scopeId: string, draft: KnowledgeDraft, source = 'person', updatedAt = Date.now()): KnowledgeNoteView {
     const title = fileTitle(draft.title)
     if (draft.title.trim() === '') throw new Error('Give the note a title.')
-    requireSafeText(`${draft.title}\n${draft.body}`)
     if (draft.id !== undefined && !/^[\w-]{1,80}$/.test(draft.id)) throw new Error('Invalid note id.')
     const folder = this.ensure(scopeId)
     const existing = draft.id === undefined ? undefined : this.all(scopeId).find(each => each.id === draft.id)
@@ -566,11 +603,24 @@ export class Knowledge extends Service {
       : join(place, `${title}.md`)
     for (let n = 2; path !== existing?.path && existsSync(join(this.dir, path)); n++) path = join(place, `${title} ${n}.md`)
     const body = draft.body.endsWith('\n') ? draft.body : `${draft.body}\n`
-    writeText(join(this.dir, path), formatNote({ fields, body }))
+    const content = formatNote({ fields, body })
+    const personal = checkNote(relative(folder, path).split(sep).join('/'), content, draft.title, draft.category ?? '')
+    const reviews = this.reviews(scopeId)
+    const review = reviews.get(fields.get('perkos-id') ?? '')
+    if (review?.received !== undefined) {
+      delete review.received
+      writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
+    }
+    writeText(join(this.dir, path), content)
     if (existing !== undefined && existing.path !== path) rmSync(join(this.dir, existing.path), { force: true })
     this.ctx.emit('knowledge/changed', scopeId)
-    const { body: _body, ...view } = this.noteAt(scopeId, { path, category }, this.reviews(scopeId))
+    const { body: _body, ...view } = this.noteAt(scopeId, { path, category }, reviews)
+    this.warnPersonal(scopeId, view.id, personal)
     return view
+  }
+
+  private warnPersonal(scopeId: string, noteId: string, found: PersonalData[]): void {
+    if (found.length > 0) this.ctx.emit('knowledge/personal', { type: 'knowledge/personal', scopeId, noteId, found, at: Date.now() })
   }
 
   accept(scopeId: string, noteId: string, revision: string): KnowledgeNote {
@@ -602,24 +652,59 @@ export class Knowledge extends Service {
     renameSync(join(this.dir, path), target)
   }
 
-  /** Discard local copies without turning them into deletes on the remaining links. */
-  removeFrom(computerId: string): void {
+  /** Only an unchanged file with recorded provenance can be offered for removal. */
+  removableFrom(computerId: string): RemovableNote[] {
+    const notes: RemovableNote[] = []
     for (const [scopeId, folder] of this.located()) {
-      const reviews = this.reviews(scopeId)
-      const fromComputer = new Set([...reviews].filter(([, review]) => review.computer?.id === computerId).map(([id]) => id))
-      if (fromComputer.size === 0) continue
-      const paths: string[] = []
+      const reviews = this.reviews(scopeId, false)
+      if (![...reviews.values()].some(review => review.computer?.id === computerId && review.received !== undefined)) continue
+      const scope = scopeId === GLOBAL_SCOPE ? 'Global' : this.projectOf(scopeId)?.name ?? folder
       for (const file of this.files(folder)) {
-        const content = readFileSync(join(this.dir, file.path), 'utf8')
-        const id = parseNote(content).fields.get('perkos-id')
-        if (id === undefined || !fromComputer.has(id)) continue
-        const path = relative(folder, file.path).split(sep).join('/')
-        reviews.set(id, { ...reviews.get(id), discarded: { id, path, hash: hashOf(content) } })
-        paths.push(file.path)
+        try {
+          const absolute = join(this.dir, file.path)
+          const content = readFileSync(absolute, 'utf8')
+          const id = parseNote(content).fields.get('perkos-id')
+          const review = id === undefined ? undefined : reviews.get(id)
+          if (id === undefined || review?.computer?.id !== computerId || review.acceptedRevision !== undefined) continue
+          const path = relative(folder, file.path).split(sep).join('/')
+          const received = review.received
+          if (received === undefined || !matchesReceived(received, path, content, absolute)) continue
+          notes.push({ scopeId, scope, title: this.noteAt(scopeId, file, reviews).title, file: file.path,
+            entry: { id, path, hash: received.hash }, changedAt: received.changedAt })
+        } catch {
+          // An unavailable file cannot be offered for removal.
+        }
       }
-      if (paths.length > 0) {
+    }
+    return notes.sort((a, b) => a.scope.localeCompare(b.scope) || a.title.localeCompare(b.title) || a.file.localeCompare(b.file))
+  }
+
+  /** Discard local copies without turning them into deletes on the remaining links. */
+  removeFrom(notes: readonly RemovableNote[]): void {
+    const byScope = new Map<string, RemovableNote[]>()
+    for (const note of notes) {
+      const copies = byScope.get(note.scopeId)
+      if (copies === undefined) byScope.set(note.scopeId, [note])
+      else copies.push(note)
+    }
+    for (const [scopeId, copies] of byScope) {
+      const reviews = this.reviews(scopeId)
+      for (const { entry } of copies) reviews.set(entry.id, { ...reviews.get(entry.id), discarded: entry })
+      writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
+      try {
+        for (const { entry, file, changedAt } of copies) {
+          const path = join(this.dir, file)
+          if (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs !== changedAt || hashOf(readFileSync(path, 'utf8')) !== entry.hash) {
+            const review = reviews.get(entry.id)!
+            delete review.discarded
+            delete review.received
+            continue
+          }
+          rmSync(path, { force: true })
+          reviews.set(entry.id, { discarded: entry })
+        }
+      } finally {
         writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
-        for (const path of paths) this.trash(path)
         this.ctx.emit('knowledge/changed', scopeId)
       }
     }
@@ -638,10 +723,11 @@ export class Knowledge extends Service {
     return join(this.syncDir, 'reviews', `${hashOf(scopeId)}.json`)
   }
 
-  private reviews(scopeId: string): Map<string, NoteReview> {
+  private reviews(scopeId: string, migrate = true): Map<string, NoteReview> {
     const file = this.reviewFile(scopeId)
     const saved = readJson(file, undefined) as Record<string, NoteReview> | undefined
     if (saved !== undefined) return new Map(Object.entries(saved))
+    if (!migrate) return new Map()
     // The old index recorded content but no direction. Its notes need review when their origin is unknown.
     const previous = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
     const migrated = Object.fromEntries(Object.keys(previous).map(id => [id, {}]))
@@ -664,6 +750,7 @@ export class Knowledge extends Service {
     const previous = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
     const now: Record<string, KnowledgeSyncEntry> = Object.create(null)
     const held: string[] = []
+    let reviewsChanged = false
     for (const file of folder === undefined ? [] : this.files(folder)) {
       const absolute = join(this.dir, file.path)
       let content: string
@@ -673,27 +760,42 @@ export class Knowledge extends Service {
         continue
       }
       const path = relative(folder ?? '', file.path).split(sep).join('/')
-      if (looksSecret(content)) {
-        held.push(path)
-        continue
-      }
       const note = parseNote(content)
       let id = note.fields.get('perkos-id')
+      const review = id === undefined ? undefined : reviews.get(id)
+      if (review?.received !== undefined && !matchesReceived(review.received, path, content, absolute)) {
+        delete review.received
+        reviewsChanged = true
+      }
+      if (secretInNote(path, content)) {
+        held.push(path)
+        // A held revision must not turn the last shared revision into a delete.
+        const shared = id !== undefined && Object.hasOwn(previous, id) ? previous[id] : undefined
+        if (shared !== undefined && shared.deleted !== true && now[shared.id] === undefined && !secretInNote(shared.path, shared.id)) {
+          now[shared.id] = { ...shared, discarded: true }
+        }
+        continue
+      }
       // A note another editor wrote, or a copy of one: it gets an id of its own.
       if (id === undefined || !/^[\w-]{1,80}$/.test(id) || now[id] !== undefined) {
         id = randomUUID()
         content = formatNote({ fields: new Map([['perkos-id', id], ...[...note.fields].filter(([key]) => key !== 'perkos-id')]), body: note.body })
+        const personal = checkNote(path, content)
         writeText(absolute, content)
+        this.warnPersonal(scopeId, id, personal)
       }
       now[id] = { id, path, hash: hashOf(content) }
     }
+    if (reviewsChanged) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // Keep the last live entry for discarded copies so older computers do not read them as deletes.
     for (const [id, review] of reviews) {
-      if (review.discarded !== undefined && now[id] === undefined) now[id] = { ...review.discarded, discarded: true }
+      if (review.discarded !== undefined && now[id] === undefined && !secretInNote(review.discarded.path, id)) {
+        now[id] = { ...review.discarded, discarded: true }
+      }
     }
     // A note gone since the last look was deleted here: the peer learns it as a delete.
     for (const [id, entry] of Object.entries(previous)) {
-      if (now[id] === undefined) now[id] = { id, path: entry.path, hash: '', deleted: true }
+      if (now[id] === undefined && !secretInNote(entry.path, id)) now[id] = { id, path: entry.path, hash: '', deleted: true }
     }
     writeJson(this.syncStateFile(scopeId), now)
     return { entries: Object.values(now), held }
@@ -712,7 +814,8 @@ export class Knowledge extends Service {
     for (const file of folder === undefined ? [] : this.files(folder)) {
       const content = readFileSync(join(this.dir, file.path), 'utf8')
       const id = parseNote(content).fields.get('perkos-id')
-      if (id !== undefined && wanted.has(id) && !looksSecret(content)) found.push({ id, path: relative(folder ?? '', file.path).split(sep).join('/'), content })
+      const path = relative(folder ?? '', file.path).split(sep).join('/')
+      if (id !== undefined && wanted.has(id) && !secretInNote(path, content)) found.push({ id, path, content })
     }
     return found
   }
@@ -733,32 +836,42 @@ export class Knowledge extends Service {
       if (id !== undefined) where.set(id, file.path)
     }
     const reviews = this.reviews(scopeId)
+    const state = new Map(Object.entries(readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>))
     const inScope = (file: string): string => relative(folder, file).split(sep).join('/')
     let newReviews = false
-    const ready = changes.flatMap<{ id: string; path?: string; content?: string }>(change => {
+    const ready = changes.flatMap<{ id: string; path?: string; content?: string; received?: true; personal?: PersonalData[] }>(change => {
       const current = where.get(change.id)
       if (current === undefined && reviews.get(change.id)?.discarded !== undefined) return []
       if (change.deleted === true) return [{ id: change.id }]
       if (change.path === undefined || change.content === undefined) return []
+      const personal = checkNote(change.path, change.content)
       const path = syncPath(change.path)
       if (path === undefined) throw new Error(`A synced note has a path that leaves its folder: ${change.path}`)
       for (let parent = dirname(join(folder, path)); parent !== folder; parent = dirname(parent)) {
         const info = lstatSync(join(this.dir, parent), { throwIfNoEntry: false })
         if (info !== undefined && (!info.isDirectory() || this.scopeIn(parent) !== undefined)) throw new Error('A synced note must stay in its own knowledge scope.')
       }
-      if (looksSecret(change.content)) throw new Error('A synced note looks like it holds a key, and was not written.')
       if (!/^[\w-]{1,80}$/.test(change.id) || parseNote(change.content).fields.get('perkos-id') !== change.id) throw new Error('A synced note must match its note id.')
-      if (current === undefined || inScope(current) !== path || readFileSync(join(this.dir, current), 'utf8') !== change.content) {
+      const review = reviews.get(change.id)
+      const before = current === undefined ? undefined : readFileSync(join(this.dir, current), 'utf8')
+      const received = current === undefined ? review === undefined && !state.has(change.id)
+        : review?.computer?.id === computer.id && review.acceptedRevision === undefined
+          && matchesReceived(review.received, inScope(current), before ?? '', join(this.dir, current))
+      const changed = current === undefined || inScope(current) !== path || before !== change.content
+      if (changed) {
         reviews.set(change.id, { computer })
         newReviews = true
+      } else if (!received && review?.received !== undefined) {
+        delete review.received
+        newReviews = true
       }
-      return [{ id: change.id, path, content: change.content }]
+      return [{ id: change.id, path, content: change.content, ...(received ? { received: true } : {}), ...(changed ? { personal } : {}) }]
     })
     // Record provenance before a Markdown file can become visible to prompt readers.
     if (newReviews) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // What arrives is part of the last look too, so a later delete or edit here is seen as one.
-    const state = new Map(Object.entries(readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>))
-    for (const { id, path, content } of ready) {
+    let receivedNotes = false
+    for (const { id, path, content, received, personal } of ready) {
       const current = where.get(id)
       if (path === undefined || content === undefined) {
         const known = state.get(id)
@@ -771,11 +884,19 @@ export class Knowledge extends Service {
       let target = join(folder, path)
       // Another note already sits there: this one goes beside it.
       for (let n = 2; target !== current && existsSync(join(this.dir, target)); n++) target = join(folder, path.replace(/\.md$/i, ` ${n}.md`))
-      writeText(join(this.dir, target), content)
+      const absolute = join(this.dir, target)
+      writeText(absolute, content)
       if (current !== undefined && current !== target) rmSync(join(this.dir, current), { force: true })
       where.set(id, target)
-      state.set(id, { id, path: inScope(target), hash: hashOf(content) })
+      const entry = { id, path: inScope(target), hash: hashOf(content) }
+      state.set(id, entry)
+      if (received) {
+        reviews.set(id, { computer, received: { path: entry.path, hash: entry.hash, changedAt: statSync(absolute).ctimeMs } })
+        receivedNotes = true
+      }
+      if (personal !== undefined) this.warnPersonal(scopeId, id, personal)
     }
+    if (receivedNotes) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     writeJson(this.syncStateFile(scopeId), Object.fromEntries(state))
     this.ctx.emit('knowledge/changed', scopeId)
   }
@@ -801,7 +922,6 @@ export class Knowledge extends Service {
     const body = `${task.result.trim()}\n\n---\nApproved on ${approved}${task.prompt.trim() === '' ? '' : `. The task: ${task.prompt.trim().slice(0, 400)}`}\n`
     let related = ''
     if (task.parents?.length || task.outsideWaits?.length) {
-      requireSafeText(`${task.name}\n${body}`)
       this.ensure(scopeId)
       const waits = this.learnedWaitNotes(task, this.noteLookup(scopeId, this.all(scopeId)), true)
       if (waits.length > 0) related = `Related: ${waits.map(note => `[[${note.title}]]`).join(', ')}\n`
@@ -860,7 +980,8 @@ export class Knowledge extends Service {
 
   private safe(note: KnowledgeNote): boolean {
     try {
-      return !looksSecret(`${note.title}\n${note.category}\n${readFileSync(join(this.dir, note.path), 'utf8')}`)
+      return !looksSecret(note.title) && !looksSecret(note.category)
+        && !looksSecret(readFileSync(join(this.dir, note.path), 'utf8'))
     } catch { return false }
   }
 
@@ -970,11 +1091,10 @@ export class Knowledge extends Service {
     return [...bodies, ...remaining].join('\n\n')
   }
 
-  /** Record only titles whose heading survived the context budget. */
-  journal(text: string, fields: LogFields, projectOnly?: string): void {
+  private noteTitles(text: string, projectOnly?: string): string[] {
     const lines = text.split('\n')
     const scopes = projectOnly === undefined ? [...this.located().keys()] : [`project:${projectOnly}`]
-    const titles = scopes.flatMap(scope => {
+    return scopes.flatMap(scope => {
       try { return this.all(scope).filter(note => this.safe(note)) } catch { return [] }
     }).filter(note => {
       const label = `${note.category} · ${note.title}`
@@ -983,7 +1103,18 @@ export class Knowledge extends Service {
         return line === `### ${label}` || line === `- ${label}` || line.startsWith(`- ${label}: `)
       })
     }).map(note => note.title)
-    for (const line of lines) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
+  }
+
+  /** Replace a fitted knowledge section with titles from the vault. */
+  sessionNotes(text: string, projectOnly?: string): string {
+    if (text === '') return ''
+    return [...new Set(this.noteTitles(text, projectOnly))].map(title => `- ${title}`).join('\n')
+  }
+
+  /** Record only titles whose heading survived the context budget. */
+  journal(text: string, fields: LogFields, projectOnly?: string): void {
+    const titles = this.noteTitles(text, projectOnly)
+    for (const line of text.split('\n')) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
     this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles: [...new Set(titles)] } })
   }
 

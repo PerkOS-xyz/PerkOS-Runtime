@@ -61,7 +61,8 @@ beforeEach(() => {
   vi.stubGlobal('perkos', {
     reports: { dailyHour: async () => dailyHour, setDailyHour },
     notices: { prefs: async () => noticePrefs, setPrefs, test: sendTest },
-    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => computer, keepLatest, updateEvenWhenBusy },
+    nodes: { builderLimit: async () => 'auto', setBuilderLimit, self: async () => computer, keepLatest, updateEvenWhenBusy,
+      workFolder: async () => ({ path: '/data', defaultPath: '/data', available: true, disks: [] }) },
     onEvent: callback => { listener = callback; return () => { listener = undefined } },
     router: { takes: async () => true },
     runtimes: { refresh: vi.fn(async () => {}) },

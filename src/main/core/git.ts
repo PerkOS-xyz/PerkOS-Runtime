@@ -23,6 +23,7 @@ import { journalNetworkRetry, timed } from './perf'
 import { readRevision, withRefMutation } from './git-revisions'
 import { MERGE_TURN_LEASE_MS, type MergeTurnHolder, type MergeTurnLease, type MergeTurnStore } from './merge-turn'
 import { SHOT_MANIFEST, unionShotManifests } from './proof-manifest'
+import type { WorkFolder } from './work-folder'
 
 /** The longest a git or gh command may take; pushes and pull requests reach the network. */
 const LOCAL_MS = 20_000
@@ -1828,19 +1829,20 @@ function safeId(id: string): string {
 }
 
 /** New task folders live beside the data folder. The old root is still scanned for existing work. */
-export function projectWorktreeRoots(dataDir: string, projectId: string): readonly [current: string, legacy: string] {
+export function projectWorktreeRoots(dataDir: string, projectId: string, workFolder?: WorkFolder): readonly [current: string, legacy: string, ...previous: string[]] {
   const data = realpathSync(dataDir)
   const parent = dirname(data)
   if (parent === data) throw new WorktreeRecoveryError('The app’s data folder must have a parent folder for task worktrees.')
   const project = safeId(projectId)
-  return [join(parent, `${basename(data)}-worktrees`, project), join(data, 'worktrees', project)]
+  const [current = join(parent, `${basename(data)}-worktrees`), ...previous] = workFolder?.worktreeRoots ?? []
+  return [join(current, project), join(data, 'worktrees', project), ...previous.map(root => join(root, project))]
 }
 
 /** The legacy path may have been saved using an alias for the data folder. */
-export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string): readonly [current: string, legacy: string, legacyAlias: string] {
-  const [current, legacy] = projectWorktreeRoots(dataDir, projectId)
+export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string, workFolder?: WorkFolder): readonly [current: string, legacy: string, legacyAlias: string, ...previous: string[]] {
+  const [current, legacy, ...previous] = projectWorktreeRoots(dataDir, projectId, workFolder)
   const task = safeId(taskId)
-  return [join(current, task), join(legacy, task), resolve(dataDir, 'worktrees', safeId(projectId), task)]
+  return [join(current, task), join(legacy, task), resolve(dataDir, 'worktrees', safeId(projectId), task), ...previous.map(root => join(root, task))]
 }
 
 /** A task's name as a branch-name part: lowercase letters, digits and single dashes, at most 40 characters. */
@@ -1890,8 +1892,9 @@ async function pushedTaskCommit(repoPath: string, branch: string, signal: AbortS
 export async function worktreeAdd(options: {
   repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string
   savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal
+  workFolder?: WorkFolder
 }): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean }> {
-  const { repoPath } = options
+  const { repoPath, workFolder, savedPath } = options
   ensureFolder(repoPath)
   const branch = options.branch ?? `perkos/${slugify(options.name ?? options.taskId)}-${safeId(options.shortId)}`
   const branchRef = `refs/heads/${branch}`
@@ -1899,16 +1902,26 @@ export async function worktreeAdd(options: {
   const projectGit = gitLayout(projectTop)
   if (!projectGit) throw new WorktreeRecoveryError('Could not verify the project repository.')
   return serialized(repoPath, () => withGitTiming(options, async () => {
-    await mkdir(options.dataDir, { recursive: true })
-    const paths = taskWorktreePaths(options.dataDir, options.projectId, options.taskId)
-    const [current, legacy] = paths
-    if (options.savedPath !== undefined && !paths.includes(options.savedPath)) {
+    if (workFolder === undefined) await mkdir(options.dataDir, { recursive: true })
+    workFolder?.assertAvailable()
+    const paths = taskWorktreePaths(options.dataDir, options.projectId, options.taskId, workFolder)
+    const [current, legacy, legacyAlias, ...previous] = paths
+    if (savedPath !== undefined && !paths.includes(savedPath)) {
       throw new WorktreeRecoveryError('The saved worktree path is outside this task’s app-owned folder.')
     }
-    const useLegacy = options.savedPath !== current && lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
-    const canonical = useLegacy ? legacy : current
-    const worktreePath = useLegacy ? options.savedPath ?? legacy : current
+    workFolder?.assertAvailable(savedPath)
+    const savedPrevious = previous.find(path => path === savedPath)
+    const useLegacy = savedPrevious === undefined && savedPath !== current && lstatSync(legacy, { throwIfNoEntry: false }) !== undefined
+    const retainedPrevious = savedPrevious ?? (savedPath === undefined && !useLegacy && !existsSync(current)
+      ? previous.find(path => workFolder?.available(path) && lstatSync(path, { throwIfNoEntry: false }) !== undefined)
+      : undefined)
+    const canonical = retainedPrevious ?? (useLegacy ? legacy : current)
+    const worktreePath = useLegacy && savedPath === legacyAlias ? legacyAlias : canonical
     const parent = dirname(canonical)
+    const prepareParent = async () => {
+      if (workFolder) workFolder.prepareCheckout(parent)
+      else await mkdir(parent, { recursive: true })
+    }
     if (projectTop === canonical) throw new WorktreeRecoveryError('The project repository is configured inside the task checkout.')
     for (const path of [dirname(parent), parent, canonical]) {
       const entry = lstatSync(path, { throwIfNoEntry: false })
@@ -1978,9 +1991,10 @@ export async function worktreeAdd(options: {
           (await git(repoPath, ['merge-base', '--is-ancestor', startCommit, tip.stdout.trimEnd()])).code !== 0) {
         throw new WorktreeRecoveryError('The task branch does not contain its recorded starting commit.')
       }
+      workFolder?.assertAvailable(worktreePath)
       if (retained) return { worktreePath, branch, baseRef, startCommit, retained }
-      await mkdir(parent, { recursive: true })
-      await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd())
+      await forgetMissingTaskCheckout(repoPath, projectGit.common, paths, branchRef, tip.stdout.trimEnd(), workFolder)
+      await prepareParent()
       const added = await git(repoPath, ['worktree', 'add', '--', worktreePath, branch], NETWORK_MS)
       if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not recreate the worktree on its branch.').message)
       return { worktreePath, branch, baseRef, startCommit, retained }
@@ -2012,7 +2026,7 @@ export async function worktreeAdd(options: {
       const stored = await git(repoPath, ['config', '--local', '--replace-all', key, value])
       if (stored.code !== 0) throw new WorktreeRecoveryError('Could not save the task branch’s base metadata.')
     }
-    await mkdir(parent, { recursive: true })
+    await prepareParent()
     options.recover?.throwIfAborted()
     const added = await git(repoPath, ['worktree', 'add', '-b', branch, '--', worktreePath, pushed ?? startCommit], NETWORK_MS)
     if (added.code !== 0) throw new WorktreeRecoveryError(failure(added, 'Git could not create the worktree.').message)
@@ -2023,7 +2037,7 @@ export async function worktreeAdd(options: {
 export class WorktreeRecoveryError extends Error {}
 
 /** Release the missing checkout's registration only if it has no staged work or open merge. */
-async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string): Promise<void> {
+async function forgetMissingTaskCheckout(repoPath: string, common: string, paths: readonly string[], branchRef: string, tip: string, workFolder?: WorkFolder): Promise<void> {
   const registry = join(common, 'worktrees')
   if (!existsSync(registry)) return
   const matching = readdirSync(registry, { withFileTypes: true }).flatMap(entry => {
@@ -2038,6 +2052,7 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
   const registration = matching[0]
   if (!registration) return
   const { admin, path } = registration
+  workFolder?.assertAvailable(path)
   const head = join(admin, 'HEAD')
   if (matching.length !== 1 || !lstatSync(head, { throwIfNoEntry: false })?.isFile() ||
       readFileSync(head, 'utf8').trimEnd() !== `ref: ${branchRef}`) {
@@ -2057,6 +2072,7 @@ async function forgetMissingTaskCheckout(repoPath: string, common: string, paths
     if (staged.code !== 0) throw new WorktreeRecoveryError('The missing checkout may still have staged work in its Git index. Recover it before recreating the folder.')
   }
   if (lstatSync(path, { throwIfNoEntry: false })) throw new WorktreeRecoveryError('The task folder reappeared during recovery.')
+  workFolder?.assertAvailable(path)
   const removed = await git(repoPath, ['worktree', 'remove', '--', path])
   if (removed.code !== 0) throw new WorktreeRecoveryError(failure(removed, 'Git could not release the missing task checkout.').message)
 }
@@ -2121,8 +2137,10 @@ export async function removePublishedWorktree(options: {
   expectedBranch?: string
   current: () => boolean
   kept: (reason: string) => void
+  /** Run every safety check, but leave the folder in place. */
+  dryRun?: boolean
 }): Promise<{ bytes: number } | undefined> {
-  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept } = options
+  const { repoPath, worktreePath, mergedHead, pushRepo, expectedBranch, current, kept, dryRun } = options
   const keep = (reason: string): undefined => {
     kept(reason)
     return undefined
@@ -2159,6 +2177,7 @@ export async function removePublishedWorktree(options: {
       return
     }
   }
+  if (dryRun) return { bytes: 0 }
   const bytes = await folderBytes(worktreePath)
   const removed = await worktreeRemove({
     repoPath, worktreePath,
@@ -2184,7 +2203,7 @@ export async function removePublishedWorktree(options: {
 }
 
 /** Delete only the verified tip of a merged task branch, provided no checkout is using it. */
-export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
+export async function removeMergedTaskBranch(repoPath: string, branch: string, mergedHead: string | undefined, current: () => boolean, dryRun = false): Promise<'removed' | 'missing' | 'unmerged' | 'in use' | undefined> {
   const ref = `refs/heads/${branch}`
   if (branch === 'main' || branch === await baseBranch(repoPath) || (await git(repoPath, ['check-ref-format', ref])).code !== 0) return 'in use'
   return serialized(repoPath, async () => {
@@ -2196,6 +2215,7 @@ export async function removeMergedTaskBranch(repoPath: string, branch: string, m
     const checkouts = await gitFresh(repoPath, ['worktree', 'list', '--porcelain', '-z'])
     if (checkouts.code !== 0 || checkouts.stdout.split('\0').includes(`branch ${ref}`)) return 'in use'
     if (!current()) return
+    if (dryRun) return 'removed'
     const removed = await git(repoPath, ['update-ref', '--no-deref', '-d', ref, oid])
     if (removed.code !== 0) throw failure(removed, 'Git could not delete the verified task branch.')
     // Branch setup stores the initial comparison points here. The task has saved them by now.

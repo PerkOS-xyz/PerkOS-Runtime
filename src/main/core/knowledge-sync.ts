@@ -12,11 +12,11 @@
  */
 import { BY_ITSELF } from '../../shared/initiator'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { NodeView, Project } from '../../shared/contract'
-import { GLOBAL_SCOPE, hashOf, type KnowledgeSyncEntry } from './knowledge'
+import type { NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
+import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntry } from './knowledge'
 import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
@@ -152,21 +152,63 @@ export class KnowledgeSync extends Service {
   }
 
   private baseFile(nodeId: string, scopeId: string): string {
-    return join(this.ctx.knowledge.syncDir, 'peers', nodeId.replace(/[^\w-]/g, '-'), `${scopeId.replace(/[^\w-]/g, '-')}.json`)
+    return join(this.peerDir(nodeId), `${scopeId.replace(/[^\w-]/g, '-')}.json`)
+  }
+
+  private peerDir(nodeId: string): string {
+    return join(this.ctx.knowledge.syncDir, 'peers', nodeId.replace(/[^\w-]/g, '-'))
+  }
+
+  private baseHashes(dir: string): Set<string> {
+    const hashes = new Set<string>()
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !file.name.endsWith('.json')) continue
+      const base = readJson(join(dir, file.name), {}) as Record<string, SyncEntry>
+      for (const entry of Object.values(base)) {
+        if (isEntry(entry) && /^[a-f0-9]{64}$/.test(entry.hash)) hashes.add(entry.hash)
+      }
+    }
+    return hashes
+  }
+
+  /** Show what can be removed, or remove it if it still matches the person's choice. */
+  unlinkCleanup(nodeId: string, confirmed?: string): NodeUnlinkCleanup | undefined {
+    if (!/^[\w-]{1,64}$/.test(nodeId)) throw new Error('Invalid computer ID.')
+    if (this.ctx.nodes.hasOutgoingLink(nodeId)) return undefined
+    const notes = this.ctx.knowledge.removableFrom(nodeId)
+    const dir = this.peerDir(nodeId)
+    const syncHistory = existsSync(dir)
+    if (!syncHistory && notes.length === 0) return undefined
+    const hashes = syncHistory ? this.baseHashes(dir) : new Set<string>()
+    const revision = hashOf(JSON.stringify([nodeId, notes.map(({ scopeId, file, entry, changedAt }) => [scopeId, file, entry, changedAt]), syncHistory, [...hashes].sort()]))
+    if (confirmed !== revision) {
+      return { notes: notes.map(({ scopeId, scope, title, entry }) => ({ scopeId, scope, title, id: entry.id })), syncHistory, revision }
+    }
+
+    if (syncHistory) {
+      for (const peer of readdirSync(join(dir, '..'), { withFileTypes: true })) {
+        if (!peer.isDirectory() || peer.name === nodeId) continue
+        for (const hash of this.baseHashes(join(dir, '..', peer.name))) hashes.delete(hash)
+      }
+    }
+    this.ctx.knowledge.removeFrom(notes)
+    if (syncHistory) {
+      for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
+      rmSync(dir, { recursive: true, force: true })
+    }
+    return undefined
   }
 
   private objectFile(hash: string): string {
     return join(this.ctx.knowledge.syncDir, 'objects', hash.slice(0, 2), hash)
   }
 
-  private keep(content: string): string {
-    const hash = hashOf(content)
+  private keep(hash: string, content: string): void {
     const file = this.objectFile(hash)
     if (!existsSync(file)) {
       mkdirSync(join(file, '..'), { recursive: true })
       writeFileSync(file, content, { mode: 0o600 })
     }
-    return hash
   }
 
   private object(hash: string | undefined): string | undefined {
@@ -205,26 +247,39 @@ export class KnowledgeSync extends Service {
 
     const here: Change[] = []
     const there: Change[] = []
+    // Store objects with the base, once the link has survived the last remote call.
+    const objects = new Map<string, string>()
+    const keep = (content: string): string => {
+      const hash = hashOf(content)
+      objects.set(hash, content)
+      return hash
+    }
     const next = writable ? new Map([...base].filter(([id]) => discarded(id))) : new Map(base)
     const deleted = (entry: SyncEntry): SyncEntry => ({ id: entry.id, path: entry.path, hash: '', deleted: true })
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
     for (const step of steps) {
-      const a = seen(local.get(step.id), base.get(step.id))
-      const b = seen(remote.get(step.id), base.get(step.id))
+      const originalEntry = base.get(step.id)
+      const a = seen(local.get(step.id), originalEntry)
+      const b = seen(remote.get(step.id), originalEntry)
       const mine = fromLocal.get(step.id)
       const theirs = fromRemote.get(step.id)
+      // An older peer may still send a secret. Hold it before writing any sync objects.
+      if (theirs !== undefined && secretInNote(theirs.path, theirs.content)) {
+        if (originalEntry !== undefined) next.set(step.id, originalEntry)
+        continue
+      }
       if (step.kind === 'drop') continue
       if (step.kind === 'same') {
         if (a !== undefined) next.set(step.id, a)
-        if (mine !== undefined) this.keep(mine.content)
+        if (mine !== undefined) keep(mine.content)
         continue
       }
       if (step.kind === 'pull' && b !== undefined) {
         if (b.deleted === true) here.push({ id: step.id, deleted: true })
         else if (theirs !== undefined) here.push({ id: step.id, path: theirs.path, content: theirs.content })
         else continue
-        next.set(step.id, b.deleted === true ? deleted(b) : { id: step.id, path: b.path, hash: this.keep(theirs?.content ?? '') })
+        next.set(step.id, b.deleted === true ? deleted(b) : { id: step.id, path: b.path, hash: keep(theirs?.content ?? '') })
         report.pulled += 1
         continue
       }
@@ -232,20 +287,23 @@ export class KnowledgeSync extends Service {
         if (a.deleted === true) there.push({ id: step.id, deleted: true })
         else if (mine !== undefined) there.push({ id: step.id, path: mine.path, content: mine.content })
         else continue
-        next.set(step.id, a.deleted === true ? deleted(a) : { id: step.id, path: a.path, hash: this.keep(mine?.content ?? '') })
+        next.set(step.id, a.deleted === true ? deleted(a) : { id: step.id, path: a.path, hash: keep(mine?.content ?? '') })
         report.pushed += 1
         continue
       }
       if (step.kind === 'merge' && mine !== undefined && theirs !== undefined) {
-        const s = base.get(step.id)
-        const original = this.object(s?.hash)
+        const original = this.object(originalEntry?.hash)
         const merged = original === undefined ? { clean: false as const } : mergeNote(mine.content, original, theirs.content)
         if (merged.clean) {
           // A move on one side keeps its place; a move on both sides keeps this node's.
-          const path = mine.path === s?.path ? theirs.path : mine.path
+          const path = mine.path === originalEntry?.path ? theirs.path : mine.path
+          if (secretInNote(path, merged.content)) {
+            if (originalEntry !== undefined) next.set(step.id, originalEntry)
+            continue
+          }
           here.push({ id: step.id, path, content: merged.content })
           there.push({ id: step.id, path, content: merged.content })
-          next.set(step.id, { id: step.id, path, hash: this.keep(merged.content) })
+          next.set(step.id, { id: step.id, path, hash: keep(merged.content) })
           report.merged += 1
         } else {
           // The same lines changed on both sides: this node's version stays, the other one sits beside it.
@@ -255,8 +313,8 @@ export class KnowledgeSync extends Service {
           there.push({ id: step.id, path: mine.path, content: mine.content })
           here.push({ id: copyId, path: copyPath, content: copy })
           there.push({ id: copyId, path: copyPath, content: copy })
-          next.set(step.id, { id: step.id, path: mine.path, hash: this.keep(mine.content) })
-          next.set(copyId, { id: copyId, path: copyPath, hash: this.keep(copy) })
+          next.set(step.id, { id: step.id, path: mine.path, hash: keep(mine.content) })
+          next.set(copyId, { id: copyId, path: copyPath, hash: keep(copy) })
           report.conflicts += 1
         }
       }
@@ -269,6 +327,7 @@ export class KnowledgeSync extends Service {
     // Unlinking may have completed while we waited for the other computer.
     if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
     this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) })
+    for (const [hash, content] of objects) this.keep(hash, content)
     // Both sides now hold this: it is the base the next sync compares with. A note that landed
     // at another path here (its place was taken) shows as a move next time, and settles.
     writeJson(this.baseFile(nodeId, scopeId), Object.fromEntries(next))

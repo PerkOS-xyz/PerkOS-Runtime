@@ -15,10 +15,12 @@ import { Log } from '../src/main/core/log'
 import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { createApi } from '../src/main/api'
+import { BY_ITSELF } from '../src/shared/initiator'
 import { listenBoard } from '../src/main/core/board-queue'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Scheduler, waitingFor } from '../src/main/core/scheduler'
+import { Scheduler, SHARED_CATCH_UP_MS, SHARED_HOLD_NOTICE, waitingFor } from '../src/main/core/scheduler'
 import { pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
@@ -92,6 +94,161 @@ async function core(): Promise<Context> {
 }
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
+
+it('holds shared starts at five minutes and rereads ownership before starting again', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const ctx = await core()
+  try {
+    const peer = { id: 'peer', name: 'Peer', url: '', state: 'online' as const, linkedAt: Date.now(), queued: [] }
+    const links = vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+    ctx.emit('nodes/changed', links())
+    const orgId = ctx.orgs.active()
+    const shared = projectWithCheckout(ctx, dataDir, { orgId, name: 'Shared board' })
+    const local = ctx.projects.create({ orgId, name: 'On this computer' })
+    ctx.projects.setFolder(local.id, testCheckout(dataDir, join(dataDir, 'local-checkout')))
+    ctx.projects.setRouter(shared.id, { nodeId: peer.id, name: peer.name, moves: false })
+    const localBuilder = ctx.bots.create({ ...agent, name: 'Local builder' })
+    const sharedBuilder = ctx.bots.create({ ...agent, name: 'Shared builder' })
+    const assignment = { projectId: shared.id, agentId: sharedBuilder.id }
+    const takenOver = ctx.projects.createTask({ ...assignment, name: 'Taken over' })
+    const stillOwned = ctx.projects.createTask({ ...assignment, name: 'Still owned' })
+    const localTask = ctx.projects.createTask({ projectId: local.id, agentId: localBuilder.id, name: 'Local task' })
+    const refresh = vi.fn<Context['oplogSync']['refreshProject']>().mockResolvedValue(undefined)
+    ctx.provide('oplogSync', { refreshProject: refresh })
+
+    links.mockReturnValue([{ ...peer, state: 'offline' }])
+    ctx.emit('nodes/changed', links())
+    vi.setSystemTime(Date.now() + 299_999)
+    expect(ctx.scheduler.sharedStartsHeld(ctx.projects.project(shared.id)!)).toBe(false)
+    vi.setSystemTime(Date.now() + 1)
+    ctx.projects.setAutoRun(shared.id, true)
+    ctx.projects.setAutoRun(local.id, true)
+    expect(await ctx.scheduler.look()).toEqual([localTask.id])
+    expect(ctx.work.states().map(run => run.taskId)).toEqual([localTask.id])
+    expect(refresh).not.toHaveBeenCalled()
+
+    links.mockReturnValue([peer])
+    ctx.emit('nodes/changed', links())
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(refresh).toHaveBeenCalledWith(shared.id)
+    expect(ctx.scheduler.sharedStartsHeld(ctx.projects.project(shared.id)!)).toBe(true)
+
+    refresh.mockImplementation(async () => {
+      ctx.projects.reassign(takenOver.id, { ownerNode: peer.id, ownerName: peer.name })
+      return peer.id
+    })
+    await ctx.scheduler.look()
+    await expect.poll(() => took).toContain(stillOwned.name)
+    expect(took).not.toContain(takenOver.name)
+    expect(ctx.projects.task(takenOver.id)).toMatchObject({ status: 'Backlog', ownerNode: peer.id })
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('waits for the project record on a returning incoming-only link', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const ctx = await core()
+  const peer = 'incoming'
+  const api = createApi(ctx, { local: false, peer, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => {} })
+  try {
+    ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
+    const board = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Shared board' })
+    ctx.projects.setRouter(board.id, { nodeId: peer, name: 'Incoming computer', moves: false })
+    const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+    const waiting = ctx.projects.createTask({ projectId: board.id, agentId: bot.id, name: 'Waiting task' })
+    const scope = 'project:' + board.id
+    ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
+    vi.setSystemTime(Date.now() + 300_000)
+    ctx.projects.setAutoRun(board.id, true)
+    ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
+    const cursor = { ...ctx.oplog.vector(scope), [peer]: 2 }
+    api.handlers['oplog.since']!(scope, cursor)
+    const change = { scope, node: peer, entity: 'note', entityId: 'peer-note', value: 'Read from peer', at: new Date().toISOString(), base: null }
+    api.handlers['oplog.apply']!(scope, [{ ...change, id: 'peer-1', seq: 1, lamport: 1, field: 'title' }])
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.work.states()).toEqual([])
+
+    api.handlers['oplog.apply']!(scope, [{ ...change, id: 'peer-2', seq: 2, lamport: 2, field: 'text' }])
+    expect(await ctx.scheduler.look()).toEqual([waiting.id])
+  } finally {
+    api.dispose()
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+/** A shared board whose only link was down for five minutes and is now back, with the hold in place. */
+async function heldSharedBoard(ctx: Context) {
+  await ctx.plugin(Log, { dataDir })
+  const peer = { id: 'peer', name: 'Peer', url: '', state: 'online' as const, linkedAt: Date.now(), queued: [] }
+  const links = vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+  ctx.emit('nodes/changed', links())
+  const board = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Shared board' })
+  ctx.projects.setRouter(board.id, { nodeId: peer.id, name: peer.name, moves: false })
+  const bot = ctx.bots.create({ ...agent, name: 'Builder' })
+  const waiting = ctx.projects.createTask({ projectId: board.id, agentId: bot.id, name: 'Waiting task' })
+  const refresh = vi.fn<Context['oplogSync']['refreshProject']>().mockResolvedValue(undefined)
+  ctx.provide('oplogSync', { refreshProject: refresh })
+  links.mockReturnValue([{ ...peer, state: 'offline' }])
+  ctx.emit('nodes/changed', links())
+  vi.setSystemTime(Date.now() + 300_000)
+  ctx.projects.setAutoRun(board.id, true)
+  expect(await ctx.scheduler.look()).toEqual([])
+  links.mockReturnValue([peer])
+  ctx.emit('nodes/changed', links())
+  expect(await ctx.scheduler.look()).toEqual([])
+  expect(ctx.projects.task(waiting.id)?.waitNotice).toBe(SHARED_HOLD_NOTICE)
+  const journal = async () => (await ctx.log.query({ projectId: board.id, eventPrefix: 'scheduler.shared' })).entries
+    .map(entry => ({ event: entry.event, reason: (entry.data as { reason?: string } | undefined)?.reason })).reverse()
+  return { board, waiting, refresh, journal }
+}
+
+it('releases a shared hold when every online link refuses to share the project log', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const ctx = await core()
+  try {
+    const { board, waiting, refresh, journal } = await heldSharedBoard(ctx)
+    expect(refresh).toHaveBeenCalledWith(board.id)
+    expect(ctx.scheduler.sharedStartsHeld(ctx.projects.project(board.id)!)).toBe(true)
+
+    refresh.mockResolvedValue(false)
+    await ctx.scheduler.look()
+    await expect.poll(() => took).toContain(waiting.name)
+    expect(ctx.scheduler.sharedStartsHeld(ctx.projects.project(board.id)!)).toBe(false)
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBeUndefined()
+    expect(await journal()).toEqual([
+      { event: 'scheduler.shared_hold', reason: 'no link up for 5 minutes' },
+      { event: 'scheduler.shared_released', reason: 'no link shares this project' },
+    ])
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('releases a shared hold that still waits ten minutes after a link came back', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const ctx = await core()
+  try {
+    const { board, waiting, journal } = await heldSharedBoard(ctx)
+    vi.setSystemTime(Date.now() + SHARED_CATCH_UP_MS - 1)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.scheduler.sharedStartsHeld(ctx.projects.project(board.id)!)).toBe(true)
+
+    vi.setSystemTime(Date.now() + 1)
+    expect(await ctx.scheduler.look()).toEqual([waiting.id])
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBeUndefined()
+    expect(await journal()).toEqual([
+      { event: 'scheduler.shared_hold', reason: 'no link up for 5 minutes' },
+      { event: 'scheduler.shared_released', reason: 'catch-up timed out' },
+    ])
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
 
 it('holds new builds, reviews and merge checks until free disk space returns', async () => {
   const ctx = await core()

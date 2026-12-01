@@ -8,10 +8,10 @@ import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
-import type { CoreEvent } from '../../shared/contract'
+import type { CoreEvent, EncryptionPublicJwk } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
 import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
@@ -60,6 +60,8 @@ export interface LinkOptions {
   acceptKey?: (key: PublicJwk | undefined) => boolean
   /** Remember a verified key when the socket opens. */
   learnKey?: (key: PublicJwk) => void
+  encryptionKey?: () => EncryptionPublicJwk | undefined
+  learnEncryptionKey?: (key: EncryptionPublicJwk) => void
   pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
   requireTls?: (port: number) => void
   retryMinMs?: number
@@ -73,7 +75,7 @@ export interface LinkOptions {
 interface Message {
   seq?: number
   event?: CoreEvent
-  peerLink?: { version?: string; at?: number; queuedCalls?: boolean }
+  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown }
   eventChunk?: string
   lastChunk?: boolean
   permissionEnded?: number | null
@@ -438,7 +440,11 @@ export class NodeLink {
         if (peer != null && typeof peer === 'object') {
           this.callQueueSupported = peer.queuedCalls === true
           const at = Date.now()
-          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.() } }))
+          // The socket authenticates the advertisement with the pinned signing key.
+          const encryptionKey = agent === undefined ? undefined : this.options.encryptionKey?.()
+          const offered = agent === undefined ? undefined : encryptionPublicJwk(peer.encryptionKey)
+          if (offered !== undefined) this.options.learnEncryptionKey?.(offered)
+          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.(), encryptionKey } }))
           connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
         } else if (data.hello !== undefined || data.reset === true) connected()
       }

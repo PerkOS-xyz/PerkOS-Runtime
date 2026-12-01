@@ -43,7 +43,7 @@ const approval = (chatId, reason) => ({
   approvals: [{ id: 'approval', tool: reason, reason, state: 'asking', askedAt: 3 }],
 })
 
-let host, root, emit, setActive, readRemote, listLocal, call
+let host, root, emit, setActive, readRemote, listLocal, readLocal, call
 beforeEach(async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
@@ -56,6 +56,7 @@ beforeEach(async () => {
     remoteTask, { ...task(remote.id, 'Unrelated task'), id: 'other-task' },
   ] : []))
   listLocal = vi.fn(async () => [localTask])
+  readLocal = vi.fn(async id => snapshot(id, [localTask]))
   const empty = async () => []
   vi.stubGlobal('perkos', {
     onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
@@ -93,7 +94,7 @@ beforeEach(async () => {
       list: async () => [local], chat: { history: empty }, sparky: { history: empty },
       overview: async () => [{ projectId: local.id, orgId: local.orgId, name: local.name, threads: [], waiting: 0 }],
     },
-    tasks: { work: empty, list: listLocal, snapshot: async id => snapshot(id, [localTask]) },
+    tasks: { work: empty, list: listLocal, snapshot: readLocal },
     chats: { live: empty },
     checks: { list: empty },
     plans: { get: async () => undefined },
@@ -193,19 +194,23 @@ it('shows an unavailable state when the clicked task is missing from the snapsho
   expect(host.textContent).not.toContain(remoteTask.prompt)
 })
 
-it('updates Inbox and Home from the same board without rereading task lists or snapshots', async () => {
+it('applies 200 changes to Inbox and Home without rereading task lists or snapshots', async () => {
   expect(row('Local review')).toBeDefined()
   await click(host.querySelector('.rail-tab[title^="Home ("]'))
   await vi.waitFor(() => expect(host.querySelector('[data-home]')?.textContent).toContain('Local review'))
   readRemote.mockClear()
+  readLocal.mockClear()
   call.mockClear()
-  await act(async () => emit({ type: 'tasks/delta', version: 1, projectId: local.id, revision: 2,
-    added: [], removed: [], changed: [{ id: localTask.id, fields: { status: 'Done' }, unset: [] }],
-  }))
-  expect(host.querySelector('[data-home]').textContent).not.toContain('Local review')
+  for (let revision = 2; revision <= 201; revision++) {
+    await act(async () => emit({ type: 'tasks/delta', version: 1, projectId: local.id, revision,
+      added: [], removed: [], changed: [{ id: localTask.id, fields: { name: 'Local review ' + revision }, unset: [] }],
+    }))
+    expect(host.querySelector('[data-home]').textContent).toContain('Local review ' + revision)
+  }
   await click(host.querySelector('.rail-tab[aria-label^="Inbox,"]'))
-  expect(row('Local review')).toBeUndefined()
+  expect(row('Local review 201')).toBeDefined()
   expect(listLocal).not.toHaveBeenCalled()
+  expect(readLocal).not.toHaveBeenCalled()
   expect(readRemote).not.toHaveBeenCalled()
   expect(call.mock.calls.some(([, method]) => method === 'tasks.list' || method === 'projects.list')).toBe(false)
 })

@@ -64,6 +64,7 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   const active = useRef<{ id: string; node: AudioWorkletNode; queue: Promise<void>; dropped: boolean; unwatch: () => void } | undefined>(undefined)
   // A recording being read: a new one waits for it, since the computer reads one at a time.
   const reading = useRef<Promise<void> | undefined>(undefined)
+  const preparationPoll = useRef<number | undefined>(undefined)
   const alive = useRef(true)
   const busy = useRef(false)
   // Each start has a number; a start that was cancelled, or outlived by a newer one, goes no further.
@@ -99,7 +100,14 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
   useEffect(() => {
     alive.current = true
     // Leaving closes the microphone whoever kept it.
-    return () => { alive.current = false; kept.current = false; const session = release(); closeMic(); if (session) void api?.cancel(session.id).catch(() => {}) }
+    return () => {
+      alive.current = false
+      window.clearInterval(preparationPoll.current)
+      kept.current = false
+      const session = release()
+      closeMic()
+      if (session) void api?.cancel(session.id).catch(() => {})
+    }
   }, [])
   const stop = async () => {
     const session = release()
@@ -146,8 +154,12 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
     let stream: MediaStream | undefined
     let context: AudioContext | undefined
     let id: string | undefined
-    let preparing = true
-    const timer = window.setInterval(() => { void api.status().then(status => { if (going() && preparing) setState(status.progress === undefined ? 'Getting speech ready' : `Downloading the voice model, ${status.progress}% of ${Math.round(status.bytes / 1_000_000)} MB`) }).catch(() => {}) }, 300)
+    let timer: number | undefined
+    const stopPolling = (): void => {
+      window.clearInterval(timer)
+      if (preparationPoll.current === timer) preparationPoll.current = undefined
+      timer = undefined
+    }
     const undo = (): void => { stream?.getTracks().forEach(track => track.stop()); if (context) void context.close(); stream = undefined; context = undefined }
     try {
       // A microphone kept from the turn before is used as it is. One whose device went away, or whose audio stopped
@@ -163,9 +175,14 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
         setMicrophone(stream.getAudioTracks?.()[0]?.label || SYSTEM_MIC)
         setMicrophoneFallback(input.fallback)
       }
+      timer = preparationPoll.current = window.setInterval(() => {
+        void api.status().then(status => {
+          if (going() && timer !== undefined) setState(status.progress === undefined ? 'Getting speech ready'
+            : `Downloading the voice model, ${status.progress}% of ${Math.round(status.bytes / 1_000_000)} MB`)
+        }).catch(() => {})
+      }, 300)
       await api.ready()
-      preparing = false
-      window.clearInterval(timer)
+      stopPolling()
       if (!going()) return undo()
       if (open === undefined && stream !== undefined) {
         context = new AudioContext({ sampleRate: 16000 })
@@ -227,10 +244,12 @@ export function useDictation(onHeard: (text: string) => void, onFailed?: (why: s
       if (id) void api.cancel(id)
       if (run.current === mine) busy.current = false
       if (going()) fail(failure)
-    } finally { preparing = false; window.clearInterval(timer) }
+    } finally { stopPolling() }
   }
   const cancel = (): void => {
     run.current += 1
+    window.clearInterval(preparationPoll.current)
+    preparationPoll.current = undefined
     const session = release()
     if (session) { session.dropped = true; void api?.cancel(session.id).catch(() => {}) }
     busy.current = false

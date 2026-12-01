@@ -1,4 +1,5 @@
 import type { AgentAccessResult } from './agent-access'
+import type { PersonalData } from './knowledge-scan'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -44,6 +45,7 @@ export type BuilderHold =
   | { kind: 'load'; load: number; cores: number }
   | { kind: 'memory'; freePercent: number }
   | { kind: 'merge' }
+  | { kind: 'work-folder'; reason: string }
   | { kind: 'disk'; reason: string }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
@@ -56,6 +58,21 @@ export interface BuilderStatus {
   queued: number
   setting?: BuilderLimit
   hold?: BuilderHold
+}
+
+export interface WorkDisk {
+  path: string
+  name: string
+  internal: boolean
+  freeBytes: number
+  totalBytes: number
+}
+
+export interface WorkFolderStatus {
+  path: string
+  defaultPath: string
+  available: boolean
+  disks: WorkDisk[]
 }
 
 /**
@@ -903,6 +920,12 @@ export interface KnowledgeNote extends KnowledgeNoteView {
   body: string
 }
 
+export interface NodeUnlinkCleanup {
+  notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
+  syncHistory: boolean
+  revision: string
+}
+
 /** A note to write: a new one, or the one with this id. */
 export interface KnowledgeDraft {
   id?: string
@@ -1529,6 +1552,18 @@ export interface WindowErrorReport {
 }
 
 /** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** The last sweep of leftover folders, branches and temporary copies on this computer. */
+export interface HealthHousekeeping {
+  at: number
+  /** True when it only reported what it would remove. */
+  dryRun: boolean
+  tasks: number
+  worktrees: number
+  branches: number
+  tempFolders: number
+  proofImages: number
+}
+
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1540,6 +1575,7 @@ export interface HealthReport {
   crashes?: HealthCrash[]
   watchdogEnabled?: boolean
   updateRollback?: { text: string; at: number }
+  housekeeping?: HealthHousekeeping
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -1682,6 +1718,9 @@ export interface ComputerUpdateAnswer {
   name: string
   answer: UpdateAnswer
 }
+
+/** The public half of a computer's X25519 key, advertised on its authenticated links. */
+export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
@@ -2017,6 +2056,7 @@ export type CoreEvent =
   | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
   | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.
@@ -2422,6 +2462,8 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    workFolder(): Promise<WorkFolderStatus>
+    chooseWorkFolder(disk: string | null): Promise<WorkFolderStatus>
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
@@ -2431,7 +2473,9 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
+    unlink(nodeId: string): Promise<NodeUnlinkCleanup | undefined>
+    /** Remove the displayed local copies and sync history, or return a fresh offer if they changed. */
+    cleanUnlinkedKnowledge(nodeId: string, revision: string): Promise<NodeUnlinkCleanup | undefined>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */

@@ -163,6 +163,8 @@ export function openDatabase(file: string, migrations: readonly Migration[] = MI
   const fresh = !memory && !existsSync(file)
   const database = new DatabaseSync(file)
   if (fresh) chmodSync(file, 0o600)
+  // Keep temporary data, including the knowledge search index, in memory.
+  database.exec('PRAGMA temp_store = MEMORY')
   database.exec('PRAGMA journal_mode = WAL')
   database.exec('PRAGMA synchronous = NORMAL')
   database.exec('PRAGMA foreign_keys = ON')
