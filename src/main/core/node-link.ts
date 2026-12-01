@@ -8,7 +8,7 @@ import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, signedBy, thumbprintOf, type EncryptionKeyRefusal, type PublicJwk } from './node-key'
 import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent, EncryptionPublicJwk } from '../../shared/contract'
@@ -61,7 +61,12 @@ export interface LinkOptions {
   /** Remember a verified key when the socket opens. */
   learnKey?: (key: PublicJwk) => void
   encryptionKey?: () => EncryptionPublicJwk | undefined
-  learnEncryptionKey?: (key: EncryptionPublicJwk) => void
+  /** This computer's encryption key signed with its identity key, sent with the key. */
+  encryptionKeySignature?: () => string | undefined
+  /** Save the other computer's encryption key; `unsigned` when an older computer sent it with no signature. */
+  learnEncryptionKey?: (key: EncryptionPublicJwk, unsigned: boolean) => void
+  /** The other computer sent an encryption key whose signature cannot be checked or does not check. */
+  refuseEncryptionKey?: (key: EncryptionPublicJwk, reason: EncryptionKeyRefusal) => void
   pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
   requireTls?: (port: number) => void
   retryMinMs?: number
@@ -75,7 +80,7 @@ export interface LinkOptions {
 interface Message {
   seq?: number
   event?: CoreEvent
-  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown }
+  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown; encryptionKeySignature?: unknown }
   eventChunk?: string
   lastChunk?: boolean
   permissionEnded?: number | null
@@ -451,11 +456,13 @@ export class NodeLink {
         if (peer != null && typeof peer === 'object') {
           this.callQueueSupported = peer.queuedCalls === true
           const at = Date.now()
-          // The socket authenticates the advertisement with the pinned signing key.
+          // The socket is pinned to the other computer's identity key, which also signs its encryption key.
           const encryptionKey = agent === undefined ? undefined : this.options.encryptionKey?.()
-          const offered = agent === undefined ? undefined : encryptionPublicJwk(peer.encryptionKey)
-          if (offered !== undefined) this.options.learnEncryptionKey?.(offered)
-          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.(), encryptionKey } }))
+          const encryptionKeySignature = encryptionKey === undefined ? undefined : this.options.encryptionKeySignature?.()
+          const offered = agent === undefined ? undefined : offeredEncryptionKey(peer.encryptionKey, peer.encryptionKeySignature, key)
+          if (offered?.refused !== undefined) this.options.refuseEncryptionKey?.(offered.key, offered.refused)
+          else if (offered !== undefined) this.options.learnEncryptionKey?.(offered.key, offered.unsigned === true)
+          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.(), encryptionKey, encryptionKeySignature } }))
           connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
         } else if (data.hello !== undefined || data.reset === true) connected()
       }

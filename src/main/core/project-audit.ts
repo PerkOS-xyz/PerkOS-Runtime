@@ -6,6 +6,9 @@ import { projectScope } from './board'
 import type {} from './projects'
 import type {} from './log'
 
+/** The task fields the board history in the export is made from. */
+const HISTORY_FIELDS = ['createdAt', 'status', 'dispatchState', 'pr']
+
 type Entry = { at: string; event: string; source: string; computer: string; [key: string]: unknown }
 
 /** Explicit projections keep prompts, diffs and credentials out of the export. */
@@ -13,15 +16,11 @@ export async function projectAudit(ctx: Context, projectId: string) {
   const project = ctx.projects.project(projectId)
   if (!project) throw new Error('That project no longer exists.')
   const self = ctx.nodes.self()
-  const ops: Op[] = []
-  const vector: Record<string, number> = {}
-  for (;;) {
-    const batch = ctx.oplog.since(projectScope(projectId), vector)
-    if (!batch.length) break
-    ops.push(...batch)
-    for (const op of batch) vector[op.node] = Math.max(vector[op.node] ?? 0, op.seq)
-  }
-  const computers = new Set([self.id, ...ops.map(op => op.node)])
+  const scope = projectScope(projectId)
+  // The task history, compacted changes included: the live log alone loses changes older than a month.
+  const ops: Op[] = ctx.oplog.taskHistory(scope, HISTORY_FIELDS)
+  // Every computer that ever wrote to the project, also one whose changes were all compacted.
+  const computers = new Set([self.id, ...Object.keys(ctx.oplog.vector(scope)), ...ops.map(op => op.node)])
   for (const seat of project.team ?? []) computers.add(seat.nodeId)
   const reviews = ctx.projects.reviewSummaries(projectId)
   for (const review of reviews) computers.add(review.nodeId)

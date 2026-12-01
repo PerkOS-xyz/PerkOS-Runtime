@@ -1,16 +1,27 @@
 import { execFile } from 'node:child_process'
-import { lstat, readdir, rm, stat, unlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { statSync } from 'node:fs'
+import { lstat, readdir, rm, stat, statfs, unlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join } from 'node:path'
+import { legacyWorkTempRoots, removeTaskTemp, systemTempRoot, taskFolderInUse, workTempRoot } from './run-temp'
+import { isTaskTempFolder, WORK_TMP, type WorkFolder } from './work-folder'
 import { readJson, writeJson } from './store'
-import { git, removeMergedTaskBranch } from './git'
+import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
 import { knowledgeTrashFolders } from './knowledge'
+import type { NodeCleanup } from '../../shared/contract'
 
 const DAY_MS = 24 * 60 * 60_000
 const TRASH_RETENTION_MS = 30 * DAY_MS
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
 const TEMPORARY = /^perkos-/
+/** How long everything in the work folder's `.perkos-tmp` stays unchanged before it goes: a program between turns holds nothing open. */
+const WORK_TEMPORARY_MS = 3 * DAY_MS
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    housekeeping: Housekeeping
+  }
+}
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {
@@ -22,11 +33,15 @@ export interface HousekeepingResult {
   tasks: number
   trashDryRun: boolean
   trashFiles: number
+  compactedChanges: number
+  /** Compaction came after the other passes, so its first sweep on a computer only reports, also after an update. */
+  compactReportOnly: boolean
 }
 
 export interface HousekeepingOptions {
   dataDir: string
-  /** True while a build, review, merge check or merge runs on this computer. */
+  workFolder: WorkFolder
+  /** True while a build, review, merge check, merge or chat turn runs on this computer. */
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
   repos: () => string[]
@@ -36,17 +51,30 @@ export interface HousekeepingOptions {
   expiredProofImages: (now: number) => string[]
   /** The existing pass that removes folders of finished tasks. */
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
+  /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
+  compact?: (now: number, dryRun: boolean) => Promise<number>
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
+  /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
-  /** Whether any process has the folder open. Unknown counts as open. */
-  inUse?: (folder: string) => Promise<boolean>
+  /**
+   * The work folder's `.perkos-tmp`, or undefined while it cannot be used. Everything in it is the app's or a
+   * program's it started; a folder by any other name is swept like the system's.
+   */
+  workTemporaryFolder?: () => string | undefined
+  /** The generic `tmp` folders earlier versions made in work folders, where only the app's own `perkos-` folders are swept. */
+  legacyTemporaryFolders?: () => readonly string[]
+  /** Whether any process has the folder or file open. Unknown counts as open. */
+  inUse?: (path: string) => Promise<boolean>
+  diskChanged?: () => void
 }
 
-/** Does `lsof` find a process with a file open under the folder? Without `lsof` nothing is removed. */
-function openByProcess(folder: string): Promise<boolean> {
+/** Does `lsof` find a process with the file, or a file under the folder, open? Without `lsof` nothing is removed. */
+async function openByProcess(path: string): Promise<boolean> {
+  // Silent: a path that vanished is not open; lsof below says so too.
+  const folder = (await lstat(path).catch(() => undefined))?.isDirectory() !== false
   return new Promise(resolve => {
-    execFile('lsof', ['-t', '+D', folder], { timeout: 30_000 }, (error, out) => {
+    execFile('lsof', folder ? ['-t', '+D', path] : ['-t', '--', path], { timeout: 30_000 }, (error, out) => {
       // `lsof` exits with 1 when it finds nothing open; any other failure counts as open.
       const code: unknown = (error as { code?: unknown } | null)?.code
       resolve(error === null ? out.trim() !== '' : code !== 1 || out.trim() !== '')
@@ -54,9 +82,28 @@ function openByProcess(folder: string): Promise<boolean> {
   })
 }
 
+/**
+ * Did the entry, or anything under it, change at or after `cutoff`? Symbolic links are judged by themselves and
+ * never followed. Whatever cannot be read counts as changed, so it is kept.
+ */
+async function changedSince(path: string, cutoff: number): Promise<boolean> {
+  const pending = [path]
+  while (pending.length > 0) {
+    const at = pending.pop()!
+    const entry = await lstat(at).catch(() => undefined) // Silent: an entry that vanished meanwhile changed.
+    if (entry === undefined || entry.mtimeMs >= cutoff) return true
+    if (!entry.isDirectory()) continue
+    const names = await readdir(at).catch(() => undefined) // Silent: an unreadable folder is kept.
+    if (names === undefined) return true
+    for (const name of names) pending.push(join(at, name))
+  }
+  return false
+}
+
 /** Clears leftovers once a day on an idle computer. The first run on a computer only reports. */
 export class Housekeeping {
   private running: Promise<HousekeepingResult | undefined> | undefined
+  private cleanup: NodeCleanup | null = null
   private readonly now: () => number
   private readonly file: string
 
@@ -79,74 +126,155 @@ export class Housekeeping {
 
   /** Sweep if a day has passed since the last sweep and the computer is idle. */
   run(): Promise<HousekeepingResult | undefined> {
+    if (this.cleanup?.status === 'running') return this.running ?? Promise.resolve(undefined)
     return this.running ??= this.sweep().finally(() => { this.running = undefined })
   }
 
-  private async sweep(): Promise<HousekeepingResult | undefined> {
+  cleanupStatus(): NodeCleanup | null { return this.cleanup }
+
+  /** Start one manual sweep. The window can check its result across reconnects. */
+  cleanUp(): NodeCleanup {
+    if (this.cleanup?.status === 'running') return this.cleanup
+    this.cleanup = { status: 'running' }
+    void this.cleanUpWhenReady().then(result => { this.cleanup = result }, (error: unknown) => {
+      this.cleanup = { status: 'failed' }
+      this.options.log('housekeeping.failed', 'Housekeeping failed', { reason: String(error) })
+    })
+    return this.cleanup
+  }
+
+  private async cleanUpWhenReady(): Promise<NodeCleanup> {
+    // Silent: The automatic pass already logs its own errors.
+    await this.running?.catch(() => undefined)
+    if (this.options.busy()) return { status: 'busy', freedBytes: 0 }
+    const { dataDir, temporaryFolder = systemTempRoot(), workFolder } = this.options
+    const workTemporary = (this.options.workTemporaryFolder ?? workTempRoot)()
+    const roots = workFolder.worktreeRoots.filter(root => workFolder.worktreeRootAvailable(root))
+    const paths = new Set([dataDir, temporaryFolder, ...(workTemporary === undefined ? [] : [workTemporary]), ...roots.map(path => dirname(path))])
+    const freeSpace = async (): Promise<Map<number, number>> => {
+      const volumes = new Map<number, number>()
+      for (const path of paths) {
+        // Silent: A disk can disappear, and cleanup still runs with its usual safety checks.
+        const device = await stat(path).catch(() => undefined)
+        if (device === undefined || volumes.has(device.dev)) continue
+        const volume = await statfs(path).catch(() => undefined)
+        if (volume !== undefined) volumes.set(device.dev, volume.bavail * (volume.frsize || volume.bsize))
+      }
+      return volumes
+    }
+    const before = await freeSpace()
+    let result: HousekeepingResult | undefined
+    try { result = await this.sweep(true) }
+    finally { this.options.diskChanged?.() }
+    const after = await freeSpace()
+    const freedBytes = before.size === 0 || [...before.keys()].some(device => !after.has(device)) ? undefined
+      : [...before].reduce((sum, [device, free]) => sum + Math.max(0, after.get(device)! - free), 0)
+    return { status: result === undefined ? 'busy' : 'done', ...(freedBytes === undefined ? {} : { freedBytes }) }
+  }
+
+  private async sweep(manual = false): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; last?: { trashFiles?: unknown } }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown; last?: { trashFiles?: unknown } }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
-    if (lastAt !== undefined && now - lastAt < DAY_MS) return
+    if (!manual && lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
-    const dryRun = typeof saved.firstAt !== 'number'
+    const dryRun = !manual && typeof saved.firstAt !== 'number'
     // An existing housekeeping schedule also previews the new trash pass once.
     const trashDryRun = dryRun || typeof saved.last?.trashFiles !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0 }
+    // Its own first-run key: a computer that already swept before compaction existed still only reports once.
+    // A manual run only reports too: compacting rewrites the database while the person waits.
+    const compactReportOnly = manual || dryRun || typeof saved.compactFirstAt !== 'number'
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0, compactedChanges: 0, compactReportOnly }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
     for (const repo of new Set(this.options.repos())) {
       if (!current()) return
-      result.worktrees += await this.worktrees(repo, dryRun)
+      result.worktrees += await this.worktrees(repo, dryRun, current)
       result.branches += await this.branches(repo, dryRun, current)
     }
     if (!current()) return
     result.trashFiles = await this.knowledgeTrash(now, trashDryRun, current)
     if (!current()) return
-    result.proofImages = await this.proofImages(now, dryRun)
+    result.proofImages = await this.proofImages(now, dryRun, current)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
-    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
-    const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
-    const leftovers = dryRun ? `Housekeeping would remove ${total} leftovers.` : `Housekeeping removed ${total} leftovers.`
+    if (!current()) return
+    result.compactedChanges = await this.options.compact?.(now, compactReportOnly) ?? 0
+    // A manual run leaves the daily pass's schedule and its first compaction report alone, so compaction keeps running.
+    const compactFirstAt = typeof saved.compactFirstAt === 'number' ? saved.compactFirstAt : this.options.compact && !manual ? now : undefined
+    const nextLastAt = manual ? lastAt : now
+    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, ...(compactFirstAt === undefined ? {} : { compactFirstAt }),
+      ...(nextLastAt === undefined ? {} : { lastAt: nextLastAt }), last: { at: now, ...result } })
+    const removed = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
+    const total = removed + result.compactedChanges
+    const compactNote = !dryRun && compactReportOnly && result.compactedChanges > 0
+      ? manual ? `; the daily pass compacts ${result.compactedChanges} old shared changes`
+        : `; it would compact ${result.compactedChanges} old shared changes and compacts them from the next day` : ''
+    const leftovers = dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day`
+      : `Housekeeping removed ${compactReportOnly ? removed : total} leftovers${compactNote}`
     const trash = trashDryRun ? ` Would remove ${result.trashFiles} files from knowledge trash starting the next day.` : ` Removed ${result.trashFiles} files from knowledge trash.`
-    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', leftovers + trash, { ...result })
+    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', `${leftovers}.${trash}`, { ...result })
     return result
   }
 
   private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const dir = join(this.options.dataDir, 'knowledge')
-    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0
+    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0 // Silent: no knowledge folder means no trash to sweep.
     const cutoff = now - TRASH_RETENTION_MS
     let count = 0
     const visit = async (folder: string): Promise<void> => {
-      if (!current() || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return
-      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      if (!current() || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return // Silent: a trash folder that does not exist has nothing to sweep.
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) { // Silent: an unreadable trash folder is tried again tomorrow.
         if (!current()) return
         const path = join(folder, entry.name)
         if (entry.isDirectory()) await visit(path)
         if (!entry.isFile()) continue
         // A rename into trash updates ctime even when it preserves mtime.
-        const file = await lstat(path).catch(() => undefined)
+        const file = await lstat(path).catch(() => undefined) // Silent: a trashed file that vanished needs no sweep.
         if (!file?.isFile() || Math.max(file.mtimeMs, file.ctimeMs) >= cutoff || !current()) continue
-        if (dryRun || await unlink(path).then(() => true, () => false)) count += 1
+        if (dryRun || await unlink(path).then(() => true, () => false)) count += 1 // Silent: a file that cannot be removed is tried again tomorrow.
       }
     }
     for (const folder of knowledgeTrashFolders(dir)) await visit(folder)
     return count
   }
 
+  /**
+   * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's and in the `tmp` of
+   * earlier versions, and in the work folder's `.perkos-tmp` every folder and file, since builders, checks and
+   * tools write their temporary files there too. Nothing in each has changed for a day, three in `.perkos-tmp`,
+   * and no process has it open.
+   */
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const root = this.options.temporaryFolder ?? tmpdir()
+    const system = this.options.temporaryFolder ?? systemTempRoot()
+    const work = (this.options.workTemporaryFolder ?? workTempRoot)()
+    const legacy = (this.options.legacyTemporaryFolders ?? legacyWorkTempRoots)()
+    // Only a folder named for the app is the app's alone: anywhere else other programs' files can sit beside its own.
+    const roots = new Map<string, boolean>([[system, false], ...legacy.map(root => [root, false] as const)])
+    if (work !== undefined) roots.set(work, basename(work) === WORK_TMP && work !== system)
+    let count = 0
+    for (const [root, everything] of roots) if (current()) count += await this.sweepTemporary(root, everything, now, dryRun, current)
+    return count
+  }
+
+  private async sweepTemporary(root: string, everything: boolean, now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const inUse = this.options.inUse ?? openByProcess
     let count = 0
     for (const name of await readdir(root).catch(() => [] as string[])) { // Silent: an unreadable temporary folder has nothing to sweep.
-      if (!TEMPORARY.test(name) || !current()) continue
+      if (!current()) break
+      if (!everything && !TEMPORARY.test(name)) continue
       const path = join(root, name)
       const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
-      if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
+      if (!(entry?.isDirectory() || (everything && entry?.isFile()))) continue
+      // The newest change anywhere inside counts: an old folder whose files changed recently is still in use.
+      const cutoff = now - (everything ? WORK_TEMPORARY_MS : DAY_MS)
+      // A task's folder that a step of this app uses is kept, however old its files.
+      if (await changedSince(path, cutoff) || taskFolderInUse(path) || await inUse(path)) continue
       if (!dryRun) {
-        if (!current()) continue
-        const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
+        if (!current()) break
+        // A task's folder is renamed before it goes, so a step that starts for the task meanwhile makes a new one.
+        const removed = everything && isTaskTempFolder(path) ? await removeTaskTemp(path)
+          : await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
         if (!removed) continue
       }
       count += 1
@@ -155,12 +283,56 @@ export class Housekeeping {
   }
 
   /** Registered worktrees whose folder is gone. */
-  private async worktrees(repo: string, dryRun: boolean): Promise<number> {
+  private async worktrees(repo: string, dryRun: boolean, current: () => boolean): Promise<number> {
+    const { workFolder, log } = this.options
+    const directory = await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    const common = directory.stdout.replace(/\r?\n$/, '')
+    if (directory.code !== 0 || !isAbsolute(common)) return 0
+    const released = await this.guardWorkFolderCheckouts(repo, common, dryRun, current)
+    const canPrune = (): boolean => {
+      if (!current()) return false
+      const registered = registeredWorktrees(common)
+      const root = workFolder.worktreeRoots.find(root => registered.some(({ path }) => folderContains(root, path))
+        && !workFolder.worktreeRootAvailable(root))
+      if (root === undefined) return true
+      log('housekeeping.prune_skipped', `Skipped worktree pruning because the work folder is unavailable at ${root}`, { repo, root })
+      return false
+    }
+    if (!canPrune()) return released
     const preview = await git(repo, ['worktree', 'prune', '--dry-run', '--verbose'])
-    if (preview.code !== 0) return 0
+    if (preview.code !== 0) return released
     const count = (preview.stdout + '\n' + preview.stderr).split('\n').filter(line => line.startsWith('Removing ')).length
-    if (!dryRun && count > 0) await git(repo, ['worktree', 'prune'])
-    return count
+    if (!dryRun && count > 0) {
+      if (!canPrune()) return released
+      await git(repo, ['worktree', 'prune'])
+    }
+    return released + count
+  }
+
+  /**
+   * While a work-folder disk is plugged in: lock its checkouts that sit on another disk than the data folder,
+   * so no prune (git's own included) drops them once it is unplugged, and release the app-locked records
+   * whose folder was deleted by hand. Returns how many records were, or would be, released.
+   */
+  private async guardWorkFolderCheckouts(repo: string, common: string, dryRun: boolean, current: () => boolean): Promise<number> {
+    const { workFolder, dataDir } = this.options
+    const dataDisk = statSync(dataDir, { throwIfNoEntry: false })?.dev
+    let released = 0
+    for (const { admin, path } of registeredWorktrees(common)) {
+      if (!current()) break
+      const root = workFolder.worktreeRoots.find(root => folderContains(root, path))
+      if (root === undefined) continue
+      const rootAvailable = (): boolean => workFolder.worktreeRootAvailable(root)
+      if (!rootAvailable()) continue
+      const checkout = statSync(path, { throwIfNoEntry: false })
+      if (checkout === undefined) {
+        if (!lockedByApp(admin)) continue
+        if (dryRun || await releaseDeletedTaskCheckout(repo, path, admin, rootAvailable, current)) released += 1
+      } else if (dataDisk !== undefined && checkout.dev !== dataDisk) {
+        await lockTaskWorktree(repo, path, admin, () => current() && rootAvailable())
+      }
+    }
+    return released
   }
 
   /** Branches `perkos/*` already in main and checked out nowhere. */
@@ -180,14 +352,17 @@ export class Housekeeping {
     return count
   }
 
-  private async proofImages(now: number, dryRun: boolean): Promise<number> {
+  private async proofImages(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const folder = join(this.options.dataDir, 'proof-images')
     let count = 0
     for (const id of this.options.expiredProofImages(now)) {
       if (!/^[a-f0-9]{64}$/.test(id)) continue
       const path = join(folder, `${id}.png`)
       if (!(await stat(path).catch(() => undefined))?.isFile()) continue // Silent: an image already gone needs no sweep.
-      if (!dryRun) await rm(path, { force: true })
+      if (!dryRun) {
+        if (!current()) break
+        await rm(path, { force: true })
+      }
       count += 1
     }
     return count
