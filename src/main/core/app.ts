@@ -206,6 +206,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
       const grant = linkGrants.get(ctx.root)?.(peer)
       return grant === undefined || sharesLog(grant, scope)
     }, () => !ctx.work.computerBusy() && ctx.live.list().length === 0),
+    // Sync keeps its folder beside the knowledge folder, which a server can place elsewhere.
+    knowledgeSyncDir: () => ctx.get('knowledge')?.syncDir,
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
     diskChanged: () => ctx.get('nodeLoad')?.refreshDiskSoon(),
   }))

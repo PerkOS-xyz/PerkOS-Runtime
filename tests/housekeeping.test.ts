@@ -570,18 +570,45 @@ describe('housekeeping', () => {
     expect(existsSync(orphan.path)).toBe(false)
   })
 
-  it('journals a sync prune that cannot read its references, keeps every object and finishes the other passes', async () => {
+  it('journals a sync prune that cannot read its references, keeps every object, and still only reports on the next pass', async () => {
     const { housekeeping, log, state } = make()
-    writeJson(join(data, 'housekeeping.json'), { firstAt: state.now - 2 * DAY, lastAt: state.now - 2 * DAY, last: { trashFiles: 0, syncObjects: 0 } })
+    const report = join(data, 'housekeeping.json')
+    writeJson(report, { firstAt: state.now - 2 * DAY, lastAt: state.now - 2 * DAY, last: { trashFiles: 0 } })
     const orphan = syncObject('a')
     const peer = join(data, 'knowledge-sync', 'peers', 'peer')
     mkdirSync(peer, { recursive: true })
     writeFileSync(join(peer, 'scope.json'), '{ half written')
 
-    expect(await housekeeping.run()).toMatchObject({ dryRun: false, syncObjectsDryRun: false, syncObjects: 0, proofImages: 1, tasks: 1 })
+    const failed = await housekeeping.run()
+    expect(failed).toMatchObject({ dryRun: false, syncObjectsDryRun: true, proofImages: 1, tasks: 1 })
+    expect(failed).not.toHaveProperty('syncObjects')
     expect(log).toHaveBeenCalledWith('housekeeping.sync_prune_skipped', expect.any(String), { reason: expect.stringContaining('JSON') })
-    expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.any(String), expect.objectContaining({ syncObjects: 0 }))
+    expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.stringContaining('Skipped the sync cache'), expect.not.objectContaining({ syncObjects: expect.anything() }))
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).not.toHaveProperty('syncObjects')
     expect(existsSync(orphan.path)).toBe(true)
+
+    rmSync(join(peer, 'scope.json'))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: true, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(true)
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(orphan.path)).toBe(false)
+  })
+
+  it('prunes the sync folder it is given, beside a knowledge folder outside the data folder', async () => {
+    const elsewhere = join(dir, 'server', 'knowledge-sync')
+    const hash = 'e'.repeat(64)
+    const moved = join(elsewhere, 'objects', 'ee', hash)
+    mkdirSync(dirname(moved), { recursive: true })
+    writeFileSync(moved, 'Cached note text')
+    const untouched = syncObject('a')
+    const { housekeeping, state } = make({ knowledgeSyncDir: () => elsewhere })
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: true, syncObjects: 1 })
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ syncObjectsDryRun: false, syncObjects: 1 })
+    expect(existsSync(moved)).toBe(false)
+    expect(existsSync(untouched.path)).toBe(true)
   })
 
   it('keeps a newly trashed note whose contents were last edited 60 days ago', async () => {
