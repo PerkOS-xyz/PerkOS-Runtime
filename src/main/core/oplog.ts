@@ -310,6 +310,7 @@ export class OpLog {
   private readonly insertSignature?: StatementSync
   private readonly insertRefusal?: StatementSync
   private readonly hasRefusals: boolean
+  private readonly refusedRequest?: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
@@ -362,6 +363,10 @@ export class OpLog {
       this.insertRefusal = database.prepare('INSERT OR IGNORE INTO op_refusals VALUES (?, ?)')
     }
     this.hasRefusals = !readOnly || database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_refusals' AND type = 'table'").get() !== undefined
+    if (this.hasRefusals) {
+      this.refusedRequest = database.prepare(`SELECT 1 FROM op_refusals r JOIN ${this.historyTable} o ON o.id = r.op
+        WHERE r.scope = ? AND o.entity = 'review' AND o.entity_id = ? AND o.field IN ('taskId', 'nodeId') LIMIT 1`)
+    }
     const signature = signed ? ', proof.signature' : ''
     const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
     // Filter before LIMIT so relayed legacy history cannot fill a push page.
@@ -584,7 +589,8 @@ export class OpLog {
       return 'refused'
     }
     const assigned = this.current(scope, entity, entityId, 'nodeId')
-    if (!request || !assigned) return 'waiting'
+    // A request refused here never arrives again: its verdict is refused rather than kept waiting.
+    if (!request || !assigned) return this.refusedRequest?.get(scope, entityId) === undefined ? 'waiting' : 'refused'
     const reviewer: unknown = assigned.node === request.node
       ? JSON.parse(assigned.value) : this.authored(scope, entity, entityId, request.node, 'summary').nodeId
     return reviewer === node ? 'allowed' : 'refused'

@@ -462,6 +462,28 @@ describe('the log of one node', () => {
     }
   })
 
+  it('refuses a verdict on a review request refused here, and takes the reviewer’s later changes', () => {
+    const [owner, router, reviewer, receiver] = ['owner', 'router', 'reviewer', 'receiver'].map(name => log(name))
+    const scope = 'project:shared'
+    owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node })
+    for (const each of [router, reviewer, receiver]) each.apply(scope, owner.since(scope, {}))
+    // The router moves the task while its owner asks for a review.
+    router.write(scope, 'task', 'task', { ownerNode: 'builder' })
+    owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, owner.since(scope, reviewer.vector(scope)))
+    reviewer.write(scope, 'review', 'request', { state: 'approved' })
+    reviewer.write(scope, 'task', 'other', { name: 'An unrelated edit' })
+
+    receiver.apply(scope, router.since(scope, receiver.vector(scope)))
+    expect(receiver.apply(scope, owner.since(scope, receiver.vector(scope))))
+      .toMatchObject({ applied: 0, refused: 2, refusedBy: { unauthorizedField: 2 } })
+    expect(receiver.apply(scope, reviewer.since(scope, receiver.vector(scope))))
+      .toMatchObject({ applied: 1, waiting: 0, refused: 1, refusedBy: { unauthorizedField: 1 } })
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'An unrelated edit' })
+    expect(receiver.vector(scope)[reviewer.node]).toBe(2)
+  })
+
   it('applies a change signed by its named computer and preserves the proof across opens', () => {
     const author = key()
     const writer = log('node-a', { localKey: () => author, links: () => new Map() })
