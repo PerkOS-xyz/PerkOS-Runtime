@@ -186,6 +186,8 @@ function folderCardInPermission(permission: LinkPermission, message: ChatMessage
 }
 
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
+  // Privacy labels are this computer's own: they name the notes of projects kept off linked computers too.
+  if (event.type === 'knowledge/privacy') return undefined
   if ('projectId' in event && localOnly(ctx, event.projectId)) return undefined
   if (event.type === 'oplog' && localOnly(ctx, scopeProject(event.scope))) return undefined
   if (event.type === 'knowledge' && localOnly(ctx, scopeProject(event.scopeId))) return undefined
@@ -228,6 +230,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
   if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
+  if (method === 'knowledge.privacy') return { action: 'read privacy labels', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)

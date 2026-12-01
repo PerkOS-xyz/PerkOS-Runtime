@@ -99,6 +99,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/reset', (nodeId, sharingChanged) => forward({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
     ctx.on('knowledge/personal', event => send(event)),
+    ctx.on('knowledge/privacy', privacy => send({ type: 'knowledge/privacy', privacy })),
     ctx.on('oplog/changed', scope => forward({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => forward({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
     ctx.on('brakes/changed', brakes => send({ type: 'brakes', brakes })),

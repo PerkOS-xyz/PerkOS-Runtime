@@ -110,7 +110,7 @@ export function snapshotKey(event: CoreEvent): string | undefined {
   switch (event.type) {
     case 'tasks': case 'plan': case 'coordination': return `${event.type}:${event.projectId}`
     case 'bots': case 'runtimes': case 'connections': case 'orgs': case 'projects': case 'work': case 'checks':
-    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': return event.type
+    case 'brakes': case 'remote': case 'computer': case 'computer-name': case 'nodes': case 'knowledge/privacy': return event.type
     case 'oplog': return `oplog:${event.scope}`
     case 'knowledge': return `knowledge:${event.scopeId}`
     case 'node/event': {
