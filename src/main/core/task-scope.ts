@@ -188,7 +188,7 @@ export function requestedTestImports(asked: readonly unknown[], folder: string, 
   if (!asked.every(path => typeof path === 'string' && requestedTest.test(path))) return
   const request = scopeExpansion(asked, folder, files, project)
   if ('error' in request) return request
-  if (!request.added.length) return
+  if (!request.added.length || !asked.every(path => typeof path === 'string' && scopeSource.test(path))) return
   const root = resolve(folder)
   const resolvers = new Map<string, ScopeResolver>()
   const rootResolver = scopeResolver(root)
@@ -235,16 +235,19 @@ function prosePaths(text: string): string[] {
     .filter(path => pathLike.test(path))
 }
 
-/** Include existing paths from inline code as well as the brief's Files line. */
-export function suggestedScopeFiles(prompt: string, folder: string, project?: Project, { existingOnly = false } = {}): string[] {
-  const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
-  const allowed = (path: string, mode: 'existing' | 'file-list') => scopePath(folder, path, mode) !== undefined
-    && (project === undefined || !sensitiveMergePath(project, path))
-  const files = new Set(prosePaths(line ?? '').filter(path => allowed(path, existingOnly ? 'existing' : 'file-list')))
+/** Existing files explicitly named in inline code anywhere in the brief. */
+export function backtickedScopeFiles(prompt: string, folder: string, project: Project): string[] {
+  const files = new Set<string>()
   for (const [, path] of prompt.matchAll(/`([^`\r\n]+)`/g)) {
-    if (path !== undefined && allowed(path, 'existing')) files.add(path)
+    if (path !== undefined && scopePath(folder, path, 'existing') !== undefined && !sensitiveMergePath(project, path)) files.add(path)
   }
   return [...files]
+}
+
+export function suggestedScopeFiles(prompt: string, folder: string, project?: Project): string[] {
+  const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
+  return line === undefined ? [] : prosePaths(line).filter(path =>
+    scopePath(folder, path, 'file-list') !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
 }
 
 /** Keep the board's scope, or seed it from the brief when it has no allowed list yet. */

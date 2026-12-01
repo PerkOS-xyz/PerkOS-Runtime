@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions, suggestedScopeFiles } from '../src/main/core/task-scope'
+import { backtickedScopeFiles, MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions } from '../src/main/core/task-scope'
 
 let folder: string
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'perkos-scope-')) })
@@ -127,8 +127,7 @@ it('reads existing inline paths throughout the brief and skips protected or miss
     'Files: src/listed.ts, src/new.ts',
     'See `src/use settings.ts`, `.env.local`, `package.json`, `linked.ts`, `src`, and `missing.ts`.',
   ].join('\n')
-  expect(suggestedScopeFiles(prompt, folder, project, { existingOnly: true }))
-    .toEqual(['src/listed.ts', 'src/use settings.ts', 'Makefile'])
+  expect(backtickedScopeFiles(prompt, folder, project)).toEqual(['src/use settings.ts', 'Makefile'])
   expect(scopeWithAdditions({ prompt }, ['src/approved.ts'], folder, project))
-    .toEqual(['src/listed.ts', 'src/new.ts', 'src/use settings.ts', 'Makefile', 'src/approved.ts'])
+    .toEqual(['src/listed.ts', 'src/new.ts', 'src/approved.ts'])
 })

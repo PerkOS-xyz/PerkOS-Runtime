@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, suggestedScopeFiles, taskScope } from './task-scope'
+import { backtickedScopeFiles, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
 import { readText } from './task-files'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -4582,9 +4582,10 @@ export class Work extends Service {
     return { needed: false, reason: 'Sparky could not verify that these paths are needed for the task.' }
   }
 
-  private async automaticBuilderTests(task: Task, folder: string, answer: string, project: Project): Promise<ReturnType<typeof scopeExpansion> | undefined> {
+  private async automaticBuilderTests(task: Task, folder: string, answer: string, project: Project): Promise<ReturnType<typeof scopeExpansion> | 'check' | undefined> {
+    if (!task.files?.length) return
     const asked = readMissingFilePaths(answer)
-    const request = asked && requestedTestImports(asked, folder, task.files ?? [], project)
+    const request = asked && requestedTestImports(asked, folder, task.files, project)
     if (request === undefined || 'error' in request) return request
     const { imports } = request
     const targets = new Set(task.files)
@@ -4592,9 +4593,14 @@ export class Work extends Service {
     if (!covered()) {
       // Silent: an unreadable diff cannot establish that the task touches an imported file.
       const change = await gitTaskDiff(folder, undefined, true).catch(() => undefined)
-      for (const file of change?.files ?? []) targets.add(file.path)
+      for (const file of change?.files ?? []) {
+        if (!imports.has(file.path)) targets.add(file.path)
+      }
     }
-    if (covered()) return { added: [...imports.keys()] }
+    if (!covered()) return
+    // The recorded notes carry the count across retries, restarts and manual scope edits.
+    const prior = task.notes?.reduce((count, note) => count + Number(/^scope-tests:(\d+):/.exec(note.id)?.[1] ?? 0), 0) ?? 0
+    return prior + imports.size > MOST_SCOPE_FILES ? 'check' : { added: [...imports.keys()] }
   }
 
   private async priorPromptTrims(fields: LogFields): Promise<Set<string>> {
@@ -6546,9 +6552,20 @@ export class Work extends Service {
       this.movement(run, waiting ?? THINKING)
       // Linked computers that show this board see the task being worked here.
       if (review === undefined && task !== undefined && this.ctx.projects.owns(task)) {
+        const current = this.ctx.projects.task(task.id)
+        const settings = this.ctx.projects.project(task.projectId)
+        let files: string[] | undefined
+        // Seed scope with the first recorded build attempt, even when later retries reuse its number.
+        if (buildFolder && current?.files?.length && settings
+          && this.ctx.oplog.get(projectScope(task.projectId), TASK, task.id, 'attempt') === undefined) {
+          const mentioned = backtickedScopeFiles(current.prompt, buildFolder.worktree ?? buildFolder.path, settings)
+          const scoped = new Set([...current.files, ...mentioned])
+          if (scoped.size > current.files.length) files = [...scoped]
+        }
         this.ctx.projects.record(task.id, {
           dispatchState: 'working',
           attempt,
+          files,
           observedRuntime: null,
           ...(task.reviewNotice === PERSON_STOPPED ? { reviewNotice: null } : {}),
           ...(waiting !== undefined ? { waitNotice: waiting }
@@ -7060,13 +7077,9 @@ export class Work extends Service {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
-      let promptTask = this.ctx.projects.task(taskId)
-      const scopeSettings = this.ctx.projects.project(project.id)
+      const promptTask = this.ctx.projects.task(taskId)
       if (promptTask?.status !== 'In progress' || promptTask.agentId !== agent.id || promptTask.attempt?.runId !== attempt.runId
-        || !this.ctx.projects.owns(promptTask) || !scopeSettings) return
-      const scoped = new Set(promptTask.files)
-      for (const path of suggestedScopeFiles(promptTask.prompt, folder, scopeSettings, { existingOnly: true })) scoped.add(path)
-      if (scoped.size > (promptTask.files?.length ?? 0)) promptTask = this.ctx.projects.record(taskId, { files: [...scoped] })
+        || !this.ctx.projects.owns(promptTask)) return
       const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const taskNamesCommand = (command: string) => [promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command))
@@ -7201,9 +7214,10 @@ export class Work extends Service {
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
         const scopeTree = tree
         const scopeSettings = this.ctx.projects.project(project.id)
-        const automatic = scopeSettings && await this.automaticBuilderTests(scopeTask, worktree, answer, scopeSettings)
+        const testScope = scopeSettings && await this.automaticBuilderTests(scopeTask, worktree, answer, scopeSettings)
+        const automatic = testScope === 'check' ? undefined : testScope
         const tests = automatic !== undefined && 'added' in automatic
-        const searchedScope = !tests && before === tree
+        const searchedScope = !tests && (before === tree || testScope === 'check')
           ? await searchBuilderScope(answer, scopeTask, worktree, mainCommit, project, run.controller.signal) : undefined
         const request: Awaited<ReturnType<typeof searchBuilderScope>> = searchedScope && 'error' in searchedScope
           ? searchedScope : automatic ?? searchedScope
@@ -7236,7 +7250,7 @@ export class Work extends Service {
                 : `Sparky added ${added.join(', ')} to the allowed files and queued one retry. ${decision.reason}`
               this.ctx.projects.record(taskId, {
                 files: scopeWithAdditions(current, checked.added, worktree, settings),
-                ...(tests ? { notes: [...(current.notes ?? []), { id: randomUUID(), text: note, author: 'PerkOS', at: Date.now(), state: 'recorded' }] }
+                ...(tests ? { notes: [...(current.notes ?? []), { id: `scope-tests:${checked.added.length}:${randomUUID()}`, text: note, author: 'PerkOS', at: Date.now(), state: 'recorded' }] }
                   : { scopeRetried: true }),
                 dispatchState: 'queued', error: null, failures: null,
               })
