@@ -155,7 +155,7 @@ async function computer(options: { wallet?: string; serve?: boolean; dataDir?: s
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
-  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 }, ownedCheckMs: 200 })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
@@ -212,17 +212,27 @@ it('links two computers of the same account with no code, and they connect', asy
   expect(await laptop.ctx.secrets.get(`node/${node.id}`)).toMatch(/^[\w-]{43}$/)
 })
 
-it('introduces two own computers that dialed the same computer and repairs their link when it restarts', async () => {
+it('introduces two own computers that dialed the same computer once each approved, and asks again to repair their link after an unlink', async () => {
   const laptop = await computer({ wallet: JULIA, serve: true })
   const studio = await computer({ wallet: JULIA, serve: true })
+  // Not open to others: its window still answers the request, and it only dials.
   const mini = await computer({ wallet: JULIA })
+  mini.remote = new RemoteAccess(mini.ctx, { dataDir: mini.dataDir, webRoot: join(mini.dataDir, 'web'), port: mini.port })
   const studioId = studio.ctx.nodes.self().id
   const laptopId = laptop.ctx.nodes.self().id
   const miniId = mini.ctx.nodes.self().id
   await linkComputers(studio.ctx.nodes, laptop.remote!, true)
   await linkComputers(mini.ctx.nodes, laptop.remote!, true)
   const linked = (id: string) => mini.ctx.nodes.list().some(node => node.id === id && node.state === 'online')
-  await until(() => linked(studioId) && linked(laptopId))
+  // Same account or not, nothing links before the person at each of the two approved it there.
+  // Mini would dial Studio, so its window answers first; then Studio's, before it lets Mini in.
+  for (const [remote, newcomer] of [[mini.remote!, studioId], [studio.remote!, miniId]] as const) {
+    await until(() => remote.linkRequests().length > 0, 8000)
+    expect(linked(studioId)).toBe(false)
+    expect(remote.linkRequests()).toMatchObject([{ nodeId: newcomer, introducedBy: { id: laptopId }, permissionSource: 'introduction' }])
+    expect(remote.approveLink(remote.linkRequests()[0]!.id, '')).toBe(true)
+  }
+  await until(() => linked(studioId) && linked(laptopId), 8000)
   await until(() => laptop.ctx.nodes.self().missingOwnedLinks === undefined)
   expect(letIn(studio)).toMatchObject([{ nodeId: miniId, account: { deviceId: mini.ctx.account.device()?.deviceId } }])
   expect(JSON.parse(readFileSync(join(mini.dataDir, 'nodes.json'), 'utf8'))).toContainEqual(
@@ -235,14 +245,20 @@ it('introduces two own computers that dialed the same computer and repairs their
   await mini.ctx.nodes.unlink(studioId)
   expect(linked(studioId)).toBe(false)
   const restarted = await computer({ dataDir: laptop.dataDir, port: laptop.port, serve: true })
-  await until(() => linked(studioId) && linked(laptopId))
+  // The approval ended with the link: the repair asks both windows again.
+  await until(() => {
+    for (const remote of [studio.remote!, mini.remote!]) {
+      for (const request of remote.linkRequests()) if (request.introducedBy?.id === laptopId) remote.approveLink(request.id, '')
+    }
+    return linked(studioId) && linked(laptopId)
+  }, 8000)
   await until(() => restarted.ctx.nodes.self().missingOwnedLinks === undefined)
   takeOut(mini)
   await studio.ctx.account.checkLinks()
   expect(letIn(studio)).toEqual([])
   await mini.ctx.account.checkLinks()
   await until(() => !mini.ctx.nodes.list().some(node => node.id === studioId))
-}, 15_000)
+}, 30_000)
 
 it('links with nothing but what the two computers already hold, when neither can reach PerkOS', async () => {
   const home = await computer({ wallet: JULIA, serve: true })

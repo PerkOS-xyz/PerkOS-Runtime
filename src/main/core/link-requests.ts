@@ -6,6 +6,29 @@ import { answerExchange, type LinkChannel, sameSecret } from './link-exchange'
 import { type NodeKey, thumbprintOf } from './node-key'
 
 const TTL = 600_000
+/** The most introductions waiting at once, apart from the invitations' requests. */
+const INTRODUCTIONS = 8
+/** What a linked computer is told while the person at this one has not answered its introduction. */
+export const INTRODUCTION_WAITS = 'Waiting for the person to approve linking to'
+/** What a linked computer is told once the person at this one declined its introduction. */
+export const INTRODUCTION_DECLINED = 'The person declined linking to'
+/** The person at the computer asked has not answered yet: the pair waits for them. */
+export class IntroductionWaits extends Error {}
+/** The person at the computer asked declined: the pair is not linked this way. */
+export class IntroductionDeclined extends Error {}
+
+/**
+ * The answer an error stands for, when another computer said it across the link with its words alone.
+ * @param error - what a call to another computer threw.
+ * @returns an `IntroductionWaits` or `IntroductionDeclined`, or the error itself.
+ */
+export function introductionError(error: unknown): unknown {
+  const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof IntroductionWaits || error instanceof IntroductionDeclined) return error
+  if (message.startsWith(INTRODUCTION_WAITS)) return new IntroductionWaits(message)
+  if (message.startsWith(INTRODUCTION_DECLINED)) return new IntroductionDeclined(message)
+  return error
+}
 const TRIES = 5
 const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
 type LinkDecision = 'approved' | 'denied' | 'wrong-check' | 'unavailable'
@@ -15,11 +38,40 @@ type Request = Omit<LinkRequest, 'network'> & { key: PublicJwk }
 type Pending = { request: Request; channel: LinkChannel; accountId?: string; tls: boolean }
 type Decision = { poll: string; expiresAt: number; tls: boolean; grant?: { deviceId: string; sealed: string } }
 
+/**
+ * @param address - a peer's IP address.
+ * @returns whether it is this computer, a private network, link-local, or Tailscale (100.64.0.0/10, fd7a::/16).
+ */
+export function nearby(address: string | undefined): boolean {
+  if (address === undefined) return false
+  const ip = address.replace(/^::ffff:/, '')
+  if (overlay(ip)) return true
+  if (ip === '::1' || ip.startsWith('127.') || ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true
+  const second = Number(/^172\.(\d+)\./.exec(ip)?.[1])
+  if (second >= 16 && second <= 31) return true
+  return /^f[cd][0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)
+}
+
+function overlay(ip: string): boolean {
+  const second = Number(/^100\.(\d+)\./.exec(ip)?.[1])
+  return (second >= 64 && second <= 127) || /^fd7a:115c:a1e0:/i.test(ip)
+}
+
+export function linkNetwork(address: string): LinkRequest['network'] {
+  if (overlay(address.replace(/^::ffff:/i, ''))) return 'Private overlay network'
+  return nearby(address) ? 'Same network' : 'Outside your network'
+}
+
 export class LinkRequests {
   private invitation?: LinkInvitation
   private wrong: number[] = []
   private readonly exchanges = new Map<string, { exchange: Exchange; invitation: string; expiresAt: number }>()
   private readonly pending = new Map<string, Pending>()
+  /**
+   * Requests from the person's own computers to link this one with a third, by id: one per computer asked about. They
+   * stay open until the person answers, so a computer is asked about, and noticed, once.
+   */
+  private readonly introductions = new Map<string, Request>()
   private readonly decisions = new Map<string, Decision>()
 
   constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string, request?: Request) => void) {}
@@ -135,15 +187,50 @@ export class LinkRequests {
     return { id, expiresAt, waiting: channel.seal('waiting', { name: self?.name }) }
   }
 
-  get count(): number { return this.pending.size }
+  /**
+   * Queue a request from one of the person's own computers to link this one with a third. It waits with the
+   * invitations for the person at this computer's window. There is no code and no check number: the person approves
+   * the computer the card names, and the journal names the computer that asked.
+   * @param by - the linked computer that asks.
+   * @param newcomer - the computer it wants linked with this one.
+   * @param permission - what the link would allow.
+   * @param address - the address this computer would dial, or empty when the newcomer dials this one.
+   * @returns the waiting request, the same one while it waits (it does not run out), or undefined when too many wait.
+   */
+  introduce(by: { id: string; name: string }, newcomer: { nodeId: string; name: string; key: PublicJwk },
+    permission: LinkPermission, address = ''): Request | undefined {
+    const thumbprint = thumbprintOf(newcomer.key)
+    const waiting = [...this.introductions.values()].find(request => thumbprintOf(request.key) === thumbprint)
+    if (waiting !== undefined) return structuredClone(waiting)
+    if (this.introductions.size >= INTRODUCTIONS) return undefined
+    const id = randomUUID()
+    const requestedAt = Date.now()
+    const request: Request = { id, nodeId: newcomer.nodeId, name: cleanComputerName(newcomer.name) || 'A computer', system: '', version: '',
+      requestedAt, expiresAt: Number.MAX_SAFE_INTEGER, address, fingerprint: nodeFingerprint(newcomer.key), key: newcomer.key, permission,
+      permissionSource: 'introduction', introducedBy: { id: by.id, name: cleanComputerName(by.name) || 'A linked computer' } }
+    this.introductions.set(id, request)
+    this.journal('requested', id, request.fingerprint, request)
+    return structuredClone(request)
+  }
+
+  get count(): number { return this.pending.size + this.introductions.size }
 
   list(): Request[] {
     this.expire()
-    return Array.from(this.pending.values(), ({ request }) => structuredClone(request))
+    return [...Array.from(this.pending.values(), ({ request }) => structuredClone(request)),
+      ...Array.from(this.introductions.values(), request => structuredClone(request))]
   }
 
   decide(id: string, check?: string, admit?: (request: Request, accountId: string | undefined, tls: boolean) => { deviceId: string } | undefined): LinkDecision {
     this.expire()
+    const introduced = this.introductions.get(id)
+    if (introduced !== undefined) {
+      // No check number: the person at this window approves the computer its card names.
+      const approved = admit?.(introduced, undefined, true) !== undefined
+      this.introductions.delete(id)
+      this.journal(approved ? 'approved' : 'denied', id, introduced.fingerprint, introduced)
+      return approved ? 'approved' : 'denied'
+    }
     const pending = this.pending.get(id)
     if (pending === undefined) return 'unavailable'
     const { request, channel, accountId, tls } = pending

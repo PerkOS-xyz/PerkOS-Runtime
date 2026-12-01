@@ -1,8 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { MergeStall, Task } from '../shared/contract'
 import { wasMerged } from '../shared/leftover'
-import { mergeTurnCardNotice, mergeTurnWaitNotice } from '../shared/merges'
-import { isMergeTurnWaiting, MERGE_TURN_COOLING, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } from '../shared/review-exits'
+import { isMachineHoldNotice, mergeTurnCardNotice, mergeTurnWaitNotice } from '../shared/merges'
+import { isMergeTurnWaiting, MERGE_TURN_TIMED_OUT, MERGE_TURN_WAIT_MINUTES } from '../shared/review-exits'
 
 const WAIT_MS = 30 * 60_000
 const REMINDER_MS = 60 * 60_000
@@ -103,7 +103,7 @@ export class MergeStallWatch {
         || /^(?:Waiting for you:|Needs a manual merge|Merge checks (?:failed|keep failing|take longer)|Nothing to merge)/.test(task.reviewNotice ?? ''))) continue
       const elapsed = notice?.match(/ for (?:(\d+)m )?(\d+)s \(/)
       const savedWait = task.mergeTurnWait
-      const wait = savedWait && (notice === mergeTurnWaitNotice(savedWait.holder) || notice === MERGE_TURN_COOLING) ? savedWait : undefined
+      const wait = savedWait && (notice === mergeTurnWaitNotice(savedWait.holder) || isMachineHoldNotice(notice)) ? savedWait : undefined
       const attemptSince = wait?.since ?? (elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
         : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now)
       const since = sameApproval ? prior.since : Math.min(now, approvedAt ?? attemptSince)

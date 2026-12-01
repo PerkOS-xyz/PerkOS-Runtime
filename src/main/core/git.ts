@@ -17,6 +17,7 @@ import { agentEnvironment } from './agent-env'
 import { folderBytes, makeTempOrSystemSync, removeRunTemp, removeRunTempSync, tempEnvironment, tempRootOrSystem } from './run-temp'
 import { findCli } from './cli'
 import { looksSecret } from './knowledge/note'
+import { redact } from './log'
 import { projectEnvironment } from './project-env'
 import { journalNetworkRetry, journalWarning, timed } from './perf'
 import { readRevision, withRefMutation } from './git-revisions'
@@ -2409,12 +2410,27 @@ export async function removeMergedTaskBranch(repoPath: string, branch: string, m
 /** When a turn no computer can read gives way. Each merge attempt makes its own store, so the deadline is kept here. */
 const unreadableTurns = new Map<string, MergeTurnLease>()
 
+export class CheckedMainPushRefused extends Error {
+  readonly output: string[]
+
+  constructor(result: Run) {
+    const sanitize = (line: string) => String(redact(line
+      .replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@')
+      .replace(/(authorization\s*:\s*basic\s+)\S+/gi, '$1[redacted]')))
+    const remote = result.stderr.match(/^remote: ([^\r\n]+\S)/m)?.[1]
+    const rejection = result.stdout.match(/^!\t[^\r\n]*\t\[(?:remote )?rejected\] \(([^\r\n]+)\)\r?$/m)?.[1]
+    super(sanitize(remote ?? (rejection ? `Git refused the push (${rejection}).` : failure(result, 'GitHub could not advance main to the checked merge.').message)))
+    this.output = [result.stdout, result.stderr].flatMap(stream =>
+      stream.trimEnd().split('\n').filter(Boolean).slice(0, 12).map(sanitize))
+  }
+}
+
 /**
- * Publish an already checked merge commit, only if the default branch still has its first parent.
+ * Publish a checked merge commit, only if the default branch still has its first parent.
  * GitHub's branch rules still apply to the update.
  */
 export async function gitAdvanceCheckedMain(folder: string, repo: string, branch: string, base: string, commit: string,
-  signal?: AbortSignal): Promise<'advanced' | 'moved'> {
+  signal?: AbortSignal): Promise<'advanced'> {
   const url = 'https://github.com/' + repo + '.git'
   const ref = 'refs/heads/' + branch
   if (githubRepo(url) !== repo || ![base, commit].every(oid => /^[a-f0-9]{40}$/.test(oid))
@@ -2435,9 +2451,10 @@ export async function gitAdvanceCheckedMain(folder: string, repo: string, branch
       '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
       'push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + base, url, commit + ':' + ref,
     ], isolated, NETWORK_MS, env, signal, undefined, true)
+    // A push that went through is reported even when the stop came after it: main has advanced.
     if (result.code === 0) return 'advanced'
-    if (/^!\t[^\n]*\[rejected\] \(stale info\)$/m.test(result.stdout) || /cannot lock ref .* is at .* but expected /.test(result.stderr)) return 'moved'
-    throw failure(result, 'GitHub could not advance main to the checked merge.')
+    signal?.throwIfAborted()
+    throw new CheckedMainPushRefused(result)
   } finally { await removeRunTemp(isolated) }
 }
 

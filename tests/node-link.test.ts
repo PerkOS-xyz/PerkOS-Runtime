@@ -16,8 +16,27 @@ import { fileBox } from '../src/main/core/file-box'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
 import { RemoteAccess } from '../src/main/remote'
+import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
 import { linkComputers } from './link-fixture'
 import { freePort } from './free-port'
+
+/**
+ * Link two own computers the way the person does: each computer's window approves, once, the request the linking
+ * computer left there; no coordinator or linked computer approves.
+ */
+async function linkOnceApproved<T>(link: () => Promise<T>, ...windows: RemoteAccess[]): Promise<T> {
+  for (let tries = 0; ; tries += 1) {
+    try {
+      return await link()
+    } catch (error) {
+      if (tries >= 40) throw error
+      for (const remote of windows) {
+        for (const request of remote.linkRequests()) if (request.introducedBy !== undefined) remote.approveLink(request.id, '')
+      }
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+}
 
 vi.mock('../src/main/core/store', { spy: true })
 
@@ -319,7 +338,13 @@ describe('linking two owned computers through the one that already reaches both'
     const miniJournal = vi.spyOn(mini.ctx.log, 'write')
     const studioId = studio.ctx.nodes.self().id
     const miniId = mini.ctx.nodes.self().id
-    const linked = await laptop.ctx.nodes.linkOwned(miniId, studioId)
+    // Mini's window answers first, before Studio lets anything in.
+    await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow(INTRODUCTION_WAITS)
+    expect(mini.remote!.linkRequests()).toMatchObject([{ nodeId: studioId, introducedBy: { id: laptop.ctx.nodes.self().id } }])
+    expect(studio.remote!.linkRequests()).toEqual([])
+    expect(studio.remote!.status().devices.some(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)).toBe(false)
+    const linked = await linkOnceApproved(() => laptop.ctx.nodes.linkOwned(miniId, studioId), studio.remote!, mini.remote!)
+    const askedBy = { id: laptop.ctx.nodes.self().id, name: expect.any(String) }
     expect(linked.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
     expect(linked.permission).not.toHaveProperty('until')
     expect(linked.permission).not.toHaveProperty('taskLimit')
@@ -333,13 +358,14 @@ describe('linking two owned computers through the one that already reaches both'
     expect(row?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
     expect(row?.permission).not.toHaveProperty('until')
     expect(row?.permission).not.toHaveProperty('taskLimit')
-    expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }])
+    // Studio says the join once Mini connects: until then the laptop could still take it back.
+    await vi.waitFor(() => expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }]), { timeout: 8000 })
     expect(miniHeard).toEqual([{ type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }])
     expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
-      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy,
+      id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy, askedBy,
     } })
     expect(miniJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
-      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy,
+      id: studioId, fingerprint: studio.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy, askedBy,
     } })
     expect(studio.remote!.linkRequests()).toEqual([])
     expect(mini.remote!.currentInvitation()).toBeUndefined()
@@ -349,7 +375,10 @@ describe('linking two owned computers through the one that already reaches both'
       expect(mini.ctx.nodes.list().some(node => node.id === studioId)).toBe(false)
       expect(device()).toBeUndefined()
     }, { timeout: 8000 })
-    await laptop.ctx.nodes.linkOwned(miniId, studioId)
+    // The approval ended with the link: linking again asks the windows again.
+    await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow(INTRODUCTION_WAITS)
+    expect(mini.remote!.linkRequests()).toHaveLength(1)
+    await linkOnceApproved(() => laptop.ctx.nodes.linkOwned(miniId, studioId), studio.remote!, mini.remote!)
     await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
     const again = studio.remote!.status().devices.find(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)
     expect(again?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })

@@ -2531,6 +2531,8 @@ export class Work extends Service {
               turn?.assertHeld()
               if (selected && selected.id !== self.id) {
                 unpark()
+                // The checks move to the linked computer: drop this computer's wait before they start.
+                clearHold()
                 turn?.progress?.(`Waiting for merge checks on ${selected.name}.`)
                 ready?.()
                 const limit = checkBudget(selected.typicalMs, this.ctx.projects.project(task.projectId)?.checkMinutes)
