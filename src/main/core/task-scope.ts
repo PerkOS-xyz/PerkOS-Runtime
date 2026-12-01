@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join, relative, resolve, sep } from 'node:path'
+import { basename, extname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import type { Project, Task } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
@@ -129,7 +129,7 @@ function readScopeStop(answer: string): unknown {
 }
 
 /** An existing or new file path inside the folder, with no symbolic links. */
-export function scopePath(folder: string, path: unknown): string | undefined {
+export function scopePath(folder: string, path: unknown, fromPrompt?: 'mention' | 'file-list'): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
   let current = resolve(folder)
   const parts = path.split('/')
@@ -137,7 +137,12 @@ export function scopePath(folder: string, path: unknown): string | undefined {
     current = join(current, part)
     try {
       const stat = lstatSync(current, { throwIfNoEntry: false })
-      if (stat === undefined) return path
+      if (stat === undefined) {
+        // An explicit Files list can name new files in the checkout root too.
+        const knownFolder = index > 0 || (fromPrompt === 'file-list' && parts.length === 1)
+        if (fromPrompt === undefined || (knownFolder && /^\.[\p{L}\p{N}_-]+$/u.test(extname(path)))) return path
+        return
+      }
       if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) return
     // Silent: an inaccessible path cannot be added automatically.
     } catch { return undefined }
@@ -180,7 +185,7 @@ function prosePaths(text: string): string[] {
 export function suggestedScopeFiles(prompt: string, folder: string, project?: Project): string[] {
   const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
   return line === undefined ? [] : prosePaths(line).filter(path =>
-    scopePath(folder, path) !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
+    scopePath(folder, path, 'file-list') !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
 }
 
 /** Keep the board's scope, or seed it from the brief when it has no allowed list yet. */

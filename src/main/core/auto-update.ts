@@ -654,7 +654,11 @@ export class AutoUpdate {
       if (temporary) {
         // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
-        if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+        if (!ready) {
+          await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+          // Silent: pruning is best effort; the folder is gone and git's record of it only costs a line.
+          await git('worktree', 'prune').catch(() => undefined)
+        }
       }
       if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
         this.oneShot = false

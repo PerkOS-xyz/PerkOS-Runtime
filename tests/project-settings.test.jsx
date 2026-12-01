@@ -33,6 +33,20 @@ function buttons(text) { return [...container.querySelectorAll('button')].filter
 async function click(text, index = 0) { await act(async () => buttons(text)[index].click()) }
 function expectNoWrites() { for (const mock of Object.values(api)) expect(mock).not.toHaveBeenCalled() }
 
+it('discloses file and note access under the Full access selection', async () => {
+  await render()
+  const access = field('Access')
+  const hint = () => container.querySelector(`[id="${access.getAttribute('aria-describedby')}"]`).textContent
+  const disclosure = 'With Full access this agent can read any file of this user on this computer, your notes included.'
+  expect(access.value).toBe('ask')
+  expect(hint()).not.toContain(disclosure)
+  await change(access, 'full')
+  expect(hint()).toContain(disclosure)
+  await change(access, 'ask')
+  expect(hint()).not.toContain(disclosure)
+  expectNoWrites()
+})
+
 it('defaults to cleaning up finished tasks after 24 hours and saves both settings', async () => {
   await render()
   const cleanup = field('Clean up finished tasks')
