@@ -9,7 +9,7 @@ import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
-import { linkGrants } from '../src/main/link-permission'
+import { linkCall, linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { projectChatId } from '../src/shared/chats'
@@ -24,8 +24,8 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
 import { OPLOG_PROOF, signedBy } from '../src/main/core/node-key'
-import { CHECKPOINT_SYNC, MAX_BATCH, OpLog, OplogCatchUpError } from '../src/main/core/oplog'
-import { OplogSync } from '../src/main/core/oplog-sync'
+import { type ApplyReport, CHECKPOINT_SYNC, MAX_BATCH, OpLog, OplogCatchUpError } from '../src/main/core/oplog'
+import { markersFrom, OplogSync, untrustedMarkers } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
@@ -172,18 +172,65 @@ it('gives a guest every sequence number after compaction and tells a previous ve
   expect(reader.vector(scope)).toEqual(home.ctx.oplog.vector(scope))
   expect(reader.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
 
-  // A guest may not send markers for an author linked to this computer directly: they come from that author.
-  const nodesFile = join(home.ctx.db.dataDir!, 'nodes.json')
-  const saved = await fs.readFile(nodesFile, 'utf8').catch(() => '[]')
-  await fs.writeFile(nodesFile, JSON.stringify([...JSON.parse(saved) as unknown[], { id: 'another-computer', name: 'Studio' }]))
-  const forged = { ...batch.checkpoint[0], id: 'forged', node: 'another-computer' }
-  const answer = handlers['oplog.apply']!(scope, { checkpoint: [forged] }) as { report: { refusedBy?: Record<string, number> } }
-  expect(answer.report.refusedBy).toEqual({ unsigned: 1 })
-  expect(home.ctx.oplog.vector(scope)['another-computer']).toBeUndefined()
-  // It may for one this computer cannot reach, as a host does for its guest.
-  const relayed = { ...batch.checkpoint[0], id: 'relayed', node: 'guest-host-computer' }
-  expect((handlers['oplog.apply']!(scope, { checkpoint: [relayed] }) as { report: { applied: number } }).report.applied).toBe(1)
-  expect(home.ctx.oplog.vector(scope)['guest-host-computer']).toBe(1)
+  // A guest may not send markers for another author, at a new number or with a real id and other details.
+  const forged = [{ ...batch.checkpoint[0], id: 'forged', node: 'another-computer' }, { ...batch.checkpoint[1], seq: 4, at: new Date(0).toISOString() }]
+  const answer = handlers['oplog.apply']!(scope, { checkpoint: forged }) as { report: { refusedBy?: Record<string, number> } }
+  // The real id is known here already, so its forged copy changes nothing.
+  expect(answer.report).toMatchObject({ applied: 0, known: 1, refusedBy: { untrustedMarker: 1 } })
+  expect(home.ctx.oplog.vector(scope)).toEqual({ [homeId]: 3 })
+})
+
+it('takes a lent project’s catch-up markers only from the computer saved as its lender when it was adopted', async () => {
+  const home = await machine(false)
+  const now = Date.now()
+  const [lender, second, guest, other] = ['lender-computer', 'second-computer', 'guest-computer', 'other-computer']
+  // The lender and a second computer have a full grant for a day: not this person's own computers.
+  const full = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], until: now + 24 * 60 * 60_000, givenAt: now, givenBy: 'person', completed: 0 } as const
+  const limited = { agents: 'all', projects: ['lent'], may: ['see state'], givenAt: now, givenBy: 'person', completed: 0 } as const
+  linkGrants.set(home.ctx.root, node => node === lender || node === second ? { ...full, may: [...full.may] }
+    : node === guest ? { ...limited, projects: [...limited.projects], may: [...limited.may] } : undefined)
+  const api = (peer?: string) => createApi(home.ctx, {
+    local: peer === undefined, ...(peer === undefined ? {} : { peer }), pickFolder: async () => undefined, openExternal: async () => undefined,
+  }).handlers
+
+  // Adoption saves the computer that asked as the lender, never a lender named in the request, and keeps it.
+  api(lender)['projects.adopt']!({ id: 'lent', name: 'Lent project', lender: 'named-in-the-request' })
+  expect(home.ctx.projects.lender('lent')).toBe(lender)
+  api(second)['projects.adopt']!({ id: 'lent', name: 'Lent project' })
+  expect(home.ctx.projects.lender('lent')).toBe(lender)
+  // A guest cannot ask for an adoption at all, and the window records no lender.
+  expect(linkCall(home.ctx, linkGrants.get(home.ctx.root)!(guest)!, 'projects.adopt', [{ id: 'lent', name: 'Lent project' }]).allowed).toBe(false)
+  api()['projects.adopt']!({ id: 'here', name: 'Adopted here', lender })
+  expect(home.ctx.projects.lender('here')).toBeUndefined()
+  // It is kept on this computer only, never in the shared log.
+  const saved = JSON.parse(await fs.readFile(join(home.dataDir, 'projects.json'), 'utf8')) as Array<{ id: string; lender?: string }>
+  expect(saved.find(project => project.id === 'lent')?.lender).toBe(lender)
+  expect(JSON.stringify(home.ctx.oplog.list('project:lent', 'project'))).not.toContain(lender)
+  expect(home.ctx.projects.project('lent')).not.toHaveProperty('lender')
+
+  const marker = (scope: string, seq: number, id = `${scope}-${other}-${seq}`) => ({
+    id, scope, node: other, seq, lamport: 100 + seq, entity: 'note', entityId: 'shared', field: 'text', base: null, at: new Date(now).toISOString(), compacted: true,
+  })
+  // The lender may vouch for its other computer's compacted changes.
+  const lent = 'project:lent'
+  expect((api(lender)['oplog.apply']!(lent, { checkpoint: [marker(lent, 1)] }) as { report: ApplyReport }).report).toMatchObject({ applied: 1 })
+  expect(home.ctx.oplog.vector(lent)[other]).toBe(1)
+  // A guest, or another computer that did not lend the project, may not.
+  for (const peer of [guest, second]) {
+    const { report } = api(peer)['oplog.apply']!(lent, { checkpoint: [marker(lent, 2)] }) as { report: ApplyReport }
+    expect(report).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 1 } })
+  }
+  // Nor may anyone but this person's own computers in the global scope or a project with no saved lender.
+  const own = home.ctx.projects.create({ orgId: home.ctx.orgs.defaultOrg().id, name: 'Made here' })
+  for (const scope of ['global', `project:${own.id}`]) {
+    const { report } = api(lender)['oplog.apply']!(scope, { checkpoint: [marker(scope, 1)] }) as { report: ApplyReport }
+    expect(report).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 1 } })
+    expect(untrustedMarkers(report)?.message).toMatch(/Adopt the project again from the computer that lent it/)
+  }
+  expect(untrustedMarkers({ refusedBy: { unsigned: 1 } })).toBeUndefined()
+  expect(markersFrom(home.ctx, lender, lent)).toBe('lender')
+  expect(markersFrom(home.ctx, lender, 'global')).toBe('author')
+  expect(markersFrom(home.ctx, guest, lent)).toBe('author')
 })
 
 it('pushes compacted state if the accepting computer lost its copy', async () => {

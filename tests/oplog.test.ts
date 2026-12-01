@@ -95,14 +95,12 @@ describe('the database', () => {
     expect(marker).not.toHaveProperty('value')
     expect(peer.apply(scope, [marker])).toMatchObject({ applied: 0, refusedBy: { malformed: 1 } })
     expect(peer.apply(scope, [{ ...marker, seq: 2 }], undefined, undefined, 'writer', 'author')).toMatchObject({ applied: 0, waiting: 1 })
-    // Another link may not vouch for the sequence numbers of an author linked here directly.
-    const linkedToWriter = log('desk', { localKey: () => undefined, links: () => new Map([['writer', {}]]) })
-    expect(linkedToWriter.apply(scope, [marker], undefined, undefined, 'studio', 'author')).toMatchObject({ applied: 0, refusedBy: { unsigned: 1 } })
-    expect(linkedToWriter.vector(scope)).toEqual({})
-    // One that reads the scope may for an author this computer cannot reach.
-    const guest = log('guest')
-    expect(guest.apply(scope, [marker], undefined, undefined, 'studio', 'author')).toMatchObject({ applied: 1, refused: 0 })
-    expect(guest.vector(scope)).toEqual({ writer: first.seq })
+    // Only this person's own computers and the project's lender may vouch for another author's numbers.
+    expect(peer.apply(scope, [marker], undefined, undefined, 'studio', 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 1 } })
+    expect(peer.vector(scope)).toEqual({})
+    const borrower = log('borrower')
+    expect(borrower.apply(scope, [marker], undefined, undefined, 'studio', 'lender')).toMatchObject({ applied: 1, refused: 0 })
+    expect(borrower.vector(scope)).toEqual({ writer: first.seq })
     const catchUp = (limit: number) => {
       const batch = writer.syncBatch(scope, peer.vector(scope), limit)
       return Array.isArray(batch) ? peer.apply(scope, batch) : peer.apply(scope, batch.checkpoint, undefined, undefined, 'writer', 'author')
@@ -179,11 +177,10 @@ describe('the database', () => {
       { ...two, value: undefined, signature: undefined, compacted: true },
       three,
     ].map(op => JSON.parse(JSON.stringify(op))) })
-    // A computer that is not this person's own may not vouch for the sequence numbers of an author linked
-    // to the reader directly: the reader takes them from that author.
-    const linkedToAuthor = log('guest', { localKey: () => undefined, links: () => new Map([['author', {}]]) })
-    expect(pull(hub, linkedToAuthor, 'author')).toMatchObject({ applied: 0, refusedBy: { unsigned: 2 } })
-    expect(linkedToAuthor.vector(scope)).toEqual({})
+    // A computer that is neither this person's own nor the project's lender may not vouch for another author.
+    const guest = log('guest')
+    expect(pull(hub, guest, 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 2 } })
+    expect(guest.vector(scope)).toEqual({})
 
     expect(pull(hub, returning)).toMatchObject({ applied: 2, refused: 0, conflicts: 0 })
     expect(returning.vector(scope)).toEqual(hub.vector(scope))
@@ -203,43 +200,57 @@ describe('the database', () => {
     expect(fresh.conflicts(scope)).toEqual([])
   })
 
-  it('catches up a guest linked after compaction on a scope with changes from two computers', async () => {
+  it('catches up a lent project from its lender’s markers about the lender’s other computer, and refuses them from a guest', async () => {
     const hostKey = key()
     const otherKey = key()
+    const borrowerKey = key()
     const guestKey = key()
     // Node ids are key thumbprints, as on real computers: a signed change proves its author without a link.
     const linked = (own: NodeKey, links: readonly NodeKey[]) =>
       log(own.thumbprint, { localKey: () => own, links: () => new Map(links.map(each => [each.thumbprint, { key: each.jwk }])) })
-    const host = linked(hostKey, [otherKey, guestKey])
+    const host = linked(hostKey, [otherKey, borrowerKey])
     const other = linked(otherKey, [hostKey])
     const now = Date.now()
-    daysAgo(40, now, () => {
-      for (const text of ['One', 'Two', 'Three']) other.write(scope, 'note', 'from-other', { text })
+    const fromOther = daysAgo(40, now, () => {
+      const written = ['One', 'Two', 'Three'].map(text => other.write(scope, 'note', 'from-other', { text })[0]!)
       pull(other, host)
       for (const text of ['A', 'B']) host.write(scope, 'note', 'from-host', { text })
+      return written
     })
     host.acknowledge(scope, other.node, host.vector(scope))
     expect(await host.compact(now, () => [other.node])).toBe(5)
     expect(host.since(scope, {})).toEqual([])
     const batch = host.syncBatch(scope, {})
     if (Array.isArray(batch)) throw new Error('Expected a checkpoint.')
-    expect(batch.checkpoint.filter(op => 'compacted' in op).map(op => op.node)).toEqual([other.node, other.node, host.node])
+    const markers = batch.checkpoint.filter(op => 'compacted' in op)
+    expect(markers.map(op => op.node)).toEqual([other.node, other.node, host.node])
 
-    // The guest's link is not one of this person's own, and the guest has no link to the host's other computer.
-    const guest = linked(guestKey, [hostKey])
-    for (let page = 0; page < 10 && pull(host, guest, 'author', 2).applied > 0; page++);
-    expect(guest.vector(scope)).toEqual(host.vector(scope))
-    expect(guest.list(scope, 'note')).toEqual(host.list(scope, 'note'))
-    expect(guest.since(scope, {}).map(op => op.field)).toEqual(['text', 'text'])
+    // The host lent the project to the borrower, which saved it as the project's lender when it adopted it.
+    const borrower = linked(borrowerKey, [hostKey])
+    for (let page = 0; page < 10 && pull(host, borrower, 'lender', 2).applied > 0; page++);
+    expect(borrower.vector(scope)).toEqual(host.vector(scope))
+    expect(borrower.list(scope, 'note')).toEqual(host.list(scope, 'note'))
     // Its next write continues the host's history and lands there without a conflict.
-    const edit = guest.write(scope, 'note', 'from-other', { text: 'Guest edit' })
-    expect(host.apply(scope, edit, undefined, undefined, guest.node)).toMatchObject({ applied: 1, conflicts: 0 })
+    const edit = borrower.write(scope, 'note', 'from-other', { text: 'Borrower edit' })
+    expect(host.apply(scope, edit, undefined, undefined, borrower.node)).toMatchObject({ applied: 1, conflicts: 0 })
 
-    // A guest also linked to that computer reads its sequence numbers from it, not through the host
-    // (the guest's edit made that computer's last change a marker too).
-    const both = linked(key(), [hostKey, otherKey])
-    expect(pull(host, both, 'author')).toMatchObject({ refusedBy: { unsigned: 3 } })
-    expect(both.vector(scope)[other.node]).toBeUndefined()
+    // A guest of a computer, or a link that did not lend it the project, vouches for no other author.
+    const reader = linked(key(), [hostKey, guestKey])
+    // It takes the host's own changes; the other computer's three markers are refused.
+    expect(pull(host, reader, 'author')).toMatchObject({ applied: 2, refusedBy: { untrustedMarker: 3 } })
+    expect(reader.vector(scope)[other.node]).toBeUndefined()
+    // Nor can it forge one: at the author's next number, or with a real id and other details.
+    const [one, two] = fromOther as [Op, Op]
+    const forge = (op: Op, fields: Partial<Op>) => {
+      const { value: _, signature: __, ...rest } = { ...op, ...fields }
+      return { ...rest, compacted: true }
+    }
+    const forged = [forge(one, { id: 'forged' }), forge(one, { at: new Date(0).toISOString() }), forge(two, { lamport: two.lamport + 100 })]
+    expect(reader.apply(scope, forged, undefined, undefined, guestKey.thumbprint, 'author')).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 3 } })
+    expect(reader.vector(scope)[other.node]).toBeUndefined()
+    // The author's real changes still land afterwards.
+    expect(reader.apply(scope, other.since(scope, {}), undefined, undefined, other.node)).toMatchObject({ applied: 3, refused: 0 })
+    expect(reader.get(scope, 'note', 'from-other')).toEqual({ text: 'Three' })
   })
 
   it('compacts in chunks, and a stop between chunks loses nothing', async () => {

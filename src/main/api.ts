@@ -55,11 +55,11 @@ import { SparkyDesk } from './core/sparky-desk'
 import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
-import { CHECKPOINT_SYNC, cleanVector } from './core/oplog'
+import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
 import { checkpointOps, isSharedScope, sharedOps } from './core/oplog-sync'
 import { ownComputerLink } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
-import { projectScope } from './core/board'
+import { projectScope, scopeProject } from './core/board'
 import { windowErrors } from './core/window-errors'
 import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
@@ -576,9 +576,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
     return scope
   }
-  // Markers in a pushed checkpoint batch may name any author on this person's own links; on another link
-  // (which may push only with a full grant, so it reads the scope) only authors not linked here directly.
+  // Markers in a pushed checkpoint batch may name any author on this person's own links and from the
+  // computer that lent this one the project; any other link may only send its own.
   const ownLinkPeer = (): boolean => host.peer !== undefined && ownComputerLink(linkGrants.get(ctx.root)?.(host.peer))
+  const markersOf = (scope: string): MarkerSource => {
+    if (ownLinkPeer()) return 'own'
+    const project = scopeProject(scope)
+    return host.peer !== undefined && project !== undefined && ctx.projects.lender(project) === host.peer ? 'lender' : 'author'
+  }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
     if (!host.local) throw new Error('Link and unlink computers in PerkOS Runtime on the computer itself.')
@@ -2102,7 +2107,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
       const checkpoint = checkpointOps(ops)
-      const markers = checkpoint === undefined ? undefined : ownLinkPeer() ? 'own' : 'author'
+      const markers = checkpoint === undefined ? undefined : markersOf(shared)
       const report = ctx.oplog.apply(shared, sharedOps(checkpoint ?? (Array.isArray(ops) ? ops : [])), host.peer, markers)
       if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
       return { report, vector: ctx.oplog.vector(shared) }

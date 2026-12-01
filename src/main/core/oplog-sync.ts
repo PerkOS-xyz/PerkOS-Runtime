@@ -15,7 +15,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
-import { type ApplyReport, type MarkerSource, type OplogBatch, type Vector, CHECKPOINT_SYNC, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS, OplogCatchUpError } from './oplog'
+import { type ApplyReport, type MarkerSource, type OplogBatch, type Vector, CHECKPOINT_SYNC, cleanVector, LENDER_CATCH_UP, MAX_BATCH, OPLOG_REFUSAL_REASONS, OplogCatchUpError } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
 import { projectScope, scopeProject } from './board'
 import { journalSync } from './sync-journal'
@@ -92,11 +92,18 @@ class LinkDoesNotShare extends Error {
 }
 
 /**
- * Markers for any author are taken from this person's own computers; any other link that reads the scope
- * vouches for its own and for authors this computer has no direct link to (see `MarkerSource`).
+ * Markers for any author are taken from this person's own computers and from the computer that lent this
+ * one the project (saved when the project was adopted); any other link vouches only for its own.
  */
-export function markersFrom(ctx: Context, nodeId: string): MarkerSource {
-  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true ? 'own' : 'author'
+export function markersFrom(ctx: Context, nodeId: string, scope: string): MarkerSource {
+  if (ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
+  const project = scopeProject(scope)
+  return project !== undefined && ctx.projects.lender?.(project) === nodeId ? 'lender' : 'author'
+}
+
+/** The catch-up problem to tell the person when a link sent markers this computer may not take from it. */
+export function untrustedMarkers(report: Pick<ApplyReport, 'refusedBy'>): OplogCatchUpError | undefined {
+  return (report.refusedBy?.untrustedMarker ?? 0) > 0 ? new OplogCatchUpError(LENDER_CATCH_UP) : undefined
 }
 
 export function coversVector(here: Vector, target: Vector): boolean {
@@ -218,13 +225,13 @@ export class OplogSync extends Service {
       if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
       const vector = () => this.ctx.oplog.vector(scope)
       // A peer that compacted its log answers with checkpoints, which cover its compacted ranges.
-      await pullOps(scope, async (method, args) => {
+      const taken = await pullOps(scope, async (method, args) => {
         const batch = await call(method, args)
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
-      }, vector, (ops, checkpoint) => this.ctx.oplog.apply(scope, sharedOps(ops), id, checkpoint ? markersFrom(this.ctx, id) : undefined))
+      }, vector, (ops, checkpoint) => this.ctx.oplog.apply(scope, sharedOps(ops), id, checkpoint ? markersFrom(this.ctx, id, scope) : undefined))
       if (!coversVector(vector(), target) || !this.ctx.nodes.onlineIds().includes(id)) {
-        throw new Error('The project log did not catch up over this link.')
+        throw untrustedMarkers(taken) ?? new Error('The project log did not catch up over this link.')
       }
       return id
     }))
@@ -291,11 +298,14 @@ export class OplogSync extends Service {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
     }, () => this.ctx.oplog.vector(scope), (ops, checkpoint) => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId, checkpoint ? markersFrom(this.ctx, nodeId) : undefined)
+      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId, checkpoint ? markersFrom(this.ctx, nodeId, scope) : undefined)
       add(report.pulled, taken)
       return taken
     })
     await pull()
+    // Expected: the person catches up by adopting the project again from its lender, or through an own computer.
+    const untrusted = untrustedMarkers(report.pulled)
+    if (untrusted !== undefined) this.ctx.get('log')?.error('sync.oplog', 'oplog-sync.ts pull', untrusted, { expected: true })
     const canPush = () => {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesLog(grant, scope))

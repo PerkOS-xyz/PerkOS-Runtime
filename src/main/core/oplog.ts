@@ -85,25 +85,30 @@ const VACUUM_LIMIT_BYTES = 512 * 1024 * 1024
 export const CHECKPOINT_SYNC = 'checkpoint-v1'
 
 /**
- * Who may vouch for value-less markers in a checkpoint batch: `own` for this person's own computers,
- * which may send markers for any author; `author` for any other link that may read the scope, which may
- * send its own and those of authors this computer has no direct link to. An author linked here directly
- * is read from that link instead, so another link may not vouch for its sequence numbers.
+ * Who may vouch for value-less markers in a checkpoint batch: `own` for this person's own computers and
+ * `lender` for the computer that lent this computer the project, saved here when it was adopted, both of
+ * which may send markers for any author; `author` for any other link, which may only send its own.
  */
-export type MarkerSource = 'own' | 'author'
+export type MarkerSource = 'own' | 'lender' | 'author'
 
 /** A reader without the checkpoint protocol would get a batch with holes in the sequence. */
 export class OplogCatchUpError extends Error {
-  constructor() {
-    super('Older shared changes were folded into the current state on this computer. Update PerkOS Runtime or relink to catch up.')
+  constructor(message = 'Older shared changes were folded into the current state on this computer. Update PerkOS Runtime or relink to catch up.') {
+    super(message)
     this.name = 'OplogCatchUpError'
   }
 }
+
+/** Said when a link that is neither this person's own computer nor the project's lender sent markers for other authors. */
+export const LENDER_CATCH_UP = 'Older shared changes of this project were folded into the current state on the linked computer. '
+  + 'Adopt the project again from the computer that lent it, or sync with one of your own computers, to catch up.'
+
 
 const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
+  'untrustedMarker',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -950,7 +955,7 @@ export class OpLog {
     if (op.entity === ROLLBACK_GAP || op.entity === 'task') return
     const now = this.current(op.scope, op.entity, op.entityId, op.field)
     if (now !== undefined && !this.follows(op.base, now.op)) return
-    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node })
+    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
     this.projectField(op, json)
   }
 
@@ -1059,13 +1064,11 @@ export class OpLog {
           report.known += 1
           continue
         }
-        // An unsigned change, like a marker, can only be authenticated by its author's own link.
-        // This person's own computers may also send markers for other authors, and any link that reads
-        // the scope may for an author this computer cannot reach directly, such as a guest's host's other computers.
-        const vouched = superseded && (markers === 'own'
-          || (markers === 'author' && op.node !== this.node && (links ??= this.identity?.links())?.has(op.node) !== true))
-        if (op.signature === undefined && sender !== undefined && op.node !== sender && !vouched) {
-          refuse('unsigned')
+        // An unsigned change, like a marker, can only be authenticated by its author's own link. This
+        // person's own computers, and the computer that lent this one the project, may also send markers for
+        // other authors; any other link, such as a guest, may not.
+        if (op.signature === undefined && sender !== undefined && op.node !== sender && !(superseded && (markers === 'own' || markers === 'lender'))) {
+          refuse(superseded ? 'untrustedMarker' : 'unsigned')
           continue
         }
         if (op.signature !== undefined) {
