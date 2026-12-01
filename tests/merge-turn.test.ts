@@ -15,10 +15,11 @@ const approved = (code: string, ownerNode: string, at: number): Task => ({
 
 it('waits outside the project turn on a busy computer while another computer merges', async () => {
   const first = approved('TASK-850', 'omarchy', 1)
-  const second = approved('TASK-849', 'studio', 2)
+  // Person approval on the merger: a reviewer approval on its owner checks with a linked computer before the turn.
+  const second = { ...approved('TASK-849', 'studio', 2), approvalBy: 'person' as const }
   const board = [first, second]
   const peer = { id: 'workshop', name: 'Workshop', cpuBusy: 0, reserve: true }
-  const project = { id: 'project', folder: '/project' }
+  const project = { id: 'project', folder: '/project', merger: { nodeId: 'studio' } }
   const peerLine = new CheckLine({ cores: () => 4, load: () => 0 })
   let freePeer!: () => void
   const peerReserved = new Promise<void>(resolve => { freePeer = resolve })
@@ -171,7 +172,7 @@ it.each(['the checks start', 'the merge finishes'])('keeps the turn under pressu
 })
 
 const linkedComputers = (reserve: boolean, answer: string) => {
-  const task = approved('TASK-859', 'studio', 1)
+  const task = { ...approved('TASK-859', 'studio', 1), approvalBy: 'person' as const }
   const board = [task]
   const peer = { id: 'workshop', name: 'Workshop', cpuBusy: 0, ...(reserve ? { reserve: true } : {}) }
   const take = vi.fn(async (expiresAt: number) => ({ lease: { version: 'turn', expiresAt } }))
@@ -187,7 +188,7 @@ const linkedComputers = (reserve: boolean, answer: string) => {
   const work: Work = Object.assign(Object.create(Work.prototype), {
     ctx: {
       nodes: { self: () => ({ id: 'studio', name: 'Studio' }), list: () => [{ ...peer, state: 'online' }], call },
-      projects: { board: () => board, task: (taskId: string) => board.find(card => card.id === taskId), project: () => ({ id: 'project', folder: '/project' }) },
+      projects: { board: () => board, task: (taskId: string) => board.find(card => card.id === taskId), project: () => ({ id: 'project', folder: '/project', merger: { nodeId: 'studio' } }) },
       oplog, get: () => undefined,
     },
     mergeLineHolder: new Map(), mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),

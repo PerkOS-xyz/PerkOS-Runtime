@@ -179,6 +179,19 @@ it.each(['list', 'map'])('shows link encryption and an identity mismatch in %s m
   expect(container.textContent).toContain('This is not the computer you linked')
 })
 
+it.each(['list', 'map'])('shows when a linked computer\'s encryption key changed in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const at = Date.UTC(2026, 10, 30, 12)
+  await act(async () => root.render(<NodesView nodes={[
+    { ...nodes[0], encrypted: true, encryptionKeyChanged: { at, from: 'AAAA-BBBB-CCCC-DDDD', to: '1111-2222-3333-4444' } },
+    { ...nodes[1], encrypted: true },
+  ]} teams={teams} onChat={() => {}} />))
+  if (mode === 'map') await act(async () => container.querySelector(`input[value="${nodes[0].id}"]`)?.click())
+  const line = `Encryption key changed on ${new Date(at).toLocaleString()}: AAAA-BBBB-CCCC-DDDD to 1111-2222-3333-4444`
+  expect(container.textContent).toContain(line)
+  expect(container.textContent.split('Encryption key changed').length).toBe(2)
+})
+
 it.each(['list', 'map'])('shows the confirmed linked builder limit in %s mode', async mode => {
   localStorage.setItem('perkos.nodes.mode', mode)
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }

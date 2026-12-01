@@ -226,6 +226,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
   const checks = async ({ workers }: CheckSlot): Promise<boolean | 'checks-failed'> => {
     progress?.()
     if (await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal) !== base) return false
+    if ((await git(folder, ['fetch', 'origin', ...(heads ?? [head])], undefined, signal)).code !== 0) return false
     const chain = heads === undefined ? undefined : await mergeChain(folder, base, heads, { signal })
     if (heads !== undefined && chain?.tree !== tree) return false
     const temporary = await makeMergeTemp('perkos-merge-peer-')
@@ -237,7 +238,9 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
           const result = await run(['show', base + ':' + name])
           return result.code === 0 ? result.stdout : undefined
         })
-        if (!configured.length || (!chain && (await run(['merge', '--no-commit', '--no-ff', head])).code !== 0)) return false
+        if (!configured.length || (!chain && (await run([
+          '-c', 'user.name=PerkOS', '-c', 'user.email=merge-check@perkos.invalid', 'merge', '--no-commit', '--no-ff', head,
+        ])).code !== 0)) return false
         return configured
       })
       if (!checks) return false
@@ -297,12 +300,15 @@ export interface MergeAttempt {
 
 export interface MergeOptions {
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<boolean>
+  /** Check with a linked worker, or use the builder, before taking the project merge turn. */
+  reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<{ name: string; passed: boolean } | 'builder' | 'unavailable'>)
+  builderComputer?: string
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
   waitForEarlier?: () => boolean
   groupFollowers?: () => string[]
   groupStarted?: (heads: string[]) => void
-  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean }) => void
+  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean; checkComputer?: string }) => void
   sensitivePaths?: readonly string[]
   train?: {
     eligible: (heads: string[], baseName: string) => Promise<string[]>
@@ -311,7 +317,7 @@ export interface MergeOptions {
     invalidate?: () => void
     reject: (head: string, cause: string, files?: string[]) => boolean
   }
-  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string } | undefined
+  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string; checkComputer?: string } | undefined
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
@@ -512,6 +518,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
             return await checked(turn)
           } catch (error) {
             if (!(error instanceof CheckedBaseMoved)) throw error
+            if (options.reviewerChecks) throw new MergeBaseMoved()
             options.train?.invalidate?.()
             recheckedMain = true
           }
@@ -533,7 +540,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           if (!entered) finishWait(signal?.aborted ? 'stopped' : 'failed')
         }
       }
-      if (options.beforeTurn && options.runAttempt && !options.waitForEarlier?.()) {
+      if (options.beforeTurn && options.runAttempt && (options.reviewerChecks || !options.waitForEarlier?.())) {
         validate()
         options.beforeTurn()
         const checked = await run(undefined, true)
@@ -828,16 +835,34 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     progress?.('Waiting for merge check preparation.')
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
     const failures = new Map<TaskProof, { output: string | undefined; files: Parameters<CheckFinished>[3]; outsideTest?: OutsideTestError; firstError?: string; setupError?: string }>()
+    const hostBase = async () => JSON.parse(await github(['api', 'repos/' + repo + '/git/ref/heads/' + baseName])).object.sha as string
+    let builderNote = options.builderComputer ? `Merge checks ran on the builder's computer (${options.builderComputer}).` : ''
     let checkNote = ''
+    let computerNote = ''
     const reportChecks = (note: string, includeBaseMove = true) => {
       checkNote = [includeBaseMove && options.recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n')
-      options.reusedChecks?.(checkNote)
+      options.reusedChecks?.([computerNote, checkNote].filter(Boolean).join('\n'))
+    }
+    const requiredPeerChecks = typeof options.reviewerChecks === 'function' ? options.reviewerChecks : undefined
+    const runRequiredChecks = async (checkedTree: string, heads?: string[]) => {
+      if (!requiredPeerChecks) return undefined
+      const result = await requiredPeerChecks({ base, head: heads?.at(-1) ?? head, tree: checkedTree, full,
+        ...(heads && { heads }), ...(fields.mergeAttemptId && { mergeAttemptId: fields.mergeAttemptId }) })
+      if (typeof result === 'string') {
+        await validateChecks()
+        if (result === 'unavailable') builderNote = "No linked computer could run the merge checks; they ran on the builder's computer."
+        return undefined
+      }
+      computerNote = result.passed ? `Merge checks ran on ${result.name}.` : `Merge checks failed on ${result.name}.`
+      reportChecks('')
+      await validateChecks()
+      if (!result.passed && await hostBase() !== base) throw new MergeBaseMoved()
+      return result
     }
     await validateChecks()
     let groupPassed = false
     let testedHeads: string[] | undefined
     const record = options.groupProof?.(head)
-    const hostBase = async () => JSON.parse(await github(['api', 'repos/' + repo + '/git/ref/heads/' + baseName])).object.sha as string
     const validateTrain = async (heads: string[]) => {
       if (!options.train) return
       const remaining = heads.slice(1)
@@ -859,7 +884,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         return merged === heads[position] && rest.length === 0 && (position !== 0 || parent === original)
       })
     }
-    if (record && (!record.base || await followsCheckedPrefix(record.base, record.heads.slice(0, record.heads.indexOf(head))))
+    if (record && (!requiredPeerChecks || record.checkComputer)
+      && (!record.base || await followsCheckedPrefix(record.base, record.heads.slice(0, record.heads.indexOf(head))))
       && await groupCovers(folder, record, base, head, signal)) {
       const remaining = record.heads.slice(record.heads.indexOf(head))
       if (!options.train || (await options.train.eligible(remaining.slice(1), baseName)).length === remaining.length - 1) {
@@ -870,6 +896,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     }
     if (groupPassed && record) {
       mergePhase(options.checkTurn, 'proof', { ...candidate, tree: record.tree, proofSource: 'group' })()
+      computerNote = record.checkComputer ? `Merge checks ran on ${record.checkComputer}.` : builderNote
       reportChecks(record.note, false)
       log?.write('info', 'merge.group_reused', { ...fields, data: { tree: record.tree, heads: record.heads.length } })
     } else {
@@ -920,7 +947,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           const failures: string[] = []
           await validateTrain(heads)
           options.groupStarted?.(chain.heads.slice(1))
-          const passed = await checkGroup({
+          const remote = await runRequiredChecks(chain.tree, chain.heads.length > 1 ? chain.heads : undefined)
+          if (!remote) computerNote = builderNote
+          const passed = remote?.passed ?? await checkGroup({
             folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
             checkMinutes: project.checkMinutes, turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
             onFinished: (check, _duration, output, files, _startLoad, _outside, metrics) => {
@@ -934,7 +963,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           })
           log?.write('info', 'merge.group_checked', { ...fields, data: { base, heads: chain.heads, tasks: train.taskCodes?.(chain.heads), tree: chain.tree, passed, durationMs: Math.round(performance.now() - started) } })
           await validateTrain(heads)
-          return { passed, failures }
+          return { passed, failures, checkComputer: remote?.name }
         }
         let chain = combined
         while (heads.length > 1 || (heads.length === 1 && (conflicts.size > 0 || chain !== combined))) {
@@ -942,7 +971,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           if (result.passed) {
             groupPassed = true
             testedHeads = heads
-            if (heads.length > 1) options.groupChecked?.({ base, heads, tree: chain.tree, passed: true })
+            if (heads.length > 1) options.groupChecked?.({ base, heads, tree: chain.tree, passed: true,
+              ...(result.checkComputer && { checkComputer: result.checkComputer }) })
             reportChecks(heads.length === 1 ? 'Merge checks ran again after an approved task left the train.'
               : 'Merge checks ran once for this task and ' + (heads.length - 1) + ' more approved tasks.')
             break
@@ -985,8 +1015,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
         let waited = false
         startGroup?.()
-        const peerGroupPassed = await options.peerChecks?.({ base, head: heads.at(-1)!, tree, full, heads, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
-        groupPassed = peerGroupPassed || await checkGroup({
+        const remote = await runRequiredChecks(tree, heads)
+        const peerGroupPassed = requiredPeerChecks ? remote?.passed === true : await options.peerChecks?.({
+          base, head: heads.at(-1)!, tree, full, heads, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}),
+        }, options.mergeTurn, options.checkTurn?.ready)
+        if (!remote && !peerGroupPassed) computerNote = builderNote
+        groupPassed = peerGroupPassed || (!remote && await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
           turn: {
@@ -999,31 +1033,51 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
               ready: () => { if (waited) startGroup() },
             }),
           },
-        })
+        }))
         await validateChecks()
         const others = heads.length - 1
         if (groupPassed) mergePhase(options.checkTurn, 'proof', { base, head, tree, scope: 'group', proofSource: peerGroupPassed ? 'peer' : 'local-group' })()
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
-        options.groupChecked?.({ base, heads, tree, passed: groupPassed })
+        options.groupChecked?.({ base, heads, tree, passed: groupPassed, ...(remote?.passed && { checkComputer: remote.name }) })
         if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
         testedHeads = heads
         reportChecks(`Merge checks ran once for this task and ${others} more approved tasks.`)
       }
     }
-    const cached = !groupPassed && !settingsRerun && options.checkCache &&
+    const cached = !requiredPeerChecks && !groupPassed && !settingsRerun && options.checkCache &&
       await canReuseSetup(temporary!, project.folder ?? folder, full) &&
       await reuseChecks(temporary!, tree, checksToRun, full, options.checkCache, signal, onFinished)
     if (cached) {
       await validateChecks()
+      if (options.builderComputer) computerNote = `Reused passing checks from the builder's computer (${options.builderComputer}).`
       reportChecks(cached.map(check => `${check.label} · ${check.note}`).join('\n'))
     }
-    const peerPassed = !groupPassed && !cached && (precheck || options.mergeTurn) && await options.peerChecks?.({ base, head, tree, full,
-      ...(!settingsRerun ? { reuseLocalProof: true } : {}), ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready)
+    let peerPassed = false
+    let peerFailed = false
+    if (!groupPassed && !cached) {
+      if (requiredPeerChecks) {
+        const remote = await runRequiredChecks(tree)
+        // Main has not moved: run the checks here so the card names the failing checks and main's own failures.
+        if (remote && !remote.passed) {
+          peerFailed = true
+          computerNote = `Merge checks failed on ${remote.name}; ran here to find which.`
+          reportChecks('')
+        }
+        peerPassed = remote?.passed === true
+      } else if (precheck || options.mergeTurn) {
+        peerPassed = await options.peerChecks?.({ base, head, tree, full,
+          ...(!settingsRerun ? { reuseLocalProof: true } : {}), ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready) === true
+      }
+    }
     if (peerPassed) mergePhase(options.checkTurn, 'proof', { ...candidate, proofSource: 'peer' })()
     const runLocalChecks = async ({ workers }: CheckSlot) => {
       const pressure = options.checkPressure?.()
       if (pressure) throw new MergeTurnDeferred(pressure)
       await validateChecks()
+      if (builderNote && !peerFailed) {
+        computerNote = builderNote
+        reportChecks('')
+      }
       progress?.('Waiting for merge dependencies to be prepared.')
       await measureMergePhase(options.checkTurn, 'dependency-preparation', candidate, async () => {
         const setupStarted = performance.now()
