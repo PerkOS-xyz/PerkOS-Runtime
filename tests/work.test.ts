@@ -37,7 +37,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
 import * as mergeOperations from '../src/main/core/reviewer-merge'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
+import { BASE_PROBE_MS, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -3071,6 +3071,36 @@ describe('agents working their tasks', () => {
       expect(retry).toHaveBeenCalledWith(item.id, expect.any(Number))
       expect(view).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('holds a shared base recheck while the updater is draining', async () => {
+    const ctx = await core()
+    const fetch = vi.spyOn(mergeOperations, 'fetchMergeBase').mockResolvedValue('new-base')
+    const check = vi.spyOn(mergeOperations, 'recheckMergeBase').mockResolvedValue(false)
+    const updater = { draining: true, applying: false }
+    try {
+      const item = setup(ctx, false).task('Blocked by a shared base failure')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      const at = Date.now() - BASE_PROBE_MS
+      ctx.projects.record(item.id, {
+        status: 'Review', pushRepo: 'test/repo',
+        reviewNotice: `${mergeOperations.CHECKS_WITHOUT_CHANGE} Typecheck: missing types`,
+        checksWithout: { key: 'types', base: 'old-base', checks: ['Typecheck'], firstError: 'missing types', at },
+      })
+      Object.assign(ctx.nodes, { updater })
+      await ctx.work.recheckBase(item.projectId)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(check).not.toHaveBeenCalled()
+
+      updater.draining = false
+      await ctx.work.recheckBase(item.projectId)
+      expect(check).toHaveBeenCalledOnce()
+    } finally {
+      ctx.nodes.updater = undefined
+      fetch.mockRestore()
+      check.mockRestore()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('reconciles merged work while an update waits', async () => {
