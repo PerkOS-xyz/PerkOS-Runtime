@@ -1,6 +1,7 @@
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
+import { ProjectCleanupCard } from './ProjectCleanupCard'
 import { Activity, Users } from 'lucide-react'
 import { REVIEW_ROUND_CAP } from '../../../shared/review'
 import { isActivity, projectChatId } from '../../../shared/chats'
@@ -140,6 +141,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
       </header>
 
       {agent === undefined && <MergeTray project={project} tasks={tasks} />}
+      {teamChat && project.cleanupOffer && <div className="room-cleanup"><ProjectCleanupCard key={project.cleanupOffer.id} projectId={project.id} offer={project.cleanupOffer} /></div>}
       {who === undefined
         ? <p className="room-missing">Sparky coordinates the project chat. Add an agent named Sparky, or talk to one of the team above.</p>
         : (

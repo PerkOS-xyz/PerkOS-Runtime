@@ -1203,6 +1203,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.projects.initializeTaskRouting(project.id)
     },
     'projects.update': updateProject,
+    'projects.decideCleanup': (id, offer, decision) => {
+      if (host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
+      if (coordinate) throw new Error(COORDINATOR_CANNOT_APPROVE)
+      if (decision !== 'clean' && decision !== 'keep') throw new Error('Choose Clean up or Keep.')
+      ctx.projects.decideCleanup(text(id, 'project'), text(offer, 'cleanup offer'), decision)
+    },
     'projects.remove': id => {
       if (coordinate) {
         if (!paired) throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)

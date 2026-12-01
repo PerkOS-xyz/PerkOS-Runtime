@@ -4682,6 +4682,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 @keyframes orb-ripple { from { transform: scale(1); opacity: 0.9; } to { transform: scale(2.1); opacity: 0; } }
 
 .sparky-card { margin-top: 4px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-72); white-space: normal; }
+.room-cleanup { padding: 0 12px 8px; }
 .msg-row[data-workload] { width: 100%; }
 .msg-row[data-workload] .msg { flex: 1; min-width: 0; }
 .workload-summary { margin: 4px 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
