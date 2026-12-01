@@ -620,6 +620,30 @@ describe('shared data between two nodes', () => {
     expect(quiet.every(report => report.pulled.applied + report.pushed.applied === 0)).toBe(true)
   })
 
+  it('refreshes a shared project through a live link only after reading the ownership claim', async () => {
+    const { laptop, home, homeId } = await pair()
+    for (const { ctx } of [laptop, home]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const board = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Shared board' })
+    home.ctx.projects.adopt({ id: board.id, name: board.name })
+    const waiting = laptop.ctx.projects.createTask({ projectId: board.id, name: 'Waiting task', ownerNode: laptop.ctx.nodes.self().id })
+    const scope = 'project:' + board.id
+    await laptop.ctx.oplogSync.sync(homeId, [scope])
+    expect(home.ctx.projects.task(waiting.id)?.ownerNode).toBe(laptop.ctx.nodes.self().id)
+    home.ctx.projects.reassign(waiting.id, { ownerNode: homeId, ownerName: 'Home' })
+
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    const read = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation(async (node, method, args, asking) =>
+      method === 'oplog.since' ? [] : call(node, method, args, asking))
+    await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBeUndefined()
+    expect(laptop.ctx.projects.task(waiting.id)?.ownerNode).toBe(laptop.ctx.nodes.self().id)
+
+    read.mockRestore()
+    await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBe(homeId)
+    expect(laptop.ctx.projects.task(waiting.id)).toMatchObject({ status: 'Backlog', ownerNode: homeId })
+  })
+
   it('keeps a conflict on both nodes when one field changed on each, and settles it from either one', async () => {
     const { laptop, home, homeId } = await pair()
     laptop.ctx.oplog.write('global', 'task', 't1', { status: 'Backlog' })

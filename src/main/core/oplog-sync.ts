@@ -17,7 +17,7 @@ import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type Vector, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
-import { scopeProject } from './board'
+import { projectScope, scopeProject } from './board'
 import { journalSync } from './sync-journal'
 
 declare module '@deepseek-ai/cordis' {
@@ -78,6 +78,10 @@ export function sharedOps(ops: readonly unknown[]): readonly unknown[] {
     return change?.entity === 'project' && change.field === 'boardColumnsEnabled' && change.value === true
   })) throw new Error('Custom board workflows cannot be activated through shared data.')
   return ops
+}
+
+export function coversVector(here: Vector, target: Vector): boolean {
+  return Object.entries(target).every(([node, seq]) => (here[node] ?? 0) >= seq)
 }
 
 /** Pull from the receiver's actual vector, including its own missing records during recovery. */
@@ -164,6 +168,36 @@ export class OplogSync extends Service {
     }, delay)
     timer.unref()
     this.timers.set(nodeId, timer)
+  }
+
+  /** Read a project through a live link before the scheduler uses local ownership again. */
+  async refreshProject(projectId: string): Promise<string | undefined> {
+    const scope = projectScope(projectId)
+    if (!isSharedScope(scope, this.ctx.projects)) return
+    const online = this.ctx.nodes.list().filter(node => node.state === 'online')
+    return Promise.any(online.map(async ({ id }) => {
+      const call = async (method: string, args: unknown[]) => {
+        const share = this.ctx.nodes.sharingFrom(id)
+        const grant = linkGrants.get(this.ctx.root)?.(id)
+        if (!isSharedScope(scope, this.ctx.projects) || !readsScope(share, scope)
+          || (share !== undefined && share.agents !== 'all') || (grant !== undefined && !sharesLog(grant, scope))) {
+          throw new Error('The link does not share this project.')
+        }
+        return this.ctx.nodes.call(id, method, args, BY_ITSELF)
+      }
+      const target = cleanVector(await call('oplog.vector', [scope]))
+      if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
+      const vector = () => this.ctx.oplog.vector(scope)
+      await pullOps(scope, async (method, args) => {
+        const ops = await call(method, args)
+        if (!Array.isArray(ops)) throw new Error('The link did not return a project log.')
+        return ops
+      }, vector, ops => this.ctx.oplog.apply(scope, sharedOps(ops), id))
+      if (!coversVector(vector(), target) || !this.ctx.nodes.onlineIds().includes(id)) {
+        throw new Error('The project log did not catch up over this link.')
+      }
+      return id
+    })).catch(() => undefined)
   }
 
   /**

@@ -1897,10 +1897,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
     'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
-    'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
+    'oplog.since': (scope, vector, limit) => {
+      const shared = sharedScope(scope)
+      const cursor = cleanVector(vector)
+      const ops = ctx.oplog.since(shared, cursor, typeof limit === 'number' ? limit : undefined)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer, cursor)
+      return ops
+    },
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
       const report = ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
       return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
@@ -2022,9 +2029,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       }
-      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
-        .then(ready => ready ? router.handover(taskId, destination, reason)
-          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder'))
+      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode).then(ready => {
+        if (ctx.projects.router(task.projectId)?.nodeId !== host.peer) return refuse('only the project router may ask by itself')
+        return ready ? router.handover(taskId, destination, reason)
+          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder')
+      })
     },
     // A coordinator the person let link computers joins two computers already linked here. The window still uses nodes.link.
     'nodes.linkOwned': (left, right) => {
