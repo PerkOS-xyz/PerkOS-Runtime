@@ -63,6 +63,9 @@ export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'> & 
   opId?: string
 }
 export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
+/** A change kept out of the state because its author may not write that field. */
+export type RefusedChange = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
+const refusedChange = ({ entity, entityId, field, node }: OpMetadata): RefusedChange => ({ entity, entityId, field, node })
 interface ChangedTimes {
   entity: string
   field?: string
@@ -1142,9 +1145,11 @@ export class OpLog {
    * @param recovering - the original ids and sequences eligible for startup recovery.
    * @param sender - the sending computer's authenticated link id, when syncing over a link.
    * @param markers - set for a checkpoint batch: who may vouch for its value-less markers.
+   * @param unauthorized - collects the changes refused because their author may not write the field.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string, markers?: MarkerSource): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string,
+    markers?: MarkerSource, unauthorized?: RefusedChange[]): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const refuse = (reason: RefusalReason, count = 1) => {
@@ -1196,6 +1201,7 @@ export class OpLog {
             this.insertRefusal!.run(op.id, scope)
             this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
             refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
           } else this.fill(op, json, report, touched)
           continue
         }
@@ -1253,6 +1259,7 @@ export class OpLog {
           if (writer === 'refused') {
             this.insertRefusal!.run(op.id, scope)
             refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
             return
           }
           if (write) {
@@ -1572,8 +1579,9 @@ export class Oplog extends Service {
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[], sender?: string, markers?: MarkerSource): ApplyReport {
     const touched: ChangedField[] = []
-    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers)
-    this.journalRefusedFields(scope, report, sender)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
+    this.journalRefused(scope, unauthorized, sender)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
@@ -1584,19 +1592,24 @@ export class Oplog extends Service {
    */
   recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
     checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
-    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers)
-    this.journalRefusedFields(scope, report, checkpoint?.sender)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers, unauthorized)
+    this.journalRefused(scope, unauthorized, checkpoint?.sender)
     return report
   }
 
-  private journalRefusedFields(scope: string, report: ApplyReport, sender?: string): void {
-    const refused = report.refusedBy?.unauthorizedField
-    if (!refused) return
-    this.ctx.get('log')?.write('warn', 'sync.finished', {
-      projectId: scope.slice('project:'.length),
-      msg: 'Refused shared fields written by a computer without permission.',
-      data: { kind: 'oplog', peerNodeId: sender, pulled: report.applied, refused, refusedBy: { unauthorizedField: refused } },
-    })
+  /** One line per refused change; the sync pass journals the totals. */
+  private journalRefused(scope: string, refused: readonly RefusedChange[], sender?: string): void {
+    if (refused.length === 0) return
+    const log = this.ctx.get('log')
+    const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
+    for (const { entity, entityId, field, node } of refused) {
+      log?.write('warn', 'sync.refused_change', {
+        ...(projectId === undefined ? {} : { projectId }),
+        msg: `Kept ${field} of ${entity} ${entityId} out of the shared data: ${node} may not write it.`,
+        data: { entity, entityId, field, author: node, ...(sender === undefined ? {} : { peerNodeId: sender }) },
+      })
+    }
   }
 
   deferRollback(ops: readonly RollbackOp[]): void {

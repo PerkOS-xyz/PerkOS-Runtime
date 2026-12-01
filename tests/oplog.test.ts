@@ -418,10 +418,12 @@ describe('the log of one node', () => {
       expect(ctx.oplog.history(scope, 'task', 'proof').map(entry => entry.value)).toEqual([proof])
       expect(ctx.oplog.taskHistory(scope, ['proof']).map(op => op.value)).toEqual([proof])
       expect(ctx.oplog.replaced(forged!.id)).toBeUndefined()
-      expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([
-        expect.objectContaining({ level: 'warn', projectId: 'shared', data: expect.objectContaining({
-          kind: 'oplog', peerNodeId: author, refused: 1, refusedBy: { unauthorizedField: 1 },
-        }) }),
+      // The sync pass journals its totals; the log names each refused change once.
+      expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([])
+      expect((await ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toEqual([
+        expect.objectContaining({ level: 'warn', projectId: 'shared', data: {
+          entity: 'task', entityId: 'task', field: 'proof', author, peerNodeId: author,
+        } }),
       ])
       ctx.oplog.write(scope, 'task', 'task', { ownerNode: author })
       swapChangesToPeer()
