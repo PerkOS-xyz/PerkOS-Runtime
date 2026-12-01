@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
-import type { Task } from '../src/shared/contract'
+import type { DiskAlert, Task } from '../src/shared/contract'
 
 const show = vi.hoisted(() => vi.fn())
 vi.mock('electron', () => ({ app: { setBadgeCount: vi.fn() }, Notification: class {
@@ -15,12 +15,13 @@ import type { BoardNotice } from '../src/main/core/board-queue'
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); show.mockClear() })
 
-function fixture(tasks: Task[] = []) {
+function fixture(tasks: Task[] = [], disk?: { alerts: DiskAlert[]; enabled: boolean }) {
   const callbacks = new Map<string, (notice?: BoardNotice) => void>()
   const board = vi.fn(() => tasks)
   const ctx = {
     projects: { list: () => [{ id: 'p', name: 'Project' }], board },
-    profile: { noticePrefs: () => DEFAULT_NOTICE_PREFS },
+    profile: { noticePrefs: () => ({ ...DEFAULT_NOTICE_PREFS, disk: disk?.enabled ?? true }) },
+    get: (name: string) => name === 'health' && disk !== undefined ? { diskAlerts: () => disk.alerts } : undefined,
     coordinator: { messages: () => [] },
     nodes: { self: () => ({ id: 'local' }), list: () => [] },
     on: (event: string, callback: (notice?: BoardNotice) => void) => { callbacks.set(event, callback); return () => callbacks.delete(event) },
@@ -31,6 +32,23 @@ function fixture(tasks: Task[] = []) {
   const stop = notifyWork(ctx as unknown as Context, window as unknown as BrowserWindow)
   return { board, send, callbacks, stop, ready }
 }
+
+it('sends disk system notices when enabled, independently of project work', () => {
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  const disk = { alerts: [{ nodeId: 'mini', level: 'warning', text: '22 GB free' }] as DiskAlert[], enabled: false }
+  const f = fixture([], disk)
+  try {
+    expect(show).not.toHaveBeenCalled()
+    disk.enabled = true
+    f.callbacks.get('notices/prefs')!()
+    expect(show).toHaveBeenCalledOnce()
+    f.callbacks.get('health/disk')!()
+    expect(show).toHaveBeenCalledOnce()
+    disk.alerts = [{ nodeId: 'mini', level: 'critical', text: '8 GB free' }]
+    f.callbacks.get('health/disk')!()
+    expect(show).toHaveBeenCalledTimes(2)
+  } finally { f.stop() }
+})
 
 it('does no board reads for a quiet minute and coalesces ten changes with a trailing call', () => {
   vi.useFakeTimers()

@@ -56,12 +56,14 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
       <section className="settings-section health" aria-labelledby="health-computers">
         <div className="conn-section-head">
           <h3 id="health-computers">Computers</h3>
-          <p>{open.length === 0 ? 'Nothing keeps failing on your computers.' : `${open.length} ${open.length === 1 ? 'thing keeps' : 'things keep'} failing. What to do is below.`}</p>
+          <p>{open.length > 0 ? `${open.length} ${open.length === 1 ? 'thing keeps' : 'things keep'} failing. What to do is below.`
+            : report.computers.some(computer => computer.disk !== undefined) ? 'Check the disk warnings below.' : 'Nothing keeps failing on your computers.'}</p>
         </div>
         <ul className="health-computers">
           {report.computers.map(computer => {
-            const failing = open.filter(problem => problem.nodeId === computer.nodeId).length
-            const level = !computer.online || computer.problem !== undefined || computer.updateError !== undefined ? 'off' : failing > 0 ? 'warn' : 'ok'
+            const problems = open.filter(problem => problem.nodeId === computer.nodeId).length + Number(computer.disk !== undefined)
+            const level = !computer.online || computer.problem !== undefined || computer.updateError !== undefined || computer.disk?.level === 'critical'
+              ? 'off' : problems > 0 ? 'warn' : 'ok'
             return (
               <li key={computer.nodeId} data-level={level}>
                 <span className="health-dot" aria-hidden="true" />
@@ -70,8 +72,9 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
                   <span title={computer.versionCommit}>{computerLine(computer)}</span>
                   {computer.problem !== undefined && <span className="health-trouble">{computer.problem}</span>}
                   {computer.updateError !== undefined && <span className="health-trouble">Its last update failed: {computer.updateError}</span>}
+                  {computer.disk !== undefined && <span className="health-trouble">{computer.disk.text}</span>}
                 </div>
-                <span className="health-count">{failing === 0 ? 'Fine' : `${failing} ${failing === 1 ? 'problem' : 'problems'} now`}</span>
+                <span className="health-count">{problems === 0 ? 'Fine' : `${problems} ${problems === 1 ? 'problem' : 'problems'} now`}</span>
               </li>
             )
           })}

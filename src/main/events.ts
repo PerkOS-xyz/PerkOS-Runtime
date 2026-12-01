@@ -6,6 +6,7 @@ import type {} from './milestones'
 import type { CoreEvent } from '../shared/contract'
 import type {} from './core/account'
 import type {} from './core/knowledge'
+import type {} from './core/health'
 import type {} from './core/nodes'
 import type {} from './core/oplog'
 import type {} from './core/coordinator'
@@ -17,7 +18,7 @@ import type {} from './remote'
  * it and the computer, and only the window may open one: what it prints stays there too, and goes to no paired
  * phone or browser and to no linked computer.
  */
-export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open'])
+export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open', 'knowledge/personal'])
 
 /**
  * An event as a paired device or a linked computer may have it. The code that pairs a new device is shown to the
@@ -71,6 +72,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     send(event, snapshot)
   }
   const disposers = [
+    ctx.on('health/disk', alerts => send({ type: 'health/disk', alerts })),
     ctx.on('task/milestone', event => send(event)),
     ctx.on('bots/changed', bots => send({ type: 'bots', bots })),
     ctx.on('account/changed', account => send({ type: 'account', ...(account === undefined ? {} : { account }) })),
@@ -96,6 +98,7 @@ export function forwardEvents(ctx: Context, send: (event: CoreEvent, snapshot?: 
     ctx.on('nodes/event', (nodeId, event, snapshot) => forward({ type: 'node/event', nodeId, event }, snapshot === undefined ? undefined : { type: 'node/event', nodeId, event: snapshot })),
     ctx.on('nodes/reset', (nodeId, sharingChanged) => forward({ type: 'node/reset', nodeId, ...(sharingChanged ? { sharingChanged } : {}) })),
     ctx.on('knowledge/changed', scopeId => send({ type: 'knowledge', scopeId })),
+    ctx.on('knowledge/personal', event => send(event)),
     ctx.on('oplog/changed', scope => forward({ type: 'oplog', scope })),
     ctx.on('plans/changed', (projectId, plan) => forward({ type: 'plan', projectId, ...(plan === undefined ? {} : { plan }) })),
     ctx.on('brakes/changed', brakes => send({ type: 'brakes', brakes })),

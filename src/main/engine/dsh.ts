@@ -10,12 +10,13 @@
 import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, type Events } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { ReasoningEffortId, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
@@ -63,6 +64,9 @@ export interface TurnRequest {
   /** The agent's identity and instructions, as the opening of its system prompt. */
   persona: string
   text: string
+  /** Copies for session storage, with knowledge sections reduced to note titles. */
+  sessionPersona?: string
+  sessionText?: string
   signal: AbortSignal
   onEvent: (event: KernelEvent) => void
   ask: ApprovalAsker
@@ -70,6 +74,7 @@ export interface TurnRequest {
 
 /** The package of the service that starts programs for an agent: its shell, and what its other tools run. */
 const SUBPROCESS = '@deepseek-ai/dsh-subprocess-local'
+const JSONL = '@deepseek-ai/dsh-session-persistence-jsonl'
 
 /** The plugins of the kernel, by package, with their configuration. */
 function composition(home: string, scratch: string): Array<[string, Record<string, unknown>]> {
@@ -79,7 +84,7 @@ function composition(home: string, scratch: string): Array<[string, Record<strin
     ['@deepseek-ai/dsh-llm-pi-ai', { providers: {} }],
     ['@deepseek-ai/dsh-llm-retry', {}],
     ['@deepseek-ai/dsh-session', {}],
-    ['@deepseek-ai/dsh-session-persistence-jsonl', { root: join(home, 'sessions'), compression: 'none' }],
+    [JSONL, { root: join(home, 'sessions'), compression: 'none' }],
     ['@deepseek-ai/dsh-session-projection', {}],
     ['@deepseek-ai/dsh-session-query-sqlite', { path: ':memory:', openAt: 'never' }],
     ['@deepseek-ai/dsh-session-checkpoint-policy', {}],
@@ -135,6 +140,53 @@ function profileOf(route: EngineRoute): Record<string, unknown> {
 
 type Fiber = ReturnType<Context['plugin']>
 
+class SessionLog {
+  readonly personas = new WeakMap<Session, { live: string; stored: string }>()
+  readonly messages = new Map<UserMessage['id'], string>()
+
+  // JSONL buffers a copy of each event as it is published. Give only that
+  // listener the title-only copies, before its background writer can run.
+  readonly plugin = {
+    name: jsonl.name,
+    apply: (ctx: Context, config: jsonl.Config) => {
+      const log = this
+      const on: Context['on'] = (name, listener, options) => {
+        if (name !== 'session/event') return ctx.on(name, listener, options)
+        const write = listener as Events['session/event']
+        return ctx.on('session/event', function (session, event) {
+          write.call(this, session, log.event(session, event))
+        }, options)
+      }
+      return jsonl.apply(new Proxy(ctx, {
+        get: (target, key) => key === 'on' ? on : Reflect.get(target, key, target),
+      }), config)
+    },
+  }
+
+  private user(message: UserMessage): UserMessage {
+    const text = this.messages.get(message.id)
+    return text === undefined ? message : { ...message, content: [{ type: 'text', text }] }
+  }
+
+  private event(session: Session, event: SessionEvent): SessionEvent {
+    if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => this.messages.has(message.id))) {
+      return { ...event, data: { ...event.data, inserted: event.data.inserted.map(message => this.user(message)) } }
+    }
+    if (event.type === 'user/message' && this.messages.has(event.data.id)) return { ...event, data: this.user(event.data) }
+    if (event.type === 'system/message') {
+      const persona = this.personas.get(session)
+      const message = event.data.message
+      const content = message.content[0]
+      if (persona !== undefined && content?.type === 'text' && content.text.includes(persona.live)) {
+        const text = content.text.replace(persona.live, () => persona.stored)
+        const stored = { ...message, content: text === '' ? [] : [{ type: 'text' as const, text }] }
+        return { ...event, data: { ...event.data, message: stored } }
+      }
+    }
+    return event
+  }
+}
+
 export class DshKernel {
   private readonly routes = new Map<string, EngineRoute>()
   private readonly personas = new Map<Agent, { text: string; dispose: () => void }>()
@@ -147,6 +199,7 @@ export class DshKernel {
     private readonly llm: Fiber,
     private readonly compaction: Fiber,
     private readonly spill: Fiber,
+    private readonly sessionLog: SessionLog,
   ) {
     ctx.on('approval/request', async req => {
       const ask = this.askers.get(req.agent)
@@ -167,15 +220,16 @@ export class DshKernel {
     await ctx.plugin(EngineCredentials)
     const credentials = ctx.get('credentials') as EngineCredentials
     const fibers = new Map<string, Fiber>()
+    const sessionLog = new SessionLog()
     // Where `gh` in an agent's shell looks for a sign-in: an empty folder, so it finds none.
     const noGitHub = join(home, 'no-github')
     mkdirSync(noGitHub, { recursive: true })
     for (const [name, config] of composition(home, scratch)) {
-      const module = await import(name) as { default?: unknown }
+      const module = name === JSONL ? sessionLog.plugin : await import(name) as { default?: unknown }
       // The subprocess service is the engine's own with the app's rule for the environment put on every spawn.
       const plugin = (name === SUBPROCESS ? heldSubprocess(noGitHub)
         : name === '@deepseek-ai/dsh-bash-sandbox' ? sessionBash(scratch)
-        : module.default ?? module) as Parameters<Context['plugin']>[0]
+        : 'default' in module ? module.default ?? module : module) as Parameters<Context['plugin']>[0]
       fibers.set(name, ctx.plugin(plugin, config))
     }
     const timeout = new Promise<never>((_, reject) => setTimeout(() => {
@@ -186,7 +240,7 @@ export class DshKernel {
     const compaction = fibers.get('@deepseek-ai/dsh-compaction-basic')
     const spill = fibers.get('@deepseek-ai/dsh-spill-policy')
     if (llm === undefined || compaction === undefined || spill === undefined) throw new Error('The agent engine is missing its model layer or spill policy.')
-    return new DshKernel(ctx, credentials, llm, compaction, spill)
+    return new DshKernel(ctx, credentials, llm, compaction, spill, sessionLog)
   }
 
   /** Register or refresh a route before a turn uses it. */
@@ -258,6 +312,11 @@ export class DshKernel {
   async turn(agent: Agent, request: TurnRequest): Promise<TurnOutcome> {
     await this.useRoute(request.route)
     agent.model.select({ provider: request.route.id, model: request.route.model, ...(request.route.effort ? { reasoningEffort: ReasoningEffortId(request.route.effort === 'none' ? 'off' : request.route.effort) } : {}) })
+    if (request.persona !== '' && request.sessionPersona !== undefined && request.sessionPersona !== request.persona) {
+      this.sessionLog.personas.set(agent.session, { live: request.persona, stored: request.sessionPersona })
+    } else {
+      this.sessionLog.personas.delete(agent.session)
+    }
     const persona = this.personas.get(agent)
     if (persona?.text !== request.persona) {
       persona?.dispose()
@@ -302,6 +361,7 @@ export class DshKernel {
     const stop = (): void => agent.cancel({ kind: 'user' })
     request.signal.addEventListener('abort', stop, { once: true })
     const unregister: (() => void)[] = []
+    const message = createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } })
     try {
       for (const [name, execute] of Object.entries(request.commands ?? {})) {
         unregister.push(agent.ctx.tools.register({
@@ -311,10 +371,12 @@ export class DshKernel {
         }))
       }
       if (request.signal.aborted) return { kind: 'stopped' }
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } }))
+      if (request.sessionText !== undefined && request.sessionText !== request.text) this.sessionLog.messages.set(message.id, request.sessionText)
+      agent.followup(message)
       await agent.whenIdle()
       await this.ctx.get('sessions')?.flush(agent.session)
     } finally {
+      this.sessionLog.messages.delete(message.id)
       unregister.forEach(dispose => dispose())
       request.signal.removeEventListener('abort', stop)
       offStream()
@@ -342,6 +404,7 @@ export class DshKernel {
     const handle = this.handles.get(agent)
     this.handles.delete(agent)
     await handle?.dispose()
+    this.sessionLog.personas.delete(agent.session)
   }
 
   async dispose(): Promise<void> {

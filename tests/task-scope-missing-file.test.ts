@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -105,9 +105,12 @@ it('counts all requested files before adding any from prose', () => {
 
 it('adds approved paths to the board scope or seeds an unscoped task from its brief', () => {
   const project = { id: 'project', orgId: 'org', name: 'Project', goal: '', createdAt: 0, updatedAt: 0 }
-  const prompt = 'Files: src/shared.ts, ../outside.ts, .env.local'
+  mkdirSync(join(folder, 'src'))
+  mkdirSync(join(folder, 'node'))
+  writeFileSync(join(folder, 'src/helper'), '')
+  const prompt = 'Files: src/shared.ts, src/helper, shared-root.ts, node/event, missing/file.ts, ../outside.ts, .env.local'
   const added = ['src/caller.ts', 'src/caller.ts']
-  expect(scopeWithAdditions({ prompt }, added, folder, project)).toEqual(['src/shared.ts', 'src/caller.ts'])
+  expect(scopeWithAdditions({ prompt }, added, folder, project)).toEqual(['src/shared.ts', 'src/helper', 'shared-root.ts', 'src/caller.ts'])
   expect(scopeWithAdditions({ prompt, files: ['src/board.ts', 'src/caller.ts'] }, added, folder, project))
     .toEqual(['src/board.ts', 'src/caller.ts'])
 })

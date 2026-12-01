@@ -61,6 +61,7 @@ vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsA
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */
 const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
+const fullAccessDisclosure = 'With Full access this agent can read any file of this user on this computer, your notes included.'
 
 let root
 let boardRenders = 0
@@ -109,7 +110,7 @@ async function start(saved, unknown = false, { readBoard, ...overrides } = {}, w
     brakes: { get: resolved({ stopped: false }) },
     nodes: { self: resolved({ id: 'here', name: 'Mac', version: welcomeVersion ?? 'test' }), list: resolved([]), watchLoad: resolved(undefined) },
     usage: { report: resolved({ today: [], week: { agents: [], models: [], days: [] }, cooling: [] }) },
-    health: { report: resolved({ computers: [], problems: [] }) },
+    health: { report: resolved({ computers: [], problems: [] }), disk: resolved([]) },
     logs: { queryAll: resolved({ entries: [], computers: [] }) },
     onEvent: fn => { listeners.push(fn); return () => { listeners = listeners.filter(listener => listener !== fn) } },
   }
@@ -532,6 +533,21 @@ it('counts a computer alert once above project alerts and opens Nodes from it', 
   }
 })
 
+it.each([false, true])('shows live disk warnings in the bell with project open = %s', async (inProject) => {
+  projectQuestions = new Map()
+  try {
+    await start(inProject ? { id: 'p', orgId: 'perkos' } : undefined)
+    const bell = () => container.querySelector('.topbar .project-notifications-button')
+    const text = 'Mini is low on disk space with 22 GB free. PerkOS files use 12 GB.'
+    await publish({ type: 'health/disk', alerts: [{ nodeId: 'mini', level: 'warning', text }] })
+    expect(bell().textContent).toBe('1')
+    await act(async () => bell().click())
+    expect(container.querySelector('[aria-label="Computers"]').textContent).toContain(text)
+    await publish({ type: 'health/disk', alerts: [] })
+    expect(bell().textContent).toBe('')
+  } finally { projectQuestions = undefined }
+})
+
 it('uses local ownership and shows the board when the business is unknown', async () => {
   await start({ id: 'p', orgId: 'stale' }, true)
   expect(setActive).toHaveBeenCalledWith('perkos')
@@ -716,6 +732,26 @@ it('opens an agent of another business from Home on that agent, before the core 
   expect(container.querySelector('.chats-pane')).toBeNull()
   expect(container.querySelector('[data-conversation]').dataset.conversation).toBe('mia')
   expect(container.querySelector('.stage h1').textContent).toBe('Mia')
+})
+
+it('shows the file and note disclosure when chat access changes to Full and hides it on Ask first', async () => {
+  team = [agent('mia', 'Mia', { runtime: 'test', orgId: 'perkos' })]
+  thinksWith = thinksWith.map(runtime => ({ ...runtime, label: 'Test runtime', where: 'On this computer', tools: true }))
+  await start()
+  window.perkos.chats.folder.mockResolvedValue('/work')
+  window.perkos.chats.setAccess = vi.fn(async () => {})
+  await act(async () => container.querySelector('[data-home-chat="mia"]').click())
+  const accessSwitch = container.querySelector('.stage .access-switch')
+  const [ask, full] = accessSwitch.querySelectorAll('button')
+  expect(ask.getAttribute('aria-pressed')).toBe('true')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
+  await act(async () => full.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'full')
+  expect(full.getAttribute('aria-pressed')).toBe('true')
+  expect(accessSwitch.nextElementSibling.textContent).toBe(fullAccessDisclosure)
+  await act(async () => ask.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'ask')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
 })
 
 it.each([false, true])('keeps the agent chat microphone idle and shows the default Live preference on desktop (paired: %s)', async onDevice => {
@@ -1067,6 +1103,23 @@ it('applies the open project palette, restores the global palette on exit, and f
     delete window.runtimeLifecycle
     delete theme.theme
   }
+})
+
+it('explains Ask first and Full access in This computer settings', async () => {
+  const { SettingsView: RealSettingsView } = await vi.importActual('../src/renderer/src/settings/SettingsView')
+  let go
+  vi.stubGlobal('runtimeLifecycle', { onGo: listener => { go = listener; return () => {} } })
+  await SettingsView.withImplementation(RealSettingsView, async () => {
+    await start()
+    window.perkos.nodes.builderLimit = async () => 'auto'
+    window.perkos.router = { takes: async () => true }
+    await act(async () => go('settings'))
+    const sections = container.querySelector('nav[aria-label="Settings sections"]')
+    await act(async () => [...sections.querySelectorAll('button')].find(button => button.textContent === 'This computer').click())
+    const accessLevels = container.querySelector('section[aria-labelledby="access-levels-title"]')
+    expect(accessLevels.textContent).toContain('Ask first')
+    expect(accessLevels.textContent).toContain(fullAccessDisclosure)
+  })
 })
 
 it('opens the same Themes page from the settings menu and Settings list', async () => {

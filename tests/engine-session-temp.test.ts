@@ -1,8 +1,57 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { DshKernel } from '../src/main/engine/dsh'
+
+it('keeps note text out of the session files while the model still gets it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-session-knowledge-'))
+  const kernel = await DshKernel.start(dir)
+  try {
+    const marker = 'quasarnotefixture'
+    const ruleMarker = 'nebulanotefixture'
+    const title = 'Launch checklist'
+    const ruleTitle = 'Release validation'
+    const persona = `You are Scout.\n\nWhat you know (the global knowledge notes):\n\n### Notes · ${title}\n${marker}`
+    const route = { id: 'builtin', label: 'Built-in', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const modelRequests: string[] = []
+    kernel.ctx.on('llm/stream', async function* (options) {
+      modelRequests.push(JSON.stringify(options.messages))
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Done.' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+    const agent = await kernel.open(undefined, dir, route)
+    const onEvent = vi.fn()
+    const request = { route, access: 'confined' as const, signal: new AbortController().signal, onEvent, ask: async () => false }
+    const outcome = await kernel.turn(agent, { ...request, persona, sessionPersona: `You are Scout.\n\n- ${title}`,
+      text: `Check the launch.\n\nProject rules\n### Rules · ${ruleTitle}\n${ruleMarker}`, sessionText: `Check the launch.\n\n- ${ruleTitle}` })
+    expect(outcome).toEqual({ kind: 'completed' })
+    expect(onEvent).toHaveBeenCalledWith({ type: 'text', delta: 'Done.' })
+    expect(modelRequests).toHaveLength(1)
+    expect(modelRequests[0]).toContain(`### Notes · ${title}\\n${marker}`)
+    expect(modelRequests[0]).toContain(`### Rules · ${ruleTitle}\\n${ruleMarker}`)
+
+    const files = readdirSync(join(dir, 'engine', 'sessions'), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    expect(files.some(entry => entry.name.endsWith('.jsonl'))).toBe(true)
+    const contents = files.map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+    const log = contents.join('\n')
+    expect(log).toContain(`You are Scout.\\n\\n- ${title}`)
+    expect(log).toContain(`Check the launch.\\n\\n- ${ruleTitle}`)
+    expect(files.filter((_entry, i) => contents[i]!.includes(marker) || contents[i]!.includes(ruleMarker)).map(entry => entry.name)).toEqual([])
+
+    const sessionId = agent.session.id
+    await kernel.close(agent)
+    const resumed = await kernel.open(sessionId, dir, route)
+    expect(resumed.session.id).toBe(sessionId)
+    await expect(kernel.turn(resumed, { ...request, persona: 'You are Scout.', text: 'What was the last request?' })).resolves.toEqual({ kind: 'completed' })
+    expect(modelRequests[1]).toContain(`Check the launch.\\n\\n- ${ruleTitle}`)
+  } finally {
+    await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-temp-')))
