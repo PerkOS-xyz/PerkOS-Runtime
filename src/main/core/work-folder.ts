@@ -4,6 +4,7 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync
 import { statfs } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { diskLevel } from '../../shared/computer-watch'
 import type { WorkDisk, WorkFolderStatus } from '../../shared/contract'
 import { readJson, writeJson } from './store'
 
@@ -57,7 +58,7 @@ export async function mountedWorkDisks(): Promise<WorkDisk[]> {
 
 export function roomierWorkDisk(disks: readonly WorkDisk[], folder: string): WorkDisk | undefined {
   const internal = disks.find(disk => disk.internal)
-  if (!internal || (internal.freeBytes > 5e9 && internal.freeBytes > internal.totalBytes * 0.1)) return
+  if (!internal || diskLevel({ diskFreeBytes: internal.freeBytes, diskTotalBytes: internal.totalBytes }) === undefined) return
   const alternative = disks.filter(disk => !disk.internal).sort((a, b) => b.freeBytes - a.freeBytes)[0]
   if (alternative && alternative.freeBytes >= Math.max(internal.freeBytes * 2, internal.freeBytes + 20e9)
     && !disks.some(disk => !disk.internal && inside(folder, disk.path))) return alternative
@@ -88,7 +89,7 @@ export class WorkFolder {
       this.settings = { previous: Array.isArray(saved.previous) ? saved.previous.filter(isLocation) : [],
         ...(saved.selected === undefined ? {} : { selected: saved.selected }) }
     } catch {
-      // Keep the app available to repair the setting, with work held until a folder is chosen.
+      // Silent: Keep the app available to repair the setting, with work held until a folder is chosen.
       this.settings = { previous: [], selected: { path: this.defaultPath, id: '' } }
     }
   }
@@ -112,7 +113,7 @@ export class WorkFolder {
       const identity = join(path, marker)
       const entry = lstatSync(identity, { throwIfNoEntry: false })
       return entry?.isFile() === true && entry.size === 36 && readFileSync(identity, 'utf8') === location.id
-    } catch { return false }
+    } catch { /* Silent: A disk can disappear between any two filesystem calls. */ return false }
   }
 
   available(checkout?: string): boolean {
@@ -124,6 +125,17 @@ export class WorkFolder {
 
   assertAvailable(checkout?: string): void {
     if (!this.available(checkout)) throw new WorkFolderUnavailable()
+  }
+
+  workFolder(): string {
+    this.assertAvailable()
+    return this.path
+  }
+
+  workTmp(): string {
+    const path = this.child(this.workFolder(), 'tmp')
+    this.assertAvailable()
+    return path
   }
 
   /** Create one child at a time so an unplugged volume's mount path is never recreated. */
@@ -163,7 +175,7 @@ export class WorkFolder {
     try { writeJson(this.file, { selected: next, previous: earlier }) }
     catch (error) {
       if (identity && this.reachable(path, next)) {
-        try { unlinkSync(identity) } catch { /* The disk may have been removed before rollback. */ }
+        try { unlinkSync(identity) } catch { /* Silent: The disk may have been removed before rollback. */ }
       }
       throw error
     }
@@ -173,7 +185,7 @@ export class WorkFolder {
   disks(): Promise<WorkDisk[]> {
     if (this.diskRead === undefined || Date.now() - this.readAt >= pollMs) {
       this.readAt = Date.now()
-      // Disk enumeration can fail independently of the selected folder.
+      // Silent: A failed disk listing still lets Settings show the selected folder.
       this.diskRead = mountedWorkDisks().catch(() => [])
     }
     return this.diskRead
