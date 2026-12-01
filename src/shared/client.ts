@@ -45,6 +45,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       list: () => call('runtimes.list'),
       act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
       refresh: () => call('runtimes.refresh'),
+      trustedRoutes: () => call('runtimes.trustedRoutes'),
+      setTrustedRoute: (route, trusted) => call('runtimes.setTrustedRoute', route, trusted),
     },
     orgs: {
       list: () => call('orgs.list'),
@@ -115,6 +117,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       setRouter: (id, router) => call('projects.setRouter', id, router),
       setReview: (id, review) => call('projects.setReview', id, review),
       setAllowed: (id, commands) => call('projects.setAllowed', id, commands),
+      decideAllowed: (id, commands, approved) => call('projects.decideAllowed', id, commands, approved),
+      removeAllowed: (id, commands) => call('projects.removeAllowed', id, commands),
       git: {
         status: id => call('projects.git.status', id),
         diff: (id, path) => call('projects.git.diff', id, path),
@@ -314,6 +318,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       builderStatus: () => call('nodes.builderStatus'),
       builderLimit: () => call('nodes.builderLimit'),
       setBuilderLimit: limit => call('nodes.setBuilderLimit', limit),
+      cleanUp: () => call('nodes.cleanUp', 'start'),
+      cleanupStatus: () => call('nodes.cleanupStatus'),
       workFolder: () => call('nodes.workFolder'),
       chooseWorkFolder: disk => call('nodes.chooseWorkFolder', disk),
       list: () => call('nodes.list'),

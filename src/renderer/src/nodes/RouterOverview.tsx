@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import type { HomeWorkload } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED, PLAIN_FOLDER_ELSEWHERE, whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
 import { builderAllowance } from '../builder-allowance'
-import { builderHoldLine } from './builderHoldLine'
+import { builderHoldLine } from '../../../shared/builderHoldLine'
 
 type ActiveOverview = RouterOverview & { computer: NonNullable<RouterOverview['computer']> }
 

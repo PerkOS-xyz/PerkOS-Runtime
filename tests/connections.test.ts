@@ -6,9 +6,13 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Bot, ConnectionView } from '../src/shared/contract'
+import { isTrustedRoute, modelRouteClass } from '../src/shared/model-choice'
+import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
 import { Connections } from '../src/main/core/connections'
+import { Orgs } from '../src/main/core/orgs'
 import type { RuntimeChunk } from '../src/main/core/runtime'
-import { Runtimes } from '../src/main/core/runtimes'
+import { Runtimes, setTrustedRoute } from '../src/main/core/runtimes'
 import { type SecretBox, Secrets } from '../src/main/core/secrets'
 import * as free from '../src/main/plugins/runtime-free'
 import { answersInText, FREE_PROVIDERS, type FreeProvider, windowOf, zeroPrice } from '../src/main/plugins/runtime-free/catalog'
@@ -122,23 +126,69 @@ describe('connections', () => {
     expect((await ctx.connections.connect('kilo')).state).toBe('on')
 
     const chunks = await answer(ctx, 'kilo/good-model')
-    expect(chunks[0]).toEqual({ type: 'status', text: 'Thinking…' })
-    expect(chunks[1]).toEqual({ type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } })
+    expect(chunks.slice(0, 3)).toEqual([
+      { type: 'route', route: 'free-kilo', routeClass: 'free' },
+      { type: 'status', text: 'Thinking…' },
+      { type: 'identity', identity: { model: 'good-model', modelSource: 'flag' } },
+    ])
     expect(chunks.filter(chunk => chunk.type === 'text').map(chunk => chunk.type === 'text' ? chunk.delta : '').join('')).toBe('free answer ')
     await ctx.fiber.dispose()
   })
 
-  it('moves to the next provider when one is busy, and says so', async () => {
-    const busy = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
-    const spare = await fakeProvider({ models: ['good-model'], reply: 'from spare' })
-    const ctx = await core([provider('busy', busy, true), provider('spare', spare, false)])
-    await ctx.connections.connect('busy', 'k1')
-    await ctx.connections.connect('spare')
+  it.each(['paid-api', 'free'])('reports a fallback within %s when busy', async routeClass => {
+    const keyed = routeClass === 'paid-api'
+    const busy = await fakeProvider({ key: keyed ? 'k1' : undefined, models: ['good-model'], status: 429 })
+    const spare = await fakeProvider({ key: keyed ? 'k2' : undefined, models: ['good-model'], reply: 'from spare' })
+    const ctx = await core([provider('busy', busy, keyed), { ...provider('spare', spare, keyed), anonymousKey: 'anonymous' }])
+    try {
+      await ctx.connections.connect('busy', keyed ? 'k1' : undefined)
+      await ctx.connections.connect('spare', keyed ? 'k2' : undefined)
 
-    const chunks = await answer(ctx, 'busy/good-model')
-    expect(chunks).toContainEqual({ type: 'status', text: 'BUSY is busy right now. Trying SPARE…' })
-    expect(chunks.at(-1)).toEqual({ type: 'text', delta: 'spare ' })
-    await ctx.fiber.dispose()
+      const chunks = await answer(ctx, 'busy/good-model')
+      expect(chunks).toContainEqual({ type: 'status', text: 'BUSY is busy right now. Trying SPARE…' })
+      expect(chunks.filter(chunk => chunk.type === 'route')).toEqual([
+        { type: 'route', route: 'free-busy', routeClass },
+        { type: 'route', route: 'free-spare', routeClass },
+      ])
+      expect(chunks.at(-1)).toEqual({ type: 'text', delta: 'spare ' })
+      await expect(ctx.runtimes.get('free')?.route?.('busy/good-model')).resolves.toMatchObject({
+        id: 'free-spare', routeClass,
+      })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('never sends a keyed model’s chat to a keyless provider after failure or disconnection', async () => {
+    const busy = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
+    const keyless = await fakeProvider({ models: ['good-model'] })
+    const ctx = await core([provider('busy', busy, true), provider('keyless', keyless, false)])
+    try {
+      await ctx.connections.connect('busy', 'k1')
+      await ctx.connections.connect('keyless')
+
+      await expect(answer(ctx, '')).rejects.toThrow('No free provider could answer. BUSY is busy right now.')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('No free provider could answer. BUSY is busy right now.')
+      ctx.connections.disconnect('busy')
+      await expect(answer(ctx, 'busy/good-model')).rejects.toThrow('No eligible provider can answer on the Paid API route.')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('keeps a trusted Free provider model away from Paid API after failure or disconnection', async () => {
+    const busy = await fakeProvider({ models: ['good-model'], status: 429 })
+    const keyed = await fakeProvider({ key: 'k1', models: ['good-model'] })
+    const ctx = await core([provider('busy', busy, false), provider('keyed', keyed, true)])
+    try {
+      await ctx.connections.connect('busy')
+      await ctx.connections.connect('keyed', 'k1')
+      const model = 'busy/good-model'
+      const trusted = setTrustedRoute(dir, 'free', true)
+      const status = await ctx.runtimes.get('free')?.status()
+      expect(isTrustedRoute(modelRouteClass(status, model), trusted)).toBe(true)
+      expect(isTrustedRoute(modelRouteClass(status, 'keyed/good-model'), trusted)).toBe(false)
+
+      await expect(answer(ctx, model)).rejects.toThrow('No free provider could answer. BUSY is busy right now.')
+      ctx.connections.disconnect('busy')
+      await expect(answer(ctx, model)).rejects.toThrow('No eligible provider can answer on the Free provider route.')
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('reports a resting runtime when its only provider is rate limited', async () => {
@@ -150,6 +200,38 @@ describe('connections', () => {
       expect(await ctx.runtimes.get('free')?.status()).toMatchObject({
         state: 'busy', cooling: [{ label: 'BUSY', reason: 'busy (rate limited)' }],
       })
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('picks an explicit Kilo model and streams its answer while Groq is resting', async () => {
+    const groq = await fakeProvider({ key: 'k1', models: ['good-model'], status: 429 })
+    const kilo = await fakeProvider({ models: ['good-model'], reply: 'Kilo is ready' })
+    const ctx = await core([provider('groq', groq, true), provider('kilo', kilo, false)])
+    try {
+      await ctx.plugin(Orgs, { dataDir: dir })
+      await ctx.plugin(Bots, { dataDir: dir })
+      await ctx.plugin(Chats, { dataDir: dir })
+      await ctx.connections.connect('groq', 'k1')
+      await ctx.connections.connect('kilo')
+      await expect(answer(ctx, 'groq/good-model')).rejects.toThrow('GROQ is busy right now.')
+
+      const agent = { ...bot, model: 'kilo/good-model' }
+      const picked = await ctx.chats.pick(agent)
+      expect(picked).toMatchObject({
+        model: agent.model,
+        status: {
+          state: 'ready', routeClass: 'paid-api', defaultModel: 'groq/good-model',
+          cooling: [{ label: 'GROQ', reason: 'busy (rate limited)' }],
+        },
+      })
+      if ('error' in picked) throw new Error(picked.error)
+      let reply = ''
+      for await (const chunk of picked.runtime.chat({
+        bot: agent, model: picked.model, messages: [{ role: 'user', content: 'hi', at: 0 }], signal: new AbortController().signal,
+      })) {
+        if (chunk.type === 'text') reply += chunk.delta
+      }
+      expect(reply.trim()).toBe('Kilo is ready')
     } finally { await ctx.fiber.dispose() }
   })
 

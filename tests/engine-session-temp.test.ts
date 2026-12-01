@@ -1,8 +1,10 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { DshKernel } from '../src/main/engine/dsh'
+import { withTaskStep } from '../src/main/core/run-temp'
+import { WorkFolder } from '../src/main/core/work-folder'
 
 it('keeps note text out of the session files while the model still gets it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-session-knowledge-'))
@@ -55,7 +57,7 @@ it('keeps note text out of the session files while the model still gets it', asy
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-temp-')))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await DshKernel.start(join(dir, 'data'))
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const folder = join(dir, 'work')
@@ -69,7 +71,7 @@ it('gives each session its own temporary environment and grants only its folder;
     const a = resolve(first)
     const b = resolve(second)
     const temp = a.env!['TMPDIR']!
-    expect(dirname(temp)).toBe(join(dir, 'engine', 'scratch'))
+    expect(dirname(temp)).toBe(join(dir, 'data-worktrees', '.runtime', 'scratch'))
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(a.env).toMatchObject({ TMPDIR: temp, TMP: temp, TEMP: temp })
     const child = kernel.ctx.get('subprocess')!.spawn({
@@ -153,6 +155,71 @@ it('registers a command only in its engine seat for one turn', async () => {
     await expect(result).resolves.toBe('trimmed')
     expect(invoke).toHaveBeenCalledWith(signal)
     expect(kernel.ctx.tools.get(name, first)).toBeUndefined()
+  } finally {
+    await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
+
+it('keeps the engine starting when the scratch root beside the data folder cannot be used', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-fallback-')))
+  const data = join(dir, 'data')
+  mkdirSync(data)
+  writeFileSync(join(dir, 'data-worktrees'), 'not a folder')
+  const kernel = await DshKernel.start(data)
+  let temp: string | undefined
+  try {
+    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const agent = await kernel.open(undefined, dir, route)
+    kernel.setAccess(agent, 'ask')
+    const shell = kernel.ctx.get('shell')!
+    temp = shell.resolve({ command: 'env', sandboxPolicy: kernel.ctx.get('sandboxPolicy')!.resolve({ session: agent.session }) }).env!['TMPDIR']!
+    const scratch = dirname(temp)
+    expect(dirname(scratch)).toBe(realpathSync(tmpdir()))
+    expect(scratch.startsWith(data + sep)).toBe(false)
+    expect(statSync(temp).isDirectory()).toBe(true)
+  } finally {
+    await kernel.dispose()
+    if (temp !== undefined) rmSync(dirname(temp), { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
+
+it('gives a confined command in a task step that step\'s folder on the work disk, granted, and the session folder outside one', async () => {
+  // A short path, so the step's folder is short enough to be a TMPDIR.
+  const dir = realpathSync(mkdtempSync(join('/tmp', 'pk-')))
+  const data = join(dir, 'data')
+  mkdirSync(data)
+  const kernel = await DshKernel.start(data)
+  try {
+    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const folder = join(dir, 'work')
+    mkdirSync(folder)
+    const agent = await kernel.open(undefined, folder, route)
+    const resolve = () => kernel.ctx.get('shell')!.resolve({ command: 'env', sandboxPolicy: kernel.ctx.get('sandboxPolicy')!.resolve({ session: agent.session }) })
+    const storage = new WorkFolder(data)
+    let step: string | undefined
+    kernel.ctx.on('llm/stream', async function* () {
+      // The command the model would run during the turn.
+      const spec = resolve()
+      step = spec.env!['TMPDIR']!
+      expect(dirname(step)).toBe(storage.taskTmp('task-1'))
+      expect(spec.env).toMatchObject({ TMPDIR: step, TMP: step, TEMP: step })
+      expect(spec.sandboxPolicy?.additionalWritableRoots).toEqual([step])
+      expect(statSync(step).isDirectory()).toBe(true)
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: 'Done.' }
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    })
+    const outcome = await withTaskStep('task-1', 'build', () => storage.taskTmp('task-1'), () => kernel.turn(agent, {
+      route, access: 'confined', text: 'Check the temporary folder.', persona: '',
+      signal: new AbortController().signal, onEvent: () => {}, ask: async () => false,
+    }))
+    expect(outcome).toEqual({ kind: 'completed' })
+    expect(step).toBeDefined()
+    await expect.poll(() => existsSync(step!)).toBe(false)
+    expect(dirname(resolve().env!['TMPDIR']!)).toBe(join(dir, 'data-worktrees', '.runtime', 'scratch'))
   } finally {
     await kernel.dispose()
     rmSync(dir, { recursive: true, force: true })

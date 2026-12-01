@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Bot } from '../src/shared/contract'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { gitExclude } from '../src/main/core/git'
+import { WorkFolder } from '../src/main/core/work-folder'
+import { withTaskStep } from '../src/main/core/run-temp'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
 import { usageLimit } from '../src/shared/runtime-exits'
@@ -28,6 +30,8 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env['PATH'] = PATH
+  const data = realpathSync(dir)
+  rmSync(join(dirname(data), `${basename(data)}-worktrees`), { recursive: true, force: true })
   // A stand-in CLI may still be writing its .args/.stdin files while the directory goes away (ENOTEMPTY): retry.
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 })
@@ -234,7 +238,7 @@ echo '{"type":"turn.completed","usage":{}}'`)
       '-c', 'features.hooks=false',
       '-c', 'features.remote_plugin=false',
       '-c', 'features.skill_mcp_dependency_install=false',
-      '--sandbox', 'read-only', '-',
+      'default_permissions="perkos-data"', 'permissions.perkos-data.extends=":read-only"', '-',
     ]))
 
     const grok = await ctx.runtimes.get('grok')?.status()
@@ -832,6 +836,72 @@ JSON`)
   })
 })
 
+it.each(['ask', 'live approval', 'full', 'legacy', 'review'])('limits Claude file tools in %s turns', async mode => {
+  fakeCli('protected-claude', `printf '%s' "$PWD" > "${dir}/cwd"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+  const ctx = await core([{ ...as(CLAUDE_CODE, 'protected-claude'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const data = realpathSync(dir)
+    const work = join(dirname(data), `${basename(data)}-worktrees`)
+    const workspace = mode === 'legacy' ? join(data, 'worktrees', 'project', 'task') : join(work, 'project', 'task')
+    mkdirSync(workspace, { recursive: true })
+    const request = { bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user' as const, content: 'hi', at: 0 }] }
+    for await (const _ of runtime.chat(request)) { /* Drain the turn. */ }
+    expect(readFileSync(join(dir, 'cwd'), 'utf8')).toBe(join(work, '.runtime', 'workspace'))
+    for await (const _ of runtime.chat({ ...request, reviewOnly: mode === 'review', workspace: { folder: workspace, access: mode === 'full' ? 'full' : 'ask', live: mode === 'live approval' } })) { /* Drain the turn. */ }
+    const args = readFileSync(join(dir, 'protected-claude.args'), 'utf8').split('\n')
+    const { permissions } = JSON.parse(args[args.lastIndexOf('--settings') + 1]!)
+    if (mode === 'legacy') expect(permissions).toMatchObject({ blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true })
+    else expect(permissions.deny).toEqual(expect.arrayContaining([`Read(/${data}/**)`, `Edit(/${data}/**)`]))
+    if (mode === 'live approval') expect(permissions.ask).toContain('Bash')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['chosen work folder', 'unusable root'] as const)('keeps the chat workspace beside the data folder with a %s', async scenario => {
+  fakeCli('placed-claude', `printf '%s' "$PWD" > "${dir}/cwd"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+  const data = realpathSync(dir)
+  const work = join(dirname(data), `${basename(data)}-worktrees`)
+  const disk = mkdtempSync(join(tmpdir(), 'perkos-chosen-disk-'))
+  if (scenario === 'chosen work folder') new WorkFolder(dir).select(disk)
+  else writeFileSync(work, 'not a folder')
+  const ctx = await core([{ ...as(CLAUDE_CODE, 'placed-claude'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  let cwd: string | undefined
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const request = { bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user' as const, content: 'hi', at: 0 }] }
+    for await (const _ of runtime.chat(request)) { /* Drain the turn. */ }
+    cwd = readFileSync(join(dir, 'cwd'), 'utf8')
+    if (scenario === 'chosen work folder') expect(cwd).toBe(join(work, '.runtime', 'workspace'))
+    else expect(dirname(cwd)).toBe(realpathSync(tmpdir()))
+    expect(cwd.startsWith(data + sep)).toBe(false)
+    expect(cwd.startsWith(realpathSync(disk) + sep)).toBe(false)
+  } finally {
+    await ctx.fiber.dispose()
+    if (scenario === 'unusable root' && cwd !== undefined) rmSync(cwd, { recursive: true, force: true })
+    rmSync(disk, { recursive: true, force: true })
+  }
+})
+
+it('refuses to give Codex a temporary grant through a redirected task folder', async () => {
+  fakeCli('protected-codex', `echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'`)
+  const ctx = await core([{ ...as(CODEX, 'protected-codex'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  try {
+    const data = realpathSync(dir)
+    const workspace = join(dirname(data), `${basename(data)}-worktrees`, 'project', 'task')
+    mkdirSync(workspace, { recursive: true })
+    symlinkSync(data, join(workspace, '.perkos'), 'junction')
+    const run = async () => {
+      for await (const _ of ctx.runtimes.get('codex')!.chat({
+        bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user', content: 'hi', at: 0 }],
+        workspace: { folder: workspace, access: 'ask' },
+      })) { /* Drain the turn. */ }
+    }
+    await expect(run()).rejects.toThrow('temporary folder is redirected')
+  } finally { await ctx.fiber.dispose() }
+})
+
 describe('where vendor CLIs are found', () => {
   it('looks inside the ChatGPT app for Codex on macOS only', async () => {
     const { binaryDirs } = await import('../src/main/core/cli')
@@ -990,6 +1060,50 @@ fi`)
     // An array has no partial match in toContain: look at each path, so a Full access turn that got a folder fails here.
     expect(fullPaths.filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))).toEqual([])
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each([CODEX, CLAUDE_CODE])('gives a $id Ask turn in a task step that step\'s folder, granted with --add-dir, and none to a folder review', async vendor => {
+  // A short work folder path, so the step's folder is short enough to be a TMPDIR.
+  const short = realpathSync(mkdtempSync(join('/tmp', 'pk-')))
+  fakeCli('temp-vendor', `cat >/dev/null
+case "$1" in
+  exec|-p)
+    printf '%s\\n' "$*" >> "${dir}/turn-args"
+    printf '%s\\n' "$TMPDIR" "\${CLAUDE_CODE_TMPDIR:-none}" >> "${dir}/temp-env"
+    test -d "$TMPDIR" || exit 2
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}' ;;
+esac`)
+  const ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
+  try {
+    const data = join(short, 'd')
+    mkdirSync(data)
+    const storage = new WorkFolder(data)
+    const turn = async (reviewOnly: boolean) => {
+      for await (const _chunk of ctx.runtimes.get(vendor.id)!.chat({
+        bot, model: '', signal: new AbortController().signal, ...(reviewOnly ? { reviewOnly } : {}),
+        messages: [{ role: 'user', content: 'hi', at: 0 }], workspace: { folder: dir, access: 'ask' },
+      })) { /* Drain the real process adapter. */ }
+    }
+    const step = await withTaskStep('task-1', 'build', () => storage.taskTmp('task-1'), async () => {
+      await turn(false)
+      return readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')[0]!
+    })
+    expect(dirname(step)).toBe(storage.taskTmp('task-1'))
+    expect(readFileSync(join(dir, 'turn-args'), 'utf8')).toMatch(new RegExp(`^${vendor.id === CODEX.id ? 'exec' : '-p'} --add-dir ${step} `))
+    expect(readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')).toEqual([step, vendor.id === CLAUDE_CODE.id ? step : 'none'])
+    // Neither the step's folder nor a folder in the workspace is left.
+    await expect.poll(() => existsSync(step)).toBe(false)
+    expect(existsSync(join(dir, '.perkos'))).toBe(false)
+
+    writeFileSync(join(dir, 'turn-args'), '')
+    await withTaskStep('task-1', 'review', () => storage.taskTmp('task-1'), () => turn(true))
+    const review = readFileSync(join(dir, 'turn-args'), 'utf8')
+    expect(review).not.toBe('')
+    expect(review).not.toContain('--add-dir')
+  } finally {
+    await ctx.fiber.dispose()
+    rmSync(short, { recursive: true, force: true })
+  }
 })
 
 it.each([true, false])('uses Claude effort only when this computer’s CLI advertises the flag: %s', async supported => {

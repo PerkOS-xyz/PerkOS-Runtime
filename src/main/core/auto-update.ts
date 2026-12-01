@@ -1,12 +1,13 @@
 import { type JournalEvent } from '../../shared/journal-events'
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, symlink, rename, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify, stripVTControlCharacters } from 'node:util'
+import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
 import { trackGitMutation } from './git'
 import { redact } from './log'
+import { makeTempOnDiskOf, npmCacheEnvironment } from './run-temp'
 import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
@@ -50,9 +51,18 @@ export function updateOutputTail(output: string): string {
 }
 
 const execute = promisify(execFile)
+/** The npm cache for an update's install, asked of npm without the app's secrets. */
+async function npmCacheFor(cwd: string, base: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+  const isolated = agentEnvironment(base)
+  try { return await npmCacheEnvironment(cwd, isolated.env) }
+  finally { isolated.dispose() }
+}
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
-    const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env: updateEnvironment() })
+    // npm keeps its downloads in the work folder's cache, so an update's install does not fill the internal disk.
+    const base = updateEnvironment()
+    const env = command === 'npm' ? { ...base, ...await npmCacheFor(cwd, base) } : base
+    const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env })
     const result = command === 'git' ? await trackGitMutation(cwd, args, run) : await run()
     if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) assertInstallScripts(result.stdout + '\n' + result.stderr)
     return result.stdout.trim()
@@ -581,7 +591,7 @@ export class AutoUpdate {
       answer?.('updating')
       idleAnswer?.({ answer: 'updating' })
       stage = 'prepare build'
-      temporary = await mkdtemp(join(tmpdir(), 'perkos-update-'))
+      temporary = await makeTempOnDiskOf(this.options.root, 'perkos-update-')
       const checkout = join(temporary, 'checkout')
       await git('worktree', 'add', '--detach', checkout, before)
       stage = 'fast-forward pull'
@@ -652,13 +662,10 @@ export class AutoUpdate {
       this.recordFailure(target, stage, error)
     } finally {
       if (temporary) {
-        // Silent: tidying the temporary checkout is best effort; it is in the system's temporary folder and the outcome is already said.
+        // Silent: tidying the temporary checkout is best effort; it is in a temporary folder and the outcome is already said.
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
-        if (!ready) {
-          await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
-          // Silent: pruning is best effort; the folder is gone and git's record of it only costs a line.
-          await git('worktree', 'prune').catch(() => undefined)
-        }
+        // No prune: the app's checkout may share its registry with task checkouts on an unplugged work-folder disk.
+        if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
       if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
         this.oneShot = false

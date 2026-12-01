@@ -4,7 +4,8 @@ import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
 import { buildAccessNotice } from '../../../shared/command-status'
-import { canRetryMergeCard, canRetryOwnerMerge, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, formatMergeTurnWait, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
+import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
@@ -334,8 +335,7 @@ function useMergeProject(projectId: string | undefined): Project | undefined {
   return project?.id === projectId ? project : undefined
 }
 
-function mergeProgressLine(task: Task, project: Project | undefined, tasks: Task[], automatic: boolean): string | undefined {
-  const now = Date.now()
+function mergeProgressLine(task: Task, project: Project | undefined, tasks: Task[], automatic: boolean, now: number): string | undefined {
   const holder = tasks.reduce<Task | undefined>((current, candidate) => {
     const turn = candidate.mergeTurn
     if (candidate.projectId !== task.projectId || candidate.status !== 'Review' || candidate.dispatchState !== 'awaiting_merge'
@@ -351,8 +351,11 @@ function mergeProgressLine(task: Task, project: Project | undefined, tasks: Task
   const waiting = isMergeTurnWaiting(turn) ? turn
     : checksWait ?? (card?.state === 'ready' && automatic ? MERGE_TURN_WAITING : undefined)
   if (waiting !== undefined) {
-    const detail = holder === undefined ? waiting : waiting.replace(/ \((?:held by .+|holder unknown)\)\.$/, '.')
-    const holding = holder === undefined ? '' : ` ${holder.code ?? holder.name} holds the merge turn.`
+    const live = formatMergeTurnWait(waiting, task.mergeTurnWait, now) ?? waiting
+    const holderName = holder?.code ?? holder?.name
+    const showCurrentHolder = holderName !== undefined && (live === waiting || task.mergeTurnWait?.holder !== holderName)
+    const detail = showCurrentHolder ? live.replace(/ \((?:held by .+|holder unknown)\)\.$/, '.') : live
+    const holding = showCurrentHolder ? ` ${holderName} holds the merge turn.` : ''
     return `PerkOS will merge this pull request. ${detail.replace(/\.?$/, '.')}${holding}`
   }
   if (turn !== undefined) return turn
@@ -413,7 +416,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [ownerNode = '', agentId = ''] = choice === '' ? [] : choice.split('|')
   const chosen = { ownerNode, agentId }
   const agent = agentOf(crews, chosen)
-  const builderAccess = buildAccessNotice(agent)
+  const builderAccess = buildAccessNotice(agent, projectId)
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
   // A computer without an agent: Sparky there picks one when the task starts.
@@ -527,8 +530,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const automatic = columns === undefined && mergeProject?.merger !== undefined && mergeProject.mergeAfterApproval === true
     && task?.approvalBy === 'person' && task.approvedHead === request?.head
   const manualNotice = merging === undefined || task === undefined ? undefined : manualMergeLine(task, sparky, today)
+  const mergeNow = useMergeTurnClock(merging !== undefined && task?.mergeTurnWait !== undefined && isMergeTurnWaiting(mergeTurnLine(task)))
   const mergeProgress = merging === undefined || task === undefined || (request?.state === 'blocked' && manualNotice !== undefined)
-    ? undefined : mergeProgressLine(task, mergeProject, tasks, automatic)
+    ? undefined : mergeProgressLine(task, mergeProject, tasks, automatic, mergeNow)
   const manualHandoff = mergeProgress === undefined && manualNotice?.startsWith('Needs a manual merge on GitHub:') === true
   const mergeStatus = mergeProgress ?? manualNotice ?? (request?.state === 'ready' ? 'This pull request is ready to merge from the board.'
     : request?.state === 'dismissed' ? 'The merge decision is postponed.'

@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { basename, dirname, join } from 'node:path'
+import { agentEnvironment } from './agent-env'
+import { npmCacheEnvironment } from './run-temp'
 import { runArgv, runShell, type ShellResult } from './shell'
 import { loadavg } from 'node:os'
 import type { CheckFinished } from './proof'
@@ -249,6 +251,13 @@ export async function readSetupCommand(worktreePath: string, projectRoot: string
   return typeof command === 'string' && command.trim() !== '' ? command : undefined
 }
 
+/** The npm cache for an install in `folder`, asked with the environment a setup command gets. */
+async function npmCacheFor(folder: string): Promise<Record<string, string>> {
+  const isolated = agentEnvironment()
+  try { return await npmCacheEnvironment(folder, isolated.env) }
+  finally { isolated.dispose() }
+}
+
 /**
  * Prepare a worktree's dependencies. Rerun a lockfile-based setup when the lock changes.
  * The command comes from the repository, so `allow` decides whether it may run here.
@@ -301,7 +310,9 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     if (lockChanged) await rm(done, { force: true })
     let installedHash = hash
     const permitted = implicit || allow === undefined || allow(command)
-    const env = { PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }
+    // npm keeps its downloads in the work folder's cache, so installs for task folders and merge checks stay on the work disk.
+    // Asked only for a command that may run, with the same environment without secrets the command gets.
+    const env = { ...permitted ? await npmCacheFor(worktreePath) : {}, PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }
     const shell: SetupShell = async (command, cwd) => {
       const result = await runShell({ command, cwd, env, ...(signal === undefined ? {} : { signal }) })
       output = [output, result.output].filter(Boolean).join('\n').slice(-16_384)

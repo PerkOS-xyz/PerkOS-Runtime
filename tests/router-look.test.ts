@@ -477,7 +477,7 @@ it.each(['held', 'memory', 'capacity'] as const)('journals the %s rule on both s
   await advance(300)
 
   expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(remote)
-  const detail = rule === 'held' ? 'was held (merge)' : rule === 'memory' ? '15% free memory' : 'more builder capacity'
+  const detail = rule === 'held' ? 'was held. Waiting for room: merge checks have priority.' : rule === 'memory' ? '15% free memory' : 'more builder capacity'
   for (const event of ['router.handed_over', 'router.moved']) {
     const journal = lines(event)
     expect(journal).toMatchObject([{ taskId: waiting.id, msg: expect.stringContaining(detail), data: { rule } }])

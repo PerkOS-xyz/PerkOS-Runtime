@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions } from '../src/main/core/task-scope'
+import { backtickedScopeFiles, MOST_SCOPE_FILES, missingAllowedFile, missingAllowedFiles, readMissingFileRequest, scopeWithAdditions } from '../src/main/core/task-scope'
 
 let folder: string
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'perkos-scope-')) })
@@ -113,4 +113,21 @@ it('adds approved paths to the board scope or seeds an unscoped task from its br
   expect(scopeWithAdditions({ prompt }, added, folder, project)).toEqual(['src/shared.ts', 'src/helper', 'shared-root.ts', 'src/caller.ts'])
   expect(scopeWithAdditions({ prompt, files: ['src/board.ts', 'src/caller.ts'] }, added, folder, project))
     .toEqual(['src/board.ts', 'src/caller.ts'])
+})
+
+it('reads existing inline paths throughout the brief and skips protected or missing ones', () => {
+  mkdirSync(join(folder, 'src'))
+  for (const path of ['src/listed.ts', 'src/use settings.ts', 'Makefile', '.env.local', 'package.json']) {
+    writeFileSync(join(folder, path), '')
+  }
+  symlinkSync(join(folder, 'src/listed.ts'), join(folder, 'linked.ts'))
+  const project = { id: 'project', orgId: 'org', name: 'Project', goal: '', createdAt: 0, updatedAt: 0 }
+  const prompt = [
+    'Update `src/use settings.ts` and `Makefile`.',
+    'Files: src/listed.ts, src/new.ts',
+    'See `src/use settings.ts`, `.env.local`, `package.json`, `linked.ts`, `src`, and `missing.ts`.',
+  ].join('\n')
+  expect(backtickedScopeFiles(prompt, folder, project)).toEqual(['src/use settings.ts', 'Makefile'])
+  expect(scopeWithAdditions({ prompt }, ['src/approved.ts'], folder, project))
+    .toEqual(['src/listed.ts', 'src/new.ts', 'src/approved.ts'])
 })
