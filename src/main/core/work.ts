@@ -67,7 +67,7 @@ import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
-import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
+import { makeMergeTemp, releaseWorkFolderTemp, removeMergeTemp, removeRunTemp, useWorkFolderTemp } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
 import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
@@ -780,6 +780,12 @@ export class Work extends Service {
     ctx.on('projects/changed', () => { queueMicrotask(() => void this.reviewTasks().catch(() => undefined)) })
     this.dataDir = config.dataDir
     this.workFolder = new WorkFolder(this.dataDir)
+    // Every temporary folder the app makes, and those of the programs it starts, go to the work folder from here on.
+    const workFolder = this.workFolder
+    ctx.effect(() => {
+      useWorkFolderTemp(workFolder)
+      return () => releaseWorkFolderTemp(workFolder)
+    })
     ctx.effect(() => {
       const timer = setInterval(() => {
         if (this.gone()) return

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
@@ -19,6 +19,7 @@ import type { MergeTurnHolder, MergeTurnStore } from '../src/main/core/merge-tur
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import type { PullRequests } from '../src/main/core/ship'
 import * as gitModule from '../src/main/core/git'
+import { disks } from '../src/main/core/run-temp'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
@@ -32,7 +33,9 @@ import { scratchPush } from './scratch-push'
 let dir: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
+/** Puts the work folder's temporary folder on another disk than the system's, so programs get TMPDIR there. */
+let workDisk: ReturnType<typeof vi.spyOn> | undefined
+afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); workDisk?.mockRestore(); workDisk = undefined; if (dir) rmSync(dir, { recursive: true, force: true }) })
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
@@ -46,7 +49,7 @@ beforeAll(() => {
   try {
     git(approvalSeed, 'init', '-q', '--bare', '-b', 'main', origin); git(approvalSeed, 'clone', '-q', origin, repo)
     git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
-    const check = `node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TMPDIR; fs.writeFileSync(path.join(dir, 'check-pid'), String(process.pid)); fs.appendFileSync(path.join(dir, 'checking'), 'x'); const proceed = path.join(dir, 'proceed'); if (!fs.existsSync(proceed)) setInterval(() => { if (fs.existsSync(proceed)) process.exit(0) }, 20)"`
+    const check = `node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.MERGE_CHECK_SIGNALS; fs.writeFileSync(path.join(dir, 'check-pid'), String(process.pid)); fs.writeFileSync(path.join(dir, 'check-tmpdir'), String(process.env.TMPDIR) + '|' + process.cwd()); fs.appendFileSync(path.join(dir, 'checking'), 'x'); const proceed = path.join(dir, 'proceed'); if (!fs.existsSync(proceed)) setInterval(() => { if (fs.existsSync(proceed)) process.exit(0) }, 20)"`
     writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
     git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
     const base = git(repo, 'rev-parse', 'HEAD')
@@ -125,6 +128,9 @@ it.each([
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  // Where the check signals this test: its TMPDIR is the work folder's temporary folder, not this one.
+  vi.stubEnv('MERGE_CHECK_SIGNALS', dir)
+  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path.split(sep).includes('.perkos-tmp') ? 2 : 1)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
@@ -261,6 +267,11 @@ it.each([
       })
       const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
       expect(process.kill(pid, 0)).toBe(true)
+      // The merge check runs in a copy in the work folder's temporary folder, with its TMPDIR there too.
+      const workTmp = realpathSync(ctx.work.workFolder.workTmp())
+      const [checkTmp, checkCwd] = readFileSync(join(dir, 'check-tmpdir'), 'utf8').split('|')
+      expect(realpathSync(checkTmp!)).toBe(workTmp)
+      expect(realpathSync(checkCwd!).startsWith(workTmp + sep)).toBe(true)
       const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {
         ctx!.projects.record(task.id, { status: 'In progress', dispatchState: 'queued' })
       })

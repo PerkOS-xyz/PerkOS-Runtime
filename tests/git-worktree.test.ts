@@ -77,8 +77,11 @@ describe('worktrees', () => {
     mkdirSync(disk)
     const workFolder = new WorkFolder(data)
     workFolder.select(disk)
-    expect(existsSync(join(disk, 'tmp'))).toBe(true)
-    expect(existsSync(join(disk, 'cache'))).toBe(true)
+    // The app's temporary and cache folders are made on the chosen disk, named for PerkOS.
+    expect(existsSync(join(disk, '.perkos-tmp'))).toBe(true)
+    expect(existsSync(join(disk, '.perkos-cache'))).toBe(true)
+    expect(existsSync(join(disk, 'tmp'))).toBe(false)
+    expect(existsSync(join(disk, 'cache'))).toBe(false)
 
     const restarted = new WorkFolder(data)
     const second = await worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })

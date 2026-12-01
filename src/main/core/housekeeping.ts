@@ -1,18 +1,20 @@
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { lstat, readdir, rm, stat, unlink } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
+import { legacyWorkTempRoots, systemTempRoot, workTempRoot } from './run-temp'
+import { WORK_TMP, type WorkFolder } from './work-folder'
 import { readJson, writeJson } from './store'
 import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
 import { knowledgeTrashFolders } from './knowledge'
-import type { WorkFolder } from './work-folder'
 
 const DAY_MS = 24 * 60 * 60_000
 const TRASH_RETENTION_MS = 30 * DAY_MS
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
 const TEMPORARY = /^perkos-/
+/** How long everything in the work folder's `.perkos-tmp` stays unchanged before it goes: a program between turns holds nothing open. */
+const WORK_TEMPORARY_MS = 3 * DAY_MS
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {
@@ -32,7 +34,7 @@ export interface HousekeepingResult {
 export interface HousekeepingOptions {
   dataDir: string
   workFolder: WorkFolder
-  /** True while a build, review, merge check or merge runs on this computer. */
+  /** True while a build, review, merge check, merge or chat turn runs on this computer. */
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
   repos: () => string[]
@@ -46,20 +48,48 @@ export interface HousekeepingOptions {
   compact?: (now: number, dryRun: boolean) => Promise<number>
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
+  /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
-  /** Whether any process has the folder open. Unknown counts as open. */
-  inUse?: (folder: string) => Promise<boolean>
+  /**
+   * The work folder's `.perkos-tmp`, or undefined while it cannot be used. Everything in it is the app's or a
+   * program's it started; a folder by any other name is swept like the system's.
+   */
+  workTemporaryFolder?: () => string | undefined
+  /** The generic `tmp` folders earlier versions made in work folders, where only the app's own `perkos-` folders are swept. */
+  legacyTemporaryFolders?: () => readonly string[]
+  /** Whether any process has the folder or file open. Unknown counts as open. */
+  inUse?: (path: string) => Promise<boolean>
 }
 
-/** Does `lsof` find a process with a file open under the folder? Without `lsof` nothing is removed. */
-function openByProcess(folder: string): Promise<boolean> {
+/** Does `lsof` find a process with the file, or a file under the folder, open? Without `lsof` nothing is removed. */
+async function openByProcess(path: string): Promise<boolean> {
+  // Silent: a path that vanished is not open; lsof below says so too.
+  const folder = (await lstat(path).catch(() => undefined))?.isDirectory() !== false
   return new Promise(resolve => {
-    execFile('lsof', ['-t', '+D', folder], { timeout: 30_000 }, (error, out) => {
+    execFile('lsof', folder ? ['-t', '+D', path] : ['-t', '--', path], { timeout: 30_000 }, (error, out) => {
       // `lsof` exits with 1 when it finds nothing open; any other failure counts as open.
       const code: unknown = (error as { code?: unknown } | null)?.code
       resolve(error === null ? out.trim() !== '' : code !== 1 || out.trim() !== '')
     })
   })
+}
+
+/**
+ * Did the entry, or anything under it, change at or after `cutoff`? Symbolic links are judged by themselves and
+ * never followed. Whatever cannot be read counts as changed, so it is kept.
+ */
+async function changedSince(path: string, cutoff: number): Promise<boolean> {
+  const pending = [path]
+  while (pending.length > 0) {
+    const at = pending.pop()!
+    const entry = await lstat(at).catch(() => undefined) // Silent: an entry that vanished meanwhile changed.
+    if (entry === undefined || entry.mtimeMs >= cutoff) return true
+    if (!entry.isDirectory()) continue
+    const names = await readdir(at).catch(() => undefined) // Silent: an unreadable folder is kept.
+    if (names === undefined) return true
+    for (const name of names) pending.push(join(at, name))
+  }
+  return false
 }
 
 /** Clears leftovers once a day on an idle computer. The first run on a computer only reports. */
@@ -153,15 +183,35 @@ export class Housekeeping {
     return count
   }
 
+  /**
+   * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's and in the `tmp` of
+   * earlier versions, and in the work folder's `.perkos-tmp` every folder and file, since builders, checks and
+   * tools write their temporary files there too. Nothing in each has changed for a day, three in `.perkos-tmp`,
+   * and no process has it open.
+   */
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const root = this.options.temporaryFolder ?? tmpdir()
+    const system = this.options.temporaryFolder ?? systemTempRoot()
+    const work = (this.options.workTemporaryFolder ?? workTempRoot)()
+    const legacy = (this.options.legacyTemporaryFolders ?? legacyWorkTempRoots)()
+    // Only a folder named for the app is the app's alone: anywhere else other programs' files can sit beside its own.
+    const roots = new Map<string, boolean>([[system, false], ...legacy.map(root => [root, false] as const)])
+    if (work !== undefined) roots.set(work, basename(work) === WORK_TMP && work !== system)
+    let count = 0
+    for (const [root, everything] of roots) if (current()) count += await this.sweepTemporary(root, everything, now, dryRun, current)
+    return count
+  }
+
+  private async sweepTemporary(root: string, everything: boolean, now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const inUse = this.options.inUse ?? openByProcess
     let count = 0
     for (const name of await readdir(root).catch(() => [] as string[])) { // Silent: an unreadable temporary folder has nothing to sweep.
-      if (!TEMPORARY.test(name) || !current()) continue
+      if ((!everything && !TEMPORARY.test(name)) || !current()) continue
       const path = join(root, name)
       const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
-      if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
+      if (!(entry?.isDirectory() || (everything && entry?.isFile()))) continue
+      // The newest change anywhere inside counts: an old folder whose files changed recently is still in use.
+      const cutoff = now - (everything ? WORK_TEMPORARY_MS : DAY_MS)
+      if (await changedSince(path, cutoff) || await inUse(path)) continue
       if (!dryRun) {
         if (!current()) continue
         const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.

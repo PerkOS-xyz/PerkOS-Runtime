@@ -19,7 +19,7 @@ import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
-import { sweepMergeTemps } from './run-temp'
+import { sweepMergeTemps, workTempRoot } from './run-temp'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -174,6 +174,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  // Copies left by a closed app in the work folder's temporary folder, now that Work has chosen it.
+  const workTemp = workTempRoot()
+  if (workTemp !== undefined) await sweepMergeTemps(ctx.log, workTemp)
   await ctx.plugin(Roster)
   await ctx.plugin(Coordinator)
   watchNoticeWebhook(ctx, options.dataDir)

@@ -133,7 +133,8 @@ async function main(): Promise<void> {
   const housekeeping = new Housekeeping({
     dataDir,
     workFolder: ctx.work.workFolder,
-    busy: () => ctx.work.computerBusy(),
+    // A live chat, Sparky or seat turn counts too: its programs write their temporary files in the work folder.
+    busy: () => ctx.work.computerBusy() || ctx.chats.answeringIn(() => true),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
     expiredProofImages: now => {

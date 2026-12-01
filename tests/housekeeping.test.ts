@@ -253,6 +253,85 @@ describe('housekeeping', () => {
     expect(branches()).toEqual(expect.arrayContaining(['perkos/unmerged', 'perkos/merged', 'perkos/in-use']))
   })
 
+  it('also sweeps everything old and closed in the work folder\'s temporary folder', async () => {
+    const work = join(dir, '.perkos-tmp')
+    mkdirSync(work)
+    mkdirSync(join(work, 'vitest-old'))
+    writeFileSync(join(work, 'npm-old.log'), 'x')
+    mkdirSync(join(work, 'perkos-merge-group-open'))
+    mkdirSync(join(work, 'fresh'))
+    for (const name of ['vitest-old', 'npm-old.log', 'perkos-merge-group-open']) age(join(work, name), 4)
+    const { housekeeping, state } = make({ workTemporaryFolder: () => work })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    state.now += DAY + 1
+    for (const name of ['vitest-old', 'npm-old.log']) age(join(work, name), 5)
+    for (const fresh of [join(work, 'fresh'), join(temp, 'perkos-merge-new')]) utimesSync(fresh, new Date(state.now), new Date(state.now))
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    expect(existsSync(join(work, 'vitest-old'))).toBe(false)
+    expect(existsSync(join(work, 'npm-old.log'))).toBe(false)
+    expect(existsSync(join(work, 'perkos-merge-group-open'))).toBe(true)
+    expect(existsSync(join(work, 'fresh'))).toBe(true)
+    // In the system's temporary folder only the app's own folders go.
+    expect(existsSync(join(temp, 'unrelated'))).toBe(true)
+  })
+
+  it('keeps an old folder whose files changed recently, and gives the work folder\'s temporary folder three days', async () => {
+    const work = join(dir, '.perkos-tmp')
+    mkdirSync(join(work, 'mktemp-old', 'deep'), { recursive: true })
+    writeFileSync(join(work, 'mktemp-old', 'deep', 'session.json'), 'x')
+    mkdirSync(join(work, 'two-days'))
+    mkdirSync(join(work, 'abandoned', 'deep'), { recursive: true })
+    writeFileSync(join(work, 'abandoned', 'deep', 'old.json'), 'x')
+    mkdirSync(join(temp, 'perkos-review-busy'))
+    writeFileSync(join(temp, 'perkos-review-busy', 'index'), 'x')
+    // Each folder is old by its own date; the files inside mktemp-old and perkos-review-busy changed minutes ago.
+    for (const path of [join(work, 'mktemp-old'), join(work, 'mktemp-old', 'deep'), join(temp, 'perkos-review-busy')]) age(path, 9)
+    age(join(work, 'two-days'), 1.5)
+    for (const path of [join(work, 'abandoned'), join(work, 'abandoned', 'deep'), join(work, 'abandoned', 'deep', 'old.json')]) age(path, 9)
+    const state = { now: Date.now() }
+    const { housekeeping } = make({ workTemporaryFolder: () => work }, state)
+    await housekeeping.run()
+    state.now += DAY + 1
+    age(join(work, 'two-days'), 1.5)
+    // The files inside changed just now, by the housekeeping clock that moved a day on.
+    for (const fresh of [join(work, 'mktemp-old', 'deep', 'session.json'), join(temp, 'perkos-review-busy', 'index')]) utimesSync(fresh, new Date(state.now), new Date(state.now))
+    await housekeeping.run()
+    expect(existsSync(join(work, 'mktemp-old', 'deep', 'session.json'))).toBe(true)
+    expect(existsSync(join(temp, 'perkos-review-busy', 'index'))).toBe(true)
+    expect(existsSync(join(work, 'two-days'))).toBe(true)
+    expect(existsSync(join(work, 'abandoned'))).toBe(false)
+  })
+
+  it('never sweeps another program\'s files in a generic tmp folder, only the app\'s own old leftovers', async () => {
+    // A work folder like ~/Library/Application Support: its `tmp` was made by earlier versions or belongs to another program.
+    const support = join(dir, 'Application Support')
+    const generic = join(support, 'tmp')
+    mkdirSync(generic, { recursive: true })
+    mkdirSync(join(generic, 'other-program-cache'))
+    writeFileSync(join(generic, 'other-program.lock'), 'x')
+    mkdirSync(join(generic, 'perkos-review-old'))
+    for (const name of ['other-program-cache', 'other-program.lock', 'perkos-review-old']) age(join(generic, name), 9)
+    // Even given as the work folder's temporary folder, a folder not named for the app is swept only for the app's own.
+    for (const over of [{ legacyTemporaryFolders: () => [generic] }, { workTemporaryFolder: () => generic }]) {
+      const state = { now: Date.now() }
+      const { housekeeping } = make(over, state)
+      await housekeeping.run()
+      state.now += DAY + 1
+      await housekeeping.run()
+      expect(existsSync(join(generic, 'other-program-cache'))).toBe(true)
+      expect(existsSync(join(generic, 'other-program.lock'))).toBe(true)
+      expect(existsSync(join(generic, 'perkos-review-old'))).toBe(false)
+      mkdirSync(join(generic, 'perkos-review-old'))
+      age(join(generic, 'perkos-review-old'), 9)
+      rmSync(join(data, 'housekeeping.json'), { force: true })
+    }
+  })
+
+  it('leaves the work folder\'s temporary folder alone while its disk is missing', async () => {
+    const { housekeeping } = make({ workTemporaryFolder: () => undefined })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length)
+  })
+
   it('does nothing while a build, review, merge check or merge runs', async () => {
     const { housekeeping, log, tidy } = make({ busy: () => true })
     expect(await housekeeping.run()).toBeUndefined()

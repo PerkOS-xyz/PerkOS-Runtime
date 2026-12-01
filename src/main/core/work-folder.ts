@@ -11,6 +11,14 @@ import { readJson, writeJson } from './store'
 const exec = promisify(execFile)
 const marker = '.perkos-work-folder'
 const pollMs = 30_000
+/**
+ * The app's temporary and cache folders inside a work folder. They are named for PerkOS, so a work folder that
+ * already holds a `tmp` or `cache` of the person's or of another program is never written to or swept.
+ */
+export const WORK_TMP = '.perkos-tmp'
+export const WORK_CACHE = '.perkos-cache'
+/** The generic name earlier versions created in a work folder: read only to sweep the app's own `perkos-` leftovers. */
+const LEGACY_TMP = 'tmp'
 export const WORK_FOLDER_WAIT = 'The work folder is unavailable. Reconnect its disk or choose a folder in Computer settings.'
 
 interface Location { path: string; id: string }
@@ -143,10 +151,26 @@ export class WorkFolder {
     return this.path
   }
 
+  /** The app's temporary folder in the work folder, made when missing. */
   workTmp(): string {
-    const path = this.child(this.workFolder(), 'tmp')
+    const path = this.child(this.workFolder(), WORK_TMP)
     this.assertAvailable()
     return path
+  }
+
+  /** One tool's cache, such as npm's, under the app's cache folder in the work folder. */
+  workCache(name: string): string {
+    const path = this.child(this.child(this.workFolder(), WORK_CACHE), name)
+    this.assertAvailable()
+    return path
+  }
+
+  /**
+   * The `tmp` folders earlier versions made in each work folder used on this computer. They may be the person's or
+   * another program's, so only the app's own `perkos-` leftovers are ever swept there. Nothing is made.
+   */
+  get legacyTmpFolders(): string[] {
+    return [...new Set([this.path, this.defaultPath, ...this.settings.previous.map(each => each.path)])].map(path => join(path, LEGACY_TMP))
   }
 
   /** Create one child at a time so an unplugged volume's mount path is never recreated. */
@@ -177,8 +201,8 @@ export class WorkFolder {
     const locations = selected?.id ? [...previous, selected] : previous
     const known = locations.find(each => each.path === path)
     if (known && !this.reachable(path, known)) throw new WorkFolderUnavailable()
-    this.child(path, 'tmp')
-    this.child(path, 'cache')
+    this.child(path, WORK_TMP)
+    this.child(path, WORK_CACHE)
     const next = path === this.defaultPath ? undefined : known ?? { path, id: randomUUID() }
     const identity = next && !known ? join(path, marker) : undefined
     if (identity && next) writeFileSync(identity, next.id, { flag: 'wx', mode: 0o600 })
