@@ -1,8 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { HomeSummary, LiveTurnView, NodeView, WorkState } from '../../../shared/contract'
 import type { AgentActivity } from './agentActivity'
-
-const REFRESH_MS = 5000
+import { BOARD_POLL_MS } from '../work/activity-store'
 
 interface NodeActivitySnapshot {
   lastSeenAt: NodeView['lastSeenAt']
@@ -18,7 +17,7 @@ export function useNodeAgentActivity(nodes: NodeView[], enabled: boolean): Recor
     if (!enabled) return
     const now = Date.now()
     for (const { id, state, lastSeenAt } of nodes) {
-      if (state !== 'online' || pending.current.has(id) || now - (requestedAt.current.get(id) ?? -Infinity) < REFRESH_MS) continue
+      if (state !== 'online' || pending.current.has(id) || now - (requestedAt.current.get(id) ?? -Infinity) < BOARD_POLL_MS) continue
       requestedAt.current.set(id, now)
       pending.current.add(id)
       void Promise.all([
@@ -36,7 +35,7 @@ export function useNodeAgentActivity(nodes: NodeView[], enabled: boolean): Recor
   }, [enabled, nodes])
   useEffect(() => {
     if (!enabled) return
-    const timer = setInterval(refresh, REFRESH_MS)
+    const timer = setInterval(refresh, BOARD_POLL_MS)
     return () => clearInterval(timer)
   }, [enabled])
   const current: Record<string, AgentActivity> = {}

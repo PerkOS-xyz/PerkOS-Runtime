@@ -5,11 +5,23 @@ import { activityStore } from './activity-store'
 
 export function CardActivity({ taskId, nodeId, run, away, online, agent, computer }: { taskId: string; nodeId: string; run?: WorkState; away?: 'working' | 'queued'; online: boolean; agent: string; computer: string }) {
   const [, redraw] = useState(0)
-  const [now, setNow] = useState(Date.now)
   const [budget, setBudget] = useState(20)
   const element = useRef<HTMLSpanElement>(null)
   useEffect(() => activityStore.subscribe(taskId, () => redraw(n => n + 1)), [taskId])
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
+  const now = Date.now()
+  const remote = activityStore.get(taskId)
+  const connected = activityStore.online(nodeId, online)
+  const at = run?.state === 'queued' || away === 'queued' ? undefined : run !== undefined
+    ? run.activityAt : connected && !isBuilderWait(remote?.text) ? remote?.at : undefined
+  useEffect(() => {
+    if (at === undefined) return
+    // Redraw when the visible age changes from active to minutes or hours.
+    const elapsed = Math.max(0, now - at)
+    const unit = elapsed < 3_600_000 ? 60_000 : 3_600_000
+    const next = at + (Math.floor(elapsed / unit) + 1) * unit
+    const timer = setTimeout(() => redraw(n => n + 1), Math.max(0, next - Date.now()))
+    return () => clearTimeout(timer)
+  }, [at, now])
   useLayoutEffect(() => {
     const el = element.current
     if (el === null) return
@@ -27,7 +39,7 @@ export function CardActivity({ taskId, nodeId, run, away, online, agent, compute
     void document.fonts.ready.then(resize)
     return () => observer.disconnect()
   }, [])
-  const state = cardActivity({ ...(run === undefined ? {} : { run }), ...(away === undefined ? {} : { away }), remote: activityStore.get(taskId), online: activityStore.online(nodeId, online), now, agent, computer })
+  const state = cardActivity({ ...(run === undefined ? {} : { run }), ...(away === undefined ? {} : { away }), remote, online: connected, now, agent, computer })
   const display = activityDisplay(state, budget)
   const builderWait = isBuilderWait(state.text)
   const [head, tail] = builderWait ? [display, ''] : activityParts(display)

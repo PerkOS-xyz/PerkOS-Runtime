@@ -1,6 +1,6 @@
 /**
  * Other devices reaching this computer's agents: the person's phone, or
- * another computer. When it is on, an HTTP server serves the same window the
+ * another computer. When it is on, an HTTPS server serves the same window the
  * app shows, and a WebSocket carries the same API (`api.ts`) and events
  * (`events.ts`). A device pairs once with a one-time code from this computer
  * and keeps a token; only nearby addresses are let in (this network, and
@@ -20,13 +20,13 @@ import type { Context } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../shared/linked-timeout'
 import { BOARD_VERSION } from '../shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
-import { TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LinkRequests } from './core/link-requests'
@@ -63,6 +63,7 @@ export interface IncomingComputer {
 
 const PAIR_TTL_MS = 10 * 60_000
 const PAIR_TRIES = 5
+const DEVICE_IDLE_MS = 30 * 24 * 60 * 60_000
 /** How long a computer of the same account has to finish a link it started without a code. */
 const LINK_TTL_MS = 60_000
 /** How many such links may wait at once. */
@@ -157,6 +158,7 @@ interface Device {
    * A token copied from it is of no use on another machine.
    */
   key?: PublicJwk
+  encryptionKey?: EncryptionPublicJwk
   tlsRequired?: true
   encrypted?: true
 }
@@ -266,6 +268,7 @@ export class RemoteAccess {
   // Let other links and timers run between frames in a burst of synchronous RPCs.
   private readonly sockets = new WebSocketServer({ noServer: true, allowSynchronousEvents: false })
   private readonly online = new Map<string, number>()
+  private readonly deviceUse = new Map<string, { at: number; savedAt: number }>()
   private readonly computerLastHeard = new Map<string, number>()
   private readonly keyMismatches = new Set<string>()
   private pairing?: Pairing
@@ -330,7 +333,7 @@ export class RemoteAccess {
       peers: () => this.ownedComputers(),
       has: id => this.devices().some(device => device.nodeId === id),
       urls: () => this.server === undefined || this.tlsPort === undefined ? [] : this.urls(this.reach()).urls,
-      port: () => this.server === undefined || this.tlsPort === undefined ? undefined : this.port,
+      port: () => this.server === undefined ? undefined : this.tlsPort,
       call: id => this.ownedIncomingCall(id),
       grant: async (args, options, accountRequired) => {
         if (options?.automatic !== true) return this.admitOwned(args[0], args[1], args[2])
@@ -762,8 +765,9 @@ export class RemoteAccess {
     return value?.reach === 'local' ? 'local' : 'network'
   }
 
-  private allows(address: string | undefined): boolean {
-    return this.reach() === 'network' ? nearby(address) : loopback(address)
+  private allows(request: IncomingMessage): boolean {
+    const address = request.socket.remoteAddress
+    return request.socket instanceof TLSSocket && this.reach() === 'network' ? nearby(address) : loopback(address)
   }
 
   /** Restart the listener so every connection follows the new reachability. */
@@ -823,11 +827,12 @@ export class RemoteAccess {
   private urls(reach: RemoteReach): Pick<RemoteStatus, 'urls' | 'networks'> {
     if (reach === 'local') return { urls: [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`] }
     const networks: { url: string; label: string; address: string }[] = []
+    if (this.tlsPort === undefined) return { urls: [], networks: [] }
     for (const [name, entries] of Object.entries(networkInterfaces())) {
       for (const entry of entries ?? []) {
         if (entry.internal || entry.family !== 'IPv4' || !nearby(entry.address)) continue
         networks.push({
-          url: `http://${entry.address}:${this.port}`,
+          url: `https://${entry.address}:${this.tlsPort}`,
           label: networkLabel(name, entry.address, this.hardwarePorts),
           address: entry.address,
         })
@@ -1189,10 +1194,9 @@ export class RemoteAccess {
       const remaining = devices.filter(device => !ended.has(grantId(device.tokenHash)))
       if (remaining.length !== devices.length) writeJson(this.devicesFile, remaining)
     }
-    const hosts = this.reach() === 'local' ? ['127.0.0.1', '::1'] : ['0.0.0.0']
+    const localHosts = ['127.0.0.1', '::1']
+    const secureHosts = this.reach() === 'local' ? localHosts : ['0.0.0.0']
     try {
-      // The plain port still serves this computer's windows, its devices and older computers when the encrypted one
-      // cannot start: say so in the journal and go on.
       const encryptedFailed = (error: unknown): undefined => {
         this.ctx.get('log')?.error('remote.start', 'remote.ts start encrypted port', error)
         return undefined
@@ -1239,27 +1243,31 @@ export class RemoteAccess {
         })
         this.servers.add(server)
       }
-      for (const host of hosts) {
-        const handle = (request: IncomingMessage, response: ServerResponse): void => { void this.handle(request, response) }
-        if (certificate !== undefined) {
+      const handle = (request: IncomingMessage, response: ServerResponse): void => { void this.handle(request, response) }
+      for (const host of localHosts) {
+        const plain = createServer(handle)
+        await start(plain, host, this.port, false)
+        this.server ??= plain
+      }
+      if (certificate !== undefined) {
+        for (const host of secureHosts) {
           try {
             const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.2' }, handle)
             secure.on('connection', socket => {
               this.tlsConnections.add(socket)
               socket.once('close', () => this.tlsConnections.delete(socket))
             })
-            await start(secure, host, this.tlsPort ?? (this.port === REMOTE_PORT ? REMOTE_PORT + 1 : 0), true)
+            const configuredPort = this.port === REMOTE_PORT || this.options.forceOn === true ? encryptedPort(this.port) : 0
+            await start(secure, host, this.tlsPort ?? configuredPort, true)
             const address = secure.address()
             if (address !== null && typeof address === 'object') this.tlsPort = address.port
           } catch (error: unknown) {
             encryptedFailed(error)
           }
         }
-        const plain = createServer(handle)
-        await start(plain, host, this.port, false)
-        this.server = plain
       }
-      this.problem = undefined
+      this.problem = this.reach() === 'network' && this.tlsPort === undefined
+        ? 'Could not start encrypted access for other devices. Local programs can still connect.' : undefined
       let tickedAt = performance.now()
       this.ticker = setInterval(() => {
         const now = performance.now()
@@ -1302,6 +1310,11 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       const watched = client as WatchedSocket
       if (watched.readyState !== watched.OPEN) continue
+      const use = watched.deviceId === undefined ? undefined : this.deviceUse.get(watched.deviceId)
+      if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
+        watched.close(4401, 'Pairing expired')
+        continue
+      }
       if (watched.pingAt !== undefined && heartbeatExpired(now - watched.pingAt, TICK_MS, lag)) {
         this.terminate(watched, 'silence')
         continue
@@ -1349,8 +1362,31 @@ export class RemoteAccess {
     const wanted = Buffer.from(hash(token))
     return this.devices().find(device => {
       const stored = Buffer.from(device.tokenHash)
-      return stored.length === wanted.length && timingSafeEqual(stored, wanted)
+      return stored.length === wanted.length && timingSafeEqual(stored, wanted) && !this.deviceExpired(device)
     })
+  }
+
+  private deviceExpired(device: Device): boolean {
+    return device.nodeId === undefined && Date.now() - Math.max(device.pairedAt, device.lastSeenAt ?? 0,
+      device.lastCallAt ?? 0, this.deviceUse.get(device.id)?.at ?? 0) >= DEVICE_IDLE_MS
+  }
+
+  private saveDeviceUse(id: string, at: number): void {
+    const devices = this.devices()
+    if (devices.some(device => device.id === id && (device.lastSeenAt ?? 0) < at)) {
+      writeJson(this.devicesFile, devices.map(device => device.id === id ? { ...device, lastSeenAt: at } : device))
+    }
+  }
+
+  /** Keep active RPCs current in memory and save at most once a minute per device. */
+  private usedDevice(id: string, save = false): void {
+    const at = Date.now()
+    const use = this.deviceUse.get(id)
+    if (use !== undefined) use.at = at
+    if (save || (use !== undefined && at - use.savedAt >= 60_000)) {
+      this.saveDeviceUse(id, at)
+      if (use !== undefined) use.savedAt = at
+    }
   }
 
   /**
@@ -1411,8 +1447,12 @@ export class RemoteAccess {
 
   private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
     const tls = request.socket instanceof TLSSocket
-    if (tls ? device.nodeId === undefined : device.tlsRequired === true) return { error: 'Use the encrypted link port.', proof: true }
-    const shown = device.nodeId === undefined ? undefined : proofKey(request.headers['dpop'])
+    if (!tls && device.tlsRequired === true) return { error: 'Use the encrypted link port.', proof: true }
+    if (device.nodeId === undefined) {
+      this.usedDevice(device.id, true)
+      return this.ticket(device.id, tls)
+    }
+    const shown = proofKey(request.headers['dpop'])
     const expected = device.key
     if (device.proofRequired === true && expected === undefined) return { error: NEEDS_KEY, proof: true }
     const candidate = shown ?? expected
@@ -1422,13 +1462,12 @@ export class RemoteAccess {
     const ticket = this.ticket(device.id, tls, proved)
     const key = this.ctx.get('nodes')?.key
     const nonce = request.headers[TICKET_NONCE]
-    if (device.nodeId === undefined || key === undefined || typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(nonce)) return ticket
+    if (key === undefined || typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(nonce)) return ticket
     return { ...ticket, key: key.jwk, keyProof: key.sign(TICKET_PROOF, { nonce, ticket: ticket.ticket }) }
   }
 
   /** The device a request names with its token, whether or not it is served right now. */
   private named(request: IncomingMessage): Device | undefined {
-    if (!this.allows(request.socket.remoteAddress)) return undefined
     return this.deviceOf(this.bearer(request))
   }
 
@@ -1456,7 +1495,7 @@ export class RemoteAccess {
    * Returns undefined when it may not connect.
    */
   private admit(request: IncomingMessage, params: URLSearchParams): { deviceId: string; reload: boolean; key?: PublicJwk } | undefined {
-    if (!this.allows(request.socket.remoteAddress)) return undefined
+    if (!this.allows(request)) return undefined
     const tls = request.socket instanceof TLSSocket
     const ticket = params.get('ticket')
     if (ticket !== null && ticket !== '') {
@@ -1467,19 +1506,31 @@ export class RemoteAccess {
       if (found.expiresAt <= Date.now()) return undefined
       // The device may have been unpaired or pinned to a key since this ticket was issued.
       const device = this.devices().find(each => each.id === found.deviceId)
-      if (device === undefined || (!tls && device.tlsRequired === true)) return undefined
+      if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && device.tlsRequired === true)) return undefined
       if (found.key === undefined ? this.needsProof(device) : this.refusesKey(device, found.key)) return undefined
       return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: found.key }) }
     }
-    if (tls) return undefined
     // Links that require a proof come in with a ticket only.
     const sent = this.named(request)
-    if (sent !== undefined) return this.unconfirmed(sent) || this.needsProof(sent) || sent.tlsRequired === true ? undefined : { deviceId: sent.id, reload: false }
+    if (sent !== undefined) {
+      if (this.unconfirmed(sent) || this.needsProof(sent) || (tls ? sent.nodeId !== undefined : sent.tlsRequired === true)) return undefined
+      return { deviceId: sent.id, reload: false }
+    }
+    if (tls) return undefined
     // Before tickets, the token was named in the address. A linked computer on an older version still does, and is
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
     return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+  }
+
+  private learnEncryptionKey(deviceId: string, offered: unknown): void {
+    const encryptionKey = encryptionPublicJwk(offered)
+    if (encryptionKey === undefined) return
+    const devices = this.devices()
+    if (devices.some(device => device.id === deviceId && device.encryptionKey?.x !== encryptionKey.x)) {
+      writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? { ...device, encryptionKey } : device))
+    }
   }
 
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, tls: boolean, address?: string): void {
@@ -1488,6 +1539,8 @@ export class RemoteAccess {
     watched.tls = tls
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId)
+    const connectedAt = Date.now()
+    if (device !== undefined && device.nodeId === undefined) this.deviceUse.set(deviceId, { at: connectedAt, savedAt: connectedAt })
     this.freshOwned.delete(deviceId)
     const heard = (): void => { if (device?.nodeId !== undefined) this.computerLastHeard.set(deviceId, Date.now()) }
     heard()
@@ -1501,11 +1554,11 @@ export class RemoteAccess {
     const mcpDevice = devices.some(device => device.id === deviceId && device.mcp === true)
     const learnedKey = devices.some(device => device.id === deviceId && device.key === undefined) ? key : undefined
     writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
-      ...device, lastSeenAt: Date.now(), ...(learnedKey === undefined ? {} : { key: learnedKey }),
-      ...(tls ? { tlsRequired: true, encrypted: true } : {}),
+      ...device, lastSeenAt: connectedAt, ...(learnedKey === undefined ? {} : { key: learnedKey }),
+      ...(tls && device.nodeId !== undefined ? { tlsRequired: true, encrypted: true } : {}),
     } : device))
-    if (tls) {
-      if (device?.encrypted !== true) this.ctx.get('log')?.write('info', 'link.encrypted', { data: { nodeId: device?.nodeId, direction: 'incoming' } })
+    if (tls && device?.nodeId !== undefined) {
+      if (device.encrypted !== true) this.ctx.get('log')?.write('info', 'link.encrypted', { data: { nodeId: device.nodeId, direction: 'incoming' } })
       for (const other of this.sockets.clients) {
         const peer = other as typeof watched
         if (peer.deviceId === deviceId && peer.tls === false) this.terminate(peer, 'session-restarted')
@@ -1647,7 +1700,9 @@ export class RemoteAccess {
     if (journal !== undefined) {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
-        enqueuePayload({ peerLink: { at: startedAt, version: this.ctx.get('nodes')?.version?.version, queuedCalls: true } })
+        const nodes = this.ctx.get('nodes')
+        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
+          encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
       } else journal.connect()
     }
@@ -1712,7 +1767,12 @@ export class RemoteAccess {
     }
 
     client.on('message', raw => {
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; peerLinkAck?: { at?: unknown; version?: unknown } }
+      const use = this.deviceUse.get(deviceId)
+      if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
+        client.close(4401, 'Pairing expired')
+        return
+      }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -1724,7 +1784,9 @@ export class RemoteAccess {
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
       const ack = message.peerLinkAck
       if (journal !== undefined && peerHandshake && ack != null && typeof ack === 'object') {
+        if (handshakeTimer !== undefined && tls && key !== undefined) this.learnEncryptionKey(deviceId, ack.encryptionKey)
         clearTimeout(handshakeTimer)
+        handshakeTimer = undefined
         journal.connect(linkHandshake(ack.version, ack.at, startedAt, performance.now() - started))
         return
       }
@@ -1827,6 +1889,7 @@ export class RemoteAccess {
           })
         return
       }
+      if (peer === undefined) this.usedDevice(deviceId)
       if (mcpDevice) this.agentCalls.set(deviceId, Date.now())
       Promise.resolve()
         .then(() => timed(`remote.call.${method}`, () => handler(...values)))
@@ -1848,12 +1911,13 @@ export class RemoteAccess {
       frame = undefined
       clearTimeout(handshakeTimer)
       const remaining = Math.max((this.online.get(deviceId) ?? 1) - 1, 0)
-      const lastSeenAt = remaining === 0 ? this.computerLastHeard.get(deviceId) : undefined
+      const lastSeenAt = remaining === 0 ? this.deviceUse.get(deviceId)?.at ?? this.computerLastHeard.get(deviceId) : undefined
       const lastCallAt = this.agentCalls.get(deviceId)
       if (lastCallAt !== undefined || lastSeenAt !== undefined) {
         try {
           const devices = this.devices()
-          if (devices.some(device => device.id === deviceId)) {
+          if (devices.some(device => device.id === deviceId
+            && (lastCallAt !== undefined || (lastSeenAt !== undefined && (device.lastSeenAt ?? 0) < lastSeenAt)))) {
             writeJson(this.devicesFile, devices.map(device => device.id === deviceId ? {
               ...device, ...(lastCallAt === undefined ? {} : { lastCallAt }), ...(lastSeenAt === undefined ? {} : { lastSeenAt }),
             } : device))
@@ -1864,6 +1928,7 @@ export class RemoteAccess {
           this.ctx.get('log')?.error('remote.call', 'remote.ts close', error)
         }
       }
+      if (remaining === 0) this.deviceUse.delete(deviceId)
       journal?.disconnect(code === 4401 ? 'revoked' : 'closed')
       load?.dispose()
       if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: false })
@@ -1914,16 +1979,12 @@ export class RemoteAccess {
   }
 
   private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!this.allows(request.socket.remoteAddress)) {
-      response.writeHead(403).end('Only devices on this network can reach PerkOS Runtime.')
+    const tls = request.socket instanceof TLSSocket
+    if (!this.allows(request)) {
+      response.writeHead(403).end(tls ? 'Only devices on this network can reach PerkOS Runtime.' : 'Use HTTPS to reach PerkOS Runtime from another device.')
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
-    const tls = request.socket instanceof TLSSocket
-    if (tls && !['/ticket', '/pair/computer/finish', '/pair/computer/status', '/pair/account/finish'].includes(url.pathname)) {
-      response.writeHead(404).end()
-      return
-    }
     if (request.method === 'POST' && url.pathname === TLS_DISCOVERY) {
       const key = this.ctx.get('nodes')?.key
       const nonce = url.searchParams.get('nonce')
@@ -1938,7 +1999,11 @@ export class RemoteAccess {
     // for good, and it would stop trying; this one keeps trying and is back by itself when the account's list has it.
     if (url.pathname === '/auth') {
       const device = this.named(request)
-      response.writeHead(device === undefined ? 401 : this.unconfirmed(device) || device.tlsRequired === true ? 403 : 204, { 'cache-control': 'no-store' }).end()
+      const allowed = device !== undefined && !this.unconfirmed(device)
+        && (device.nodeId === undefined || (!tls && device.tlsRequired !== true))
+      if (allowed && device.nodeId === undefined) this.usedDevice(device.id, true)
+      const status = allowed ? 204 : device === undefined ? 401 : 403
+      response.writeHead(status, { 'cache-control': 'no-store' }).end()
       return
     }
     if (request.method === 'POST' && url.pathname === LINK_END_PATH) {
@@ -2037,7 +2102,6 @@ export class RemoteAccess {
         return
       }
     }
-    let coordinate = false
     let mcp = false
     let code = ''
     let name = ''
@@ -2047,8 +2111,7 @@ export class RemoteAccess {
         json(403, { error: 'Use a computer invitation to link a computer.' })
         return
       }
-      coordinate = parsed.scope === 'coordinate'
-      mcp = parsed.mcp === true
+      mcp = parsed.mcp === true && loopback(request.socket.remoteAddress)
       code = typeof parsed.code === 'string' ? parsed.code.trim() : ''
       name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 60) : ''
     } catch {
@@ -2056,7 +2119,7 @@ export class RemoteAccess {
       return
     }
     if (code.startsWith('agent-')) {
-      if (!mcp || !loopback(request.socket.remoteAddress)) {
+      if (!mcp) {
         return json(403, { error: 'Use this invitation from an MCP client on this computer.' })
       }
       const key = hash(code)
@@ -2071,7 +2134,7 @@ export class RemoteAccess {
       }
       let admitted: ReturnType<RemoteAccess['letIn']>
       try {
-        admitted = this.letIn(name || 'Local agent', undefined, true, true, invitation)
+        admitted = this.letIn(name || 'Local agent', undefined, true, invitation)
       } catch (error) {
         this.ctx.get('log')?.error('remote.call', 'remote.ts pairDevice', error)
         return json(500, { error: 'PerkOS could not save the agent connection. Try pairing again.' })
@@ -2082,7 +2145,6 @@ export class RemoteAccess {
       return json(200, admitted)
     }
 
-    // The terminal's device code also pairs coordinators on headless installs.
     const pairing = this.pairing
     if (pairing === undefined || pairing.expiresAt <= Date.now()) {
       return json(410, { error: 'There is no open code. Open a new one on the computer, in Settings, under Devices.' })
@@ -2094,7 +2156,7 @@ export class RemoteAccess {
       return json(401, { error: pairing.tries >= PAIR_TRIES ? 'Too many wrong codes. Open a new one on the computer.' : 'That code does not match.' })
     }
     this.pairing = undefined
-    const admitted = this.letIn(name, undefined, coordinate, mcp && coordinate)
+    const admitted = this.letIn(name, undefined, mcp)
     if ('error' in admitted) return json(403, admitted)
     this.changed()
     json(200, admitted)
@@ -2126,7 +2188,7 @@ export class RemoteAccess {
   }
 
   private letIn(name: string, node?: { id: string; key: PublicJwk; permission: LinkPermission; accountId?: string; invitationId?: string; tls: boolean; introduced?: boolean },
-    coordinate = false, mcp = false, invitation?: { permission: AgentPermission; projectId?: string }): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
+    mcp = false, invitation?: { permission: AgentPermission; projectId?: string }): { deviceId: string; token: string; node?: unknown; key?: PublicJwk; permission?: LinkPermission } | { error: string } {
     const devices = this.devices()
     const replaced = node === undefined ? [] : devices.filter(each => each.nodeId === node.id)
     if (replaced.some(each => this.refusesKey(each, node?.key))) return { error: KEY_CHANGED }
@@ -2142,10 +2204,9 @@ export class RemoteAccess {
       if (node.tls || replaced.some(each => each.tlsRequired === true)) device.tlsRequired = true
       if (replaced.some(each => each.encrypted === true)) device.encrypted = true
       if (node.accountId !== undefined) device.account = { deviceId: node.accountId, checkedAt: Date.now() }
-    } else if (coordinate) device.scope = 'coordinate'
+    } else device.scope = invitation === undefined || invitation.permission === 'view' ? 'view' : 'coordinate'
     if (mcp) device.mcp = true
     if (invitation !== undefined) device.invitedAgent = true
-    if (invitation?.permission === 'view') device.scope = 'view'
     if (invitation?.permission === 'work') {
       device.buildTasks = true
       device.workProjectId = invitation.projectId

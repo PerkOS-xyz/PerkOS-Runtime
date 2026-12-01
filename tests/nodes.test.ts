@@ -7,13 +7,13 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { WebSocket, WebSocketServer } from 'ws'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { BuilderLimit, ChatMessage, CoreEvent, NodeLoadSample } from '../src/shared/contract'
+import type { BuilderLimit, ChatMessage, CoreEvent, EncryptionPublicJwk, NodeLoadSample } from '../src/shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/main/api'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
-import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, type PublicJwk } from '../src/main/core/node-key'
-import { WRONG_COMPUTER } from '../src/main/core/link-tls'
+import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
+import { discoverTls, tlsAddress, WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { grantId, LINK_ENDED, LINK_END_MS, LINK_END_PATH, LINK_GRANT, tokenHash } from '../src/main/core/link-ended'
 import { NodeLink } from '../src/main/core/node-link'
@@ -104,12 +104,12 @@ afterEach(async () => {
   }
 })
 
-function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; proofRequired?: true; permission?: unknown; tlsRequired?: true; tlsPort?: number; encrypted?: boolean }[] {
+function records(machine: Computer, file: 'nodes.json' | 'devices.json'): { key?: PublicJwk; encryptionKey?: EncryptionPublicJwk; proofRequired?: true; permission?: unknown; tlsRequired?: true; tlsPort?: number; encrypted?: boolean }[] {
   return JSON.parse(readFileSync(join(machine.dataDir, file), 'utf8'))
 }
 
 function leaveKeysUnknown(machine: Computer, file: 'nodes.json' | 'devices.json') {
-  const legacy = records(machine, file).map(({ key: _key, proofRequired: _proofRequired, tlsRequired: _tls, tlsPort: _port, encrypted: _encrypted, ...rest }) => rest)
+  const legacy = records(machine, file).map(({ key: _key, encryptionKey: _encryptionKey, proofRequired: _proofRequired, tlsRequired: _tls, tlsPort: _port, encrypted: _encrypted, ...rest }) => rest)
   writeFileSync(join(machine.dataDir, file), JSON.stringify(legacy))
 }
 
@@ -155,24 +155,37 @@ it('reports a missing direct link between two own computers that cannot accept e
   expect(guest.remote!.status().devices).toEqual([])
 })
 
-it('creates one persistent key on the first run and journals only its fingerprint', async () => {
+it('keeps separate signing and encryption keys across restarts and journals only the signing fingerprint', async () => {
   const first = await computer()
   const key = first.ctx.nodes.key!
+  const encryption = (await nodeEncryptionKey(first.ctx.secrets, false))!
+  expect(encryption.privateKey.asymmetricKeyType).toBe('x25519')
+  expect(encryption.jwk).toEqual({ kty: 'OKP', crv: 'X25519', x: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) })
+  expect(encryption.jwk.x).not.toBe(key.jwk.x)
+  expect(first.ctx.nodes.encryptionKey).toEqual(encryption.jwk)
   expect(first.ctx.nodes.self().id).toBe(key.thumbprint)
   const fingerprint = first.ctx.nodes.self().fingerprint
   expect(fingerprint).toMatch(/^[0-9A-F]{4}(-[0-9A-F]{4}){3}$/)
   const secretsFile = join(first.dataDir, 'secrets.json')
   const stored = readFileSync(secretsFile, 'utf8')
-  expect(Object.keys(JSON.parse(stored))).toEqual(['account/node-key'])
+  expect(Object.keys(JSON.parse(stored))).toEqual(['account/node-key', 'account/node-encryption-key'])
   await first.ctx.fiber.dispose()
 
   const second = await computer({ dataDir: first.dataDir })
   expect(second.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(second.ctx.nodes.encryptionKey).toEqual(encryption.jwk)
   expect(second.ctx.nodes.self().id).toBe(key.thumbprint)
   expect(second.ctx.nodes.self().fingerprint).toBe(fingerprint)
   expect(readFileSync(secretsFile, 'utf8')).toBe(stored)
   const { entries } = await second.ctx.log.query({ eventPrefix: 'node.key_created' })
   expect(entries.map(entry => entry.data)).toEqual([{ fingerprint }])
+
+  second.ctx.secrets.delete('account/node-encryption-key')
+  await second.ctx.fiber.dispose()
+  const upgraded = await computer({ dataDir: first.dataDir })
+  expect(upgraded.ctx.nodes.key?.jwk).toEqual(key.jwk)
+  expect(upgraded.ctx.nodes.encryptionKey?.crv).toBe('X25519')
+  expect(upgraded.ctx.nodes.encryptionKey?.x).not.toBe(encryption.jwk.x)
 })
 
 it('exchanges an invitation without sending its code, waits without access, then saves the approved grant', async () => {
@@ -272,12 +285,14 @@ it('accepts decisions only at the inviting window and tells computers linked in 
   const ownWindow = createApi(home.ctx, {
     local: true, remote, pickFolder: async () => undefined, openExternal: async () => {},
   }).handlers
-  const pending = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  const securePort = await discoverTls(url, home.ctx.nodes.key!.jwk)
+  const pending = await joiner.ctx.nodes.link(remote.invite(tlsAddress(url, securePort!)).text, '')
   await outgoing.remote!.disable()
   await until(() => home.ctx.nodes.list()[0]?.state !== 'online')
-  for (const scope of ['act', 'coordinate']) {
-    const { token } = await (await fetch(url + '/pair', { method: 'POST',
-      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device', scope }) })).json() as { token: string }
+  for (const scope of ['act', 'coordinate'] as const) {
+    const { token, deviceId } = await (await fetch(url + '/pair', { method: 'POST',
+      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device' }) })).json() as { token: string; deviceId: string }
+    remote.setScope(deviceId, scope)
     const socket = new WebSocket(url.replace('http:', 'ws:') + '/ws', { headers: { authorization: 'Bearer ' + token } })
     try {
       await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
@@ -423,10 +438,21 @@ it('pins each public key at pairing and learns each missing key on a legacy link
   const journal = vi.spyOn(home.ctx.log, 'write')
   const learned = () => journal.mock.calls.filter(([, event]) => event === 'node.key_learned')
   await linkTo(laptop, home)
+  const exchangedEncryptionKeys = () => {
+    const outgoing = records(laptop, 'nodes.json')[0]?.encryptionKey
+    const incoming = records(home, 'devices.json')[0]?.encryptionKey
+    return outgoing !== undefined && incoming !== undefined
+  }
+  await until(exchangedEncryptionKeys)
   expect(learned()).toEqual([])
 
-  expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({ key: home.ctx.nodes.key!.jwk })])
-  expect(records(home, 'devices.json')).toEqual([expect.objectContaining({ key: laptop.ctx.nodes.key!.jwk })])
+  expect(records(laptop, 'nodes.json')).toEqual([expect.objectContaining({
+    key: home.ctx.nodes.key!.jwk, encryptionKey: home.ctx.nodes.encryptionKey,
+  })])
+  expect(records(home, 'devices.json')).toEqual([expect.objectContaining({
+    key: laptop.ctx.nodes.key!.jwk, encryptionKey: laptop.ctx.nodes.encryptionKey,
+  })])
+  expect(home.ctx.nodes.encryptionKey).not.toEqual(laptop.ctx.nodes.encryptionKey)
   expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBe(home.ctx.nodes.self().fingerprint)
   expect(home.remote?.status().devices[0]?.fingerprint).toBe(laptop.ctx.nodes.self().fingerprint)
 
@@ -437,6 +463,7 @@ it('pins each public key at pairing and learns each missing key on a legacy link
   expect(laptop.ctx.nodes.list()[0]?.fingerprint).toBeUndefined()
   await home.remote?.enable()
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  await until(exchangedEncryptionKeys)
 
   expect(records(laptop, 'nodes.json')[0]?.key).toEqual(home.ctx.nodes.key!.jwk)
   expect(records(home, 'devices.json')[0]?.key).toEqual(laptop.ctx.nodes.key!.jwk)
@@ -455,6 +482,18 @@ it('pins each public key at pairing and learns each missing key on a legacy link
     const { entries } = await local.ctx.log.query({ eventPrefix: 'node.key_learned' })
     expect(entries.map(entry => entry.data)).toEqual([{ fingerprint: peer.ctx.nodes.self().fingerprint }])
   }
+})
+
+it.each(['home', 'laptop'] as const)('links over TLS when the %s omits its encryption key', async older => {
+  const home = await computer({ serve: true })
+  const laptop = await computer()
+  const machine = older === 'home' ? home : laptop
+  machine.ctx.nodes.encryptionKey = undefined
+  const id = await linkTo(laptop, home)
+  await expect(laptop.ctx.nodes.call(id, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(home.ctx.bots.list())
+  expect(laptop.ctx.nodes.list()[0]?.encrypted).toBe(true)
+  const peer = older === 'home' ? laptop : home
+  expect(records(peer, older === 'home' ? 'nodes.json' : 'devices.json')[0]?.encryptionKey).toBeUndefined()
 })
 
 it.each(['home', 'laptop'] as const)('refuses a changed key from the %s and keeps the original pin', async changed => {
@@ -550,6 +589,7 @@ it('keeps a saved link to an older computer on HTTP and WebSocket', async () => 
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
     expect(laptop.ctx.nodes.list()[0]).toMatchObject({ encrypted: false, name: 'Old Mac' })
     await expect(laptop.ctx.nodes.call('old', 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual([])
+    expect(records(laptop, 'nodes.json')[0]?.encryptionKey).toBeUndefined()
     expect(requests).toEqual([expect.stringMatching(/^\/link\/tls\?nonce=/), '/ticket', expect.stringContaining('ticket=old-ticket')])
     await laptop.ctx.fiber.dispose()
   } finally {

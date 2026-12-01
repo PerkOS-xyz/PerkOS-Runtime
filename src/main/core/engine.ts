@@ -38,6 +38,9 @@ export interface EngineTurn {
   effort?: string
   /** Who the agent is and how it works, as the start of its system prompt. */
   persona: string
+  /** Session log copies of the prompt with knowledge titles in place of note text. */
+  sessionPersona?: string
+  sessionText?: string
   /** How far it may reach on this computer. */
   access: Access
   text: string
@@ -142,7 +145,9 @@ export class Engine extends Service {
     const sessionId = String(agent.session.id)
     const fresh = sessionId !== known
     if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, folder: turn.folder } })
-    let text = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n${turn.text}` : turn.text
+    const earlier = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n` : ''
+    let text = earlier + turn.text
+    let sessionText = turn.sessionText === undefined ? undefined : earlier + turn.sessionText
 
     const tools = new Map<string, ToolView>()
     let thinking = false
@@ -157,7 +162,9 @@ export class Engine extends Service {
         commands: turn.seatTools?.commands,
         access: turn.access,
         persona: turn.persona,
+        sessionPersona: turn.sessionPersona,
         text,
+        sessionText,
         signal: turn.signal,
         onEvent: event => {
           switch (event.type) {
@@ -211,6 +218,7 @@ export class Engine extends Service {
       route = next
       // The person's message is already in the conversation.
       text = 'Please answer my last message.'
+      sessionText = undefined
     }
     return { outcome, tools: [...tools.values()] }
   }
