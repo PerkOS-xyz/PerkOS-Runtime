@@ -24,11 +24,12 @@ import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFile
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyTarget, KnowledgeScope, Project, RouteClass, Task } from '../../shared/contract'
+import { businessOfScope, isPrivacyLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
-import { isPrivacyLabel, privacyFilter, type PrivacyNote, readKnowledgePrivacy, saveKnowledgePrivacy } from './knowledge-privacy'
+import { privacyFilter, readKnowledgePrivacy, saveKnowledgePrivacy } from './knowledge-privacy'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -52,13 +53,7 @@ export interface KnowledgeConfig {
 }
 
 export const GLOBAL_SCOPE = 'global'
-const BUSINESS_SCOPE_PREFIX = 'business:'
 const NOTE_ID = /^[\w-]{1,80}$/
-
-/** The scope a business's privacy label is set on; its projects' notes follow it. */
-export function businessScope(orgId: string): string {
-  return `${BUSINESS_SCOPE_PREFIX}${orgId}`
-}
 
 const INDEX = '_index.md'
 const TRASH = '.trash'
@@ -321,7 +316,8 @@ export class Knowledge extends Service {
 
   private privacyScopeExists(scopeId: string): boolean {
     if (scopeId === GLOBAL_SCOPE) return true
-    if (scopeId.startsWith(BUSINESS_SCOPE_PREFIX)) return this.ctx.orgs.has(scopeId.slice(BUSINESS_SCOPE_PREFIX.length))
+    const orgId = businessOfScope(scopeId)
+    if (orgId !== undefined) return this.ctx.orgs.has(orgId)
     return this.projectOf(scopeId) !== undefined
   }
 
@@ -334,25 +330,18 @@ export class Knowledge extends Service {
     return false
   }
 
-  /** The scopes whose labels apply to a note of this scope: the scope, and for a project, its business. */
-  private privacyScopes(scopeId: string): string[] {
-    const orgId = this.projectOf(scopeId)?.orgId
-    return orgId === undefined ? [scopeId] : [scopeId, businessScope(orgId)]
-  }
-
   /**
    * Read the labels and the trusted routes once, for a reader about to send notes to one route.
    * @param routeClass - the route the notes would go to; unknown routes get Open notes only.
    * @returns whether each note may go there.
    */
   privacyFilter(routeClass: RouteClass | undefined): (note: PrivacyNote) => boolean {
-    const scopes = new Map<string, string[]>()
-    const scopesOf = (scopeId: string): string[] => {
-      let found = scopes.get(scopeId)
-      if (found === undefined) scopes.set(scopeId, found = this.privacyScopes(scopeId))
-      return found
+    const orgs = new Map<string, string | undefined>()
+    const orgOf = (scopeId: string): string | undefined => {
+      if (!orgs.has(scopeId)) orgs.set(scopeId, this.projectOf(scopeId)?.orgId)
+      return orgs.get(scopeId)
     }
-    return privacyFilter(this.dataDir, routeClass, scopesOf)
+    return privacyFilter(this.dataDir, routeClass, orgOf)
   }
 
   /** @returns whether one note may go to a model on this route class. To test many notes, use `privacyFilter`. */

@@ -7,13 +7,18 @@ import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { forwardEvents } from '../src/main/events'
 import { linkCall, linkEvent } from '../src/main/link-permission'
 import { Bots } from '../src/main/core/bots'
-import { businessScope, Knowledge } from '../src/main/core/knowledge'
+import { Knowledge } from '../src/main/core/knowledge'
+import { businessScope, noteLabel, strictestLabel } from '../src/shared/knowledge-privacy'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { Runtimes } from '../src/main/core/runtimes'
+import { RemoteAccess } from '../src/main/remote'
 import { buildApi } from '../src/shared/client'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTE_CLASSES } from '../src/shared/model-choice'
+import { freePort } from './free-port'
+import { linkComputers } from './link-fixture'
 import { sharedData } from './shared-data'
 
 const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
@@ -219,4 +224,60 @@ it('labels only notes and scopes that exist', async () => {
   await api.knowledge.setPrivacy({ kind: 'note', id: projectNote.id }, 'private')
   await api.knowledge.setPrivacy({ kind: 'scope', id: project }, 'trusted')
   expect(ctx.knowledge.privacy()).toEqual({ scopes: { [project]: 'trusted' }, notes: { [note.id]: 'trusted', [projectNote.id]: 'private' } })
+})
+
+it('never sends the labels to a linked computer, even one sharing everything', async () => {
+  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(root, 'web'), port: await freePort() })
+  const laptop = new Context()
+  const laptopDir = join(root, 'laptop')
+  try {
+    await remote.enable()
+    await laptop.plugin(Runtimes)
+    await laptop.plugin(Orgs, { dataDir: laptopDir })
+    await laptop.plugin(Bots, { dataDir: laptopDir })
+    await sharedData(laptop, laptopDir)
+    await laptop.plugin(Projects, { dataDir: laptopDir })
+    // Every frame the laptop gets, before it decides what to pass on to its own window.
+    const frames: CoreEvent[] = []
+    const receive = (laptop.nodes as unknown as { receive(nodeId: string, event: CoreEvent): void }).receive
+    vi.spyOn(laptop.nodes as unknown as { receive(nodeId: string, event: CoreEvent): void }, 'receive')
+      .mockImplementation(function (this: unknown, nodeId, event, ...rest) {
+        frames.push(event)
+        return receive.call(this, nodeId, event, ...rest as [])
+      })
+    const node = await linkComputers(laptop.nodes, remote)
+    expect(remote.status().devices.find(device => device.fingerprint === laptop.nodes.self().fingerprint)?.permission)
+      .toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+    await expect.poll(() => laptop.nodes.list()[0]?.state, { timeout: 8000 }).toBe('online')
+
+    const note = noteIn()
+    const seen = () => frames.filter(frame => frame.type === 'knowledge').length
+    const before = seen()
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    // A later event on the same socket: once it arrives, the labels would have arrived before it.
+    ctx.emit('knowledge/changed', 'global')
+    await expect.poll(seen, { timeout: 8000 }).toBeGreaterThan(before)
+    expect(frames.some(frame => frame.type === 'knowledge/privacy')).toBe(false)
+
+    // An older computer that still sends them: the laptop keeps them from its own window and phones.
+    const relayed = vi.fn()
+    laptop.on('nodes/event', relayed)
+    ;(laptop.nodes as unknown as { receive(nodeId: string, event: CoreEvent): void })
+      .receive(node.id, { type: 'knowledge/privacy', privacy: { scopes: {}, notes: { [note.id]: 'private' } } })
+    expect(relayed).not.toHaveBeenCalled()
+  } finally {
+    await remote.dispose()
+    await laptop.fiber.dispose()
+  }
+}, 20_000)
+
+it('gives the screens the same rule the main process uses', () => {
+  const note = { id: 'n1', scopeId: 'project:p1' }
+  expect(strictestLabel([])).toBe('open')
+  expect(strictestLabel(['trusted', undefined, 'open'])).toBe('trusted')
+  expect(noteLabel({ scopes: {}, notes: {} }, note, 'o1')).toBe('open')
+  expect(noteLabel({ scopes: { [businessScope('o1')]: 'trusted' }, notes: {} }, note, 'o1')).toBe('trusted')
+  expect(noteLabel({ scopes: { [businessScope('o1')]: 'trusted' }, notes: {} }, note)).toBe('open')
+  expect(noteLabel({ scopes: { 'project:p1': 'trusted' }, notes: { n1: 'private' } }, note, 'o1')).toBe('private')
+  expect(noteLabel({ scopes: {}, notes: {}, unreadable: true }, note)).toBe('private')
 })

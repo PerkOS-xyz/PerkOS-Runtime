@@ -8,10 +8,8 @@
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import {
-  DEFAULT_KNOWLEDGE_PRIVACY, KNOWLEDGE_PRIVACY_LABELS, type KnowledgeNoteView, type KnowledgePrivacy,
-  type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass,
-} from '../../shared/contract'
+import type { KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, RouteClass } from '../../shared/contract'
+import { isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { isTrustedRoute } from '../../shared/model-choice'
 import { field } from './json'
 import { trustedRoutes } from './runtimes'
@@ -20,13 +18,6 @@ import { writeJson } from './store'
 export const KNOWLEDGE_PRIVACY_FILE = 'knowledge-privacy.json'
 
 type Labels = Record<string, KnowledgePrivacyLabel>
-
-/** What a filter needs of a note. */
-export type PrivacyNote = Pick<KnowledgeNoteView, 'id' | 'scopeId'>
-
-export function isPrivacyLabel(value: unknown): value is KnowledgePrivacyLabel {
-  return typeof value === 'string' && (KNOWLEDGE_PRIVACY_LABELS as readonly string[]).includes(value)
-}
 
 function isLabels(value: unknown): value is Labels {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isPrivacyLabel)
@@ -69,19 +60,6 @@ export function saveKnowledgePrivacy(dataDir: string, target: KnowledgePrivacyTa
   return next
 }
 
-function labelIn(labels: Labels, id: string): KnowledgePrivacyLabel | undefined {
-  return Object.hasOwn(labels, id) ? labels[id] : undefined
-}
-
-/** @returns the strictest of the labels given, or the default when none is. */
-export function strictestLabel(labels: Iterable<KnowledgePrivacyLabel | undefined>): KnowledgePrivacyLabel {
-  let strictest = DEFAULT_KNOWLEDGE_PRIVACY
-  for (const label of labels) {
-    if (label !== undefined && KNOWLEDGE_PRIVACY_LABELS.indexOf(label) > KNOWLEDGE_PRIVACY_LABELS.indexOf(strictest)) strictest = label
-  }
-  return strictest
-}
-
 /** @returns whether a note with this label may go to a model on this route class. */
 export function labelAllows(label: KnowledgePrivacyLabel, routeClass: RouteClass | undefined, trusted: readonly RouteClass[]): boolean {
   if (label === 'private') return routeClass === 'local'
@@ -93,16 +71,12 @@ export function labelAllows(label: KnowledgePrivacyLabel, routeClass: RouteClass
  * Read the labels and the trusted routes once.
  * @param dataDir - this computer's data folder.
  * @param routeClass - where the notes would go; an unknown route is trusted with nothing but Open notes.
- * @param scopesOf - every scope whose label applies to a note of this scope, the scope itself included.
- * @returns whether a note may go to that route: the strictest of its own label and its scopes' decides.
+ * @param orgOf - the business of a project scope, for any other scope undefined.
+ * @returns whether a note may go to that route: `noteLabel` decides its label.
  */
-export function privacyFilter(dataDir: string, routeClass: RouteClass | undefined, scopesOf: (scopeId: string) => readonly string[]): (note: PrivacyNote) => boolean {
+export function privacyFilter(dataDir: string, routeClass: RouteClass | undefined, orgOf: (scopeId: string) => string | undefined): (note: PrivacyNote) => boolean {
   const privacy = readKnowledgePrivacy(dataDir)
-  // Losing the labels must not send notes the person labelled off this computer.
-  if (privacy.unreadable) return () => labelAllows('private', routeClass, [])
-  const trusted = trustedRoutes(dataDir)
-  return note => labelAllows(strictestLabel([
-    labelIn(privacy.notes, note.id),
-    ...scopesOf(note.scopeId).map(scopeId => labelIn(privacy.scopes, scopeId)),
-  ]), routeClass, trusted)
+  // Losing the labels must not send notes the person labelled off this computer: `noteLabel` makes them Private.
+  const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
+  return note => labelAllows(noteLabel(privacy, note, orgOf(note.scopeId)), routeClass, trusted)
 }

@@ -21,6 +21,12 @@ import type {} from './remote'
 export const WINDOW_ONLY_EVENTS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['terminal/data', 'terminal/exit', 'link/requests', 'link/open', 'knowledge/personal'])
 
 /**
+ * Events a paired phone or browser may have and a linked computer never does, whatever it shares: this computer's
+ * privacy labels name the notes of projects kept off linked computers too, and each computer keeps its own.
+ */
+export const NOT_TO_LINKED_COMPUTERS: ReadonlySet<CoreEvent['type']> = new Set<CoreEvent['type']>(['knowledge/privacy'])
+
+/**
  * An event as a paired device or a linked computer may have it. The code that pairs a new device is shown to the
  * person at the computer and to nobody else: a device that read it could pair again as something it was not let
  * in as.

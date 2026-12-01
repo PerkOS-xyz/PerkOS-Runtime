@@ -4,6 +4,7 @@ import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, typ
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
+import { NOT_TO_LINKED_COMPUTERS } from './events'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
@@ -186,8 +187,7 @@ function folderCardInPermission(permission: LinkPermission, message: ChatMessage
 }
 
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
-  // Privacy labels are this computer's own: they name the notes of projects kept off linked computers too.
-  if (event.type === 'knowledge/privacy') return undefined
+  if (NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
   if ('projectId' in event && localOnly(ctx, event.projectId)) return undefined
   if (event.type === 'oplog' && localOnly(ctx, scopeProject(event.scope))) return undefined
   if (event.type === 'knowledge' && localOnly(ctx, scopeProject(event.scopeId))) return undefined
