@@ -86,7 +86,8 @@ const KINDS = ['review', 'node-key', 'agent-gh', 'agent-work', 'train-push']
 
 describe('housekeeping', () => {
   it('only reports on its first run, then removes the next day', async () => {
-    const { housekeeping, log, tidy, state } = make()
+    const compact = vi.fn(async () => 2)
+    const { housekeeping, log, tidy, state } = make({ compact })
     const first = await housekeeping.run()
     expect(first).toMatchObject({ dryRun: true, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1 })
     expect(first!.branches).toBe(1)
@@ -95,6 +96,9 @@ describe('housekeeping', () => {
     expect(branches()).toContain('perkos/merged')
     expect(tidy).toHaveBeenCalledWith(expect.any(Number), true)
     expect(first!.tasks).toBe(1)
+    expect(first!.compactedChanges).toBe(2)
+    expect(first!.compactReportOnly).toBe(true)
+    expect(compact).toHaveBeenCalledWith(state.now, true)
     expect(await housekeeping.run()).toBeUndefined()
 
     state.now += DAY + 1
@@ -104,6 +108,7 @@ describe('housekeeping', () => {
     const second = await housekeeping.run()
     expect(second).toMatchObject({ dryRun: false, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1, tasks: 1 })
     expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.any(String), expect.objectContaining({ dryRun: false }))
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
     for (const kind of KINDS) expect(existsSync(join(temp, `perkos-${kind}-old`))).toBe(false)
     expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
@@ -113,6 +118,19 @@ describe('housekeeping', () => {
     expect(sh(repo, 'worktree', 'list')).not.toContain('dead')
     expect(branches()).toContain('perkos/in-use')
     expect(branches()).not.toContain('perkos/merged')
+  })
+
+  it('only reports compaction on the first sweep after an update, on a computer that swept before', async () => {
+    const compact = vi.fn(async () => 3)
+    const { housekeeping, log, state } = make({ compact })
+    writeFileSync(join(data, 'housekeeping.json'), JSON.stringify({ firstAt: state.now - 10 * DAY, lastAt: state.now - 2 * DAY }))
+    const first = await housekeeping.run()
+    expect(first).toMatchObject({ dryRun: false, compactedChanges: 3, compactReportOnly: true })
+    expect(compact).toHaveBeenCalledWith(state.now, true)
+    expect(log).toHaveBeenLastCalledWith('housekeeping.swept', expect.stringContaining('would compact 3'), expect.objectContaining({ compactReportOnly: true }))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, compactReportOnly: false })
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
   })
 
   it.each(['selected', 'previous'])('skips pruning a repository with checkouts on an unavailable %s work folder', async selection => {
