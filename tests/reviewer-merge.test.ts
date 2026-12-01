@@ -38,8 +38,17 @@ function advance(path: string, text: string) {
 }
 const github = async (args: string[]) => {
   const route = args.find(a => a.startsWith('repos/'))!
-  if (args.includes('PUT')) { expect(args).toContain('merge_method=merge'); expect(args).toContain(`sha=${head}`); if (merged) return JSON.stringify({ merged: false }); merged = true; return JSON.stringify({ merged: true }) }
-  if (route.endsWith('/git/ref/heads/main')) return JSON.stringify(response(route, { object: { sha: base } }))
+  if (args.includes('PUT')) {
+    expect(args).toContain('merge_method=merge')
+    expect(args).toContain(`sha=${head}`)
+    if (merged) return JSON.stringify({ merged: false })
+    const tree = sh(repo, 'merge-tree', '--write-tree', base, head)
+    const commit = sh(repo, 'commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge pull request')
+    sh(repo, 'push', '-q', 'origin', `${commit}:refs/heads/main`)
+    merged = true
+    return JSON.stringify({ merged: true, sha: commit })
+  }
+  if (route.endsWith('/git/ref/heads/main')) return JSON.stringify(response(route, { object: { sha: sh(join(dir, 'origin'), 'rev-parse', 'main') } }))
   if (/\/pulls\/\d+$/.test(route)) return JSON.stringify(response(route, { state: merged ? 'closed' : 'open', number: Number(route.split('/').pop()), head: { ref: 'task', sha: head, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } }))
   return JSON.stringify({ default_branch: 'main' })
 }
@@ -72,6 +81,76 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each(['matching tree', 'matching tree and a stale GitHub ref', 'different tree', 'different tree with a failing check', 'different tree after person approval'])('verifies main after a single merge with a %s', async scenario => {
+  const moved = scenario.startsWith('different tree')
+  const fails = scenario === 'different tree with a failing check'
+  const personApproved = scenario === 'different tree after person approval'
+  const checkedBase = base
+  const checkedTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  task.reviewTree = checkedTree
+  if (personApproved) {
+    task.approvedHead = head
+    project.review = 'person'
+    response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
+  }
+  const commandOnMain = `node -e "process.exit(${fails ? 1 : 0})" -- main`
+  const host = vi.fn(async (args: string[]) => {
+    // Another merge lands after the last pre-merge read of main.
+    if (moved && args.includes('PUT')) advance('perkos.json', JSON.stringify({ checks: [commandOnMain] }))
+    if (merged && scenario.includes('stale') && args[1]?.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: checkedBase } })
+    return github(args)
+  })
+  let holdingTurn = false
+  const runs: { head: string; tree: string; command: string; afterMerge: boolean }[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd, command }) => {
+    if (merged) expect(holdingTurn).toBe(false)
+    runs.push({ head: sh(cwd, 'rev-parse', 'HEAD'), tree: sh(cwd, 'write-tree'), command, afterMerge: merged })
+    return { code: merged && fails ? 1 : 0, signal: null, timedOut: false, output: '' }
+  })
+  const reusedChecks = vi.fn()
+  const checksMerged = vi.fn()
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', host, approved, task.approvedHead, {
+    ...options, reusedChecks, checksMerged,
+    runAttempt: async finish => {
+      holdingTurn = true
+      try { return await finish() } finally { holdingTurn = false }
+    },
+  })
+  const main = sh(join(dir, 'origin'), 'rev-parse', 'main')
+  const mainTree = sh(join(dir, 'origin'), 'rev-parse', 'main^{tree}')
+  expect(main).not.toBe(head)
+  expect(host.mock.calls.at(-1)?.[0]).toContain('repos/a/b/git/ref/heads/main')
+  expect(runs).toEqual([
+    { head: checkedBase, tree: checkedTree, command: 'node -e "process.exit(0)"', afterMerge: false },
+    ...(moved ? [{ head: main, tree: mainTree, command: commandOnMain, afterMerge: true }] : []),
+  ])
+  const success = "Merged by PerkOS Runtime after Reviewer's review"
+  if (moved) {
+    expect(mainTree).not.toBe(checkedTree)
+    expect(notice).toBe(`${success}\n\nMerged, not the checked code.`)
+    const warning = 'Merged, not the checked code.' + (personApproved ? ' GitHub reported no checks.' : '')
+    expect(reusedChecks).toHaveBeenLastCalledWith(`${warning}\nChecks on main ${fails ? 'did not pass' : 'passed'}.`)
+  } else {
+    expect(mainTree).toBe(checkedTree)
+    expect(notice).toBe(success)
+    expect(reusedChecks.mock.calls.flat().filter(Boolean)).toEqual([])
+  }
+  if (fails) expect(checksMerged).not.toHaveBeenCalled()
+  else expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-base-recheck-')
+})
+
+it('reports when GitHub confirms the merge before main shows it', async () => {
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const host = (args: string[]) => args.includes('PUT') ? Promise.resolve('{"merged":true}') : github(args)
+  const check = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
+  const reusedChecks = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', host, approved, undefined, { reusedChecks }))
+    .toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(reusedChecks).toHaveBeenLastCalledWith('Main could not be verified after this merge.')
+  expect(check).toHaveBeenCalledOnce()
+})
 
 it('runs a selected check only with a passing scheduled result for the actual main base', async () => {
   vi.stubEnv('PERKOS_AFFECTED_TESTS', 'enforce')
@@ -307,10 +386,7 @@ it('merges on a legacy computer and then on an updated computer sharing the same
   expect(merged).toBe(true)
   expect(checkHolders).toEqual([{ code: 'TASK-1', startedAt: expect.any(Number) }])
   expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
-  sh(repo, 'switch', 'main')
-  sh(repo, 'merge', '--no-ff', '-m', 'Merge first pull request', 'task')
-  sh(repo, 'push', 'origin', 'main')
-  base = sh(repo, 'rev-parse', 'HEAD')
+  base = sh(origin, 'rev-parse', 'main')
 
   const second = join(dir, 'second-computer')
   sh(dir, 'clone', origin, second)
@@ -445,26 +521,28 @@ it('merges a second task while the first task is still running merge checks', as
 })
 
 it('holds the merge turn for the check rerun when main moves during the initial checks', async () => {
-  const origin = join(dir, 'origin')
-  scratchPush(dir, origin)
-  const store = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
-  const stop = AbortSignal.timeout(20_000)
-  const checked: { base: string; holder: unknown }[] = []
+  const stop = new AbortController().signal
+  let holdingTurn = false
+  const checked: { base: string; holdingTurn: boolean }[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
-    checked.push({ base: sh(cwd, 'rev-parse', 'HEAD'), holder: await store.observe!(stop) })
+    checked.push({ base: sh(cwd, 'rev-parse', 'HEAD'), holdingTurn })
     if (checked.length === 1) advance('main-only.txt', 'main moved during checks\n')
     return { code: 0, signal: null, timedOut: false, output: '' }
   })
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     ...options, beforeTurn: vi.fn(),
-    runAttempt: (finish, validate) => withMergeTurn(store, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
+    runAttempt: (finish, validate) => withMergeTurn(undefined, stop, validate, vi.fn(), vi.fn(), finish, {
+      prepare: async () => ({ computer: 'Local', limitMs: 60_000 }),
+      acquired: () => { holdingTurn = true },
+      released: () => { holdingTurn = false },
+    }),
   })).toContain('Merged by PerkOS Runtime')
   expect(checked).toEqual([
-    { base: seedBase, holder: undefined },
-    { base, holder: { code: 'TASK-1', startedAt: expect.any(Number) } },
+    { base: seedBase, holdingTurn: false },
+    { base, holdingTurn: true },
   ])
-  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+  expect(holdingTurn).toBe(false)
 })
 
 it.each([false, true])('rechecks with the follower outside the turn when main moves (moves twice: %s)', async movesTwice => {
@@ -763,7 +841,11 @@ it('recovers its own lease when the server wrote the tag but the push reply was 
 it('merges through the local path when the server persistently rejects turn tag pushes', async () => {
   const origin = join(dir, 'origin')
   scratchPush(dir, origin)
-  writeFileSync(join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  writeFileSync(join(origin, 'hooks', 'pre-receive'), `#!/bin/sh
+while read -r old new ref; do
+  case "$ref" in refs/tags/perkos-merge-turn/*) exit 1 ;; esac
+done
+`, { mode: 0o755 })
   const store = gitMergeTurnStore('a/b', project.id)
   const take = vi.spyOn(store, 'take')
   const stop = AbortSignal.timeout(10_000)
@@ -895,6 +977,7 @@ it('measures build to merge reuse across five tasks on this computer', async () 
   const write = vi.fn()
   const log = { write } as never
   for (let index = 1; index <= 5; index++) {
+    sh(join(dir, 'origin'), 'update-ref', 'refs/heads/main', base)
     sh(repo, 'reset', '--hard', base)
     writeFileSync(join(repo, 'task.txt'), String(index))
     commit()
@@ -943,6 +1026,7 @@ it('reuses a clean npm checkout across fresh solo checks and installs again when
   })
   const writeLog = vi.fn()
   const merge = async () => {
+    sh(join(dir, 'origin'), 'update-ref', 'refs/heads/main', base)
     merged = false
     task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
     expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
@@ -959,6 +1043,7 @@ it('reuses a clean npm checkout across fresh solo checks and installs again when
     expect(writeLog.mock.calls.filter(([, event, entry]) => event === 'merge.phase' && entry.data.phase === 'cleanup')
       .map(([, , entry]) => entry.data.worktreeRetained)).toEqual([true, true])
     expect(writeLog.mock.calls.some(([, event, entry]) => event === 'check.finished' && entry.data.setupMode === 'warm')).toBe(true)
+    sh(join(dir, 'origin'), 'update-ref', 'refs/heads/main', base)
     advance('package-lock.json', lock + '\n')
     await merge()
     expect(installs).toEqual([paths[0], paths[0]])
@@ -1495,16 +1580,23 @@ it('a person approval is bound to the displayed head', async () => {
   expect(notice).toContain('The pull request changed after you looked at it')
   expect(merged).toBe(false)
 })
-it('a person approval runs the gates and merges on the selected computer', async () => {
+it.each(['no check', 'a check run', 'a legacy status'])('a person-approved merge reports GitHub check coverage when GitHub has %s', async coverage => {
   project.review = 'person'
   const personGithub = async (args: string[]) => {
-    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify({ check_runs: [] })
+    if (args.some(arg => arg.includes('/check-runs'))) return JSON.stringify(coverage === 'a check run'
+      ? { total_count: 1, check_runs: [{ name: 'Tests', conclusion: 'success' }] }
+      : { total_count: 0, check_runs: [] })
+    if (args.some(arg => arg.endsWith('/status'))) return JSON.stringify(coverage === 'a legacy status'
+      ? { total_count: 1, state: 'success', statuses: [{ context: 'Tests', state: 'success' }] }
+      : { total_count: 0, state: 'pending', statuses: [] })
     const value = JSON.parse(await github(args))
     if (args.some(arg => arg.endsWith('/pulls/1'))) value.mergeable = true
     return JSON.stringify(value)
   }
   task.approvedHead = head
-  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head)).toContain('Merged by')
+  const reusedChecks = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'merger', personGithub, approved, head, { reusedChecks })).toContain('Merged by')
+  expect(reusedChecks.mock.calls.flat().filter(Boolean)).toEqual(coverage === 'no check' ? ['GitHub reported no checks.'] : [])
   expect(merged).toBe(true)
 })
 it('person approval cannot bypass sensitive paths', async () => {
