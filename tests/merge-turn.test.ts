@@ -23,6 +23,11 @@ const waiting: Task = {
     reason: 'Waiting for the project merge turn (held by TASK-868).' },
   mergeTurnWait: { since, holder: 'TASK-868', holderSince: since - 60_000 },
 }
+const holder: Task = {
+  id: 'holder', projectId: project.id, name: 'Holding task', code: 'TASK-868', prompt: '', priority: 'Medium',
+  status: 'Review', dispatchState: 'awaiting_merge', createdAt: since, updatedAt: since,
+  mergeTurn: { startedAt: since - 60_000, expiresAt: since + 600_000, computer: 'Studio' },
+}
 
 it.each(['full', 'compact'])('updates elapsed time on the %s board and in the dialog without a board update', async density => {
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
@@ -34,7 +39,7 @@ it.each(['full', 'compact'])('updates elapsed time on the %s board and in the di
   const root = createRoot(node)
   try {
     await act(async () => root.render(createElement(ProjectBoard, {
-      project, tasks: [waiting], crews: [], agents: [], work: [], open: { version: 1, taskIds: [waiting.id] }, onEdit: () => {},
+      project, tasks: [waiting, holder], crews: [], agents: [], work: [], open: { version: 1, taskIds: [waiting.id] }, onEdit: () => {},
     })))
     if (density === 'compact') {
       await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="Compact view"]')!.click())
@@ -43,6 +48,8 @@ it.each(['full', 'compact'])('updates elapsed time on the %s board and in the di
     const dialog = node.querySelector('.task-dialog-actions [role="status"]')
     const before = 'Waiting for the project merge turn for 2m 52s (held by TASK-868 for 3m 52s).'
     expect(card?.textContent).toBe(before)
+    const holderLines = [...node.querySelectorAll('.board-card-live')].map(status => status.textContent)
+    expect(holderLines.filter(line => line?.startsWith('Merge turn held by TASK-868'))).toEqual([])
     expect(dialog?.textContent).toBe('PerkOS will merge this pull request. ' + before)
     await act(async () => vi.advanceTimersByTimeAsync(3_000))
     const after = 'Waiting for the project merge turn for 2m 55s (held by TASK-868 for 3m 55s).'
