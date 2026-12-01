@@ -226,6 +226,7 @@ describe('the board in the shared change log', () => {
 
     // The next start reads the board from the log, and writes nothing again.
     const again = await core()
+    expect(again.projects.publishedBoard('p1').tasks.map(task => task.id)).toEqual(['t1', 't2'])
     expect(again.projects.board('p1').map(task => task.name)).toEqual(['Draft the menu', 'Call the bakery'])
     expect(again.oplog.vector('project:p1')).toEqual(vector)
     await again.fiber.dispose()
