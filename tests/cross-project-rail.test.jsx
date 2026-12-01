@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RailProjects } from '../src/renderer/src/work/RailProjects'
 import { App } from '../src/renderer/src/App'
+import { useSparkyUnread } from '../src/renderer/src/work/useSparkyDesk'
+import { sparkyChatId } from '../src/shared/chats'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
@@ -23,7 +25,7 @@ const bots = orgs.map(({ id }) => ({ id: id + '-agent', orgId: id, name: id + ' 
 const work = tasks.map(({ id, projectId }, index) => ({
   taskId: id, projectId, agentId: bots[index].id, state: 'working', text: '', startedAt: 1,
 }))
-let host, root, api
+let host, root, api, emit
 
 beforeEach(async () => {
   vi.useFakeTimers()
@@ -31,6 +33,7 @@ beforeEach(async () => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
   const listeners = new Set()
+  emit = event => { for (const listener of listeners) listener(event) }
   api = {
     onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     nodes: { self: async () => ({ id: 'here', name: 'Workstation' }), list: async () => [] },
@@ -138,6 +141,23 @@ it.each([['2', 'Projects'], ['3', 'Agents'], ['4', 'Nodes']])('keeps shortcut %s
   expect(host.querySelector('.cross-project-view')).toBeNull()
 })
 
+it('coalesces Sparky unread refreshes after replies within the ten-second window', async () => {
+  const projectId = projects[0].id
+  const unread = api.projects.sparky.unread = vi.fn(async () => ({ [projectId]: 1 }))
+  function Probe() { return <output>{useSparkyUnread().unread[projectId]}</output> }
+  await act(async () => root.render(<Probe />))
+  expect(host.textContent).toBe('1')
+  unread.mockResolvedValue({ [projectId]: 2 })
+  await act(async () => {
+    for (let count = 0; count < 10; count++) emit({ type: 'turn/done', chatId: sparkyChatId(projectId) })
+    await vi.advanceTimersByTimeAsync(9_999)
+  })
+  expect(unread).toHaveBeenCalledOnce()
+  await act(async () => vi.advanceTimersByTimeAsync(1))
+  expect(unread).toHaveBeenCalledTimes(2)
+  expect(host.textContent).toBe('2')
+})
+
 const destination = '/target/PerkOS/Projects/owner/repo'
 const folderJob = { id: 'folder-job', destination, state: 'cloning', phase: 'Receiving objects', percent: 40 }
 const studio = { nodeId: 'studio', orgId: 'north', name: 'Studio', short: 'Studio', state: 'idle', folderProvisioning: true, offline: false }
@@ -147,7 +167,7 @@ const folderRail = (chip = studio, tasks = []) => <RailProjects projects={[{
 }]} tasks={tasks} openProjectId="north-project" nodes={[]} onAllProjects={vi.fn()} onBoard={vi.fn()}
   onOpenLocal={vi.fn()} onOpenRemote={vi.fn()} onAdopt={vi.fn()} />
 const button = label => [...host.querySelectorAll('button')].find(element => element.textContent.trim() === label)
-const pollFolderJob = () => act(async () => vi.advanceTimersByTimeAsync(1500))
+const pollFolderJob = () => act(async () => vi.advanceTimersByTimeAsync(10_000))
 
 it('previews and confirms a checkout on the target, then shows progress, cancellation and offline status', async () => {
   let status
@@ -172,7 +192,12 @@ it('previews and confirms a checkout on the target, then shows progress, cancell
   expect(host.querySelector('progress').value).toBe(40)
   await click(button('Cancel setup'))
   expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderCancel', ['north-project', 'folder-job'])
-  await pollFolderJob()
+  const reads = () => api.nodes.call.mock.calls.filter(([, method]) => method === 'projects.folderJob').length
+  expect(reads()).toBe(1)
+  await act(async () => vi.advanceTimersByTimeAsync(9_999))
+  expect(reads()).toBe(1)
+  await act(async () => vi.advanceTimersByTimeAsync(1))
+  expect(reads()).toBe(2)
   expect(host.textContent).toContain('Canceled')
   await render(true)
   expect(host.textContent).toContain('Offline · Last reported canceled')

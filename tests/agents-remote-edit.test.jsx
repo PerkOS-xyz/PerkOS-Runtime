@@ -37,7 +37,7 @@ it('edits a linked computer’s agent from Agents and updates its card when the 
     tasks: { work: empty },
     checks: { list: empty },
     chats: { live: empty, history: empty },
-    home: { summary: async () => ({ projects: [], agents: [] }) },
+    home: { summary: async () => ({ projects: [], agents: [], review: [] }) },
     folders: { info: async () => ({}) },
     brakes: { get: async () => ({ stopped: false }) },
     nodes: { self: async () => ({ id: 'local', name: 'This Mac' }), list: async () => [studio], call },

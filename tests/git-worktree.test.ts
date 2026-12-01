@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { gitDefaultComparisonBase, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { gitDefaultComparisonBase, prepareAgentWorkspace, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 import { fileBox } from '../src/main/core/file-box'
+import { WorkFolder } from '../src/main/core/work-folder'
 
 let seed: string
 let dir: string
@@ -54,12 +55,56 @@ describe('worktrees', () => {
   const taskOptions = () => ({ repoPath: repo, dataDir: data, projectId: 'p', taskId: 'a', shortId: '1', name: 'Work' })
   const legacy = () => join(data, 'worktrees', 'p', 'a')
   const current = () => join(dir, 'data-worktrees', 'p', 'a')
+  it('creates new checkouts on the selected disk and keeps earlier checkouts after a restart', async () => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    expect(existsSync(join(disk, 'tmp'))).toBe(true)
+    expect(existsSync(join(disk, 'cache'))).toBe(true)
+
+    const restarted = new WorkFolder(data)
+    const second = await worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })
+    expect(second.worktreePath).toBe(join(disk, 'data-worktrees', 'p', 'b'))
+    expect(await worktreeAdd({ ...options, workFolder: restarted, savedPath: first.worktreePath })).toEqual({ ...first, retained: true })
+
+    restarted.select(null)
+    expect(await worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2', savedPath: second.worktreePath }))
+      .toEqual({ ...second, retained: true })
+    renameSync(disk, disk + '-disconnected')
+    mkdirSync(disk)
+    await expect(worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })).rejects.toThrow('work folder is unavailable')
+    expect(existsSync(join(dir, 'data-worktrees', 'p', 'b'))).toBe(false)
+    expect(sh(repo, 'worktree', 'list')).toContain(second.worktreePath)
+  })
+
   const moveToLegacy = (path: string): string => {
     const target = legacy()
     mkdirSync(dirname(target), { recursive: true })
     sh(repo, 'worktree', 'move', path, target)
     return target
   }
+
+  it('moves a clean legacy checkout into the chosen work folder on restart, and puts agent workspaces there', async () => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const legacyPath = moveToLegacy(first.worktreePath)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const moved = await worktreeAdd({ ...options, workFolder, savedPath: legacyPath, restart: new AbortController().signal })
+    expect(moved).toEqual({ ...first, worktreePath: join(disk, 'data-worktrees', 'p', 'a'), retained: true, moved: true })
+    expect(existsSync(legacyPath)).toBe(false)
+    expect(prepareAgentWorkspace(data, 'scratch', workFolder)).toBe(join(disk, 'data-worktrees', '.runtime', 'scratch'))
+    expect(prepareAgentWorkspace(data, 'workspace')).toBe(join(disk, 'data-worktrees', '.runtime', 'workspace'))
+
+    renameSync(disk, disk + '-disconnected')
+    expect(prepareAgentWorkspace(data, 'access-checks', workFolder)).toBe(join(dir, 'data-worktrees', '.runtime', 'access-checks'))
+    expect(existsSync(disk)).toBe(false)
+  })
 
   it.each(['clean', 'dirty', 'legacy'])('reuses a %s retained checkout with its original base after main moves', async state => {
     const options = taskOptions()

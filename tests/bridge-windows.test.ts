@@ -133,6 +133,29 @@ it('drops undelivered state notices when the bridge disconnects', async () => {
   }
 })
 
+it('keeps batches a second apart under a continuous stream of local and linked writes', () => {
+  vi.useFakeTimers()
+  const { ctx, first } = setup(false)
+  const send = first.event.sender.send
+  try {
+    for (let second = 0; second < 3; second++) {
+      for (let tick = 0; tick < 10; tick++) {
+        ctx.emit('oplog/changed', 'project:p')
+        ctx.emit('plans/changed', 'p', undefined)
+        ctx.emit('coordination/changed', 'p', undefined, [])
+        ctx.emit('nodes/event', 'peer', { type: 'oplog', scope: 'project:p' })
+        ctx.emit('nodes/event', 'peer', { type: 'plan', projectId: 'p' })
+        ctx.emit('nodes/event', 'peer', { type: 'coordination', projectId: 'p', messages: [] })
+        expect(send).toHaveBeenCalledTimes(second * 6)
+        vi.advanceTimersByTime(100)
+      }
+      expect(send).toHaveBeenCalledTimes((second + 1) * 6)
+    }
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it.each([true, false])('checks log export senders and parents save dialogs with a window registry present: %s', async registered => {
   const { first, second } = setup(registered)
   const exportLogs = handlers.get('perkos:logs.export')!

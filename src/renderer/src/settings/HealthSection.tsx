@@ -141,7 +141,7 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
                 <li key={problem.id} data-over={problem.over}>
                   <b>{problem.text}</b>
                   {!problem.over && <span>{problem.fix}</span>}
-                  <small>{problem.over ? 'Has not come back' : 'Still happening'} · {when(problem.at)} · version {problem.version}{problem.times > 1 ? ` · told in ${problem.times} versions` : ''} · {problem.projects.join(', ')}</small>
+                  <small>{problem.over ? 'Has not come back' : 'Still happening'} · {when(problem.at)} · version {problem.version}{problem.times > 1 ? ` · told in ${problem.times} versions` : ''}{problem.projects.length > 0 && ` · ${problem.projects.join(', ')}`}</small>
                 </li>
               ))}
             </ul>

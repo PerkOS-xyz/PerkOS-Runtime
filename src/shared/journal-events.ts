@@ -180,6 +180,8 @@ export const journalEvents = {
   'scheduler.failed': ['phase', 'error'],
   'scheduler.held': ['readyHeld', 'held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'scheduler.released': ['heldMs', 'startedNow', 'held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
+  'scheduler.shared_hold': ['reason'],
+  'scheduler.shared_released': ['reason', 'heldMs'],
   'scheduler.slot_wait': ['limit', 'running', 'queued'],
   'size.declined': [],
   'size.measured': ['chars', 'lines', 'files', 'maxLines', 'maxChars', 'over'],

@@ -53,6 +53,7 @@ import type {} from './runtimes'
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { UPDATE_RESTORED } from './update-restore'
 import { isMainTestResult, MAIN_TEST_CALL, type MainTestResult } from './main-test-call'
+import { roomierWorkDisk } from './work-folder'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -864,6 +865,21 @@ export class Health extends Service {
         told.add(`${key}\0${version}`)
       }
     }
+    const storage = await this.ctx.get('work')?.workFolder?.status()
+    if (storage) {
+      const roomier = storage.available ? roomierWorkDisk(storage.disks, storage.path) : undefined
+      const diskProblem = (id: string, text: string, fix: string): void => {
+        problems.set(id, { id, nodeId: self.id, computer: self.name, text, fix, version: self.version ?? 'unknown',
+          at: now, times: 1, over: false, projects: [] })
+      }
+      if (!storage.available) {
+        diskProblem('work-folder-unavailable', 'This computer’s work folder is unavailable. New builds, reviews and merge checks are waiting.',
+          'Reconnect its disk or choose an available work folder in Computer settings.')
+      } else if (roomier) {
+        diskProblem('roomier-work-disk', `The internal disk is low on space. ${roomier.name} has ${(roomier.freeBytes / 1e9).toFixed(0)} GB free.`,
+          `Choose a work folder on ${roomier.name} in Computer settings.`)
+      }
+    }
     const housekeeping = readHousekeepingReport(this.config.dataDir)
     for (const computer of computers) {
       const disk = this.disks.get(computer.nodeId)
@@ -905,7 +921,7 @@ export class Health extends Service {
         if (path !== undefined && (await stat(path).catch(() => undefined))?.isDirectory()) local.add(path)
       }
     }
-    return { root: agentWorkRoot(data), data, insideData: local.size }
+    return { root: this.ctx.get('work')?.workFolder?.worktreeRoots[0] ?? agentWorkRoot(data), data, insideData: local.size }
   }
 
   /**

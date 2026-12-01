@@ -131,14 +131,18 @@ it('reads again while it is open, so a download started from the microphone show
     await show()
     expect(text()).toContain('Downloads the first time you use the microphone.')
     state.progress = 12
-    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_999) })
+    expect(api.status).toHaveBeenCalledOnce()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
     expect(text()).toContain('Downloading, 12%.')
     state.progress = undefined; state.installed = ['large']
-    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(400) })
     expect(text()).toContain('Ready.')
     const reads = api.status.mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_999) })
+    expect(api.status).toHaveBeenCalledTimes(reads)
     act(() => root.unmount()); root = createRoot(container)
-    await vi.advanceTimersByTimeAsync(6000)
+    await vi.advanceTimersByTimeAsync(10_000)
     // Closed: it stops asking.
     expect(api.status.mock.calls.length).toBe(reads)
   } finally { vi.useRealTimers() }

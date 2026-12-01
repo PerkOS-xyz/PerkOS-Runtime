@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { runInNewContext } from 'node:vm'
@@ -82,6 +82,29 @@ function questions(ctx: Context, projectId: string) {
   return ctx.coordinator.messages(projectId).filter(message => message.kind === 'question' && message.ok !== true)
 }
 
+it('suggests a roomier disk and reports a missing work folder without requiring a project', async () => {
+  const { ctx, dir } = await machine({ everyMs: 0 })
+  const disk = join(realpathSync(dir), 'HD')
+  mkdirSync(disk)
+  vi.spyOn(ctx.work.workFolder, 'disks').mockResolvedValue([
+    { path: '/', name: 'Internal disk', internal: true, freeBytes: 36e9, totalBytes: 460e9 },
+    { path: disk, name: 'HD', internal: false, freeBytes: 1.6e12, totalBytes: 2e12 },
+  ])
+  const problems = async () => (await ctx.health.report()).problems
+  expect(await problems()).toContainEqual(expect.objectContaining({
+    id: 'roomier-work-disk', nodeId: ctx.nodes.self().id, fix: 'Choose a work folder on HD in Computer settings.',
+  }))
+  ctx.work.setWorkFolder(disk)
+  expect(await problems()).toEqual([])
+
+  renameSync(disk, disk + '-unplugged')
+  expect(await problems()).toContainEqual(expect.objectContaining({
+    id: 'work-folder-unavailable', text: expect.stringContaining('New builds, reviews and merge checks are waiting'),
+  }))
+  renameSync(disk + '-unplugged', disk)
+  expect(await problems()).toEqual([])
+})
+
 it('shows the app’s disk share and the reason work is paused, even without projects', async () => {
   const { ctx } = await machine({ everyMs: 0 })
   const self = ctx.nodes.self()
@@ -148,6 +171,11 @@ it('reports the outside worktree root and warns while a legacy task folder exist
   expect((await ctx.health.report()).taskFolders).toEqual({ root, data, insideData: 1 })
   rmSync(legacy, { recursive: true })
   expect((await ctx.health.report()).taskFolders).toEqual({ root, data, insideData: 0 })
+  const disk = join(data, '..', `${basename(data)}-disk`)
+  mkdirSync(disk)
+  ctx.work.setWorkFolder(disk)
+  expect((await ctx.health.report()).taskFolders).toEqual({ root: join(realpathSync(disk), `${basename(data)}-worktrees`), data, insideData: 0 })
+  rmSync(disk, { recursive: true, force: true })
 })
 
 it('uses local journal samples to open, update and clear memory warnings on an idle project', async () => {

@@ -50,7 +50,7 @@ it('requires grants to build or delete and clears them when the device stops coo
   await access.enable()
   const pairing = await fetch(`${base}/pair`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code: access.pair().pairing?.code, name: 'Helper', scope: 'coordinate' }),
+    body: JSON.stringify({ code: access.pair().pairing?.code, name: 'Helper' }),
   })
   const { token } = await pairing.json() as { token: string }
   const ask = async (method: string, ...args: unknown[]) => {
@@ -72,6 +72,7 @@ it('requires grants to build or delete and clears them when the device stops coo
   }
   const device = access.status().devices[0]!
   const window = createApi(ctx, { ...transport, local: true, remote: access }).handlers
+  window['remote.setScope']!(device.id, 'coordinate')
   const project = makeProject()
   const task = ctx.projects.createTask({ projectId: project, name: 'Test task' }).id
   expect(device.removeProjects).toBeUndefined()

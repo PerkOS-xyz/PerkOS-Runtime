@@ -1,12 +1,17 @@
 // @vitest-environment jsdom
-import { act } from 'react'
+import { act, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
 
+const { cardRendered } = vi.hoisted(() => ({ cardRendered: vi.fn() }))
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({
   BoardMotion: ({ children }) => children,
-  BoardCardMotion: ({ children }) => <li>{children}</li>,
+  BoardCardMotion: ({ id, children }) => {
+    cardRendered(id)
+    return <li>{children}</li>
+  },
 }))
 
 const project = { id: 'desk', name: 'Desk', review: 'reviewer' }
@@ -61,6 +66,44 @@ it('preserves the default headings and drag behavior', async () => {
   expect(host.querySelector('.board-card').draggable).toBe(true)
   await drop('Review')
   expect(api.update).toHaveBeenCalledWith(task.id, { status: 'Review' })
+})
+
+it('redraws only the changed card when a board delta arrives', async () => {
+  const other = { ...task, id: 'other', name: 'Another request', createdAt: 1 }
+  const finished = { ...task, id: 'finished', status: 'Done', createdAt: 2 }
+  const boards = new BoardStore(async projectId => ({ type: 'tasks', projectId, revision: 1, tasks: [task, other, finished] }))
+  const subscribe = listener => boards.subscribe(project.id, listener)
+  const read = () => boards.get(project.id).tasks
+  function LiveBoard() {
+    return <ProjectBoard project={project} tasks={useSyncExternalStore(subscribe, read)} boards={boards}
+      crews={[]} agents={[]} work={[]} onEdit={() => {}} />
+  }
+  await boards.ensure(project.id)
+  await act(async () => root.render(<LiveBoard />))
+  cardRendered.mockClear()
+  await act(async () => boards.handle({
+    type: 'tasks/delta', version: 1, projectId: project.id, revision: 2, added: [], removed: [],
+    changed: [{ id: task.id, fields: { name: 'Changed request' }, unset: [] }],
+  }))
+  expect(host.textContent).toContain('Changed request')
+  expect(cardRendered.mock.calls).toEqual([[task.id]])
+})
+
+it('keeps build-wait reads ten seconds apart while cards change', async () => {
+  vi.useFakeTimers()
+  try {
+    api.buildWaits = vi.fn(async () => ({}))
+    const waiting = { ...task, ownerNode: 'builder' }
+    await render(project, [waiting])
+    expect(api.buildWaits).toHaveBeenCalledOnce()
+    await render(project, [{ ...waiting, dispatchState: 'queued' }])
+    await act(async () => vi.advanceTimersByTimeAsync(9_999))
+    expect(api.buildWaits).toHaveBeenCalledOnce()
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(api.buildWaits).toHaveBeenCalledTimes(2)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('shows the desk order and owners and opens the entry form without assignment or status changes', async () => {
