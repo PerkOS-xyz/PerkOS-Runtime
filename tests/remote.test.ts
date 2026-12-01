@@ -30,6 +30,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
+import { thumbprintOf } from '../src/main/core/node-key'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -1361,6 +1362,9 @@ describe('remote access', () => {
     const phone = (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
     expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toBe(LINK_FROM_OWNED)
     expect(names().filter(name => name === 'Mini')).toEqual([])
+    // Only one of the person's own computers may say an introduction was answered.
+    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${guest.token}`, 'nodes.ownedAnswered', ['mini-node'])).error).toBe(LINK_GUEST)
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`, 'nodes.ownedAnswered', ['mini-node'])).error).toBe(LINK_FROM_OWNED)
     const heard: unknown[] = []
     ctx.on('link/joined', event => heard.push(event))
     const journal = vi.spyOn(ctx.log, 'write')
@@ -1403,6 +1407,41 @@ describe('remote access', () => {
     remote.revoke(remote.status().devices.find(device => device.name === 'Mini')!.id)
     expect((await ask(address)).error).toContain(INTRODUCTION_WAITS)
     expect(remote.linkRequests()).toHaveLength(1)
+  })
+
+  it('takes as approved, on the first start, only the own computers whose links are in effect and whose keys it kept', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'perkos-seed-'))
+    const keyOf = () => {
+      const { kty, crv, x, y } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+      return { kty, crv, x, y }
+    }
+    const own = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const guest = { agents: ['a'], projects: ['p'], may: ['see state'], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const keys = Object.fromEntries(['owned', 'guest', 'ended', 'unconfirmed', 'introduced', 'outgoing', 'outgoingGuest', 'outgoingAccount'].map(name => [name, keyOf()]))
+    const device = (name: string, extra: Record<string, unknown>) => ({ id: `device-${name}`, name, nodeId: `node-${name}`, tokenHash: name, pairedAt: 1, key: keys[name], permission: own, ...extra })
+    writeJson(join(folder, 'devices.json'), [
+      device('owned', { lastSeenAt: 2 }),
+      device('guest', { permission: guest }),
+      device('ended', { permission: { ...own, endedAt: 1 } }),
+      device('unconfirmed', { account: { deviceId: 'account-device', checkedAt: 0 } }),
+      device('introduced', { introduced: true }),
+      { ...device('keyless', {}), key: undefined },
+    ])
+    writeJson(join(folder, 'nodes.json'), [
+      { id: 'node-outgoing', name: 'Outgoing', key: keys['outgoing'], permission: own },
+      { id: 'node-outgoingGuest', name: 'Guest', key: keys['outgoingGuest'], permission: guest },
+      // Made by the account, with a guest's permission: the account alone does not make it one of the person's own.
+      { id: 'node-outgoingAccount', name: 'Account', key: keys['outgoingAccount'], permission: guest, account: { deviceId: 'd', checkedAt: Date.now() } },
+    ])
+    const seeded = new RemoteAccess(ctx, { dataDir: folder, webRoot: join(folder, 'web'), port: await freePort() })
+    try {
+      const kept = readJson(join(folder, 'introductions.json'), {}) as Record<string, { nodeId: string; approved: boolean }>
+      expect(Object.values(kept).map(entry => entry.nodeId).sort()).toEqual(['node-outgoing', 'node-owned'])
+      expect(Object.keys(kept).sort()).toEqual([thumbprintOf(keys['outgoing']!), thumbprintOf(keys['owned']!)].sort())
+    } finally {
+      await seeded.dispose()
+      rmSync(folder, { recursive: true, force: true })
+    }
   })
 
   it('lets a computer introduced by another one in on the encrypted port only, from its first connection', async () => {

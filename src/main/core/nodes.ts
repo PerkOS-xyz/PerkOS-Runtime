@@ -77,6 +77,8 @@ export interface NodesConfig {
   link?: LinkOptions
   /** How often the links between the person's own computers are checked; 15 seconds unless a test says. */
   ownedCheckMs?: number
+  /** False: those links are checked only when asked, never by themselves. For tests that need one order of events. */
+  ownedChecks?: false
 }
 
 /** The port PerkOS Runtime serves other devices on. */
@@ -258,8 +260,11 @@ export type OwnedCall = (method: OwnedMethod, args: unknown[]) => Promise<unknow
 type OwnedOptions = { automatic?: true; certificate?: unknown; tlsPort?: number; probe?: true }
 /** How long the computers wait for a person before introducing a pair again, unless the person's answer comes first. */
 const INTRODUCTION_BACKOFF_MS = 600_000
-/** What an older computer answers a probe: it knows no probe, and it did not ask its person. */
-const OLDER_ACCEPT = 'That computer did not finish the link. Try again.'
+/**
+ * What a computer says in its `nodes.ownedPeers` report when it asks its person before linking a computer another one
+ * introduces. An older computer says nothing: it is never asked to let one in, and it is not asked before it dials.
+ */
+export const OWNED_INTRODUCTIONS = 1
 const pairOf = (left: string, right: string): string => [left, right].sort((a, b) => a.localeCompare(b)).join('/')
 type ComputerName = { id: string; name: string }
 type OwnedPair = { computers: [ComputerName, ComputerName]; unconfirmed?: true }
@@ -267,6 +272,7 @@ interface OwnedReport {
   peers: ComputerName[]
   urls: string[]
   port?: number
+  introductions?: number
 }
 type OwnedRequest = { type: typeof OWNED_REQUEST; id: string; method: OwnedMethod; args: unknown[] }
 
@@ -755,8 +761,12 @@ export class Nodes extends Service {
   }
 
   /** On startup and reconnect, check the pairs that can be introduced over this computer's own links. */
-  checkOwnedLinks(repair = false): void {
-    if (!this.ownedActive) return
+  /**
+   * @param repair - also introduce the missing pairs not tried yet.
+   * @param asked - someone asked for this check: it runs even when the checks do not run by themselves.
+   */
+  checkOwnedLinks(repair = false, asked = false): void {
+    if (!this.ownedActive || (this.config.ownedChecks === false && !asked)) return
     this.repairOwned ||= repair
     if (this.ownedRunning) {
       this.ownedAgain = true
@@ -773,7 +783,7 @@ export class Nodes extends Service {
         this.ownedRunning = false
         if (this.ownedAgain) {
           this.ownedAgain = false
-          this.checkOwnedLinks()
+          this.checkOwnedLinks(false, true)
         }
       })
     }, 400).unref()
@@ -830,7 +840,11 @@ export class Nodes extends Service {
     }
     const missingDirect = new Set(missing.flatMap(({ computers: [left, right] }) =>
       direct.has(left.id) && direct.has(right.id) ? [`${left.id}/${right.id}`] : []))
-    for (const id of this.waitingOwned) if (!missingDirect.has(id)) this.waitingOwned.delete(id)
+    for (const id of this.waitingOwned) {
+      if (missingDirect.has(id)) continue
+      this.waitingOwned.delete(id)
+      this.introductionWaits.delete(id)
+    }
     for (const { computers: [left, right] } of missing) {
       const pair = `${left.id}/${right.id}`
       if (!missingDirect.has(pair) || (!repair && !this.waitingOwned.has(pair))) continue
@@ -853,7 +867,8 @@ export class Nodes extends Service {
       for (const { joiner, host, dial, admit, addresses } of directions) {
         if (addresses.length === 0 || !this.ownedActive) continue
         try {
-          await this.makeOwnedLink(joiner, host, dial, admit, { addresses, account: a.byAccount || b.byAccount })
+          await this.makeOwnedLink(joiner, host, dial, admit, { addresses, account: a.byAccount || b.byAccount,
+            reports: { joiner: joiner === a ? reportA : reportB, host: host === a ? reportA : reportB } })
           this.waitingOwned.delete(pair)
           this.introductionWaits.delete(pair)
           break
@@ -861,6 +876,7 @@ export class Nodes extends Service {
           // Declined at either computer: the pair is not introduced again until a repair asks once more.
           if (error instanceof IntroductionDeclined) {
             this.waitingOwned.delete(pair)
+            this.introductionWaits.delete(pair)
             break
           }
           // The other direction still runs: it asks the other computer's person, so both can answer at once.
@@ -897,7 +913,7 @@ export class Nodes extends Service {
     if (method === 'nodes.ownedPeers') {
       if (args[0] === true) return (await this.ctx.get('account')?.linking(true))?.certificate
       return { peers: this.ownedPeers().map(({ id, name }) => ({ id, name })),
-        urls: listener?.urls() ?? [], port: listener?.port() }
+        urls: listener?.urls() ?? [], port: listener?.port(), introductions: OWNED_INTRODUCTIONS }
     }
     if (method === 'nodes.dropOwned') return listener?.drop(args[0], args[1])
     if (method === 'nodes.ownedAnswered') {
@@ -1140,7 +1156,7 @@ export class Nodes extends Service {
   }
 
   private async makeOwnedLink(joiner: OwnedPeer, host: OwnedPeer, joinerCall: OwnedCall, hostCall: OwnedCall,
-    automatic?: { addresses: string[]; account: boolean }): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
+    automatic?: { addresses: string[]; account: boolean; reports: { joiner: OwnedReport; host: OwnedReport } }): Promise<{ computers: Array<{ id: string; name: string }>; permission: LinkPermission }> {
     const pair = [joiner.id, host.id].sort().join('/')
     if (this.pairingOwned.has(pair)) throw new Error('These computers are already being linked.')
     this.pairingOwned.add(pair)
@@ -1150,12 +1166,19 @@ export class Nodes extends Service {
       if (automatic?.account === true && (typeof joinerCertificate !== 'string' || typeof hostCertificate !== 'string')) {
         throw new Error('Both computers must still belong to the same PerkOS Cloud account.')
       }
-      // The joiner's person answers first: the host lets nothing in that the joiner would then refuse.
-      await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, { id: host.id, name: host.name }, host.key, null, null, { probe: true }])
-        .catch((error: unknown) => {
-          // An older joiner knows no probe and asks no one: the host's person still decides.
-          if (reasonOf(error) !== OLDER_ACCEPT) throw introductionError(error)
-        })
+      // What each says it does; the manual path asks now. A computer that cannot answer is not linked this way.
+      const reports = automatic?.reports ?? {
+        joiner: await joinerCall('nodes.ownedPeers', []) as OwnedReport | undefined,
+        host: await hostCall('nodes.ownedPeers', []) as OwnedReport | undefined,
+      }
+      // An older host would let the joiner in without asking its person.
+      if (reports.host?.introductions !== OWNED_INTRODUCTIONS) throw new Error(`Update ${host.name}, then link again.`)
+      // The joiner's person answers first: the host lets nothing in that the joiner would then refuse. An older joiner
+      // asks no one before it dials; the host's person still decides.
+      if (reports.joiner?.introductions === OWNED_INTRODUCTIONS) {
+        await joinerCall('nodes.acceptOwned', [automatic?.addresses ?? host.url, { id: host.id, name: host.name }, host.key, null, null, { probe: true }])
+          .catch((error: unknown) => { throw introductionError(error) })
+      }
       const hostOptions = automatic === undefined ? [] : [{ automatic: true, certificate: joinerCertificate }]
       const granted = await hostCall('nodes.grantOwned', [joiner.id, joiner.name, joiner.key, ...hostOptions])
         .catch((error: unknown) => { throw introductionError(error) }) as

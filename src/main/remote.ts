@@ -1123,12 +1123,15 @@ export class RemoteAccess {
       const jwk = publicJwk(key)
       if (typeof nodeId === 'string' && jwk !== undefined) approved[thumbprintOf(jwk)] = { nodeId, approved: true, at, askedBy: '' }
     }
+    // Only a link with every action of "One of my computers", still in effect and confirmed: a guest, an ended
+    // permission, an account link not confirmed lately, or a grant that never connected is asked about.
     for (const device of this.devices()) {
-      if (device.nodeId !== undefined && device.permission?.endedAt === undefined && ownComputerLink(device.permission, device.account !== undefined)) keep(device.nodeId, device.key)
+      if (this.ownedDevice(device) && (device.permission === undefined || permissionEnd(device.permission) === undefined)
+        && !(device.introduced === true && device.lastSeenAt === undefined)) keep(device.nodeId, device.key)
     }
-    const outgoing = readJson(join(dataDir, 'nodes.json'), []) as Array<{ id?: unknown; key?: unknown; permission?: LinkPermission; account?: unknown; permissionEnded?: unknown }>
+    const outgoing = readJson(join(dataDir, 'nodes.json'), []) as Array<{ id?: unknown; key?: unknown; permission?: LinkPermission; permissionEnded?: unknown }>
     for (const node of Array.isArray(outgoing) ? outgoing : []) {
-      if (node.permissionEnded == null && ownComputerLink(node.permission, node.account !== undefined)) keep(node.id, node.key)
+      if (node.permissionEnded == null && ownComputerLink(node.permission)) keep(node.id, node.key)
     }
     writeJson(this.introductionsFile, approved)
   }
@@ -1170,8 +1173,9 @@ export class RemoteAccess {
     const here = sayable(this.ctx.get('nodes')?.self().name ?? '') || 'the other computer'
     const name = sayable(cleanComputerName(newcomer.name)) || 'that computer'
     if (decided?.nodeId === newcomer.id) throw new IntroductionDeclined(`${INTRODUCTION_DECLINED} ${name} on ${here}. Link it with an invitation instead.`)
+    // A full queue is a wait too: the computer that asked tries again later.
     if (this.invitations.introduce(from, { nodeId: newcomer.id, name: newcomer.name, key: newcomer.key }, permission, address) === undefined) {
-      throw new Error('That computer has too many link requests.')
+      throw new IntroductionWaits(`${INTRODUCTION_WAITS} ${name} on ${here}. That computer has too many link requests.`)
     }
     throw new IntroductionWaits(`${INTRODUCTION_WAITS} ${name} on ${here}, in Settings, Devices.`)
   }
@@ -1270,8 +1274,9 @@ export class RemoteAccess {
     if ((device.introduced === true || grant !== undefined) && grant !== device.id) return false
     if (!ownComputerLink(device.permission)) return false
     this.freshOwned.delete(device.id)
-    // Taken back before it connected: the person's answer about it still stands.
-    this.revoke(device.id, true)
+    // Taken back before it ever connected: no end notice to keep, since its token was never used, and the person's
+    // answer about it still stands.
+    this.removeDevice(device.id, undefined, true)
     return true
   }
 
