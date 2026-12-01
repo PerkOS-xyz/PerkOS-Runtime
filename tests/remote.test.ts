@@ -1396,9 +1396,13 @@ describe('remote access', () => {
     } })
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', 'another-grant'])).result).toBe(false)
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', added?.id])).result).toBe(true)
-    // Approved once: the pair links again by itself, with no new request.
+    // Taken back before it connected, the answer stands: the pair links again by itself, with no new request.
     expect((await ask(address)).error).toBeUndefined()
     expect(remote.linkRequests()).toEqual([])
+    // Revoked by the person, it does not: letting it in again asks again.
+    remote.revoke(remote.status().devices.find(device => device.name === 'Mini')!.id)
+    expect((await ask(address)).error).toContain(INTRODUCTION_WAITS)
+    expect(remote.linkRequests()).toHaveLength(1)
   })
 
   it('lets a computer introduced by another one in on the encrypted port only, from its first connection', async () => {

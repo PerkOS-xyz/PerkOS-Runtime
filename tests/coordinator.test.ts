@@ -18,7 +18,7 @@ import { Chats } from '../src/main/core/chats'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
 import { fileBox } from '../src/main/core/file-box'
 import { LINK_GUEST, LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
-
+import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Plans } from '../src/main/core/plan'
@@ -1422,7 +1422,7 @@ describe('linking two owned computers', () => {
     const studioId = studio.ctx.nodes.self().id
     const miniId = mini.ctx.nodes.self().id
     // The coordinator cannot approve: each computer's window does, once.
-    await expect(callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId })).rejects.toThrow()
+    await expect(callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId })).rejects.toThrow(INTRODUCTION_WAITS)
     const linked = await linkOnceApproved(() => callTool(coordinatorTools(laptop.ctx, true), 'link_computers', { computer: miniId, other: studioId }),
       studio.remote!, mini.remote!) as { permission: { until?: number; taskLimit?: number; givenBy: string } }
     const askedBy = { id: laptop.ctx.nodes.self().id, name: expect.any(String) }

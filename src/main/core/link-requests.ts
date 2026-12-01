@@ -6,16 +6,36 @@ import { answerExchange, type LinkChannel, sameSecret } from './link-exchange'
 import { type NodeKey, thumbprintOf } from './node-key'
 
 const TTL = 600_000
+/** The most introductions waiting at once, apart from the invitations' requests. */
+const INTRODUCTIONS = 8
 /** What a linked computer is told while the person at this one has not answered its introduction. */
 export const INTRODUCTION_WAITS = 'Waiting for the person to approve linking to'
+/** What a linked computer is told once the person at this one declined its introduction. */
+export const INTRODUCTION_DECLINED = 'The person declined linking to'
+/** The person at the computer asked has not answered yet: the pair waits for them. */
+export class IntroductionWaits extends Error {}
+/** The person at the computer asked declined: the pair is not linked this way. */
+export class IntroductionDeclined extends Error {}
+
+/**
+ * The answer an error stands for, when another computer said it across the link with its words alone.
+ * @param error - what a call to another computer threw.
+ * @returns an `IntroductionWaits` or `IntroductionDeclined`, or the error itself.
+ */
+export function introductionError(error: unknown): unknown {
+  const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof IntroductionWaits || error instanceof IntroductionDeclined) return error
+  if (message.startsWith(INTRODUCTION_WAITS)) return new IntroductionWaits(message)
+  if (message.startsWith(INTRODUCTION_DECLINED)) return new IntroductionDeclined(message)
+  return error
+}
 const TRIES = 5
 const code = (): string => String(randomInt(1_000_000)).padStart(6, '0')
 type LinkDecision = 'approved' | 'denied' | 'wrong-check' | 'unavailable'
 type LinkStep = 'invited' | 'requested' | 'wrong_code' | 'approved' | 'denied' | 'expired' | 'cancelled'
 type Exchange = ReturnType<typeof answerExchange>
 type Request = Omit<LinkRequest, 'network'> & { key: PublicJwk }
-/** A request with no channel came from one of the person's own computers, introducing a third: it has no code. */
-type Pending = { request: Request; channel?: LinkChannel; accountId?: string; tls: boolean }
+type Pending = { request: Request; channel: LinkChannel; accountId?: string; tls: boolean }
 type Decision = { poll: string; expiresAt: number; tls: boolean; grant?: { deviceId: string; sealed: string } }
 
 /**
@@ -47,6 +67,11 @@ export class LinkRequests {
   private wrong: number[] = []
   private readonly exchanges = new Map<string, { exchange: Exchange; invitation: string; expiresAt: number }>()
   private readonly pending = new Map<string, Pending>()
+  /**
+   * Requests from the person's own computers to link this one with a third, by id: one per computer asked about. They
+   * stay open until the person answers, so a computer is asked about, and noticed, once.
+   */
+  private readonly introductions = new Map<string, Request>()
   private readonly decisions = new Map<string, Decision>()
 
   constructor(private readonly journal: (step: LinkStep, id: string, fingerprint: string, request?: Request) => void) {}
@@ -110,7 +135,7 @@ export class LinkRequests {
     if (path.endsWith('/status')) {
       const pending = this.pending.get(id)
       const decision = this.decisions.get(id)
-      const poll = pending?.channel?.poll ?? decision?.poll
+      const poll = pending?.channel.poll ?? decision?.poll
       if (poll === undefined || !sameSecret(poll, sent.poll)) return [410, { error: 'That link request expired.' }]
       if (!tls && (pending?.tls === true || decision?.tls === true)) return [403, { error: 'Use the encrypted link port.' }]
       if (pending !== undefined && sent.cancel === true) this.decide(id)
@@ -170,46 +195,52 @@ export class LinkRequests {
    * @param newcomer - the computer it wants linked with this one.
    * @param permission - what the link would allow.
    * @param address - the address this computer would dial, or empty when the newcomer dials this one.
-   * @returns the waiting request, the same one while it waits, or undefined when too many wait.
+   * @returns the waiting request, the same one while it waits (it does not run out), or undefined when too many wait.
    */
   introduce(by: { id: string; name: string }, newcomer: { nodeId: string; name: string; key: PublicJwk },
     permission: LinkPermission, address = ''): Request | undefined {
-    this.expire()
     const thumbprint = thumbprintOf(newcomer.key)
-    const waiting = [...this.pending.values()].find(pending => pending.channel === undefined && thumbprintOf(pending.request.key) === thumbprint)
-    if (waiting !== undefined) return structuredClone(waiting.request)
-    if (this.pending.size >= 3) return undefined
+    const waiting = [...this.introductions.values()].find(request => thumbprintOf(request.key) === thumbprint)
+    if (waiting !== undefined) return structuredClone(waiting)
+    if (this.introductions.size >= INTRODUCTIONS) return undefined
     const id = randomUUID()
     const requestedAt = Date.now()
     const request: Request = { id, nodeId: newcomer.nodeId, name: cleanComputerName(newcomer.name) || 'A computer', system: '', version: '',
-      requestedAt, expiresAt: requestedAt + TTL, address, fingerprint: nodeFingerprint(newcomer.key), key: newcomer.key, permission,
+      requestedAt, expiresAt: Number.MAX_SAFE_INTEGER, address, fingerprint: nodeFingerprint(newcomer.key), key: newcomer.key, permission,
       permissionSource: 'introduction', introducedBy: { id: by.id, name: cleanComputerName(by.name) || 'A linked computer' } }
-    this.pending.set(id, { request, tls: true })
+    this.introductions.set(id, request)
     this.journal('requested', id, request.fingerprint, request)
     return structuredClone(request)
   }
 
-  get count(): number { return this.pending.size }
+  get count(): number { return this.pending.size + this.introductions.size }
 
   list(): Request[] {
     this.expire()
-    return Array.from(this.pending.values(), ({ request }) => structuredClone(request))
+    return [...Array.from(this.pending.values(), ({ request }) => structuredClone(request)),
+      ...Array.from(this.introductions.values(), request => structuredClone(request))]
   }
 
   decide(id: string, check?: string, admit?: (request: Request, accountId: string | undefined, tls: boolean) => { deviceId: string } | undefined): LinkDecision {
     this.expire()
+    const introduced = this.introductions.get(id)
+    if (introduced !== undefined) {
+      // No check number: the person at this window approves the computer its card names.
+      const approved = admit?.(introduced, undefined, true) !== undefined
+      this.introductions.delete(id)
+      this.journal(approved ? 'approved' : 'denied', id, introduced.fingerprint, introduced)
+      return approved ? 'approved' : 'denied'
+    }
     const pending = this.pending.get(id)
     if (pending === undefined) return 'unavailable'
     const { request, channel, accountId, tls } = pending
-    // An introduction has no check number: the person at this window approves the computer its card names.
-    const matches = channel === undefined ? request.introducedBy !== undefined : sameSecret(channel.check, check)
+    const matches = sameSecret(channel.check, check)
     const admitted = matches ? admit?.(request, accountId, tls) : undefined
-    const grant = admitted === undefined || channel === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
+    const grant = admitted === undefined ? undefined : { deviceId: admitted.deviceId, sealed: channel.seal('grant', admitted) }
     this.pending.delete(id)
-    if (channel !== undefined) this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant, tls })
-    const approved = channel === undefined ? admitted !== undefined : grant !== undefined
-    this.journal(approved ? 'approved' : 'denied', id, request.fingerprint, request)
-    if (approved) return 'approved'
+    this.decisions.set(id, { poll: channel.poll, expiresAt: request.expiresAt, grant, tls })
+    this.journal(grant === undefined ? 'denied' : 'approved', id, request.fingerprint, request)
+    if (grant !== undefined) return 'approved'
     return admit !== undefined && !matches ? 'wrong-check' : 'denied'
   }
 

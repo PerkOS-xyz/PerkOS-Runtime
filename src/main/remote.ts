@@ -33,7 +33,7 @@ import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
-import { INTRODUCTION_WAITS, LinkRequests, linkNetwork, nearby } from './core/link-requests'
+import { INTRODUCTION_DECLINED, INTRODUCTION_WAITS, IntroductionDeclined, IntroductionWaits, LinkRequests, linkNetwork, nearby } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
@@ -378,11 +378,13 @@ export class RemoteAccess {
         return this.admitOwned(id, args[1], args[2], { accountId }, from)
       },
       introduce: (from, newcomer, permission, address) => this.introduction(from, newcomer, permission, address),
+      forget: key => this.forgetIntroduction(key),
       drop: (id, grant) => this.dropOwned(id, grant),
     })
     this.settingsFile = join(options.dataDir, 'remote.json')
     this.devicesFile = join(options.dataDir, 'devices.json')
     this.introductionsFile = join(options.dataDir, 'introductions.json')
+    if (!existsSync(this.introductionsFile)) this.seedIntroductions(options.dataDir)
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
     this.replayFile = join(options.dataDir, 'remote-events.json')
     this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
@@ -1082,6 +1084,7 @@ export class RemoteAccess {
       // An introduction lets nothing in now: it is kept, and the computer that asked links the pair by itself.
       if (request.introducedBy !== undefined) {
         this.keepIntroduction(request, true)
+        this.ctx.get('nodes')?.introductionAnswered(request.introducedBy.id, request.nodeId)
         return { deviceId: request.nodeId }
       }
       if (accountId !== undefined && this.ctx.get('account')?.get() === undefined) return undefined
@@ -1102,8 +1105,42 @@ export class RemoteAccess {
   denyLink(id: string): boolean {
     const request = this.invitations.list().find(each => each.id === id)
     const denied = this.invitations.decide(id) === 'denied'
-    if (denied && request?.introducedBy !== undefined) this.keepIntroduction(request, false)
+    if (denied && request?.introducedBy !== undefined) {
+      this.keepIntroduction(request, false)
+      this.ctx.get('nodes')?.introductionAnswered(request.introducedBy.id, request.nodeId)
+    }
     return denied
+  }
+
+  /**
+   * On the first start with introductions, the person's own computers already linked here count as approved: they
+   * were approved when they were linked. Only a link whose key this computer saved counts.
+   */
+  private seedIntroductions(dataDir: string): void {
+    const approved: ReturnType<RemoteAccess['introductions']> = {}
+    const at = Date.now()
+    const keep = (nodeId: unknown, key: unknown): void => {
+      const jwk = publicJwk(key)
+      if (typeof nodeId === 'string' && jwk !== undefined) approved[thumbprintOf(jwk)] = { nodeId, approved: true, at, askedBy: '' }
+    }
+    for (const device of this.devices()) {
+      if (device.nodeId !== undefined && device.permission?.endedAt === undefined && ownComputerLink(device.permission, device.account !== undefined)) keep(device.nodeId, device.key)
+    }
+    const outgoing = readJson(join(dataDir, 'nodes.json'), []) as Array<{ id?: unknown; key?: unknown; permission?: LinkPermission; account?: unknown; permissionEnded?: unknown }>
+    for (const node of Array.isArray(outgoing) ? outgoing : []) {
+      if (node.permissionEnded == null && ownComputerLink(node.permission, node.account !== undefined)) keep(node.id, node.key)
+    }
+    writeJson(this.introductionsFile, approved)
+  }
+
+  /** A link to that computer ended here: linking it again for another computer asks the person again. */
+  private forgetIntroduction(key: PublicJwk | undefined): void {
+    if (key === undefined) return
+    const kept = this.introductions()
+    const thumbprint = thumbprintOf(key)
+    if (!(thumbprint in kept)) return
+    delete kept[thumbprint]
+    writeJson(this.introductionsFile, kept)
   }
 
   /** The person's answers here about computers another of their computers introduced, by key thumbprint. */
@@ -1132,11 +1169,11 @@ export class RemoteAccess {
     if (decided?.nodeId === newcomer.id && decided.approved) return
     const here = sayable(this.ctx.get('nodes')?.self().name ?? '') || 'the other computer'
     const name = sayable(cleanComputerName(newcomer.name)) || 'that computer'
-    if (decided?.nodeId === newcomer.id) throw new Error(`The person at ${here} declined linking to ${name}. Link it with an invitation instead.`)
+    if (decided?.nodeId === newcomer.id) throw new IntroductionDeclined(`${INTRODUCTION_DECLINED} ${name} on ${here}. Link it with an invitation instead.`)
     if (this.invitations.introduce(from, { nodeId: newcomer.id, name: newcomer.name, key: newcomer.key }, permission, address) === undefined) {
       throw new Error('That computer has too many link requests.')
     }
-    throw new Error(`${INTRODUCTION_WAITS} ${name} on ${here}, in Settings, Devices.`)
+    throw new IntroductionWaits(`${INTRODUCTION_WAITS} ${name} on ${here}, in Settings, Devices.`)
   }
 
   pairAgent(permission: unknown, projectId?: unknown): AgentPairing {
@@ -1167,14 +1204,14 @@ export class RemoteAccess {
   }
 
   /** Unpair a device and close its connection. */
-  revoke(deviceId: string): RemoteStatus {
+  revoke(deviceId: string, keepIntroduction = false): RemoteStatus {
     const device = this.devices().find(each => each.id === deviceId)
     const nodes = this.ctx.get('nodes')
     if (device?.nodeId !== undefined && nodes?.key !== undefined) {
       const note = this.linkEnds.keep(nodes.key, { from: nodes.self().id, to: device.nodeId, grant: grantId(device.tokenHash) })
-      return this.removeDevice(deviceId, note.proof)
+      return this.removeDevice(deviceId, note.proof, keepIntroduction)
     }
-    return this.removeDevice(deviceId)
+    return this.removeDevice(deviceId, undefined, keepIntroduction)
   }
 
   /**
@@ -1233,11 +1270,16 @@ export class RemoteAccess {
     if ((device.introduced === true || grant !== undefined) && grant !== device.id) return false
     if (!ownComputerLink(device.permission)) return false
     this.freshOwned.delete(device.id)
-    this.revoke(device.id)
+    // Taken back before it connected: the person's answer about it still stands.
+    this.revoke(device.id, true)
     return true
   }
 
-  private removeDevice(deviceId: string, ended?: string): RemoteStatus {
+  /**
+   * @param keepIntroduction - keep the person's answer about that computer, as when a grant that never connected is
+   *   taken back. Otherwise linking it again for another computer asks the person again.
+   */
+  private removeDevice(deviceId: string, ended?: string, keepIntroduction = false): RemoteStatus {
     this.freshOwned.delete(deviceId)
     this.ownedJoins.delete(deviceId)
     this.agentCalls.delete(deviceId)
@@ -1246,6 +1288,7 @@ export class RemoteAccess {
     const removed = devices.find(device => device.id === deviceId)
     const grant = removed?.permission
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
+    if (!keepIntroduction && removed?.nodeId !== undefined) this.forgetIntroduction(removed.key)
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
     if (removed?.mcp === true) {
