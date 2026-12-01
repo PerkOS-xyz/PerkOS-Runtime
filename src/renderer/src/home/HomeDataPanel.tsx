@@ -2,7 +2,7 @@ import { type CSSProperties, useId, useState } from 'react'
 import type { HomeSummary, HomeWorkload, ProjectProgress } from '../../../shared/contract'
 import { duration } from '../../../shared/recap'
 import { builderAllowance } from '../builder-allowance'
-import { builderHoldLine } from '../nodes/builderHoldLine'
+import { builderHoldLine } from '../../../shared/builderHoldLine'
 
 type Waiting = HomeSummary['review'][number]
 type Computer = HomeWorkload['computers'][number]

@@ -28,7 +28,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { contextSize } from '../src/main/core/context-budget'
 import { AutoUpdate } from '../src/main/core/auto-update'
-import { cannotRunCommands } from '../src/shared/command-status'
+import { cannotRunCommands, COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
 import { needsYou } from '../src/shared/needs-you'
@@ -1406,7 +1406,7 @@ it('ignores an Ask first refusal while recording a denial of an allowed Bash com
   } finally { await ctx.fiber.dispose() }
 })
 
-it('keeps the agent out of builds across projects and manual starts until a command runs', async () => {
+it('keeps the agent out of manual starts in the project that refused a command until a command runs', async () => {
   const ctx = await core()
   try {
     const { scout, task } = setup(ctx)
@@ -1415,7 +1415,7 @@ it('keeps the agent out of builds across projects and manual starts until a comm
     const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Build elsewhere', ownerNode: ctx.nodes.self().id })
     ctx.bots.observeCommand(scout, 'denied', item.projectId)
     ctx.bots.update(scout, { name: 'Scout edited' })
-    await expect(ctx.work.pickAgent(elsewhere.id)).rejects.toThrow('No agent on this computer can build it')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(scout)
     ctx.work.start(item.id, { kind: 'person' })
     await until(() => ctx.projects.task(item.id)?.dispatchState === 'failed')
     expect(cannotRunCommands(ctx.bots.get(scout))).toBe(true)
@@ -1446,6 +1446,7 @@ it('keeps the normal build path for runtimes without both command outcomes', asy
 
 it.each([[true, true], [true, false], [false, true]])('handles a marked backlog assignment (replacement: %s, auto-run: %s)', async (hasReplacement, autoRun) => {
   const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
   try {
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Scheduler)
@@ -1453,19 +1454,96 @@ it.each([[true, true], [true, false], [false, true]])('handles a marked backlog 
     const queued = task('Already waiting')
     const replacement = hasReplacement ? ctx.bots.create({ name: 'Ready', role: 'builder', runtime: 'fake', model: '', instructions: '' }) : undefined
     if (replacement) ctx.bots.observeCommand(replacement.id, 'ran')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
     ctx.bots.observeCommand(scout, 'denied', queued.projectId)
     ctx.projects.setAutoRun(queued.projectId, autoRun)
     await ctx.scheduler.look()
     await until(() => {
       const current = ctx.projects.task(queued.id)
-      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.dispatchState === 'failed'
+      return replacement ? current?.agentId === replacement.id && current.status === (autoRun ? 'Review' : 'Backlog') : current?.waitNotice?.includes('Permission to run commands was denied.') === true
     })
     await ctx.scheduler.look()
     const { entries } = await ctx.log.query({ eventPrefix: 'repair.build_commands_' })
-    expect(entries.map(entry => entry.event)).toEqual([replacement ? 'repair.build_commands_moved' : 'repair.build_commands_asked'])
+    expect(entries.map(entry => entry.event)).toEqual(replacement ? ['repair.build_commands_moved'] : [])
     expect(ctx.projects.task(queued.id)?.agentId).toBe(replacement?.id ?? scout)
-    if (!replacement) expect(ctx.projects.task(queued.id)?.commandBlockId).toBeDefined()
+    if (!replacement) {
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(retry).toHaveBeenCalledTimes(1)
+      vi.setSystemTime(Date.now() + 1_000)
+      ctx.bots.observeCommand(scout, 'denied', queued.projectId)
+      await ctx.scheduler.look()
+      await ctx.scheduler.look()
+      expect(retry).toHaveBeenCalledTimes(2)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('looks for a replacement once per failed access check in an auto-run project', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Scheduler)
+    const { scout, task } = setup(ctx)
+    const queued = task('Waits for a builder')
+    ctx.bots.saveAccessCheck(scout, { at: Date.now(), folderReady: true, projectId: queued.projectId,
+      passed: { read: true, edit: false, run: true, commit: true, github: true } })
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.projects.setAutoRun(queued.projectId, true)
+    await ctx.scheduler.look()
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', agentId: scout })
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each([['sparky', false], ['person', false], ['sparky', true]] as const)('handles a queued start by %s when its builder refuses commands (bound: %s)', async (kind, bound) => {
+  const ctx = await core()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await ctx.plugin(Scheduler)
+    const queued = bound ? (() => {
+      const { task } = planningTask(ctx)
+      const running = { state: 'running' as const, attemptId: 'plan', revision: ctx.projects.planningRevision(task), request: task.prompt }
+      ctx.projects.recordTaskPlanning(task.id, undefined, running)
+      return ctx.projects.recordTaskPlanning(task.id, running, { ...running, state: 'accepted', brief })
+    })() : setup(ctx).task('Already queued')
+    const record = vi.spyOn(ctx.projects, 'recordBuild')
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.work.setBuilderLimit(0)
+    ctx.projects.setAutoRun(queued.projectId, true)
+    ctx.work.start(queued.id, { kind })
+    const current = ctx.projects.task(queued.id)!
+    expect(current.dispatchState).toBe('queued')
+    const builder = ctx.bots.get(current.agentId!)!
+    const refusedAt = Date.now()
+    ctx.bots.observeCommand(builder.id, 'denied', queued.projectId)
+    await until(() => ctx.projects.task(queued.id)?.status === 'Backlog'
+      && ctx.projects.task(queued.id)?.dispatchState !== 'command_retry')
+    expect(record).toHaveBeenCalledWith(queued.id, expect.objectContaining({ dispatchState: 'command_retry' }), expect.anything())
+
+    ctx.work.setBuilderLimit(1)
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    if (kind === 'sparky') {
+      expect(ctx.projects.task(queued.id)).toMatchObject({
+        status: 'Backlog', waitNotice: expect.stringContaining(`${builder.name}: Permission to run commands was denied.`),
+      })
+      expect(ctx.projects.task(queued.id)?.dispatchState).toBeUndefined()
+      expect(ctx.projects.task(queued.id)?.error).toBeUndefined()
+    }
+    vi.setSystemTime(refusedAt + COMMAND_REFUSAL_MS)
+    await ctx.scheduler.look()
+    if (kind === 'sparky') {
+      await until(() => ctx.projects.task(queued.id)?.status === 'Review')
+    } else {
+      expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', dispatchState: 'failed', error: 'Scout cannot run commands.' })
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
 })
 
 it('keeps tasks with a branch, pull request, review history, or a pin out of remote command retries', async () => {
@@ -2328,6 +2406,21 @@ it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt o
     readDiff.mockRestore()
     fetchOllama.mockRestore()
   }
+})
+
+it('tells reviewers that untouched tests passing alone are no reason to send work back', () => {
+  const task: Task = {
+    id: 'task', projectId: 'project', name: 'Update the greeting', prompt: 'Change the greeting.',
+    status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 2,
+    proof: [
+      { status: 'failed', label: 'Tests', command: 'npm test', at: 2, ownFailedFiles: [], untouchedFailedFiles: ['tests/quiet.test.ts'] },
+      { status: 'passed', label: 'Tests passed alone', command: 'npm test', at: 2, note: 'tests/quiet.test.ts' },
+    ],
+  }
+
+  const prompt = reviewPrompt(task, '-old greeting\n+new greeting\n')
+
+  expect(prompt).toContain('If a failed Tests line is followed by a "Tests passed alone" line listing only files the task did not change, do not send the task back for that failure alone.')
 })
 
 it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
@@ -3619,7 +3712,52 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('isolates a new task from a legacy worktree and keeps the legacy task working through approval', async () => {
+  it('records the moved task folder when a restart is requested while the legacy checkout moves', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    const realAdd = gitOperations.worktreeAdd
+    const add = vi.spyOn(gitOperations, 'worktreeAdd')
+    try {
+      const { task } = setup(ctx, false)
+      const item = task('Move during restart')
+      ctx.projects.setFolder(item.projectId, repo)
+      const legacy = join(dataDir, 'worktrees', item.projectId, item.id)
+      const { worktreePath, branch, startCommit } = await realAdd({
+        repoPath: repo, dataDir, projectId: item.projectId, taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+      })
+      mkdirSync(dirname(legacy), { recursive: true })
+      git(repo, 'worktree', 'move', worktreePath, legacy)
+      ctx.projects.record(item.id, { worktree: legacy, branch, diffStart: startCommit })
+      const saved: (string | undefined)[] = []
+      add.mockImplementation(async options => {
+        saved.push(options.savedPath)
+        const result = await realAdd(options)
+        // A restart is requested while Git finishes moving the folder.
+        if (saved.length === 1) ctx.work.sendBack(item.id, 'Restart now', 'reviewer')
+        return result
+      })
+      reply = async function* () { yield 'Finished' }
+      ctx.work.start(item.id)
+      await until(() => saved.length >= 2)
+      expect(existsSync(legacy)).toBe(false)
+      expect(saved).toEqual([legacy, worktreePath])
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(item.id)?.worktree).toBe(worktreePath)
+    } finally {
+      add.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['clean', 'dirty'])('isolates new work and keeps a legacy task working through a %s restart and approval', async restart => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -3649,6 +3787,7 @@ describe('agents working their tasks', () => {
       mkdirSync(dirname(legacy), { recursive: true })
       git(repo, 'worktree', 'move', worktreePath, legacy)
       ctx.projects.record(first.id, { worktree: legacy, branch, diffStart: startCommit })
+      writeFileSync(join(legacy, 'shared.txt'), 'first task change')
       const requests: RuntimeChatRequest[] = []
       const releases: (() => void)[] = []
       reply = async function* (request) {
@@ -3674,7 +3813,6 @@ describe('agents working their tasks', () => {
         expect(request?.workspace?.access).toBe('full')
         expect(request?.messages.at(-1)?.content).toContain(saved.worktree)
       }
-      writeFileSync(join(a.worktree!, 'shared.txt'), 'first task change')
       expect(readFileSync(join(b.worktree!, 'shared.txt'), 'utf8')).toBe('original')
       expect(readFileSync(join(repo, 'shared.txt'), 'utf8')).toBe('original')
       releases.forEach(release => release())
@@ -3688,6 +3826,11 @@ describe('agents working their tasks', () => {
       await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
+        if (restart === 'clean') {
+          git(legacy, 'add', 'shared.txt')
+          git(legacy, 'commit', '-qm', 'Save the task’s work')
+        }
+        const restarted = restart === 'clean' ? worktreePath : legacy
         const reviewer = reloaded.nodes.self()
         const review = (round: number, state: 'sent back' | 'approved'): void => {
           const record: ReviewRecord = {
@@ -3703,15 +3846,16 @@ describe('agents working their tasks', () => {
         review(1, 'sent back')
         reloaded.work.sendBack(a.id, 'Keep going', 'reviewer')
         await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
-        expect(requests[2]?.workspace?.folder).toBe(a.worktree)
-        expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(requests[2]?.workspace?.folder).toBe(restarted)
+        expect(readFileSync(join(restarted, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(existsSync(legacy)).toBe(restart === 'dirty')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
         review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
-        expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved).toMatchObject({ branch: a.branch, worktree: restarted, status: 'Done' })
         expect(approved.proof).toContainEqual(expect.objectContaining({
-          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+          label: command, status: 'passed', tree: git(restarted, 'rev-parse', 'HEAD^{tree}'),
         }))
         const secondAttempt = approved.attempt!
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
@@ -3750,11 +3894,11 @@ describe('agents working their tasks', () => {
           ]))
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
-            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(restarted, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
             expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
           ])
         }
-        expect(existsSync(a.worktree!)).toBe(true)
+        expect(existsSync(restarted)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
         await reloaded.fiber.dispose()

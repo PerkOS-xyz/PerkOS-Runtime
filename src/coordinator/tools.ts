@@ -209,7 +209,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     const latest = latestKnownBuild(computers)
     return {
       computer: input.computer ?? self.id,
-      agents: agents.map(a => ({ id: a.id, name: a.name })),
+      agents: agents.map(a => ({ id: a.id, name: a.name, routeClass: a.routeClass ?? null })),
       computers: computers.map(n => {
         const updateTarget = n.updatingTo ?? n.updateTarget
         const wait = n.updateWaitReason

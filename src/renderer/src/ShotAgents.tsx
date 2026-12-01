@@ -2,7 +2,7 @@ import { BotDialog } from './BotDialog'
 import { AppShell } from './AppShell'
 import { AgentsView } from './agents/AgentsView'
 import { shotActivity } from './shotActivity'
-import type { Bot, NodeView, PerkosApi } from '../../shared/contract'
+import type { Bot, NodeView, PerkosApi, RuntimeStatus } from '../../shared/contract'
 
 const noop = () => {}
 const nodes: NodeView[] = [
@@ -10,6 +10,10 @@ const nodes: NodeView[] = [
   { id: 'mini', name: 'Mac mini', url: 'http://mini', state: 'offline', linkedAt: 0, lastSeenAt: new Date(2026, 10, 17, 14, 32).getTime(), queued: [] },
 ]
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
+const codex: RuntimeStatus = {
+  id: 'codex', label: 'Codex', where: 'Your subscription', local: false, routeClass: 'own-vendor',
+  state: 'ready', detail: 'Connected', models: [], defaultModel: '', actions: [],
+}
 
 const shot = new URLSearchParams(location.search)
 const accessShot = shot.get('team') === 'open'
@@ -31,11 +35,11 @@ export function ShotAgents() {
   return (
     <AppShell railExpanded={false} onRailExpanded={noop} tab="agents" onNavigate={noop} activeOrg={undefined} agentCount={3} projectCount={0} nodeCount={2} onlineNodeCount={1} shotReady>
       <AgentsView
-        local={{ agents: [local], runtimes: [], activity: undefined }}
+        local={{ agents: [local], runtimes: [codex], activity: undefined }}
         nodes={nodes}
         teams={{
-          studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [] },
-          mini: { bots: [{ ...agent, name: 'Codex 3' }], runtimes: [] },
+          studio: { bots: [{ ...agent, name: 'Codex 2', role: 'Reviewer' }], runtimes: [{ ...codex, routeClass: 'paid-api' }] },
+          mini: { bots: [{ ...agent, name: 'Codex 3' }], runtimes: [codex] },
         }}
         activity={{
           studio: {
