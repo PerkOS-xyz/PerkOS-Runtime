@@ -563,8 +563,9 @@ export class OpLog {
       if (write && claim?.counter !== write.counter) return 'refused'
       const owner = claim ? claim.ownerNode ?? this.creatorOf(scope, 'task', entityId) : this.taskOwner(scope, entityId)
       if (owner === node) return 'allowed'
+      // A first claim saw no earlier claim and records no vector.
       if (row?.node === node && claim && json === 'null' && ASSIGNMENT_RESETS.has(field)
-        && sequence(claim.seen, node) + 1 === row.seq) {
+        && (row.base === null || sequence(claim.seen, node) + 1 === row.seq)) {
         // The assignment may clear the previous owner's values before the new owner writes them.
         const previous = this.current(scope, entity, entityId, field)
         if (previous === undefined || previous.lamport < row.lamport) return 'allowed'

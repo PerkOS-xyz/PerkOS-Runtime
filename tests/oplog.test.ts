@@ -484,6 +484,23 @@ describe('the log of one node', () => {
     expect(receiver.vector(scope)[reviewer.node]).toBe(2)
   })
 
+  it('takes the values a router clears when it assigns or moves a task to another computer', () => {
+    const [router, builder, receiver] = ['router', 'builder', 'receiver'].map(name => log(name))
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Unassigned' })
+    // The first assignment of a task nobody owned yet.
+    router.write(scope, 'task', 'task', { ownerNode: builder.node, error: null, worktree: null })
+    expect(receiver.apply(scope, router.since(scope, {}))).toMatchObject({ refused: 0, applied: 6 })
+    builder.apply(scope, router.since(scope, {}))
+    builder.write(scope, 'task', 'task', { worktree: '/work/task', error: 'Checks failed' })
+    expect(receiver.apply(scope, builder.since(scope, receiver.vector(scope)))).toMatchObject({ refused: 0, applied: 2 })
+    // A move to a third computer clears what the builder left.
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    router.write(scope, 'task', 'task', { ownerNode: 'third', error: null, worktree: null, pr: null })
+    expect(receiver.apply(scope, router.since(scope, receiver.vector(scope)))).toMatchObject({ refused: 0, applied: 5 })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'third', error: null, worktree: null, pr: null })
+  })
+
   it('applies a change signed by its named computer and preserves the proof across opens', () => {
     const author = key()
     const writer = log('node-a', { localKey: () => author, links: () => new Map() })
