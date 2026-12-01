@@ -93,6 +93,8 @@ export interface ReclaimOutcome {
   skippedBytes?: number
   limitBytes?: number
   freeBytes?: number
+  neededBytes?: number
+  tempFolder?: string
   stopped?: true
 }
 
@@ -275,7 +277,8 @@ export class Housekeeping {
 
   /**
    * Once a week, on an idle computer, give the database's free pages back to the disk. The attempt is saved before
-   * it starts, so a failure, a full disk or a busy computer, even one that takes the app down, waits a day.
+   * it starts, so a failure, a full disk, a busy computer or a manual cleanup, even one that takes the app down,
+   * waits a day.
    * @returns when it last finished and when it was last tried, to save with the sweep.
    */
   private async weeklyReclaim(now: number, saved: SavedHousekeeping, current: () => boolean): Promise<{ lastVacuumAt?: number; lastVacuumAttemptAt?: number }> {
@@ -291,7 +294,8 @@ export class Housekeeping {
     const started = performance.now()
     let outcome: ReclaimOutcome
     try {
-      outcome = await reclaim(current)
+      // A manual Clean up now waits for this pass, so its steps stop for it as they do for work.
+      outcome = await reclaim(() => current() && this.cleanup?.status !== 'running')
     } catch (error) {
       log('housekeeping.failed', 'Weekly database upkeep failed; it tries again tomorrow', { reason: String(error) })
       return tried
@@ -301,7 +305,8 @@ export class Housekeeping {
     const durationMs = Math.round(performance.now() - started)
     const data = { durationMs, ...outcome }
     if (outcome.skippedBytes !== undefined && outcome.limitBytes === undefined) {
-      log('housekeeping.vacuumed', `Weekly database upkeep kept the ${megabytes(outcome.skippedBytes)} MB database file as it is: rewriting it needs twice that free on the disk, and ${megabytes(outcome.freeBytes ?? 0)} MB is free; it tries again tomorrow`, data)
+      const where = outcome.tempFolder === undefined ? 'on its disk' : `in the temporary folder ${outcome.tempFolder}`
+      log('housekeeping.vacuumed', `Weekly database upkeep kept the ${megabytes(outcome.skippedBytes)} MB database file as it is: rewriting it needs ${megabytes(outcome.neededBytes ?? 0)} MB free ${where}, and ${megabytes(outcome.freeBytes ?? 0)} MB is free; it tries again tomorrow`, data)
       return tried
     }
     log('housekeeping.vacuumed', outcome.skippedBytes !== undefined

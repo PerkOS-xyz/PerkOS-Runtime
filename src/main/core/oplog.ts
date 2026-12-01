@@ -15,8 +15,9 @@
  * person decides. A later write that saw the current value settles it.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { statfsSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { accessSync, constants, statfsSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, resolve } from 'node:path'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
@@ -84,6 +85,44 @@ const COMPACT_CHUNK = 5_000
 const VACUUM_PAGES = 2_048
 /** Largest file rewritten in one go to switch it to incremental vacuum; a larger one keeps reusing its free pages. */
 const VACUUM_LIMIT_BYTES = 512 * 1024 * 1024
+/** Least room left on the database's disk after a full rewrite: this much, or 5% of the disk if that is more. */
+const VACUUM_MARGIN_BYTES = 256 * 1024 * 1024
+const VACUUM_MARGIN_SHARE = 0.05
+
+/** Free and total bytes of the disk a folder is on. */
+export interface DiskSpace { freeBytes: number; totalBytes: number }
+
+/** The disk a folder is on, or undefined when it cannot be read. Linux counts blocks in `frsize` units. */
+function diskSpace(folder: string): DiskSpace | undefined {
+  try {
+    const volume = statfsSync(folder)
+    const block = volume.frsize || volume.bsize
+    return { freeBytes: volume.bavail * block, totalBytes: volume.blocks * block }
+  } catch {
+    // Silent: unknown free space skips the rewrite, which is what the caller is told.
+    return undefined
+  }
+}
+
+/**
+ * The folder SQLite writes a rewrite's temporary copy to with `temp_store = FILE`: on Unix the first usable of
+ * SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp, /tmp and the current folder. It can be another disk, or memory.
+ */
+export function sqliteTempFolder(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (process.platform === 'win32') return tmpdir()
+  for (const folder of [env.SQLITE_TMPDIR, env.TMPDIR, '/var/tmp', '/usr/tmp', '/tmp', '.']) {
+    if (!folder) continue
+    try {
+      if (!statSync(folder).isDirectory()) continue
+      accessSync(folder, constants.W_OK | constants.X_OK)
+      return resolve(folder)
+    } catch {
+      // Silent: SQLite also passes over a folder it cannot use.
+      continue
+    }
+  }
+  return undefined
+}
 export const CHECKPOINT_SYNC = 'checkpoint-v1'
 
 /**
@@ -828,13 +867,20 @@ export class OpLog {
    * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
    * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
    * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long. Nor is
-   * one whose disk has less than twice its size free, or whose free space cannot be read.
-   * @param options.freeBytes - free space on the file's disk; read with statfs when absent.
-   * @returns how long the full rewrite took, when it ran, the size of a file it skipped and why,
-   *   or `stopped` when the computer got busy before the free pages were all given back.
+   * one whose disk lacks room for twice its size plus a margin (256 MB or 5% of the disk, whichever is more),
+   * nor one whose size is not free in SQLite's temporary folder, nor one where either cannot be read.
+   * @param options.diskSpace - free and total space of the disk a folder is on; read with statfs when absent.
+   * @param options.tempFolder - where SQLite puts the temporary copy; found as SQLite finds it when absent.
+   * @returns how long the full rewrite took, when it ran, the size of a file it skipped and why (with
+   *   `tempFolder` when the room was missing there), or `stopped` when the computer got busy before the
+   *   free pages were all given back.
    */
-  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number; freeBytes?: () => number | undefined } = {}):
-    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; stopped?: true }> {
+  async reclaim(options: {
+    rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number
+    diskSpace?: (folder: string) => DiskSpace | undefined; tempFolder?: string
+  } = {}): Promise<{
+    vacuumMs?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; neededBytes?: number; tempFolder?: string; stopped?: true
+  }> {
     const rest = options.rest ?? pause
     const idle = options.idle ?? (() => true)
     if (!idle()) return { stopped: true }
@@ -843,9 +889,18 @@ export class OpLog {
       const bytes = pragma('page_count') * pragma('page_size')
       const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
       if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
-      // The rewrite needs room for a copy of the file and for the write-ahead log that grows beside it.
-      const freeBytes = (options.freeBytes ?? (() => this.freeBytes()))()
-      if (freeBytes === undefined || freeBytes < 2 * bytes) return { skippedBytes: bytes, freeBytes: freeBytes ?? 0 }
+      const space = options.diskSpace ?? diskSpace
+      // Beside the file the rewrite needs room for a copy of it and for the write-ahead log that grows as it copies.
+      const file = this.database.location()
+      const disk = file === null ? undefined : space(dirname(file))
+      const neededBytes = 2 * bytes + Math.max(VACUUM_MARGIN_BYTES, Math.ceil((disk?.totalBytes ?? 0) * VACUUM_MARGIN_SHARE))
+      if (disk === undefined || disk.freeBytes < neededBytes) return { skippedBytes: bytes, freeBytes: disk?.freeBytes ?? 0, neededBytes }
+      // With temp_store = FILE the temporary copy goes to SQLite's temporary folder, which can be another disk.
+      const tempFolder = options.tempFolder ?? sqliteTempFolder()
+      const temp = tempFolder === undefined ? undefined : space(tempFolder)
+      if (tempFolder === undefined || temp === undefined || temp.freeBytes < bytes) {
+        return { skippedBytes: bytes, freeBytes: temp?.freeBytes ?? 0, neededBytes: bytes, ...(tempFolder === undefined ? {} : { tempFolder }) }
+      }
       const store = pragma('temp_store')
       const started = performance.now()
       this.database.exec('PRAGMA temp_store = FILE')
@@ -867,19 +922,6 @@ export class OpLog {
       if (!idle()) return after > 0 ? { stopped: true } : {}
     }
     return {}
-  }
-
-  /** Free bytes on the database file's disk; undefined for a database in memory or a disk that cannot be read. */
-  private freeBytes(): number | undefined {
-    const file = this.database.location()
-    if (file === null) return undefined
-    try {
-      const volume = statfsSync(dirname(file))
-      return volume.bavail * volume.bsize
-    } catch {
-      // Silent: unknown free space skips the rewrite, which is what the caller is told.
-      return undefined
-    }
   }
 
   /**
@@ -1438,7 +1480,7 @@ export class Oplog extends Service {
     }, dryRun, { idle })
     if (!dryRun && moved > 0) {
       try {
-        const { vacuumMs, skippedBytes, limitBytes, freeBytes } = await this.log.reclaim({ idle })
+        const { vacuumMs, skippedBytes, limitBytes, freeBytes, neededBytes, tempFolder } = await this.log.reclaim({ idle })
         if (vacuumMs !== undefined) {
           this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
         }
@@ -1448,8 +1490,8 @@ export class Oplog extends Service {
             msg: `Kept the database file as it is: at ${mb(skippedBytes)} MB, rewriting it would take too long; SQLite reuses the freed space`,
             data: { bytes: skippedBytes, limitBytes },
           } : {
-            msg: `Kept the database file as it is: rewriting its ${mb(skippedBytes)} MB needs twice that free on the disk, and ${mb(freeBytes ?? 0)} MB is free; SQLite reuses the freed space`,
-            data: { bytes: skippedBytes, freeBytes },
+            msg: `Kept the database file as it is: rewriting its ${mb(skippedBytes)} MB needs ${mb(neededBytes ?? 0)} MB free ${tempFolder === undefined ? 'on its disk' : `in the temporary folder ${tempFolder}`}, and ${mb(freeBytes ?? 0)} MB is free; SQLite reuses the freed space`,
+            data: { bytes: skippedBytes, freeBytes, neededBytes, ...(tempFolder === undefined ? {} : { tempFolder }) },
           })
         }
       } catch (error) {

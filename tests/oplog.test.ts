@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
-import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog } from '../src/main/core/oplog'
+import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog, sqliteTempFolder } from '../src/main/core/oplog'
 import { NodeKey } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -304,9 +304,23 @@ describe('the database', () => {
     const size = pragma('page_count') * pragma('page_size')
     expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
     expect(pragma('auto_vacuum')).toBe(0)
-    // Nor is one whose disk has less than twice its size free, or whose free space is unknown.
-    expect(await writer.reclaim({ freeBytes: () => 2 * size - 1 })).toEqual({ skippedBytes: size, freeBytes: 2 * size - 1 })
-    expect(await writer.reclaim({ freeBytes: () => undefined })).toEqual({ skippedBytes: size, freeBytes: 0 })
+    // Nor is one whose disk lacks room for twice its size plus 256 MB or 5% of the disk, whichever is more.
+    const MB = 1024 * 1024
+    const GB = 1024 * MB
+    const tempFolder = join(tempDir(), 'sqlite-temp')
+    const roomy = { freeBytes: 100 * GB, totalBytes: 200 * GB }
+    const room = (disk: { freeBytes: number; totalBytes: number } | undefined, temp: { freeBytes: number; totalBytes: number } | undefined) =>
+      ({ tempFolder, diskSpace: (folder: string) => folder === tempFolder ? temp : disk })
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + 256 * MB - 1, totalBytes: GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + 256 * MB - 1, neededBytes: 2 * size + 256 * MB })
+    const margin = Math.ceil(10 * GB * 0.05)
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + margin - 1, totalBytes: 10 * GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + margin - 1, neededBytes: 2 * size + margin })
+    expect(await writer.reclaim(room(undefined, roomy))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: 2 * size + 256 * MB })
+    // Nor one whose size is not free in SQLite's temporary folder, which can be another disk or memory.
+    expect(await writer.reclaim(room(roomy, { freeBytes: size - 1, totalBytes: GB })))
+      .toEqual({ skippedBytes: size, freeBytes: size - 1, neededBytes: size, tempFolder })
+    expect(await writer.reclaim(room(roomy, undefined))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: size, tempFolder })
     expect(pragma('auto_vacuum')).toBe(0)
     // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
     expect(pragma('temp_store')).toBe(2)
@@ -318,9 +332,18 @@ describe('the database', () => {
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
     // Giving pages back in steps rewrites nothing, so it needs no free space.
-    expect(await writer.reclaim({ freeBytes: () => 0 })).toEqual({})
+    expect(await writer.reclaim({ diskSpace: () => undefined })).toEqual({})
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
+  })
+
+  it.skipIf(process.platform === 'win32')('finds the temporary folder SQLite writes a rewrite to, as SQLite does', () => {
+    const own = tempDir()
+    const other = tempDir()
+    const missing = join(own, 'missing')
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: own, TMPDIR: other })).toBe(own)
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: missing, TMPDIR: other })).toBe(other)
+    expect(sqliteTempFolder({ TMPDIR: missing })).toBe('/var/tmp')
   })
 
   it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {

@@ -176,17 +176,50 @@ describe('housekeeping', () => {
     expect(log).not.toHaveBeenCalledWith('housekeeping.vacuumed', expect.any(String), expect.any(Object))
 
     state.now = day(2)
-    reclaim.mockResolvedValueOnce({ skippedBytes: 300 * 1024 * 1024, freeBytes: 500 * 1024 * 1024 })
+    reclaim.mockResolvedValueOnce({ skippedBytes: 300 * 1024 * 1024, freeBytes: 500 * 1024 * 1024, neededBytes: 856 * 1024 * 1024 })
     expect(await restarted().run()).toMatchObject({ dryRun: false })
-    expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('needs twice that free on the disk, and 500 MB is free'), expect.objectContaining({ skippedBytes: 300 * 1024 * 1024 }))
+    expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('needs 856 MB free on its disk, and 500 MB is free'), expect.objectContaining({ skippedBytes: 300 * 1024 * 1024 }))
     expect(JSON.parse(readFileSync(report, 'utf8'))).not.toHaveProperty('lastVacuumAt')
 
     state.now = day(3)
+    reclaim.mockResolvedValueOnce({ skippedBytes: 300 * 1024 * 1024, freeBytes: 100 * 1024 * 1024, neededBytes: 300 * 1024 * 1024, tempFolder: '/tmp' })
+    expect(await restarted().run()).toMatchObject({ dryRun: false })
+    expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('needs 300 MB free in the temporary folder /tmp, and 100 MB is free'), expect.objectContaining({ tempFolder: '/tmp' }))
+    expect(JSON.parse(readFileSync(report, 'utf8'))).not.toHaveProperty('lastVacuumAt')
+
+    state.now = day(4)
     reclaim.mockResolvedValueOnce({ skippedBytes: 1100 * 1024 * 1024, limitBytes: 512 * 1024 * 1024 })
     expect(await restarted().run()).toMatchObject({ dryRun: false })
     expect(log).toHaveBeenCalledWith('housekeeping.vacuumed', expect.stringContaining('1100 MB database file as it is: rewriting it would take too long'), expect.objectContaining({ limitBytes: 512 * 1024 * 1024 }))
-    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ lastVacuumAt: day(3), lastVacuumAttemptAt: day(3) })
-    expect(reclaim).toHaveBeenCalledTimes(4)
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ lastVacuumAt: day(4), lastVacuumAttemptAt: day(4) })
+    expect(reclaim).toHaveBeenCalledTimes(5)
+  })
+
+  it('stops the weekly pass between steps when the person starts Clean up now', async () => {
+    const report = join(data, 'housekeeping.json')
+    const steps: boolean[] = []
+    let release!: () => void
+    const waiting = new Promise<void>(resolve => { release = resolve })
+    const reclaim = vi.fn(async (current: () => boolean): Promise<ReclaimOutcome> => {
+      steps.push(current())
+      await waiting
+      steps.push(current())
+      return current() ? {} : { stopped: true }
+    })
+    const { housekeeping, state } = make({ reclaim, repos: () => [] })
+    writeFileSync(report, JSON.stringify({ firstAt: state.now - 10 * DAY, compactFirstAt: state.now - 10 * DAY, lastAt: state.now - DAY }))
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+    const daily = housekeeping.run()
+    await vi.waitFor(() => expect(reclaim).toHaveBeenCalled())
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    release()
+    expect(await daily).toMatchObject({ dryRun: false })
+    expect(steps).toEqual([true, false])
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(reclaim).toHaveBeenCalledTimes(1)
+    // Stopped for the person: it tries again the next day.
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ lastVacuumAttemptAt: state.now })
+    expect(JSON.parse(readFileSync(report, 'utf8'))).not.toHaveProperty('lastVacuumAt')
   })
 
   it('does not start the weekly pass once the computer got busy during the sweep', async () => {
