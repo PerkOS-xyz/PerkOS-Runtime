@@ -9,7 +9,7 @@ import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legac
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
 import type { UpdateRelaunch } from './auto-update'
 import { connectionDrop, connectionRetryNotice, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
-import { isFolderWait, readBoardPass, type PassWrite, type ProjectBoard, type WorkRecord } from './projects'
+import { isFolderWait, readBoardPass, type BoardPass, type PassWrite, type ProjectBoard, type WorkRecord } from './projects'
 import { listenBoard } from './board-queue'
 import { MAX_REVIEW_ATTEMPTS, REVIEW_ATTEMPTS_EXHAUSTED, retrySource } from './task-stop'
 import { reasonKinds, reviewResult, reviewTiming, verdictMetadata, type VerdictMetadata } from './review-journal'
@@ -62,7 +62,7 @@ import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './r
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
-import { buildAccessNotice, cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice, cannotRunCommands, COMMAND_REFUSAL_MS } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
@@ -122,6 +122,7 @@ const BUILD_SILENCE_MS = 15 * 60_000
 const BUILD_DEADLINE_MS = 60 * 60_000
 const REVIEW_SPACING_MS = 2_000
 export const ACCESS_CHECK_RETRY_MS = 5 * 60_000
+const ACCESS_CHECK_BACKOFF = [1, 2, 4, 8, 12].map(times => times * ACCESS_CHECK_RETRY_MS)
 const NO_REVIEW_CONTEXT = 'Waiting for you: the complete review prompt is too large for every eligible reviewer. The person needs to review this task.'
 /** How often the pull requests of approved work are looked at. */
 const MERGE_MS = 2 * 60_000
@@ -162,6 +163,10 @@ function personDirected(by: Initiator | undefined): boolean {
 
 function manualStart(by: Initiator | undefined): boolean {
   return by?.kind === 'person' || (by?.kind === 'computer' && by.for?.kind === 'person')
+}
+
+function startedByPerson(task: Task): boolean {
+  return /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? '')
 }
 
 type StartInitiator = Initiator & { projectOnlyKnowledge?: true }
@@ -606,7 +611,8 @@ export class Work extends Service {
   private lastPush = 0
   private checking: Promise<number> | undefined
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
-  private readonly accessChecks = new Map<string, { stop: AbortController; project?: Project }>()
+  private readonly accessChecks = new Map<string, { stop: AbortController; automatic: boolean; project?: Project }>()
+  private readonly accessRetries = new Map<string, { attempts: number; at: number }>()
   private readonly reconciling = new Map<string, Promise<PullRequestState>>()
 
   constructor(ctx: Context, config: WorkConfig) {
@@ -671,6 +677,9 @@ export class Work extends Service {
     })
     ctx.on('bots/changed', () => {
       for (const [id, check] of this.accessChecks) if (!ctx.bots.get(id)) check.stop.abort()
+      for (const id of this.accessRetries.keys()) {
+        if (!agentAccessBlock(ctx.bots.get(id)?.accessCheck)) this.accessRetries.delete(id)
+      }
       reviewersChanged()
       this.next()
     })
@@ -2241,7 +2250,7 @@ export class Work extends Service {
   }
 
   load(): NodeWorkLoad {
-    let agents = 0
+    let agents = [...this.accessChecks.values()].filter(check => check.automatic).length
     // reviewing tracks dispatch/preparation by task ID, not executing reviews.
     // A local review may already be in runs while its dispatch is finishing.
     let reviews = 0
@@ -2456,7 +2465,9 @@ export class Work extends Service {
     let agentId = task.agentId
     if (stage.kind !== 'legacy') {
       if (stage.kind === 'plan' && builderSlot && task.planning !== undefined) return
-      const agent = this.stageAgent(task, stage)
+      const retryQueued = resumed && (task.dispatchState === 'queued' || task.dispatchState === 'after_update')
+        && !startedByPerson(task) && this.ctx.projects.project(task.projectId)?.autoRun === true
+      const agent = this.stageAgent(task, stage, !retryQueued)
       if (!resumed || stage.kind === 'plan') this.checkDependencies(task, by, stage.kind === 'build')
       if (stage.kind === 'plan') {
         if (resumed) this.requireDiskSpace()
@@ -2521,7 +2532,7 @@ export class Work extends Service {
       return 'build'
     }
     if (!this.readyWaits.has(taskId)) this.noteReady(task, undefined, id => this.ctx.projects.task(id, task.projectId))
-    const manual = manualStart(by) || (resumed && /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? ''))
+    const manual = manualStart(by) || (resumed && startedByPerson(task))
     this.runs.set(taskId, { state: { taskId, taskLabel: task.code ?? task.name, projectId: task.projectId, agentId, state: 'queued', text: '' }, controller: new AbortController(), manual, preflightInBacklog, resumedAfterUpdate: resumed && (task.dispatchState === 'after_update' || this.readyWaits.get(taskId)?.heldBy === 'updating'), moved: resumed && this.movingBuild(task), wait: this.readyWaits.get(taskId), ...(by === undefined ? {} : { by }) })
     this.note()
     this.push(true)
@@ -2556,7 +2567,7 @@ export class Work extends Service {
     return `Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`
   }
 
-  private stageAgent(task: Task, stage: ReturnType<Context['projects']['taskStage']>): Bot {
+  private stageAgent(task: Task, stage: ReturnType<Context['projects']['taskStage']>, checkAccess = true): Bot {
     if (stage.kind !== 'plan' && stage.kind !== 'build') throw new Error('This board stage cannot be started as Plan or Build.')
     const role = stage.kind === 'plan' ? 'planner' : 'builder'
     const seat = stage.seat
@@ -2576,7 +2587,7 @@ export class Work extends Service {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
       const accessBlock = buildAccessNotice(agent, project.id)
-      if (accessBlock) throw new Error(`${agent.name}: ${accessBlock}`)
+      if (checkAccess && accessBlock) throw new Error(`${agent.name}: ${accessBlock}`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
       const exclusion = buildAgentExclusion(project, self, agent.id) ?? (neverStarted(task) ? buildNodeExclusion(project, self) : undefined)
       if (exclusion) throw new Error(exclusion)
@@ -5735,7 +5746,8 @@ export class Work extends Service {
 
   /** @returns whether the agent works a task now, or has one ready to run. */
   busy(agentId: string): boolean {
-    return [...this.runs.values()].some(run => run.state.agentId === agentId
+    return this.accessChecks.get(agentId)?.automatic === true
+      || [...this.runs.values()].some(run => run.state.agentId === agentId
       && !(run.state.state === 'queued' && (isFolderWait(run.state.text) || (!run.review && this.githubAccessBlocked(run.state.projectId)))))
       || [...this.planning.values()].some(run => run.agentId === agentId)
   }
@@ -6113,8 +6125,11 @@ export class Work extends Service {
 
     const active = new Map<string, Run>()
     const planners = new Set([...this.planning.values()].map(run => run.agentId))
-    const agentBusy = (id: string): boolean => active.has(id) || planners.has(id)
+    const agentBusy = (id: string): boolean => active.has(id) || planners.has(id) || this.accessChecks.get(id)?.automatic === true
     const slotHolders: string[] = []
+    for (const [id, check] of this.accessChecks) {
+      if (check.automatic) slotHolders.push(`${this.ctx.bots.get(id)?.name ?? 'Agent'} access check`)
+    }
     for (const run of this.runs.values()) {
       if (run.state.state !== 'working') continue
       active.set(run.state.agentId, run)
@@ -6182,7 +6197,8 @@ export class Work extends Service {
       if (githubBlocked) continue
       if (stage && stage.kind !== 'legacy') {
         try {
-          this.stageAgent(task, stage)
+          const retryQueued = run.manual !== true && this.ctx.projects.project(task.projectId)?.autoRun === true
+          this.stageAgent(task, stage, !retryQueued)
         } catch (error) {
           this.removeRun(id)
           this.slotWaits.delete(id)
@@ -6197,7 +6213,7 @@ export class Work extends Service {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
-        this.queueCommandRetry(task, agent)
+        this.queueCommandRetry(task, agent, run.by)
         continue
       }
       if (run.resumedAfterUpdate) nextHeld ??= run
@@ -6790,28 +6806,64 @@ export class Work extends Service {
     return false
   }
 
-  retryFailedAccessChecks(now: number): number | undefined {
-    if (this.gone()) return
+  retryFailedAccessChecks(now: number, boards: BoardPass): number | undefined {
+    if (this.gone() || this.braked() || this.diskHold !== undefined) return
     let next = Infinity
-    const projects = this.ctx.projects.list()
-    for (const agent of this.ctx.bots.list()) {
+    let free: number | undefined
+    const bots = this.ctx.bots.list()
+    const self = this.ctx.nodes.self().id
+    for (const agent of bots) {
       const result = agent.accessCheck
-      if (!result || !agentAccessBlock(result) || this.accessChecks.has(agent.id)) continue
-      const at = result.at + ACCESS_CHECK_RETRY_MS
+      const reason = agentAccessBlock(result)
+      if (!result || !reason || this.accessChecks.has(agent.id)) continue
+      const needsCheck = ({ project, tasks, byId }: ProjectBoard): boolean => {
+        if ((agent.orgId !== undefined && agent.orgId !== project.orgId) || this.githubAccessBlocked(project.id)
+          || buildAgentExclusion(project, self, agent.id) !== undefined || buildNodeExclusion(project, self) !== undefined
+          || !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) return false
+        let couldPick: boolean | undefined
+        return tasks.some(task => {
+          if (task.status !== 'Backlog' || !this.ctx.projects.owns(task) || (task.pin && task.pin.nodeId !== self)) return false
+          if (task.waitNotice?.includes(`${agent.name}: ${reason}`)) return true
+          if (project.autoRun !== true || task.dispatchState !== undefined || waitingForTask(task, id => byId.get(id)).length > 0) return false
+          const stage = this.ctx.projects.taskStage(task)
+          if (stage.kind === 'build') return stage.seat?.nodeId === self && stage.seat.agentId === agent.id
+          if (stage.kind !== 'legacy' || task.ownerNode !== self) return false
+          const assigned = this.assignedAgent(task, project)
+          if (assigned !== undefined) return assigned === agent.id
+          if (couldPick === undefined) {
+            const team = projectBuilders(this.ctx, project)
+            couldPick = team.accessFailures.some(bot => bot.id === agent.id)
+              && !team.candidates.some(bot => !this.busy(bot.id))
+          }
+          return couldPick
+        }) && this.ctx.projects.readyFolder(project.id) !== undefined
+      }
+      const previous = result.projectId === undefined ? undefined : boards.get(result.projectId)
+      const board = previous && needsCheck(previous) ? previous
+        : [...boards.values()].find(board => board !== previous && needsCheck(board))
+      if (!board) continue
+      const retry = this.accessRetries.get(agent.id)
+      const attempts = retry?.attempts ?? 0
+      const delay = ACCESS_CHECK_BACKOFF[Math.min(attempts, ACCESS_CHECK_BACKOFF.length - 1)]!
+      const at = Math.max(result.at, retry?.at ?? result.at) + delay
       if (at > now) {
         next = Math.min(next, at)
         continue
       }
       if (this.busy(agent.id)) continue
-      const available = projects.filter(project => agent.orgId === undefined || project.orgId === agent.orgId)
-      const project = available.find(project => project.id === result.projectId)
-        ?? available.find(project => this.ctx.projects.readyFolder(project.id) !== undefined)
-      if (project && this.ctx.projects.readyFolder(project.id) !== undefined) this.checkAgentAccess(agent.id, project)
+      if (free === undefined) {
+        const { limit, running, queued } = this.builderStatus()
+        free = limit - running - queued
+      }
+      if (free <= 0) continue
+      this.accessRetries.set(agent.id, { attempts: attempts + 1, at: now })
+      this.checkAgentAccess(agent.id, board.project, true)
+      free -= 1
     }
     return Number.isFinite(next) ? next : undefined
   }
 
-  checkAgentAccess(id: string, project?: Project): void {
+  checkAgentAccess(id: string, project?: Project, automatic = false): void {
     const agent = this.ctx.bots.get(id)
     if (!agent) throw new Error('That agent no longer exists.')
     if (this.gone()) throw new Error('PerkOS is stopping.')
@@ -6821,8 +6873,9 @@ export class Work extends Service {
       && previous.project?.folder === project?.folder && previous.project?.access === project?.access
       && JSON.stringify(previous.project?.allow) === JSON.stringify(project?.allow)) return
     previous?.stop.abort()
+    if (!automatic) this.accessRetries.delete(id)
     const stop = new AbortController()
-    this.accessChecks.set(id, { stop, ...(project && { project }) })
+    this.accessChecks.set(id, { stop, automatic, ...(project && { project }) })
     void runAgentAccess(project, join(this.dataDir, 'access-checks'), stop.signal, async (prompt, workspace, signal, onTool) => {
       const journal = new RunJournal(this.ctx, 'build', { agentId: id })
       try {
@@ -6836,7 +6889,11 @@ export class Work extends Service {
       if (!stop.signal.aborted && !this.gone()) this.ctx.bots.saveAccessCheck(id, project ? { ...result, projectId: project.id } : result)
     }).catch(() => { // Silent: Check errors and tool output can contain local data. The runner reports only fixed results.
     }).finally(() => {
-      if (this.accessChecks.get(id)?.stop === stop) this.accessChecks.delete(id)
+      if (this.accessChecks.get(id)?.stop !== stop) return
+      this.accessChecks.delete(id)
+      const retry = this.accessRetries.get(id)
+      if (automatic && retry) retry.at = Date.now()
+      if (automatic) this.next()
     })
   }
 
@@ -7257,11 +7314,24 @@ export class Work extends Service {
     if (!project) return
     const queued = this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'command_retry',
       ...(by?.projectOnlyKnowledge ? { projectOnlyKnowledge: true } : {}) }, by)
-    void this.retryWithoutCommands(queued, agent, project, AbortSignal.timeout(125_000), task.commandBlockId)
+    void this.retryWithoutCommands(queued, agent, project, AbortSignal.timeout(125_000), task.commandBlockId, by === undefined ? startedByPerson(task) : manualStart(by))
       .catch(this.caught('work.step', 'work.ts command retry', undefined, { taskId: task.id }))
   }
 
   private readonly commandRetries = new Set<string>()
+  private readonly commandReplacementAttempts = new Map<string, { agentId: string; at: number }>()
+
+  commandReplacementTried(task: Task, agent: Bot): boolean {
+    const tried = this.commandReplacementAttempts.get(task.id)
+    return tried !== undefined && tried.agentId === agent.id && tried.at + COMMAND_REFUSAL_MS > Date.now()
+      && tried.at === agent.commandDeniedUntil?.[task.projectId]
+  }
+
+  expireCommandReplacementAttempts(now: number): void {
+    for (const [id, { at }] of this.commandReplacementAttempts) {
+      if (at + COMMAND_REFUSAL_MS <= now) this.commandReplacementAttempts.delete(id)
+    }
+  }
 
   private isCurrentBuilderTask(task: Task): boolean {
     if (this.gone()) return false
@@ -7282,17 +7352,26 @@ export class Work extends Service {
     return moved === true
   }
 
-  async retryWithoutCommands(task: Task, agent: Bot, project: Project, signal = AbortSignal.timeout(125_000), runId: string = randomUUID()): Promise<void> {
+  async retryWithoutCommands(task: Task, agent: Bot, project: Project, signal = AbortSignal.timeout(125_000), runId: string = randomUUID(), manual = startedByPerson(task)): Promise<void> {
     if (this.commandRetries.has(task.id)) return
     this.commandRetries.add(task.id)
     try {
       if (task.agentId !== agent.id || !this.isCurrentBuilderTask(task)) return
-      if (this.ctx.projects.boardColumns(task.projectId)) {
+      const bound = this.ctx.projects.boardColumns(task.projectId) !== undefined
+      const queuedAutomatically = task.dispatchState === 'command_retry' && !manual && project.autoRun === true
+      if (bound && !queuedAutomatically) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: agent.name + ' cannot run commands.' })
         journalCommandRepair(this.ctx, task, runId, agent, false)
         return
       }
-      const replaced = await this.replaceBuilder(task, project, signal)
+      const refusedAt = agent.commandDeniedUntil?.[project.id]
+      if (project.autoRun === true && refusedAt !== undefined && refusedAt + COMMAND_REFUSAL_MS > Date.now()) {
+        this.commandReplacementAttempts.set(task.id, { agentId: agent.id, at: refusedAt })
+      }
+      const replaced = !bound && await this.replaceBuilder(task, project, signal).catch(error => {
+        if (!queuedAutomatically || !signal.aborted) throw error
+        return false
+      })
       if (this.gone()) return
       if (replaced) {
         journalCommandRepair(this.ctx, task, runId, agent, true)
@@ -7300,9 +7379,17 @@ export class Work extends Service {
         if (replacement?.dispatchState === 'command_retry' && this.ctx.projects.owns(replacement) && !this.runs.has(task.id)) {
           this.start(replacement.id, { kind: 'sparky' })
         }
-      } else if ((task.dispatchState !== undefined || project.autoRun !== true) && this.isCurrentBuilderTask(task)) {
-        this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: `${agent.name} cannot run commands.` })
-        if (task.commandBlockId !== runId) journalCommandRepair(this.ctx, task, runId, agent, false)
+      } else if (this.isCurrentBuilderTask(task)) {
+        const currentProject = this.ctx.projects.project(project.id)
+        if (currentProject?.autoRun === true && task.dispatchState === 'command_retry' && !manual) {
+          const reason = buildAccessNotice(this.ctx.bots.get(agent.id), project.id)
+          const waitNotice = reason === undefined ? null : projectBuilders(this.ctx, currentProject).accessWait
+            ?? `Waiting for a builder. ${agent.name}: ${reason}`
+          this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, commandBlockId: null, error: null, waitNotice })
+        } else if (task.dispatchState !== undefined || currentProject?.autoRun !== true) {
+          this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', commandBlockId: runId, error: `${agent.name} cannot run commands.` })
+          if (task.commandBlockId !== runId) journalCommandRepair(this.ctx, task, runId, agent, false)
+        }
       }
     } finally {
       this.commandRetries.delete(task.id)

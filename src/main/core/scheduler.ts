@@ -239,8 +239,7 @@ export class Scheduler extends Service {
     if (this.disposed) return []
     if (!updating) {
       const now = Date.now()
-      const retryAt = this.ctx.work.retryFailedAccessChecks(now)
-      if (retryAt !== undefined) this.wakeAt(retryAt)
+      this.ctx.work.expireCommandReplacementAttempts(now)
       for (const bot of this.ctx.bots.list()) {
         for (const refusedAt of Object.values(bot.commandDeniedUntil ?? {})) {
           const expires = refusedAt + COMMAND_REFUSAL_MS
@@ -253,6 +252,10 @@ export class Scheduler extends Service {
 
   private async dispatchReady(updating: boolean | undefined): Promise<string[]> {
     const boards = this.ctx.projects.boardSnapshot()
+    if (!updating) {
+      const retryAt = this.ctx.work.retryFailedAccessChecks(Date.now(), boards)
+      if (retryAt !== undefined) this.wakeAt(retryAt)
+    }
     const notices = new Map<string, { task: Task; waitNotice: string | null }>()
     const writes: PassWrite[] = []
     const taskKey = (task: Task): string => `${task.projectId}/${task.id}`
@@ -273,7 +276,7 @@ export class Scheduler extends Service {
       const occupied = capacity.limit - free
       const waitNotice = disk ?? `Waits: every builder slot is taken (${occupied} of ${capacity.limit} working)`
       const previous = notice(task)
-      if (previous !== waitNotice && (previous === undefined || bound || disk !== undefined)) {
+      if (previous !== waitNotice && (previous === undefined || bound || disk !== undefined || previous.startsWith('Waiting for a builder. '))) {
         wait(task, waitNotice)
         this.ctx.get('log')?.write('info', 'scheduler.slot_wait', { projectId: task.projectId, taskId: task.id, taskCode: task.code, data: { limit: capacity.limit, running: capacity.running, queued: occupied - capacity.running } })
       }
@@ -348,7 +351,9 @@ export class Scheduler extends Service {
         if (buildAgentExclusion(project, self, task.agentId) !== undefined) continue
         const agent = this.ctx.bots.get(task.agentId ?? '')
         if (agent !== undefined && cannotRunCommands(agent, project.id)) {
-          await this.ctx.work.retryWithoutCommands(task, agent, project)
+          if (project.autoRun !== true || !this.ctx.work.commandReplacementTried(task, agent)) {
+            await this.ctx.work.retryWithoutCommands(task, agent, project)
+          }
           continue
         }
         if (!retry || !slotAvailable(task)) continue
@@ -430,13 +435,15 @@ export class Scheduler extends Service {
             continue
           }
           const assigned = this.ctx.work.assignedAgent(current, project)
-          const accessWait = team?.accessWait !== undefined && (!hasSlot
-            || !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id))) ? team.accessWait : undefined
+          const accessWait = hasSlot && team?.accessWait !== undefined
+            && !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id)) ? team.accessWait : undefined
           const assignedBot = this.ctx.bots.get(assigned ?? '')
           const blocked = buildAccessNotice(assignedBot, project.id)
           if (assignedBot !== undefined && blocked !== undefined) {
-            const reason = team?.accessWait ?? (assignedBot.name + ': ' + blocked)
-            if (notice(task) !== reason) wait(task, reason)
+            if (hasSlot) {
+              const reason = accessWait ?? `Waiting for a builder. ${assignedBot.name}: ${blocked}`
+              if (notice(task) !== reason) wait(task, reason)
+            }
             continue
           }
           if (assigned === undefined && accessWait !== undefined) {
@@ -444,7 +451,7 @@ export class Scheduler extends Service {
             continue
           }
           if (!hasSlot) this.ctx.work.noteReady(task, 'no-free-agent', findParent)
-          if (!hasSlot && assigned === undefined && this.ctx.get('router') !== undefined) continue
+          if (!hasSlot && assigned === undefined && (this.ctx.get('router') !== undefined || team?.accessWait !== undefined)) continue
           const picked = assigned === undefined ? await this.ctx.work.pickAgent(task.id, true, undefined, { task, project }) : current
           const agentId = assigned ?? picked.agentId
           if (this.disposed || this.ctx.nodes.updater?.holdingStarts) break
