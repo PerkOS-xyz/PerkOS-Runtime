@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
@@ -100,30 +101,88 @@ export async function makeTempOnDiskOf(path: string, prefix: string): Promise<st
   return mkdtemp(join(tmpdir(), prefix))
 }
 
-/** What TMPDIR, TMP and TEMP say to a program the app starts: the work folder's `.perkos-tmp`, or nothing to keep its own. */
-export function tempEnvironment(): Record<string, string> {
-  const work = workTempRoot()
-  return work === undefined ? {} : { TMPDIR: work, TMP: work, TEMP: work }
+/** Where the app's programs and installs would put things without the work folder. A seam for tests that need two disks. */
+export const disks = {
+  /** The disk a path is on, read from its nearest existing folder; undefined when none can be read. */
+  device(path: string): number | undefined {
+    for (let at = resolve(path); ; at = dirname(at)) {
+      try { return statSync(at).dev }
+      catch { /* Silent: A missing folder is read from its parent. */ }
+      if (dirname(at) === at) return undefined
+    }
+  },
 }
 
-/** npm's own default cache, which npm also puts in `npm_config_cache` for every script it runs. */
-function npmDefaultCache(): string {
-  return process.platform === 'win32' ? join(process.env['LOCALAPPDATA'] ?? homedir(), 'npm-cache') : join(homedir(), '.npm')
+/** Is `work` on another disk than `inherited`? Unknown counts as the same disk, so nothing is moved. */
+function onOtherDisk(work: string, inherited: string): boolean {
+  const workDisk = disks.device(work)
+  const inheritedDisk = disks.device(inherited)
+  return workDisk !== undefined && inheritedDisk !== undefined && workDisk !== inheritedDisk
 }
 
 /**
- * The npm cache for installs the app runs: in the work folder, or nothing to keep npm's own while that cannot be
- * used. A cache the person set in the environment is kept; npm's default, which npm sets for any app it starts,
- * is not a choice of the person's.
- * @param source - the environment the install inherits.
+ * What TMPDIR, TMP and TEMP say to a program the app starts: the work folder's `.perkos-tmp` when the work
+ * folder is on another disk than the system's temporary folder, or nothing to keep the inherited ones.
  */
-export function npmCacheEnvironment(source: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const own = Object.entries(source).find(([name, value]) => name.toLowerCase() === 'npm_config_cache' && value)?.[1]
-  if (own !== undefined && own !== npmDefaultCache()) return {}
-  try {
-    const cache = workFolder?.workCache('npm')
-    return cache === undefined ? {} : { npm_config_cache: cache }
-  } catch { /* Silent: npm keeps its own cache while the work folder is unavailable. */ return {} }
+export function tempEnvironment(): Record<string, string> {
+  const work = workTempRoot()
+  return work === undefined || !onOtherDisk(work, tmpdir()) ? {} : { TMPDIR: work, TMP: work, TEMP: work }
+}
+
+/** npm's own default cache. */
+function npmDefaultCache(env: NodeJS.ProcessEnv): string {
+  return process.platform === 'win32' ? join(env['LOCALAPPDATA'] || homedir(), 'npm-cache') : join(homedir(), '.npm')
+}
+
+function samePath(a: string, b: string): boolean {
+  const left = resolve(a), right = resolve(b)
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+}
+
+const NPM_CACHE_READ_MS = 5_000
+const NPM_CACHE_KEEP_MS = 10 * 60_000
+const npmCaches = new Map<string, { at: number; cache: Promise<string | undefined> }>()
+
+/**
+ * The cache npm itself would use in `cwd` with `env`, as `npm config get cache` resolves it from the environment
+ * and the npmrc files. Read once per folder and setting for a few minutes; undefined when npm cannot say in time.
+ */
+function npmResolvedCache(cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const settings = Object.entries(env).filter(([name]) => /^npm_config_/i.test(name)).sort().map(([name, value]) => name + '=' + value)
+  const key = [cwd, env['PATH'] ?? '', ...settings].join('\0')
+  const now = Date.now()
+  const known = npmCaches.get(key)
+  if (known !== undefined && now - known.at < NPM_CACHE_KEEP_MS) return known.cache
+  const cache = new Promise<string | undefined>(done => {
+    execFile('npm', ['config', 'get', 'cache'], { cwd, env, timeout: NPM_CACHE_READ_MS, shell: process.platform === 'win32' }, (error, stdout) => {
+      // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
+      const path = error === null ? String(stdout).trim() : ''
+      done(path === '' ? undefined : path)
+    })
+  })
+  npmCaches.set(key, { at: now, cache })
+  return cache
+}
+
+/**
+ * The npm cache for an install the app runs in `cwd`: the work folder's `.perkos-cache/npm` only when npm would
+ * otherwise use its own default cache and the work folder is on another disk than that cache. A cache the person
+ * set, in the environment or an npmrc file, is kept, and so is npm's own while the work folder cannot be used.
+ * @param cwd - the folder the install runs in, whose npmrc files count.
+ * @param env - the environment the install runs with.
+ */
+export async function npmCacheEnvironment(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+  const folder = workFolder
+  if (folder === undefined) return {}
+  let root: string
+  try { root = folder.workFolder() }
+  catch { /* Silent: npm keeps its own cache while the work folder is unavailable. */ return {} }
+  const fallback = npmDefaultCache(env)
+  if (!onOtherDisk(root, fallback)) return {}
+  const resolved = await npmResolvedCache(cwd, env)
+  if (resolved === undefined || !samePath(resolved, fallback)) return {}
+  try { return { npm_config_cache: folder.workCache('npm') } }
+  catch { /* Silent: npm keeps its own cache while the work folder is unavailable. */ return {} }
 }
 
 const removal = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }

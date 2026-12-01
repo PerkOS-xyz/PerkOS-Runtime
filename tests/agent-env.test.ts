@@ -10,7 +10,7 @@ import { cliLines } from '../src/main/core/cli'
 import { CLAUDE_CODE, CODEX, GROK } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { runChecks } from '../src/main/core/proof'
 import { runWorktreeSetup } from '../src/main/core/worktree-setup'
-import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 
 it('scrubs credentials from edited project checks and setup', async () => {
@@ -279,6 +279,8 @@ it('starts builders, checks and git with TMPDIR, TMP and TEMP in the work folder
   const system = join(root, 'system')
   mkdirSync(system)
   vi.stubEnv('TMPDIR', system)
+  // The chosen folder is on another disk than the system's temporary folder.
+  vi.spyOn(disks, 'device').mockImplementation(path => path.startsWith(chosen) ? 2 : 1)
   useWorkFolderTemp(storage)
   const builder = async (): Promise<Record<string, string>> => {
     const lines: unknown[] = []
@@ -304,6 +306,7 @@ it('starts builders, checks and git with TMPDIR, TMP and TEMP in the work folder
     expect(existsSync(chosen)).toBe(false)
   } finally {
     releaseWorkFolderTemp(storage)
+    vi.restoreAllMocks()
     vi.unstubAllEnvs()
     rmSync(root, { recursive: true, force: true })
   }

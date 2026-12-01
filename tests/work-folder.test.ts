@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
-import { makeMergeTemp, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks, makeMergeTemp, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
 
 let root: string
 let data: string
@@ -63,29 +63,54 @@ it('names its temporary and cache folders for PerkOS, never a generic tmp or cac
   // The default work folder is the data folder's parent, such as ~/Library/Application Support/PerkOS Bot.
   const storage = new WorkFolder(data)
   expect(storage.workTmp()).toBe(join(root, '.perkos-tmp'))
-  expect(storage.workCache('npm')).toBe(join(root, '.perkos-cache', 'npm'))
   storage.select(null)
+  expect(readdirSync(root).filter(name => name.startsWith('.perkos-')).sort()).toEqual(['.perkos-cache', '.perkos-tmp'])
   const chosen = join(root, 'shared disk')
   mkdirSync(join(chosen, 'tmp'), { recursive: true })
   writeFileSync(join(chosen, 'tmp', 'other-program.lock'), 'x')
   storage.select(chosen)
   expect(readdirSync(chosen).sort()).toEqual(['.perkos-cache', '.perkos-tmp', '.perkos-work-folder', 'tmp'])
+  expect(storage.workCache('npm')).toBe(join(chosen, '.perkos-cache', 'npm'))
   expect(readdirSync(root).filter(name => name === 'tmp' || name === 'cache')).toEqual([])
   // The `tmp` of earlier versions is only read, for the app's own leftovers.
   expect(storage.legacyTmpFolders).toEqual([join(chosen, 'tmp'), join(root, 'tmp')])
   expect(readdirSync(join(chosen, 'tmp'))).toEqual(['other-program.lock'])
 })
 
-it('keeps an npm cache the person set, and takes npm\'s own default as no choice', () => {
+it('moves npm\'s cache and TMPDIR only to a work folder on another disk, and keeps a cache the person set', async () => {
   const storage = new WorkFolder(data)
   useWorkFolderTemp(storage)
+  const chosen = join(root, 'other disk')
+  // Only the chosen folder is on another disk; the default one shares the internal disk with ~/.npm and TMPDIR.
+  vi.spyOn(disks, 'device').mockImplementation(path => path.startsWith(chosen) ? 2 : 1)
+  // npm reads no npmrc file of the person running the tests.
+  for (const file of ['user-npmrc', 'global-npmrc']) writeFileSync(join(root, file), '')
+  const env = { PATH: process.env.PATH, HOME: homedir(), npm_config_userconfig: join(root, 'user-npmrc'), npm_config_globalconfig: join(root, 'global-npmrc') }
+  const project = (name: string, npmrc?: string): string => {
+    const folder = join(root, name)
+    mkdirSync(folder)
+    if (npmrc !== undefined) writeFileSync(join(folder, '.npmrc'), npmrc)
+    return folder
+  }
   try {
-    const work = { npm_config_cache: join(root, WORK_CACHE, 'npm') }
-    expect(npmCacheEnvironment({})).toEqual(work)
-    expect(npmCacheEnvironment({ npm_config_cache: join(homedir(), '.npm') })).toEqual(work)
-    expect(npmCacheEnvironment({ npm_config_cache: '/Volumes/Fast/npm' })).toEqual({})
-    expect(npmCacheEnvironment({ NPM_CONFIG_CACHE: '/Volumes/Fast/npm' })).toEqual({})
-  } finally { releaseWorkFolderTemp(storage) }
+    // The default work folder: npm and programs keep their own, and no second npm cache is made beside ~/.npm.
+    expect(await npmCacheEnvironment(project('same disk'), env)).toEqual({})
+    expect(tempEnvironment()).toEqual({})
+    expect(existsSync(join(root, WORK_CACHE, 'npm'))).toBe(false)
+
+    mkdirSync(chosen)
+    storage.select(chosen)
+    const work = { npm_config_cache: join(chosen, WORK_CACHE, 'npm') }
+    const temp = join(chosen, WORK_TMP)
+    expect(await npmCacheEnvironment(project('plain'), env)).toEqual(work)
+    expect(tempEnvironment()).toEqual({ TMPDIR: temp, TMP: temp, TEMP: temp })
+    // npm's own default, which npm sets for any app it starts, is no choice of the person's.
+    expect(await npmCacheEnvironment(project('started by npm'), { ...env, npm_config_cache: join(homedir(), '.npm') })).toEqual(work)
+    // A cache the person set, in the environment or in an npmrc file, is kept.
+    const own = join(root, 'own npm cache')
+    expect(await npmCacheEnvironment(project('own in environment'), { ...env, npm_config_cache: own })).toEqual({})
+    expect(await npmCacheEnvironment(project('own in npmrc', `cache=${own}\n`), env)).toEqual({})
+  } finally { vi.restoreAllMocks(); releaseWorkFolderTemp(storage) }
 })
 
 it('refuses work folder changes from a linked computer, phone, or coordinator', () => {
@@ -114,7 +139,6 @@ it('makes a merge check\'s temporary folder in the work folder, and waits while 
     const temporary = await makeMergeTemp('perkos-merge-')
     expect(dirname(temporary)).toBe(storage.workTmp())
     expect(tempRoots()).toContain(join(chosen, WORK_TMP))
-    expect(npmCacheEnvironment({})).toEqual({ npm_config_cache: join(chosen, WORK_CACHE, 'npm') })
 
     // The disk is unplugged and an empty folder takes its mount path: work waits and nothing is made there.
     renameSync(chosen, join(root, 'disconnected'))
@@ -126,7 +150,7 @@ it('makes a merge check\'s temporary folder in the work folder, and waits while 
     expect(dirname(chore)).toBe(tmpdir())
     rmSync(chore, { recursive: true })
     expect(tempEnvironment()).toEqual({})
-    expect(npmCacheEnvironment({})).toEqual({})
+    expect(await npmCacheEnvironment(root, {})).toEqual({})
     expect(tempRoots()).toEqual([tmpdir()])
   } finally { releaseWorkFolderTemp(storage) }
 })

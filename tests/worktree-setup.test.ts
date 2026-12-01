@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runChecks } from '../src/main/core/proof'
 import { IMPLICIT_NPM_SETUP, isSafeSetup, runWorktreeSetup } from '../src/main/core/worktree-setup'
-import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 
 let dir: string
@@ -124,34 +124,53 @@ it('runs in the worktree with both environment variables, captures output, and s
   expect(existsSync(marker('failed'))).toBe(false)
 })
 
-it('installs with the npm cache in the work folder', async () => {
+/** A work folder in `dir`, on another disk than npm's own cache when asked, with npm reading no person's settings. */
+function workFolderForNpm(otherDisk: boolean): WorkFolder {
   const data = join(dir, 'data')
   mkdirSync(data)
+  for (const file of ['user-npmrc', 'global-npmrc']) writeFileSync(join(dir, file), '')
+  vi.stubEnv('npm_config_cache', undefined)
+  vi.stubEnv('npm_config_userconfig', join(dir, 'user-npmrc'))
+  vi.stubEnv('npm_config_globalconfig', join(dir, 'global-npmrc'))
+  const work = realpathSync(dir)
+  vi.spyOn(disks, 'device').mockImplementation(path => otherDisk && path === work ? 2 : 1)
   const storage = new WorkFolder(data)
   useWorkFolderTemp(storage)
-  vi.stubEnv('npm_config_cache', undefined)
+  config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
+  return storage
+}
+
+it('installs with the npm cache in a work folder on another disk', async () => {
+  const storage = workFolderForNpm(true)
   try {
-    config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
     await run()
     expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(join(realpathSync(dir), '.perkos-cache', 'npm'))
     expect(existsSync(join(realpathSync(dir), '.perkos-cache', 'npm'))).toBe(true)
     // No generic `cache` folder is made in the work folder: it could be the person's or another program's.
     expect(existsSync(join(realpathSync(dir), 'cache'))).toBe(false)
-  } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
+  } finally { releaseWorkFolderTemp(storage); vi.restoreAllMocks() }
 })
 
-it('keeps the npm cache the person set', async () => {
-  const data = join(dir, 'data')
-  mkdirSync(data)
-  const storage = new WorkFolder(data)
-  useWorkFolderTemp(storage)
-  const own = join(dir, 'own npm cache')
-  vi.stubEnv('npm_config_cache', own)
+it('leaves npm its own cache when the work folder shares its disk', async () => {
+  const storage = workFolderForNpm(false)
   try {
-    config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
     await run()
-    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(own)
-  } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
+    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe('undefined')
+    expect(existsSync(join(realpathSync(dir), '.perkos-cache', 'npm'))).toBe(false)
+  } finally { releaseWorkFolderTemp(storage); vi.restoreAllMocks() }
+})
+
+it.each(['environment', 'npmrc'])('keeps the npm cache the person set in the %s', async where => {
+  const storage = workFolderForNpm(true)
+  const own = join(dir, 'own npm cache')
+  try {
+    if (where === 'environment') vi.stubEnv('npm_config_cache', own)
+    else writeFileSync(join(worktreePath, '.npmrc'), `cache=${own}\n`)
+    await run()
+    // Nothing is added: npm uses the person's own cache.
+    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(where === 'environment' ? own : 'undefined')
+    expect(existsSync(join(realpathSync(dir), '.perkos-cache', 'npm'))).toBe(false)
+  } finally { releaseWorkFolderTemp(storage); vi.restoreAllMocks() }
 })
 
 it('falls back to the project config', async () => {

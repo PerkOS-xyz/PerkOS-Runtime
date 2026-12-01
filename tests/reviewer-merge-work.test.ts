@@ -18,6 +18,7 @@ import { Coordinator } from '../src/main/core/coordinator'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import type { PullRequests } from '../src/main/core/ship'
 import * as gitModule from '../src/main/core/git'
+import { disks } from '../src/main/core/run-temp'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
@@ -31,7 +32,9 @@ import { scratchPush } from './scratch-push'
 let dir: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
+/** Puts the work folder's temporary folder on another disk than the system's, so programs get TMPDIR there. */
+let workDisk: ReturnType<typeof vi.spyOn> | undefined
+afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); workDisk?.mockRestore(); workDisk = undefined; if (dir) rmSync(dir, { recursive: true, force: true }) })
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
@@ -69,6 +72,7 @@ it.each([
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   // Where the check signals this test: its TMPDIR is the work folder's temporary folder, not this one.
   vi.stubEnv('MERGE_CHECK_SIGNALS', dir)
+  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path.split(sep).includes('.perkos-tmp') ? 2 : 1)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')

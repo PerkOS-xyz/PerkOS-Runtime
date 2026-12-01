@@ -10,6 +10,8 @@ const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
 const TEMPORARY = /^perkos-/
+/** How long everything in the work folder's `.perkos-tmp` stays unchanged before it goes: a program between turns holds nothing open. */
+const WORK_TEMPORARY_MS = 3 * DAY_MS
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {
@@ -23,7 +25,7 @@ export interface HousekeepingResult {
 
 export interface HousekeepingOptions {
   dataDir: string
-  /** True while a build, review, merge check or merge runs on this computer. */
+  /** True while a build, review, merge check, merge or chat turn runs on this computer. */
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
   repos: () => string[]
@@ -59,6 +61,24 @@ async function openByProcess(path: string): Promise<boolean> {
       resolve(error === null ? out.trim() !== '' : code !== 1 || out.trim() !== '')
     })
   })
+}
+
+/**
+ * Did the entry, or anything under it, change at or after `cutoff`? Symbolic links are judged by themselves and
+ * never followed. Whatever cannot be read counts as changed, so it is kept.
+ */
+async function changedSince(path: string, cutoff: number): Promise<boolean> {
+  const pending = [path]
+  while (pending.length > 0) {
+    const at = pending.pop()!
+    const entry = await lstat(at).catch(() => undefined) // Silent: an entry that vanished meanwhile changed.
+    if (entry === undefined || entry.mtimeMs >= cutoff) return true
+    if (!entry.isDirectory()) continue
+    const names = await readdir(at).catch(() => undefined) // Silent: an unreadable folder is kept.
+    if (names === undefined) return true
+    for (const name of names) pending.push(join(at, name))
+  }
+  return false
 }
 
 /** Clears leftovers once a day on an idle computer. The first run on a computer only reports. */
@@ -118,7 +138,8 @@ export class Housekeeping {
   /**
    * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's and in the `tmp` of
    * earlier versions, and in the work folder's `.perkos-tmp` every folder and file, since builders, checks and
-   * tools write their temporary files there too. Each is a day old and open in no process.
+   * tools write their temporary files there too. Nothing in each has changed for a day, three in `.perkos-tmp`,
+   * and no process has it open.
    */
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const system = this.options.temporaryFolder ?? systemTempRoot()
@@ -139,7 +160,10 @@ export class Housekeeping {
       if ((!everything && !TEMPORARY.test(name)) || !current()) continue
       const path = join(root, name)
       const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
-      if (!(entry?.isDirectory() || (everything && entry?.isFile())) || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
+      if (!(entry?.isDirectory() || (everything && entry?.isFile()))) continue
+      // The newest change anywhere inside counts: an old folder whose files changed recently is still in use.
+      const cutoff = now - (everything ? WORK_TEMPORARY_MS : DAY_MS)
+      if (await changedSince(path, cutoff) || await inUse(path)) continue
       if (!dryRun) {
         if (!current()) continue
         const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.

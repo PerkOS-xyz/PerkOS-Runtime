@@ -53,7 +53,8 @@ const execute = promisify(execFile)
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
     // npm keeps its downloads in the work folder's cache, so an update's install does not fill the internal disk.
-    const env = command === 'npm' ? { ...updateEnvironment(), ...npmCacheEnvironment() } : updateEnvironment()
+    const base = updateEnvironment()
+    const env = command === 'npm' ? { ...base, ...await npmCacheEnvironment(cwd, base) } : base
     const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env })
     const result = command === 'git' ? await trackGitMutation(cwd, args, run) : await run()
     if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) assertInstallScripts(result.stdout + '\n' + result.stderr)

@@ -303,7 +303,7 @@ export async function runWorktreeSetup({ projectRoot, worktreePath, signal, allo
     let installedHash = hash
     const permitted = implicit || allow === undefined || allow(command)
     // npm keeps its downloads in the work folder's cache, so installs for task folders and merge checks stay on the work disk.
-    const env = { ...npmCacheEnvironment(), PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }
+    const env = { ...await npmCacheEnvironment(worktreePath), PERKOS_PROJECT_ROOT: projectRoot, PERKOS_WORKTREE_PATH: worktreePath }
     const shell: SetupShell = async (command, cwd) => {
       const result = await runShell({ command, cwd, env, ...(signal === undefined ? {} : { signal }) })
       output = [output, result.output].filter(Boolean).join('\n').slice(-16_384)

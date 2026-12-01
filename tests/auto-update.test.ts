@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
-import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
 import { Work } from '../src/main/core/work'
@@ -909,26 +909,31 @@ it.each(['install', 'ci'])('rejects npm %s stderr warnings even when it exits su
   } finally { vi.unstubAllEnvs() }
 })
 
-it('runs an update\'s npm with the cache in the work folder', async () => {
+it('runs an update\'s npm with the cache in a work folder on another disk, unless the person set one', async () => {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'perkos-update-cache-')))
   folders.push(root)
   await mkdir(join(root, 'data'))
   const bin = join(root, 'bin')
   await mkdir(bin)
-  await writeFile(join(bin, 'npm'), '#!/bin/sh\nprintf %s "$npm_config_cache"\n')
+  // npm answers where its cache is as its settings say (FAKE_NPMRC_CACHE stands for an npmrc file), and the install shows the one it got.
+  await writeFile(join(bin, 'npm'), '#!/bin/sh\nif [ "$1" = config ]; then printf %s "${FAKE_NPMRC_CACHE:-$HOME/.npm}"; else printf %s "$npm_config_cache"; fi\n')
   await chmod(join(bin, 'npm'), 0o755)
   vi.stubEnv('PATH', bin + ':' + process.env.PATH)
-  vi.stubEnv('npm_config_cache', undefined)
+  vi.stubEnv('HOME', homedir())
+  vi.stubEnv('npm_config_cache', join(homedir(), '.npm'))
   const storage = new WorkFolder(join(root, 'data'))
   useWorkFolderTemp(storage)
+  const folder = async (name: string): Promise<string> => { await mkdir(join(root, name)); return join(root, name) }
+  let otherDisk = false
+  vi.spyOn(diskProbe, 'device').mockImplementation(path => otherDisk && path === root ? 2 : 1)
   try {
-    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, '.perkos-cache', 'npm'))
-    // npm's own default, which npm sets for any app it starts, is not the person's choice.
-    vi.stubEnv('npm_config_cache', join(homedir(), '.npm'))
-    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, '.perkos-cache', 'npm'))
-    // With a cache the person set, the work folder's is not imposed: the update's npm reads its own settings as before.
-    vi.stubEnv('npm_config_cache', join(root, 'own npm cache'))
-    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe('')
+    // The default work folder, on the same disk as npm's own cache: npm keeps it.
+    expect(await runUpdateCommand(await folder('same disk'), 'npm', ['run', 'build'])).toBe('')
+    otherDisk = true
+    expect(await runUpdateCommand(await folder('other disk'), 'npm', ['run', 'build'])).toBe(join(root, '.perkos-cache', 'npm'))
+    // With a cache the person set, the work folder's is not imposed.
+    vi.stubEnv('FAKE_NPMRC_CACHE', join(root, 'own npm cache'))
+    expect(await runUpdateCommand(await folder('own cache'), 'npm', ['run', 'build'])).toBe('')
   } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
 })
 
