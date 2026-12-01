@@ -556,7 +556,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
     return scope
   }
-  // Markers in a pushed checkpoint batch may name other authors only on this person's own links.
+  // Markers in a pushed checkpoint batch may name any author on this person's own links; on another link
+  // (which may push only with a full grant, so it reads the scope) only authors not linked here directly.
   const ownLinkPeer = (): boolean => host.peer !== undefined && ownComputerLink(linkGrants.get(ctx.root)?.(host.peer))
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {

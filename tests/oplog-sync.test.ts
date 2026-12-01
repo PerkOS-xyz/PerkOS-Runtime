@@ -172,11 +172,18 @@ it('gives a guest every sequence number after compaction and tells a previous ve
   expect(reader.vector(scope)).toEqual(home.ctx.oplog.vector(scope))
   expect(reader.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
 
-  // A guest may not send markers for another author.
+  // A guest may not send markers for an author linked to this computer directly: they come from that author.
+  const nodesFile = join(home.ctx.db.dataDir!, 'nodes.json')
+  const saved = await fs.readFile(nodesFile, 'utf8').catch(() => '[]')
+  await fs.writeFile(nodesFile, JSON.stringify([...JSON.parse(saved) as unknown[], { id: 'another-computer', name: 'Studio' }]))
   const forged = { ...batch.checkpoint[0], id: 'forged', node: 'another-computer' }
   const answer = handlers['oplog.apply']!(scope, { checkpoint: [forged] }) as { report: { refusedBy?: Record<string, number> } }
   expect(answer.report.refusedBy).toEqual({ unsigned: 1 })
   expect(home.ctx.oplog.vector(scope)['another-computer']).toBeUndefined()
+  // It may for one this computer cannot reach, as a host does for its guest.
+  const relayed = { ...batch.checkpoint[0], id: 'relayed', node: 'guest-host-computer' }
+  expect((handlers['oplog.apply']!(scope, { checkpoint: [relayed] }) as { report: { applied: number } }).report.applied).toBe(1)
+  expect(home.ctx.oplog.vector(scope)['guest-host-computer']).toBe(1)
 })
 
 it('pushes compacted state if the accepting computer lost its copy', async () => {

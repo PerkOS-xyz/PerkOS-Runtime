@@ -91,7 +91,10 @@ class LinkDoesNotShare extends Error {
   constructor() { super('The link does not share this project.') }
 }
 
-/** Markers for any author are taken only from this person's own computers; any other link vouches for its own. */
+/**
+ * Markers for any author are taken from this person's own computers; any other link that reads the scope
+ * vouches for its own and for authors this computer has no direct link to (see `MarkerSource`).
+ */
 export function markersFrom(ctx: Context, nodeId: string): MarkerSource {
   return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true ? 'own' : 'author'
 }

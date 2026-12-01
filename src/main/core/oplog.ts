@@ -80,7 +80,9 @@ export const CHECKPOINT_SYNC = 'checkpoint-v1'
 
 /**
  * Who may vouch for value-less markers in a checkpoint batch: `own` for this person's own computers,
- * which may send markers for any author; `author` for any other link, which may only send its own.
+ * which may send markers for any author; `author` for any other link that may read the scope, which may
+ * send its own and those of authors this computer has no direct link to. An author linked here directly
+ * is read from that link instead, so another link may not vouch for its sequence numbers.
  */
 export type MarkerSource = 'own' | 'author'
 
@@ -995,8 +997,11 @@ export class OpLog {
           continue
         }
         // An unsigned change, like a marker, can only be authenticated by its author's own link.
-        // This person's own computers may also send markers for other authors.
-        if (op.signature === undefined && sender !== undefined && op.node !== sender && !(superseded && markers === 'own')) {
+        // This person's own computers may also send markers for other authors, and any link that reads
+        // the scope may for an author this computer cannot reach directly, such as a guest's host's other computers.
+        const vouched = superseded && (markers === 'own'
+          || (markers === 'author' && op.node !== this.node && (links ??= this.identity?.links())?.has(op.node) !== true))
+        if (op.signature === undefined && sender !== undefined && op.node !== sender && !vouched) {
           refuse('unsigned')
           continue
         }
