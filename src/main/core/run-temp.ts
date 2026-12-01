@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
+import type { WorkFolder } from './work-folder'
 import { journalTempNotRemoved } from './perf'
 
 const removal = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }
@@ -66,7 +67,7 @@ const legacyMergeTempName = /^perkos-approved-merge-[a-f0-9]{8}(?:-[a-f0-9]{4}){
 export const isRuntimeTemporary = (name: string): boolean => name.startsWith('perkos-')
 
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
-export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: AbortSignal): Promise<NodeDiskUsage> {
+export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: AbortSignal, workFolder?: WorkFolder): Promise<NodeDiskUsage> {
   const missing = (error: NodeJS.ErrnoException): undefined => {
     if (error.code !== 'ENOENT') throw error
     return undefined
@@ -93,8 +94,9 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
     return bytes
   }
   const data = await realpath(dataDir)
-  // Match projectWorktreeRoots, including the sibling location for new task folders.
-  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`), 2) + await size(join(data, 'worktrees'), 2)
+  const roots = workFolder?.availableWorktreeRoots ?? [join(dirname(data), `${basename(data)}-worktrees`)]
+  let worktreesBytes = 0
+  for (const path of new Set([...roots, join(data, 'worktrees')])) worktreesBytes += await size(path, 2)
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
   const copies = (await readdir(root, { withFileTypes: true }).catch(missing) ?? [])

@@ -1698,8 +1698,7 @@ export class RemoteAccess {
       const self = this.ctx.get('nodes')?.self()
       const syncWrites = fullShare(permission) && LINK_ACTIONS.every(action => permission.may.includes(action))
       const builderLimitEditable = linkCall(this.ctx, permission, 'nodes.setBuilderLimit', []).allowed
-      const cleanupAllowed = this.ctx.get('housekeeping') === undefined ? undefined : linkCall(this.ctx, permission, 'nodes.cleanUp', []).allowed
-      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable, cleanupAllowed,
+      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable,
         roster: roster ?? (!fullShare(permission) && self !== undefined
           ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
       if (payload === lastShare || client.readyState !== client.OPEN) return false

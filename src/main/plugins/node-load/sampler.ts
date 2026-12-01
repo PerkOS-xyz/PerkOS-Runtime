@@ -245,7 +245,7 @@ export class NodeLoadSampler extends Service {
       this.diskUsageReading = true
       this.diskUsageReadAt = now
       const log = this.ctx.get('log')
-      void readDiskUsage(folder, undefined, this.diskStop.signal).then(usage => {
+      void readDiskUsage(folder, undefined, this.diskStop.signal, this.ctx.get('work')?.workFolder).then(usage => {
         if (this.diskStop.signal.aborted) return
         this.disk.diskUsage = usage
         this.reportDisk()

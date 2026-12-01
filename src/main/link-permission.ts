@@ -65,8 +65,7 @@ export function permissionDraft(value: unknown): LinkPermissionDraft {
   if (until !== undefined && (typeof until !== 'number' || !Number.isFinite(new Date(until).getTime()))) throw new Error('Choose a valid end date.')
   const taskLimit = field(value, 'taskLimit')
   if (taskLimit !== undefined && (typeof taskLimit !== 'number' || !Number.isSafeInteger(taskLimit) || taskLimit < 1)) throw new Error('The task limit must be a positive whole number.')
-  return { agents: selection('agents'), projects: selection('projects'), may: [...new Set<LinkAction>(may)], until, taskLimit,
-    ...(field(value, 'cleanUp') === true ? { cleanUp: true } : {}) }
+  return { agents: selection('agents'), projects: selection('projects'), may: [...new Set<LinkAction>(may)], until, taskLimit }
 }
 
 export function permissionEnd(permission: LinkPermission, now = Date.now()): number | undefined {
@@ -221,7 +220,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
-  if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: ended === undefined && permission.cleanUp === true }
+  if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)

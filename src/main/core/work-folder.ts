@@ -102,6 +102,14 @@ export class WorkFolder {
     return [...new Set([this.path, this.defaultPath, ...this.settings.previous.map(each => each.path)])].map(path => this.worktrees(path))
   }
 
+  get availableWorktreeRoots(): string[] {
+    const { selected, previous } = this.settings
+    return this.worktreeRoots.filter(root => {
+      const path = dirname(root)
+      return this.reachable(path, selected?.path === path ? selected : previous.find(each => each.path === path))
+    })
+  }
+
   private reachable(path: string, location?: Location): boolean {
     try {
       if (!isDirectory(path)) return false

@@ -167,7 +167,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const loadStore = useNodeLoad(loads === undefined)
   const loadPanel = (id?: string, offline?: boolean) => <NodeLoadPanel
     store={loadStore} id={id} offline={offline} fixture={loads} />
-  const diskPanel = (node?: NodeView) => <DiskUse store={loadStore} node={node} fixture={loads} />
+  const diskPanel = (node?: NodeView) => <DiskUse key={node?.id} store={loadStore} node={node} fixture={loads} />
   const computer: ReturnType<typeof useComputer> & {
     missingOwnedLinks?: Array<{ computers: [{ id: string; name: string }, { id: string; name: string }]; unconfirmed?: true }>
   } = useComputer()

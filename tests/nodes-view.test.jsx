@@ -508,10 +508,15 @@ function diskSample(free, count) {
   return load
 }
 
-it('shows free disk, the PerkOS breakdown and the linked cleanup permission in Nodes', async () => {
-  const computers = [{ ...nodes[0], cleanupAllowed: false }, nodes[1]]
+it('shows free disk, the PerkOS breakdown and read-only cleanup status on linked cards', async () => {
+  vi.useFakeTimers()
+  window.perkos.nodes.cleanupStatus = async () => null
+  let cleanupStatus
+  const invoke = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'nodes.cleanupStatus'
+    ? Promise.resolve(cleanupStatus) : invoke(id, method, args))
   const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
-  await act(async () => root.render(<NodesView nodes={computers} teams={{}} loads={loads} onChat={() => {}} />))
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
   const disk = name => container.querySelector(`[aria-label="${name}"] [aria-label="Disk use"]`)
   expect(disk('This computer').textContent).toContain('60.0 GB free (30.0%)')
   expect(disk('This computer').textContent).toContain('PerkOS uses 10.5 GB')
@@ -520,33 +525,32 @@ it('shows free disk, the PerkOS breakdown and the linked cleanup permission in N
   expect(studio.textContent).toContain('22.0 GB free (11.0%)')
   expect([...studio.querySelectorAll('dl > div')].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]))
     .toEqual([['Task folders', '18 · 8 GB'], ['Database', '40 MB'], ['Database copies', '2 GB'], ['Temporary copies', '500 MB']])
-  expect(studio.querySelector('button').disabled).toBe(true)
-  expect(studio.textContent).toContain('Settings → Devices')
+  expect(studio.querySelector('button')).toBeNull()
+  expect(studio.textContent).toContain('Run Clean up now in PerkOS Runtime on that computer')
+  expect(studio.querySelector('[role="status"]')).toBeNull()
+  cleanupStatus = { status: 'done', freedBytes: 300e6 }
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(studio.querySelector('[role="status"]').textContent).toBe('300 MB freed.')
+  expect(call).toHaveBeenCalledWith('studio', 'nodes.cleanupStatus', [])
   expect(disk('Laptop').textContent).toContain('Free disk space unavailable')
   expect(call.mock.calls.some(([, method]) => method === 'nodes.cleanUp')).toBe(false)
 })
 
-it.each([undefined, 'studio'])('starts cleanup and displays the reported space freed (%s)', async id => {
+it('starts cleanup from the local window and displays the reported space freed', async () => {
   vi.useFakeTimers()
   let running = false
   let done = false
-  const cleanUp = vi.fn(async action => {
-    if (action === 'start') running = true
-    return done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null
+  const cleanUp = vi.fn(async () => {
+    running = true
+    return { status: 'running' }
   })
-  if (id === undefined) window.perkos.nodes.cleanUp = cleanUp
-  else {
-    const original = call.getMockImplementation()
-    call.mockImplementation((computer, method, args) =>
-      computer === id && method === 'nodes.cleanUp' ? cleanUp(args[0]) : original(computer, method, args))
-  }
-  const computers = id === undefined ? nodes : [{ ...nodes[0], cleanupAllowed: true }, nodes[1]]
-  await act(async () => root.render(<NodesView nodes={computers} teams={{}} loads={{ linked: {} }} onChat={() => {}} />))
-  const disk = container.querySelector(`[aria-label="${id === undefined ? 'This computer' : 'Studio Mac'}"] [aria-label="Disk use"]`)
+  window.perkos.nodes.cleanUp = cleanUp
+  window.perkos.nodes.cleanupStatus = async () => done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: {} }} onChat={() => {}} />))
+  const disk = container.querySelector('[aria-label="This computer"] [aria-label="Disk use"]')
   const button = disk.querySelector('button')
   await act(async () => button.click())
-  expect(cleanUp.mock.calls.filter(([action]) => action === 'start')).toHaveLength(1)
-  if (id !== undefined) expect(call).toHaveBeenCalledWith(id, 'nodes.cleanUp', ['start'])
+  expect(cleanUp).toHaveBeenCalledOnce()
   expect(disk.querySelector('[role="status"]').textContent).toBe('Cleaning up…')
   expect(button.disabled).toBe(true)
   done = true

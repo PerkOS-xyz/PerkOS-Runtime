@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { statfs } from 'node:fs/promises'
+import { stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -12,10 +12,14 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { sharedData } from './shared-data'
 import { Housekeeping, type HousekeepingOptions } from '../src/main/core/housekeeping'
 
-vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>(), statfs: vi.fn() }))
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, stat: vi.fn(fs.stat), statfs: vi.fn() }
+})
 
 const DAY = 24 * 60 * 60_000
 let dir: string
@@ -54,7 +58,11 @@ beforeEach(() => {
   mkdirSync(join(data, 'proof-images'))
   writeFileSync(join(data, 'proof-images', `${'a'.repeat(64)}.png`), 'x')
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.mocked(stat).mockReset()
+  vi.mocked(statfs).mockReset()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 function make(over: Partial<HousekeepingOptions> = {}, state = { now: Date.now() }) {
   const log = vi.fn()
@@ -124,13 +132,26 @@ describe('housekeeping', () => {
 
   it('runs manually on the same day as the report and measures the space freed', async () => {
     const diskChanged = vi.fn()
-    const { housekeeping, tidy } = make({ diskChanged })
+    const workFolder = new WorkFolder(data)
+    const chosen = join(dir, 'chosen')
+    mkdirSync(chosen)
+    workFolder.select(chosen)
+    const { housekeeping, tidy } = make({ diskChanged, workFolder })
     await housekeeping.run()
+    const { stat: actualStat } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    vi.mocked(stat).mockImplementation(async (...args) => {
+      const entry = await actualStat(...args)
+      if (entry !== undefined && args[0] === workFolder.path) entry.dev = Number(entry.dev) + 1
+      return entry
+    })
     const volume = { type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 }
-    vi.mocked(statfs).mockResolvedValueOnce(volume).mockResolvedValueOnce({ ...volume, bavail: 125 })
+    vi.mocked(statfs)
+      .mockResolvedValueOnce(volume).mockResolvedValueOnce(volume)
+      .mockResolvedValueOnce({ ...volume, bavail: 125 }).mockResolvedValueOnce({ ...volume, bavail: 150 })
     expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
     expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
-    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'done', freedBytes: 25 * 4096 }))
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'done', freedBytes: 75 * 4096 }))
+    expect(vi.mocked(statfs).mock.calls).toEqual([[data], [workFolder.path], [data], [workFolder.path]])
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
     expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
     expect(existsSync(join(temp, 'perkos-merge-group-open'))).toBe(true)

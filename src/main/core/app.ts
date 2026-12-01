@@ -175,9 +175,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  ctx.get('nodeLoad')?.refreshDiskSoon()
   ctx.provide('housekeeping')
   ctx.set('housekeeping', new Housekeeping({
     dataDir: options.dataDir,
+    workFolder: ctx.work.workFolder,
     busy: () => ctx.work.computerBusy(),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),

@@ -1181,7 +1181,7 @@ describe('who asks, said with each call to a linked computer', () => {
     await expect(laptop.ctx.nodes.call(nodeId, 'nodes.watchLoad', [true], AT_THE_WINDOW)).rejects.toThrow('cannot be done through another computer')
   })
 
-  it('cleans the linked computer only with its explicit permission for this device', async () => {
+  it('refuses cleanup starts from linked computers and devices, and lets them read cleanup status', async () => {
     const home = await computer({ serve: true })
     const laptop = await computer()
     const tidy = vi.fn(async () => 0)
@@ -1193,28 +1193,25 @@ describe('who asks, said with each call to a linked computer', () => {
     home.ctx.set('housekeeping', housekeeping)
     const nodeId = await linkTo(laptop, home)
     const call = createApi(laptop.ctx, windowHost).handlers['nodes.call']!
-    const allowed = () => laptop.ctx.nodes.list()[0]?.cleanupAllowed
-    await until(() => allowed() === false)
-    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('not allowed to clean up this computer')
+    const linkCall = vi.spyOn(NodeLink.prototype, 'call')
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toBeUndefined()
+    const wire = linkCall.mock.contexts[linkCall.mock.calls.findIndex(([method]) => method === 'nodes.cleanupStatus')] as NodeLink
+    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('cannot be done through another computer')
+    for (const asking of [AT_THE_WINDOW, BY_ITSELF, PHONE]) {
+      await expect(wire.call('nodes.cleanUp', ['start'], asking)).rejects.toThrow('not allowed to clean up this computer')
+      const peer = createApi(home.ctx, { ...windowHost, local: false, peer: 'linked', asking }).handlers
+      expect(() => peer['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
+      expect(() => peer['nodes.call']!(nodeId, 'nodes.cleanUp', ['start'])).toThrow(NOT_FROM_A_DEVICE)
+    }
+    const phone = createApi(home.ctx, paired('Phone', 'act')).handlers
+    expect(() => phone['nodes.cleanUp']!('start')).toThrow(NOT_FROM_A_DEVICE)
     expect(tidy).not.toHaveBeenCalled()
 
-    const device = home.remote!.status().devices[0]!
-    const phone = createApi(home.ctx, { ...paired('Phone', 'act'), remote: home.remote! }).handlers
-    const { agents, projects, may } = device.permission!
-    const draft = { agents, projects, may, cleanUp: true }
-    expect(() => phone['remote.setLinkPermission']!(device.id, draft)).toThrow(NOT_FROM_A_DEVICE)
-    createApi(home.ctx, { ...windowHost, remote: home.remote! }).handlers['remote.setLinkPermission']!(device.id, draft)
-    await until(() => allowed() === true)
-    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.cleanUp', ['start'], BY_ITSELF)).rejects.toThrow()
-    await expect(laptop.ctx.nodes.call(nodeId, 'nodes.cleanUp', ['start'], PHONE)).rejects.toThrow(NOT_FROM_A_DEVICE)
-    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).resolves.toEqual({ status: 'running' })
+    const local = createApi(home.ctx, windowHost).handlers
+    expect(local['nodes.cleanUp']!('start')).toEqual({ status: 'running' })
     await until(() => housekeeping.cleanupStatus()?.status === 'done')
-    await expect(call(nodeId, 'nodes.cleanUp', ['status'])).resolves.toMatchObject({ status: 'done', freedBytes: expect.any(Number) })
+    await expect(call(nodeId, 'nodes.cleanupStatus', [])).resolves.toMatchObject({ status: 'done', freedBytes: expect.any(Number) })
     expect(tidy).toHaveBeenCalledExactlyOnceWith(expect.any(Number), false)
-
-    home.remote!.setLinkPermission(device.id, { agents, projects, may })
-    await expect(call(nodeId, 'nodes.cleanUp', ['start'])).rejects.toThrow('not allowed to clean up this computer')
-    await until(() => allowed() === false)
   })
 
   it('says the window, the paired device with what it may do, or the app itself, as each one asks', async () => {

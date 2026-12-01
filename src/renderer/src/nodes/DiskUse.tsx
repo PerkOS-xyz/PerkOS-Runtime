@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, useSyncExternalStore } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { diskFreeLine } from '../../../shared/computer-watch'
 import type { NodeCleanup, NodeView } from '../../../shared/contract'
 import { useOnDevice } from '../remote/device'
@@ -9,10 +9,6 @@ function size(bytes: number): string {
   if (bytes >= 1e6) return `${Number((bytes / 1e6).toFixed(1))} MB`
   if (bytes >= 1e3) return `${Number((bytes / 1e3).toFixed(1))} KB`
   return `${bytes} B`
-}
-
-function request(id: string | undefined, action: 'start' | 'status'): Promise<NodeCleanup | null> {
-  return id === undefined ? window.perkos.nodes.cleanUp(action) : window.perkos.nodes.call(id, 'nodes.cleanUp', [action])
 }
 
 function resultLine(result: NodeCleanup): string {
@@ -30,16 +26,11 @@ export function DiskUse({ store, node, fixture }: {
   const id = node?.id
   const live = useSyncExternalStore(store.subscribe, () => store.get(id))
   const load = fixture === undefined ? live : id === undefined ? fixture.local : fixture.linked[id]
-  const disk = node?.state === 'offline' ? undefined : load?.latest
+  const canRead = node?.state !== 'offline' && node?.permissionEnded === undefined
+  const disk = canRead ? load?.latest : undefined
   const usage = disk?.diskUsage
   const onDevice = useOnDevice()
-  const hint = useId()
-  const denial = onDevice ? 'Open the PerkOS desktop app to run cleanup.'
-    : node?.state === 'offline' ? 'This computer is offline.'
-    : node?.permissionEnded !== undefined ? 'This link’s permission ended.'
-    : node?.cleanupAllowed === false ? 'Allow cleanup for this link in Settings → Devices on that computer.'
-    : node !== undefined && node.cleanupAllowed === undefined ? 'Cleanup is unavailable from this link.'
-    : undefined
+  const canStart = !onDevice && node === undefined
   const [result, setResult] = useState<NodeCleanup | null>(null)
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState('')
@@ -47,29 +38,33 @@ export function DiskUse({ store, node, fixture }: {
   const error = startError || statusError
 
   useEffect(() => {
-    if (denial !== undefined || starting || (id === undefined && !window.perkos.nodes.cleanUp)) return
+    if (!canRead || starting || !window.perkos.nodes.cleanupStatus) return
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const read = async (): Promise<void> => {
       try {
-        const next = await request(id, 'status')
+        const next: NodeCleanup | null | undefined = id === undefined ? await window.perkos.nodes.cleanupStatus()
+          : await window.perkos.nodes.call(id, 'nodes.cleanupStatus', [])
         if (!active) return
-        setResult(next)
+        setResult(next ?? null)
         setStatusError('')
         if (next?.status === 'running') timer = setTimeout(() => void read(), 2000)
+        else if (id !== undefined) timer = setTimeout(() => void read(), 10_000)
       } catch (failure) {
-        if (active) setStatusError(failure instanceof Error ? failure.message : String(failure))
+        if (!active) return
+        if (id === undefined) setStatusError(failure instanceof Error ? failure.message : String(failure))
+        else setResult(null)
       }
     }
     void read()
     return () => { active = false; clearTimeout(timer) }
-  }, [denial, id, starting])
+  }, [canRead, id, starting])
 
   const clean = async (): Promise<void> => {
     setStarting(true)
     setStartError('')
     setStatusError('')
-    try { setResult(await request(id, 'start')) }
+    try { setResult(await window.perkos.nodes.cleanUp()) }
     catch (failure) { setStartError(failure instanceof Error ? failure.message : String(failure)) }
     finally { setStarting(false) }
   }
@@ -77,8 +72,8 @@ export function DiskUse({ store, node, fixture }: {
   return <section className="computer-disk" aria-label="Disk use">
     <div className="computer-disk-head">
       <strong>{disk?.diskFreeBytes === undefined ? 'Free disk space unavailable' : diskFreeLine(disk.diskFreeBytes, disk.diskTotalBytes)}</strong>
-      <button type="button" className="ghost" disabled={denial !== undefined || starting || (result?.status === 'running' && !error)}
-        aria-describedby={denial === undefined ? undefined : hint} onClick={() => void clean()}>Clean up now</button>
+      {canStart && <button type="button" className="ghost" disabled={starting || (result?.status === 'running' && !error)}
+        onClick={() => void clean()}>Clean up now</button>}
     </div>
     {usage === undefined ? <span>PerkOS disk use unavailable</span> : <>
       <strong>PerkOS uses {size(usage.worktreesBytes + usage.databaseBytes + usage.backupsBytes + usage.temporaryBytes)}</strong>
@@ -89,9 +84,10 @@ export function DiskUse({ store, node, fixture }: {
         <div><dt>Temporary copies</dt><dd>{size(usage.temporaryBytes)}</dd></div>
       </dl>
     </>}
-    {denial !== undefined ? <span id={hint}>{denial}</span>
-      : error ? <span role="alert">{error}</span>
+    {node !== undefined && <span>Run Clean up now in PerkOS Runtime on that computer</span>}
+    {onDevice && node === undefined && <span>Open the PerkOS desktop app to run cleanup.</span>}
+    {error ? <span role="alert">{error}</span>
       : starting ? <span role="status">Starting cleanup…</span>
-      : result !== null && <span role="status">{resultLine(result)}</span>}
+      : canRead && result !== null && <span role="status">{resultLine(result)}</span>}
   </section>
 }

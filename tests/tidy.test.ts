@@ -14,6 +14,7 @@ import { projectWorktreeRoots } from '../src/main/core/git'
 import { Log } from '../src/main/core/log'
 import { readDiskUsage, removeMergeTemp, sweepMergeTemps } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { createApi } from '../src/main/api'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData } from './shared-data'
@@ -258,6 +259,40 @@ it('measures the app’s task folders, SQLite files, backups and temporary copie
   const alias = join(dataDir, 'alias')
   symlinkSync(data, alias, 'junction')
   expect(await readDiskUsage(alias, root)).toEqual(usage)
+})
+
+it('counts task folders at the chosen and previous locations with available disks', async () => {
+  const data = join(dataDir, 'app')
+  mkdirSync(data)
+  const workFolder = new WorkFolder(data)
+  const tmp = join(dataDir, 'scratch')
+  const makeTask = (root: string) => {
+    const task = join(root, 'project', 'task')
+    mkdirSync(task, { recursive: true })
+    writeFileSync(join(task, 'file'), Buffer.alloc(4096, 1))
+  }
+  makeTask(workFolder.worktreeRoots[0]!)
+  makeTask(join(data, 'worktrees'))
+  const old = join(dataDir, 'old')
+  const missing = join(dataDir, 'missing')
+  const chosen = join(dataDir, 'chosen')
+  for (const path of [old, missing, chosen]) {
+    mkdirSync(path)
+    workFolder.select(path)
+    makeTask(workFolder.worktreeRoots[0]!)
+  }
+  const before = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(before.worktrees).toBe(5)
+
+  rmSync(join(missing, '.perkos-work-folder'))
+  const withChosen = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(withChosen.worktrees).toBe(4)
+  expect(before.worktreesBytes - withChosen.worktreesBytes).toBeGreaterThanOrEqual(4096)
+
+  rmSync(join(chosen, '.perkos-work-folder'))
+  const withoutChosen = await readDiskUsage(data, tmp, undefined, workFolder)
+  expect(withoutChosen.worktrees).toBe(3)
+  expect(withChosen.worktreesBytes - withoutChosen.worktreesBytes).toBeGreaterThanOrEqual(4096)
 })
 
 it('measures finished merge copies and sweeps abandoned copies without touching unrelated entries', async () => {

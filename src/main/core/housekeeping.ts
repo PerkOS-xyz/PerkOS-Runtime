@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process'
 import { lstat, readdir, rm, stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
 import type { NodeCleanup } from '../../shared/contract'
 import { isRuntimeTemporary } from './run-temp'
+import type { WorkFolder } from './work-folder'
 
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
@@ -42,6 +43,7 @@ export interface HousekeepingOptions {
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
   now?: () => number
   temporaryFolder?: string
+  workFolder?: WorkFolder
   /** Whether any process has the folder open. Unknown counts as open. */
   inUse?: (folder: string) => Promise<boolean>
   diskChanged?: () => void
@@ -105,21 +107,26 @@ export class Housekeeping {
     // The automatic pass already handles its own errors.
     await this.running?.catch(() => undefined)
     if (this.options.busy()) return { status: 'busy', freedBytes: 0 }
-    const { dataDir, temporaryFolder = tmpdir() } = this.options
-    const [data, temp] = await Promise.all([stat(dataDir), stat(temporaryFolder)]).catch(() => [])
-    const volumes = data !== undefined && temp !== undefined && data.dev !== temp.dev ? [dataDir, temporaryFolder] : [dataDir]
-    const freeSpace = (): Promise<number[]> => Promise.all(volumes.map(async path => {
-      const volume = await statfs(path)
-      return volume.bavail * (volume.frsize || volume.bsize)
-    }))
-    // A volume that cannot be measured should still be eligible for cleanup.
-    const before = await freeSpace().catch(() => undefined)
+    const { dataDir, temporaryFolder = tmpdir(), workFolder } = this.options
+    const paths = new Set([dataDir, temporaryFolder, ...(workFolder?.availableWorktreeRoots ?? []).map(path => dirname(path))])
+    const freeSpace = async (): Promise<Map<number, number>> => {
+      const volumes = new Map<number, number>()
+      for (const path of paths) {
+        // Silent: A disk can disappear, and cleanup still runs with its usual safety checks.
+        const device = await stat(path).catch(() => undefined)
+        if (device === undefined || volumes.has(device.dev)) continue
+        const volume = await statfs(path).catch(() => undefined)
+        if (volume !== undefined) volumes.set(device.dev, volume.bavail * (volume.frsize || volume.bsize))
+      }
+      return volumes
+    }
+    const before = await freeSpace()
     let result: HousekeepingResult | undefined
     try { result = await this.sweep(true) }
     finally { this.options.diskChanged?.() }
-    const after = before === undefined ? undefined : await freeSpace().catch(() => undefined)
-    const freedBytes = before === undefined || after === undefined ? undefined
-      : after.reduce((sum, free, i) => sum + Math.max(0, free - before[i]!), 0)
+    const after = await freeSpace()
+    const freedBytes = before.size === 0 || [...before.keys()].some(device => !after.has(device)) ? undefined
+      : [...before].reduce((sum, [device, free]) => sum + Math.max(0, after.get(device)! - free), 0)
     return { status: result === undefined ? 'busy' : 'done', ...(freedBytes === undefined ? {} : { freedBytes }) }
   }
 

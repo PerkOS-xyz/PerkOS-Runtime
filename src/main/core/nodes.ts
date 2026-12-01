@@ -592,7 +592,6 @@ export class Nodes extends Service {
     return this.linked().map(node => {
       const problem = this.problems.get(node.id)
       const builderLimitEditable = this.shares.get(node.id)?.builderLimitEditable
-      const cleanupAllowed = this.shares.get(node.id)?.cleanupAllowed
       const { fingerprint: _advertised, ...computer } = node.computer ?? {}
       const taskChanges = this.taskCalls(node.id).map(({ taskId, error }) => ({ taskId, error }))
       return {
@@ -608,7 +607,6 @@ export class Nodes extends Service {
         ...(problem === undefined ? {} : { problem }),
         ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
         ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
-        ...(typeof cleanupAllowed === 'boolean' ? { cleanupAllowed } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
         queued: this.outbox(node.id).map(({ asking: _asking, ...message }) => message),
         ...(taskChanges.length === 0 ? {} : { taskChanges }),
@@ -1381,7 +1379,7 @@ export class Nodes extends Service {
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {
     const link = this.links.get(nodeId)
     // These calls are live and never stored in the linked-computer cache.
-    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit' || method === 'nodes.cleanUp') {
+    if (method === 'nodes.load' || method === 'nodes.builderStatus' || method === 'nodes.setBuilderLimit' || method === 'nodes.cleanupStatus') {
       if (!link?.open) throw new Error('That linked computer is offline.')
       return link.call(method, args, asking)
     }
@@ -1640,10 +1638,7 @@ export class Nodes extends Service {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
         else {
           const share = this.shares.get(nodeId)
-          if (share !== undefined) {
-            delete share.builderLimitEditable
-            delete share.cleanupAllowed
-          }
+          if (share !== undefined) delete share.builderLimitEditable
         }
         const nodes = this.linked()
         if (encrypted === true && nodes.find(each => each.id === nodeId)?.encrypted !== true) {
@@ -1774,7 +1769,7 @@ export class Nodes extends Service {
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
     // Editing support belongs to this connection. A reconnect may be to an older version.
-    const { builderLimitEditable: _builderLimit, cleanupAllowed: _cleanup, ...savedShare } = share
+    const { builderLimitEditable: _builderLimit, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
       ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }, true),
     } : node))
@@ -1791,7 +1786,7 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed || before?.builderLimitEditable !== share.builderLimitEditable || before?.cleanupAllowed !== share.cleanupAllowed) this.changed()
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
     return changed
   }
 
