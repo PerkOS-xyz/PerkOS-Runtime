@@ -408,11 +408,13 @@ describe('knowledge scopes', () => {
     expect(knowledge).not.toMatch(/Private|Metadata|ghp_|Hidden/)
   })
 
-  it('rebuilds the search index from disk on startup', async () => {
+  it('keeps temporary data in memory and rebuilds the search index from disk on startup', async () => {
+    expect(ctx.db.database.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
     const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
     await ctx.fiber.dispose()
     writeFileSync(join(vault, note.path), 'Rollback uses archives.\n')
     await startKnowledge()
+    expect(ctx.db.database.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
     expect(ctx.db.database.prepare('SELECT title FROM temp.knowledge_search WHERE knowledge_search MATCH ?').all('archives')).toEqual([{ title: 'Procedure' }])
     expect(ctx.knowledge.search('global', 'archives')[0]!.title).toBe('Procedure')
   }, 30_000)
