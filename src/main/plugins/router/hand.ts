@@ -180,6 +180,7 @@ export class RouterHand extends Service {
     }
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
+    if (project !== undefined && this.ctx.get('scheduler')?.sharedStartsHeld(project)) return refuse('waiting for shared project sync')
     const ownerless = task.ownerNode === undefined
     const expired = reclaim !== undefined && 'counter' in reclaim
     if (reclaim === undefined) {
