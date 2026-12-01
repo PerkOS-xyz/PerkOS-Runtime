@@ -1693,7 +1693,7 @@ export class RemoteAccess {
         const event = delta !== undefined && position !== undefined && position.epoch === delta.epoch
           && position.revision === (delta.baseRevision ?? delta.revision - 1) ? delta : visible
         readyBoards.add(id)
-        const key = !deltas || grant !== undefined && grant.agents !== 'all' ? snapshotKey(board) : undefined
+        const key = event.type === 'tasks' ? snapshotKey(event) : undefined
         await new Promise<void>(done => enqueuePayload({ event }, { initial, key, done }))
       }
       for (const key of pendingRelayedBoards.keys()) {
@@ -1811,7 +1811,7 @@ export class RemoteAccess {
         if (pendingBoards.has(event.projectId) || peer !== undefined && projects?.isLocalOnly(event.projectId)) return
         if (peer === undefined || grant !== undefined && fullShare(grant)) {
           const sendDelta = deltas && (peer === undefined || readyBoards.has(event.projectId))
-          enqueue(() => encode(sendDelta), { key: deltas ? undefined : snapshotKey(event) })
+          enqueue(() => encode(sendDelta), { key: sendDelta ? undefined : snapshotKey(event) })
           readyBoards.add(event.projectId)
           return
         }

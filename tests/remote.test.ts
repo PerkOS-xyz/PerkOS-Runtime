@@ -247,6 +247,46 @@ describe('remote access', () => {
     }
   })
 
+  it('replaces a queued bootstrap board when a scoped peer supporting deltas needs a new full board', async () => {
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Projects, { dataDir })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared' })
+    ctx.projects.createTask({ projectId: project.id, name: 'Initial' })
+    await vi.waitFor(() => expect(ctx.projects.publishedBoard(project.id).tasks).toHaveLength(1))
+    const board = ctx.projects.publishedBoard(project.id)
+    const queued = { ...board, tasks: [{ ...board.tasks[0]!, result: 'x'.repeat(LINK_EVENT_CHARS) }] }
+    const delta: BoardDelta = {
+      type: 'tasks/delta', projectId: project.id, version: BOARD_VERSION, epoch: board.epoch,
+      revision: board.revision! + 1, added: [], removed: [],
+      changed: [{ id: queued.tasks[0]!.id, fields: { name: 'Latest' }, unset: [] }],
+    }
+    const latest = applyBoardEvent(queued, delta)!
+    const build = vi.spyOn(ctx.projects, 'publishedBoard').mockImplementationOnce(() => {
+      // Publish while the initial full board is queued and before its first frame is sent.
+      queueMicrotask(() => ctx.emit('tasks/published', delta, latest))
+      return queued
+    })
+    await remote.enable()
+    const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
+    const file = join(dataDir, 'devices.json')
+    const devices = readJson(file, []) as Array<{ permission: { projects: string[] | 'all' } }>
+    devices[0]!.permission.projects = [project.id]
+    writeJson(file, devices)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?boardVersion=${BOARD_VERSION}&ticket=${await ticketFor(token)}`)
+    const boards: CoreEvent[] = []
+    socket.on('message', raw => {
+      const { event } = JSON.parse(String(raw)) as { event?: CoreEvent }
+      if (event?.type === 'tasks' || event?.type === 'tasks/delta') boards.push(event)
+    })
+    try {
+      await vi.waitFor(() => expect(boards.at(-1)).toEqual(latest))
+      expect(boards).toEqual([latest])
+    } finally {
+      build.mockRestore()
+      socket.terminate()
+    }
+  })
+
   it('delivers a reply before an earlier large event finishes on the same link', async () => {
     await remote.enable()
     const { token } = legacyComputer(dataDir, 'Laptop', 'laptop')
