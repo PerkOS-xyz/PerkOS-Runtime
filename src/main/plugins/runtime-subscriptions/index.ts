@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalView, RuntimeAction, RuntimeModel, RuntimeStatus } from '../../../shared/contract'
 import { cliLines, findCli, runCli } from '../../core/cli'
-import { prepareAgentWorkspace } from '../../core/git'
+import { agentWorkspaceBesideData } from '../../core/git'
 import { launchCli } from '../../core/perf'
 import { removeRunTemp } from '../../core/run-temp'
 import { computerName } from '../../core/computer'
@@ -958,7 +958,7 @@ class SubscriptionRuntime implements BotRuntime {
  * @param config - plugin config.
  */
 export function apply(ctx: Context, config: Config): void {
-  const workspace = prepareAgentWorkspace(config.dataDir, 'workspace')
+  const workspace = agentWorkspaceBesideData(config.dataDir, 'workspace')
   const protectedData = [...new Set([resolve(config.dataDir), realpathSync(config.dataDir)])]
   const vendors = config.vendors ?? VENDORS
   const connected = new Connected(join(config.dataDir, 'subscriptions.json'), vendors, () => {

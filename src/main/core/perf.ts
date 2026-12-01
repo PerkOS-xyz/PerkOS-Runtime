@@ -2,6 +2,7 @@ import type { ChildProcess } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { errorMonitor } from 'node:events'
 import { getCallSites } from 'node:util'
+import type { JournalEvent } from '../../shared/journal-events'
 import type { LogFields } from '../../shared/logs'
 import { MAIN_THREAD_BUSY, type MainThreadWarning } from '../../shared/main-thread'
 import type { Log } from './log'
@@ -33,6 +34,10 @@ export class PerfJournal {
     this.log.write('warn', 'run.temp_not_removed', {
       ...fields, data: { path, code: (error as NodeJS.ErrnoException | null)?.code ?? 'unknown' },
     })
+  }
+
+  warning(event: JournalEvent, fields: LogFields): void {
+    this.log.write('warn', event, fields)
   }
 
   windowEvent(event: { type: string }): void {
@@ -158,6 +163,11 @@ export function journalNetworkRetry(fields: LogFields, data: Parameters<PerfJour
 
 export function journalTempNotRemoved(path: string, error: unknown, fields: LogFields): void {
   journals.at(-1)?.tempNotRemoved(path, error, fields)
+}
+
+/** One warning line in the active core's journal, for helpers that have no log of their own. */
+export function journalWarning(event: JournalEvent, fields: LogFields): void {
+  journals.at(-1)?.warning(event, fields)
 }
 
 export function countWindowEvent(event: { type: string }): void {

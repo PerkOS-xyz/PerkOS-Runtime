@@ -98,6 +98,9 @@ export class WorkFolder {
 
   private worktrees(path: string): string { return join(path, basename(this.dataDir) + '-worktrees') }
 
+  /** The task checkout root in the default folder, beside the data folder. */
+  get defaultWorktreeRoot(): string { return this.worktrees(this.defaultPath) }
+
   get worktreeRoots(): string[] {
     return [...new Set([this.path, this.defaultPath, ...this.settings.previous.map(each => each.path)])].map(path => this.worktrees(path))
   }

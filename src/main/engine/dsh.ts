@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-permission-presets'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { CommandOutcome } from '../../shared/contract'
 import { field } from '../core/json'
-import { prepareAgentWorkspace } from '../core/git'
+import { agentWorkspaceBesideData } from '../core/git'
 import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
@@ -215,7 +215,7 @@ export class DshKernel {
    */
   static async start(dataDir: string): Promise<DshKernel> {
     const home = join(dataDir, 'engine')
-    const scratch = prepareAgentWorkspace(dataDir, 'scratch')
+    const scratch = agentWorkspaceBesideData(dataDir, 'scratch')
     const ctx = new Context()
     await ctx.plugin(EngineCredentials)
     const credentials = ctx.get('credentials') as EngineCredentials

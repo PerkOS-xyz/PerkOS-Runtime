@@ -1,13 +1,14 @@
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Bot } from '../src/shared/contract'
 import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { gitExclude } from '../src/main/core/git'
+import { WorkFolder } from '../src/main/core/work-folder'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
 import { usageLimit } from '../src/shared/runtime-exits'
@@ -854,6 +855,32 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
     else expect(permissions.deny).toEqual(expect.arrayContaining([`Read(/${data}/**)`, `Edit(/${data}/**)`]))
     if (mode === 'live approval') expect(permissions.ask).toContain('Bash')
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['chosen work folder', 'unusable root'] as const)('keeps the chat workspace beside the data folder with a %s', async scenario => {
+  fakeCli('placed-claude', `printf '%s' "$PWD" > "${dir}/cwd"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"OK"}'`)
+  const data = realpathSync(dir)
+  const work = join(dirname(data), `${basename(data)}-worktrees`)
+  const disk = mkdtempSync(join(tmpdir(), 'perkos-chosen-disk-'))
+  if (scenario === 'chosen work folder') new WorkFolder(dir).select(disk)
+  else writeFileSync(work, 'not a folder')
+  const ctx = await core([{ ...as(CLAUDE_CODE, 'placed-claude'), account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }) }])
+  let cwd: string | undefined
+  try {
+    const runtime = ctx.runtimes.get('claude-code')!
+    const request = { bot, model: '', signal: new AbortController().signal, messages: [{ role: 'user' as const, content: 'hi', at: 0 }] }
+    for await (const _ of runtime.chat(request)) { /* Drain the turn. */ }
+    cwd = readFileSync(join(dir, 'cwd'), 'utf8')
+    if (scenario === 'chosen work folder') expect(cwd).toBe(join(work, '.runtime', 'workspace'))
+    else expect(dirname(cwd)).toBe(realpathSync(tmpdir()))
+    expect(cwd.startsWith(data + sep)).toBe(false)
+    expect(cwd.startsWith(realpathSync(disk) + sep)).toBe(false)
+  } finally {
+    await ctx.fiber.dispose()
+    if (scenario === 'unusable root' && cwd !== undefined) rmSync(cwd, { recursive: true, force: true })
+    rmSync(disk, { recursive: true, force: true })
+  }
 })
 
 it('refuses to give Codex a temporary grant through a redirected task folder', async () => {
