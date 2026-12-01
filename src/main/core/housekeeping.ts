@@ -90,7 +90,7 @@ export interface HousekeepingOptions {
 /** What giving the database's free pages back did: see `OpLog.reclaim`. */
 export interface ReclaimOutcome {
   vacuumMs?: number
-  /** How much smaller the database file and its write-ahead log are after the checkpoint that ends the pass. */
+  /** How much smaller the database file and its write-ahead log are after the checkpoint that ends a finished pass. */
   freedBytes?: number
   skippedBytes?: number
   limitBytes?: number

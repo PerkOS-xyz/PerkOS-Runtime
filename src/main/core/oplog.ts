@@ -885,7 +885,9 @@ export class OpLog {
    * @param options.tempFolder - where SQLite puts the temporary copy; found as SQLite finds it when absent.
    * @returns how long the full rewrite took, when it ran, the size of a file it skipped and why (with
    *   `tempFolder` when the room was missing there), or `stopped` when the computer got busy before the
-   *   free pages were all given back.
+   *   free pages were all given back. A pass that ran to its end checkpoints the write-ahead log and says
+   *   how many bytes the file and its log shrank by; one the computer interrupted skips the checkpoint, which
+   *   can wait on other connections, and reports no `freedBytes`.
    */
   async reclaim(options: {
     rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number
@@ -940,7 +942,8 @@ export class OpLog {
       if (after >= left) break
       left = after
       await rest()
-      if (!idle()) return giveBack(after > 0 ? { stopped: true as const } : {})
+      // Busy: no checkpoint, which could hold the main thread; SQLite's own checkpoints catch up later.
+      if (!idle()) return after > 0 ? { stopped: true } : {}
     }
     return giveBack({})
   }

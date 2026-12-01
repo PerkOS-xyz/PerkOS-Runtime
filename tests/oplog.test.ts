@@ -339,6 +339,15 @@ describe('the database', () => {
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
+    // A pass the computer interrupts makes no checkpoint, so the main thread never waits on one while busy.
+    database.exec(`CREATE TABLE filler (x); INSERT INTO filler
+      WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM rows WHERE n < 3000) SELECT randomblob(4000) FROM rows; DROP TABLE filler`)
+    const walBefore = statSync(`${file}-wal`).size
+    expect(walBefore).toBeGreaterThan(0)
+    let steps = 0
+    expect(await writer.reclaim({ idle: () => steps++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('freelist_count')).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBeGreaterThanOrEqual(walBefore)
     // Giving pages back in steps rewrites nothing, so it needs no free space; the checkpoint shrinks the file.
     const stepped = await writer.reclaim({ diskSpace: () => undefined })
     expect(stepped).toEqual({ freedBytes: expect.any(Number) })
