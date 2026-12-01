@@ -3594,6 +3594,51 @@ describe('agents working their tasks', () => {
     }
   })
 
+  it('records the moved task folder when a restart is requested while the legacy checkout moves', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    const realAdd = gitOperations.worktreeAdd
+    const add = vi.spyOn(gitOperations, 'worktreeAdd')
+    try {
+      const { task } = setup(ctx, false)
+      const item = task('Move during restart')
+      ctx.projects.setFolder(item.projectId, repo)
+      const legacy = join(dataDir, 'worktrees', item.projectId, item.id)
+      const { worktreePath, branch, startCommit } = await realAdd({
+        repoPath: repo, dataDir, projectId: item.projectId, taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+      })
+      mkdirSync(dirname(legacy), { recursive: true })
+      git(repo, 'worktree', 'move', worktreePath, legacy)
+      ctx.projects.record(item.id, { worktree: legacy, branch, diffStart: startCommit })
+      const saved: (string | undefined)[] = []
+      add.mockImplementation(async options => {
+        saved.push(options.savedPath)
+        const result = await realAdd(options)
+        // A restart is requested while Git finishes moving the folder.
+        if (saved.length === 1) ctx.work.sendBack(item.id, 'Restart now', 'reviewer')
+        return result
+      })
+      reply = async function* () { yield 'Finished' }
+      ctx.work.start(item.id)
+      await until(() => saved.length >= 2)
+      expect(existsSync(legacy)).toBe(false)
+      expect(saved).toEqual([legacy, worktreePath])
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(item.id)?.worktree).toBe(worktreePath)
+    } finally {
+      add.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it.each(['clean', 'dirty'])('isolates new work and keeps a legacy task working through a %s restart and approval', async restart => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')

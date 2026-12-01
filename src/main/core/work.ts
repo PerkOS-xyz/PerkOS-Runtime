@@ -6726,7 +6726,11 @@ export class Work extends Service {
         ...(foreign ? {} : { savedPath: latest.worktree, savedStart: latest.diffStart }), startAt: base, restart: signal,
         ...(recovering ? { recover: signal } : {}),
       })
-      if (moved && current()) this.ctx.projects.record(id, { worktree })
+      // The old folder is gone once Git moved it: record the new one even if the run stopped or the task changed meanwhile.
+      if (moved) {
+        const still = this.ctx.projects.task(id)
+        if (still && this.ctx.projects.owns(still)) this.ctx.projects.record(id, { worktree })
+      }
       if (!current() || signal.aborted) return
       const comparison = !retained || latest.worktree !== worktree || latest.branch !== branch || latest.diffStart === undefined
         ? await gitTaskComparisonPoints({ ...latest, branch, diffBase: undefined, diffStart: startCommit }, worktree)
