@@ -11,6 +11,7 @@ import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
 import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
+import * as mergeGroup from '../src/main/core/merge-group'
 import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { MERGE_MEMORY_NOTICE, MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, MergeTurnDeferred, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
@@ -22,7 +23,7 @@ import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 vi.mock('node:timers/promises', { spy: true })
 // Real Git and check subprocesses can take longer when other checks are running.
@@ -920,6 +921,116 @@ it.each([
   }
 })
 
+it.each(['stale pull request base', 'refused push', 'different train tree'])('merges two approved tasks with %s on unchanged main', async scenario => {
+  const leader = head
+  advance('main-only.txt', 'Already on main\n')
+  const checkedBase = base
+  sh(repo, 'switch', '-qc', 'follower', seedBase)
+  write('follower.txt', 'Follower change\n')
+  commit()
+  const follower = head
+  sh(repo, 'switch', '-qc', 'later', seedBase)
+  write('later.txt', 'Later approved change\n')
+  commit()
+  const later = head
+  const buildChain = mergeChain
+  const combined = (await buildChain(repo, base, [leader, follower]))!
+  const leaderTree = (await buildChain(repo, base, [leader]))!.tree
+  const origin = join(dir, 'origin')
+  scratchPush(dir, origin)
+  const rawSecret = 'example-user:example-password'
+  const basicSecret = Buffer.from(rawSecret).toString('base64')
+  if (scenario === 'refused push') {
+    writeFileSync(join(origin, 'hooks', 'pre-receive'), `#!/bin/sh
+read before next ref
+if [ "$(git show -s --format=%s "$next")" = 'PerkOS combined check' ]; then
+  echo 'Direct updates require a pull request' >&2
+  echo 'https://${rawSecret}@example.com/repo' >&2
+  echo 'Authorization: Basic ${basicSecret}' >&2
+  exit 1
+fi
+`, { mode: 0o755 })
+  }
+  if (scenario === 'different train tree') {
+    vi.spyOn(mergeGroup, 'mergeChain').mockImplementation(async (folder, start, heads, settings) => {
+      const chain = await buildChain(folder, start, heads, settings)
+      return chain && start === checkedBase && heads.length === 1 ? { ...chain, tree: combined.tree } : chain
+    })
+  }
+  const api = vi.fn(async (args: string[]) => {
+    const route = args.find(arg => arg.startsWith('repos/'))!
+    const live = sh(origin, 'rev-parse', 'main')
+    if (route.includes('/git/ref/')) return JSON.stringify({ object: { sha: live } })
+    if (args.includes('PUT')) {
+      const chain = (await buildChain(repo, live, [head]))!
+      const commit = sh(repo, 'commit-tree', chain.tree, '-p', live, '-p', head, '-m', 'GitHub merge')
+      sh(repo, 'push', '-q', 'origin', commit + ':refs/heads/main')
+      return JSON.stringify({ merged: true })
+    }
+    if (route.includes('/pulls/')) return JSON.stringify({
+      number: Number(route.split('/').pop()), state: 'open', mergeable_state: 'clean',
+      head: { sha: head, ref: task.branch, repo: { full_name: 'a/b' } },
+      base: { sha: seedBase, ref: 'main', repo: { full_name: 'a/b' } },
+    })
+    return JSON.stringify({ default_branch: 'main' })
+  })
+  const advanceCheckedMain = vi.fn(gitModule.gitAdvanceCheckedMain)
+  const journal = vi.fn()
+  const waitingToRetry = vi.fn()
+  const checks: boolean[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    checks.push(existsSync(join(cwd, 'feature')) && existsSync(join(cwd, 'follower.txt')))
+    if (checks.length <= (scenario === 'stale pull request base' ? 1 : 3)) expect(sh(origin, 'rev-parse', 'main')).toBe(checkedBase)
+    return { code: 0, signal: null, timedOut: false, output: '' }
+  })
+  let proof: ReturnType<NonNullable<MergeOptions['groupProof']>>
+  for (const [index, branch] of ['task', 'follower'].entries()) {
+    sh(repo, 'switch', '-q', branch)
+    head = sh(repo, 'rev-parse', 'HEAD')
+    task = { ...task, branch, pr: 'https://github.com/a/b/pull/' + (index + 1), approvedHead: head, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') }
+    expect(await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+      ...options, beforeTurn: () => {}, groupFollowers: () => index === 0 ? [follower] : [later],
+      runAttempt: async (finish, _validate, _waiting, _fullTime, beforeTake) => {
+        await beforeTake?.(new AbortController().signal)
+        return finish()
+      },
+      groupProof: () => proof,
+      groupChecked: group => { if (group.passed) proof = { ...group, note: 'Group checks passed.' } },
+      train: { advance: advanceCheckedMain, eligible: async heads => heads, reject: () => false, invalidate: () => { proof = undefined } },
+      checkTurn: { code: task.id, log: { write: journal } as never }, waitingToRetry,
+    })).toContain('Merged by PerkOS Runtime')
+  }
+  expect(sh(origin, 'rev-parse', 'main^{tree}')).toBe(combined.tree)
+  const failures = journal.mock.calls.filter(([, event]) => event === 'merge.base_moved').map(([, , fields]) => fields.data)
+  const pushes = api.mock.calls.filter(([args]) => args.includes('PUT'))
+  if (scenario === 'stale pull request base') {
+    expect(failures).toEqual([])
+    expect(checks).toEqual([true])
+    expect(advanceCheckedMain).toHaveBeenCalledTimes(2)
+    expect(pushes).toHaveLength(0)
+  } else {
+    expect(checks).toEqual([true, true, false, true])
+    expect(advanceCheckedMain).toHaveBeenCalledTimes(scenario === 'refused push' ? 2 : 0)
+    expect(pushes).toHaveLength(2)
+    expect(failures.map(data => data.attempt)).toEqual([1, 2])
+    expect(failures).toEqual(Array(2).fill(expect.objectContaining(scenario === 'refused push' ? {
+      comparison: 'guarded update', expected: checkedBase, actual: checkedBase, actualBase: checkedBase,
+      pushOutput: expect.arrayContaining([
+        expect.stringContaining('Direct updates require a pull request'),
+        expect.stringContaining('https://[redacted]@example.com'),
+        expect.stringContaining('Authorization: Basic [redacted]'),
+      ]),
+    } : { comparison: 'train tree', expected: leaderTree, actual: combined.tree, actualBase: checkedBase })))
+    expect(JSON.stringify(failures)).not.toContain(rawSecret)
+    expect(JSON.stringify(failures)).not.toContain(basicSecret)
+    if (scenario === 'refused push') {
+      expect(waitingToRetry).toHaveBeenNthCalledWith(1, expect.stringContaining('Direct updates require a pull request'))
+    }
+    expect(waitingToRetry).toHaveBeenLastCalledWith(expect.stringContaining('Merging the approved tasks one at a time.'))
+  }
+  expect(waitingToRetry).not.toHaveBeenCalledWith(MERGE_BASE_MOVED)
+})
+
 it('lets the next computer take an abandoned turn at expiry and fences off stale releases', async () => {
   const origin = join(dir, 'origin')
   scratchPush(dir, origin)
@@ -1578,16 +1689,18 @@ it.each([
   expect(checkedMain).toEqual([seedBase, base])
   expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(MERGE_BASE_MOVED)
   expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved')).toEqual([
-    ['info', 'merge.base_moved', expect.objectContaining({ data: { attempt: 1 } })],
+    ['info', 'merge.base_moved', expect.objectContaining({ data: expect.objectContaining({
+      attempt: 1, comparison: 'GitHub merge', expected: seedBase, actual: base, actualBase: base,
+    }) })],
   ])
 })
 
 it.each([
-  ['Base branch was modified. Review and try the merge again.', 5],
-  ['Resource not accessible by integration (HTTP 403)', 1],
-  ['Required pull request review has not been approved', 1],
-  ['Required status check is failing', 1],
-] as const)('handles "%s" after %i merge calls', async (reason, limit) => {
+  ['Base branch was modified. Review and try the merge again.', true],
+  ['Resource not accessible by integration (HTTP 403)', false],
+  ['Required pull request review has not been approved', false],
+  ['Required status check is failing', false],
+] as const)('reports the merge refusal when main is unchanged and GitHub says "%s"', async (reason, mentionsBase) => {
   const write = vi.fn(), waitingToRetry = vi.fn()
   const refusal = 'GitHub could not merge pull request: ' + reason
   const api = vi.fn(async (args: string[]) => {
@@ -1598,13 +1711,14 @@ it.each([
   const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
     ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
   })
-  expect(api.mock.calls.filter(([args]) => args.includes('PUT'))).toHaveLength(limit)
-  expect(waitingToRetry).toHaveBeenCalledTimes(limit - 1)
-  expect(notice).toBe(limit === 5 ? MERGE_BASE_MOVED_BLOCK : 'Waiting for you: ' + refusal)
+  expect(api.mock.calls.filter(([args]) => args.includes('PUT'))).toHaveLength(1)
+  expect(waitingToRetry).not.toHaveBeenCalled()
+  expect(notice).toBe('Waiting for you: ' + (mentionsBase ? 'GitHub declined to merge the pull request: ' + reason : refusal))
   expect(reviewExit(notice).kind).toBe('person')
-  if (limit === 5) expect(noticeLine(notice)).toBe('Main moved during five merge attempts. Try the merge again.')
-  expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved').map(([, , fields]) => fields.data.attempt))
-    .toEqual(limit === 5 ? [1, 2, 3, 4, 5] : [])
+  expect(noticeLine(notice)).not.toContain('Main moved')
+  if (mentionsBase) expect(noticeLine(notice)).toContain(reason)
+  expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved').map(([, , fields]) => fields.data))
+    .toEqual(mentionsBase ? [expect.objectContaining({ attempt: 1, comparison: 'GitHub merge', expected: base, actual: base, actualBase: base })] : [])
 })
 it('runs a check that failed once more, and reports what it printed', async () => {
   // A check that fails the first time it runs and passes after, like a test that fails now and then.

@@ -914,13 +914,20 @@ it('automatically retries a saved five-base-moves notice after 15 minutes', asyn
 it('backs off between five merge tries, retries after each wait, and asks the person after the final round', async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   const triesAt: number[] = []
-  const { ctx: work, project, now, task, puts } = await approved({
+  let moveMain: () => void
+  const { ctx: work, project, now, task, puts, repo, mainSha } = await approved({
     notice: 'Waiting for you: GitHub could not merge pull request: Gh: Base branch was modified.',
     onMerge: () => {
       triesAt.push(performance.now())
+      moveMain()
       throw new Error('Base branch was modified. Review and try the merge again.')
     },
   })
+  moveMain = () => {
+    const parent = mainSha()
+    const next = git(repo, 'commit-tree', parent + '^{tree}', '-p', parent, '-m', 'Main advances')
+    git(repo, 'push', '-q', 'origin', next + ':refs/heads/main')
+  }
   await work.plugin(Roster)
   await work.plugin(Coordinator)
   await work.plugin(Repair, { everyMs: 0 })
@@ -957,6 +964,25 @@ it('backs off between five merge tries, retries after each wait, and asks the pe
   expect(puts).toHaveLength(20)
   noRepairTry(now())
 }, 60_000)
+
+it('shows the GitHub refusal on the approved task when the live main is unchanged', async () => {
+  const reason = 'Base branch was modified. Review and try the merge again.'
+  const { ctx: work, now, puts, journal, mainSha } = await approved({
+    notice: 'Waiting for you: GitHub could not merge pull request: ' + reason,
+    onMerge: () => { throw new Error(reason) },
+  })
+  const base = mainSha()
+  await work.work.checkMerges()
+  expect(now().reviewNotice).toBe('Waiting for you: GitHub declined to merge the pull request: ' + reason)
+  expect(puts).toHaveLength(1)
+  expect(mainSha()).toBe(base)
+  expect(caught(journal, 'merge.base_moved')).toEqual([['info', 'merge.base_moved', expect.objectContaining({
+    data: expect.objectContaining({
+      comparison: 'GitHub merge', expected: base, actual: base, actualBase: base,
+      reason: 'GitHub declined to merge the pull request: ' + reason,
+    }),
+  })]])
+}, 30_000)
 
 it.each(['Waiting for you: default branch changed during checks', 'Waiting for you: fetch: fatal: unable to access'])('merges an approved task again by itself after "%s", keeping its approval and its repair tries', async notice => {
   const { ctx: work, now, journal, puts, task, project } = await approved({ notice })
