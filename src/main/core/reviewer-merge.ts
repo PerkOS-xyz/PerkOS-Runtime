@@ -428,6 +428,9 @@ function retryTimedOutCheck(checks: TaskProof[], phase: string): void {
   if (stopped) throw new MergeChecksNeedIdleRetry(`${phase}: ${stopped.note} (${stopped.label})`)
 }
 
+/** Pauses before asking GitHub again when it declines a merge as out of date while main has not moved. */
+const GITHUB_DECLINED_PAUSES_MS = [5_000, 20_000] as const
+
 /**
  * Reasons a merge stops that pass by themselves, so the merge is tried again here instead of handed to the person:
  * another merge moved the default branch while the checks ran, GitHub had not yet worked out whether the pull request
@@ -522,6 +525,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       const run = (turn?: MergeTurn, precheck = false, recheck = false) => {
         const attemptOptions = {
           ...options,
+          pause,
           groupFollowers: options.beforeTurn && options.runAttempt && options.groupFollowers && !groupChecksFailed && (precheck || !retriedTogether)
             ? () => {
                 if (head && mustMergeAlone(head)) return []
@@ -645,7 +649,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         if (error.group && error.actualBase !== null && error.actualBase === base) {
           options.train?.invalidate?.()
           const { comparison, expected, actual } = error.details
-          const failure = JSON.stringify([base, error.group, comparison, expected, actual, reason])
+          // Not the reason: git's remote line can carry request ids or times, so two equal failures would differ.
+          const failure = JSON.stringify([base, error.group, comparison, expected, actual])
           const fallback = failure === previousFailure
           if (fallback || attempt < limit) {
             previousGroupFailure = failure
@@ -1404,19 +1409,35 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         }
         checkedCommit = next.commit
       } else {
-        turn?.assertHeld()
-        try {
-          const result = JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
-            github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
-          if (result.merged !== true && typeof result.message === 'string' && isMergeBaseMoved(result.message)) throw new Error(result.message)
-          if (result.merged !== true) wait('GitHub refused the merge')
-          mergeCommit = result.sha
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error)
-          if (!isMergeBaseMoved(reason)) throw error
-          return await failedComparison({ comparison: 'GitHub merge', expected: base,
-            reason: 'GitHub declined to merge the pull request: ' + String(redact(reason.replace(/^GitHub could not merge pull request: /i, ''))),
-          }, checkedGroupHeads, activeSignal)
+        // GitHub can answer "Base branch was modified" for a short while as it works out mergeability again, and its
+        // ref can lag a fresh push. With main unchanged, ask again after each pause before sending it to the person.
+        for (let refusal = 0; ; refusal++) {
+          turn?.assertHeld()
+          let declined: string | undefined
+          try {
+            const result = JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
+              github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
+            if (result.merged === true) mergeCommit = result.sha
+            else if (typeof result.message === 'string' && isMergeBaseMoved(result.message)) declined = result.message
+            else wait('GitHub refused the merge')
+          } catch (error) {
+            const reason = error instanceof Error ? error.message : String(error)
+            if (!isMergeBaseMoved(reason)) throw error
+            declined = reason
+          }
+          if (declined === undefined) break
+          const details = { comparison: 'GitHub merge', expected: base,
+            reason: 'GitHub declined to merge the pull request: ' + String(redact(declined.replace(/^GitHub could not merge pull request: /i, ''))) }
+          const pauseMs = GITHUB_DECLINED_PAUSES_MS[refusal]
+          if (pauseMs === undefined) return await failedComparison(details, checkedGroupHeads, activeSignal)
+          // Silent: an unreadable ref is read again after the pause, and the last refusal reports it.
+          const current = await hostBase(activeSignal).catch(() => null)
+          activeSignal?.throwIfAborted()
+          if (current !== null && current !== base) throw new MergeBaseMoved(current, { ...details, actual: current })
+          log?.write('info', 'merge.retry', { ...fields, data: { reason: details.reason } })
+          turn?.progress?.('GitHub declined the merge with main unchanged. Asking again shortly.')
+          await options.pause!(pauseMs)
+          activeSignal?.throwIfAborted()
         }
       }
       const mergeNotice = `Merged by PerkOS Runtime after ${review.agentName}'s review`

@@ -972,9 +972,20 @@ it('shows the GitHub refusal on the approved task when the live main is unchange
     onMerge: () => { throw new Error(reason) },
   })
   const base = mainSha()
-  await work.work.checkMerges()
+  // The merge asks GitHub again after 5 and 20 seconds; this test does not wait them out.
+  const realSetTimeout = globalThis.setTimeout
+  const asked: number[] = []
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    if (ms !== 5_000 && ms !== 20_000) return realSetTimeout(callback, ms, ...args)
+    asked.push(ms)
+    return realSetTimeout(callback, 0, ...args)
+  }) as typeof setTimeout)
+  try {
+    await work.work.checkMerges()
+  } finally { timers.mockRestore() }
+  expect(asked).toEqual([5_000, 20_000])
   expect(now().reviewNotice).toBe('Waiting for you: GitHub declined to merge the pull request: ' + reason)
-  expect(puts).toHaveLength(1)
+  expect(puts).toHaveLength(3)
   expect(mainSha()).toBe(base)
   expect(caught(journal, 'merge.base_moved')).toEqual([['info', 'merge.base_moved', expect.objectContaining({
     data: expect.objectContaining({

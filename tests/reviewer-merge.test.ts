@@ -944,7 +944,8 @@ it.each(['stale pull request base', 'refused push', 'different train tree'])('me
     writeFileSync(join(origin, 'hooks', 'pre-receive'), `#!/bin/sh
 read before next ref
 if [ "$(git show -s --format=%s "$next")" = 'PerkOS combined check' ]; then
-  echo 'Direct updates require a pull request' >&2
+  # The request id differs on each push, as GitHub's does: equal failures are still recognised.
+  echo "Direct updates require a pull request (request $$)" >&2
   echo 'https://${rawSecret}@example.com/repo' >&2
   echo 'Authorization: Basic ${basicSecret}' >&2
   exit 1
@@ -1711,7 +1712,9 @@ it.each([
   const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
     ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
   })
-  expect(api.mock.calls.filter(([args]) => args.includes('PUT'))).toHaveLength(1)
+  // An out-of-date answer on an unchanged main is asked again after 5 and 20 seconds before it reaches the person.
+  expect(api.mock.calls.filter(([args]) => args.includes('PUT'))).toHaveLength(mentionsBase ? 3 : 1)
+  expect(pauses).toEqual(mentionsBase ? [5_000, 20_000] : [])
   expect(waitingToRetry).not.toHaveBeenCalled()
   expect(notice).toBe('Waiting for you: ' + (mentionsBase ? 'GitHub declined to merge the pull request: ' + reason : refusal))
   expect(reviewExit(notice).kind).toBe('person')
@@ -1719,6 +1722,33 @@ it.each([
   if (mentionsBase) expect(noticeLine(notice)).toContain(reason)
   expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved').map(([, , fields]) => fields.data))
     .toEqual(mentionsBase ? [expect.objectContaining({ attempt: 1, comparison: 'GitHub merge', expected: base, actual: base, actualBase: base })] : [])
+})
+
+it.each([true, false])('merges after GitHub declines once as out of date on an unchanged main (answer in response: %s)', async inResponse => {
+  const write = vi.fn(), waitingToRetry = vi.fn()
+  const message = 'Base branch was modified. Review and try the merge again.'
+  let puts = 0
+  const api = (args: string[]) => hostGithub(args, async command => {
+    if (command.includes('PUT') && ++puts === 1) {
+      return inResponse
+        ? { code: 0, stdout: JSON.stringify({ merged: false, message }), stderr: '' }
+        : { code: 1, stdout: JSON.stringify({ message }), stderr: `gh: ${message} (HTTP 405)` }
+    }
+    return { code: 0, stdout: await github(command), stderr: '' }
+  })
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, {
+    ...options, waitingToRetry, checkTurn: { code: task.id, log: { write } as never },
+  })
+  expect(notice).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  expect(puts).toBe(2)
+  expect(pauses).toEqual([5_000])
+  expect(waitingToRetry).not.toHaveBeenCalled()
+  expect(retries).toEqual([])
+  expect(write.mock.calls.filter(([, event]) => event === 'merge.base_moved')).toEqual([])
+  expect(write.mock.calls.filter(([, event]) => event === 'merge.retry')).toEqual([
+    ['info', 'merge.retry', expect.objectContaining({ data: { reason: expect.stringMatching(/^GitHub declined to merge the pull request: .*Base branch was modified/) } })],
+  ])
 })
 it('runs a check that failed once more, and reports what it printed', async () => {
   // A check that fails the first time it runs and passes after, like a test that fails now and then.

@@ -2451,8 +2451,9 @@ export async function gitAdvanceCheckedMain(folder: string, repo: string, branch
       '-c', 'core.hooksPath=/dev/null', '-c', 'credential.helper=', '-c', 'credential.helper=' + helper,
       'push', '--porcelain', '--no-verify', '--force-with-lease=' + ref + ':' + base, url, commit + ':' + ref,
     ], isolated, NETWORK_MS, env, signal, undefined, true)
-    signal?.throwIfAborted()
+    // A push that went through is reported even when the stop came after it: main has advanced.
     if (result.code === 0) return 'advanced'
+    signal?.throwIfAborted()
     throw new CheckedMainPushRefused(result)
   } finally { await removeRunTemp(isolated) }
 }
