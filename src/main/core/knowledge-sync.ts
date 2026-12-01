@@ -196,8 +196,9 @@ export class KnowledgeSync extends Service {
     }
     this.ctx.knowledge.removeFrom(notes)
     if (syncHistory) {
-      rmSync(dir, { recursive: true, force: true })
+      // Keep the bases until a retry no longer needs them to find any remaining copies.
       for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
+      rmSync(dir, { recursive: true, force: true })
     }
     return undefined
   }

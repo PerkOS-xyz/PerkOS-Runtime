@@ -931,6 +931,8 @@ export interface NodeUnlinkCleanup {
   notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
   syncHistory: boolean
   revision: string
+  /** The list could not be read. Retry with the empty revision to request a fresh offer. */
+  unavailable?: true
 }
 
 /** A note to write: a new one, or the one with this id. */
