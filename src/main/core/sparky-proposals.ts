@@ -10,7 +10,7 @@ import type { SettingAction } from '../../shared/sparky-settings'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { buildCandidates, buildPreference, buildersFor, isLocal, supportsRemoteAccess } from '../../shared/setup'
 import { buildAccessNotice } from '../../shared/command-status'
-import { buildAgentExclusion, buildAvailability, buildNodeExclusion, canMoveBeforeBuild, isMergingComputer, neverStarted, type DestinationReason, type RouterStatus } from '../../shared/routing'
+import { buildAgentExclusion, buildAvailability, buildNodeExclusion, canMoveBeforeBuild, isMergingComputer, neverStarted, reportedBuildAccessNotice, type DestinationReason, type RouterStatus } from '../../shared/routing'
 import { taskLabel, waitersOf } from '../../shared/tasks'
 import { fileWaits, statedWait, statedWaitReason } from '../../shared/file-waits'
 import { projectBuilders } from './runtime'
@@ -30,9 +30,9 @@ export function mergerBuildBlock(project: Project, nodeId: string, freeElsewhere
   }
 }
 
-export function builderAccessFailures(agents: ReadonlyArray<Pick<Agent, 'name' | 'buildAccessNotice' | 'commandDeniedUntil' | 'accessCheck'>>): string[] {
+export function builderAccessFailures(agents: ReadonlyArray<Pick<Agent, 'name' | 'buildAccessNotice' | 'commandDeniedUntil' | 'accessCheck'>>, projectId?: string): string[] {
   return agents.flatMap(agent => {
-    const notice = agent.buildAccessNotice ?? buildAccessNotice(agent)
+    const notice = agent.buildAccessNotice ?? buildAccessNotice(agent, projectId)
     return notice === undefined ? [] : [agent.name + ': ' + notice]
   })
 }
@@ -205,7 +205,8 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
         const byId = new Map(allAgents.map(agent => [agent.id, agent]))
         for (const builder of routing?.builders ?? []) {
           const agent = byId.get(builder.id)
-          byId.set(builder.id, { ...agent, ...builder, role: builder.role ?? agent?.role ?? '' })
+          byId.set(builder.id, { ...agent, ...builder, role: builder.role ?? agent?.role ?? '',
+            buildAccessNotice: reportedBuildAccessNotice(routing, project.id, builder) })
         }
         const agents = [...byId.values()]
         return {
@@ -224,7 +225,7 @@ export function assignments(ctx: Context, project: Project, remote?: ReadonlyMap
         ...(live === undefined ? {} : { reason: STATUS_NOT_RECEIVED }),
         candidates: node.state === 'online' && !node.thermalPressure && !node.updateDraining && !node.updatingTo
           ? buildCandidates(candidates, node.pressure).filter(agent =>
-            buildAccessNotice(agent) === undefined && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
+            buildAccessNotice(agent, project.id) === undefined && supportsRemoteAccess(project, peer, agent.runtime, agent.accessLevels)) : [],
       }
     }),
   ]
@@ -559,7 +560,7 @@ export function checkActions(
             if (node === undefined) throw new Error('The fixed computer is no longer linked.')
             const bot = node.agents.find(each => each.id === fixed.agentId)
             if (fixed.agentId !== undefined && bot === undefined) throw new Error('The fixed agent is no longer available on ' + node.name + '.')
-            const accessFailures = bot === undefined ? [] : builderAccessFailures([bot])
+            const accessFailures = bot === undefined ? [] : builderAccessFailures([bot], project.id)
             if (accessFailures.length > 0) throw new Error(accessFailures.join(' '))
             patch.ownerNode = node.id
             if (bot !== undefined) patch.agentId = bot.id
@@ -616,8 +617,8 @@ export function checkActions(
               details.push('Assignment: router (' + router.name + ')')
             }
             const exclusion = buildNodeExclusion(project, chosen.id) ?? buildAgentExclusion(project, chosen.id, bot?.id)
-            const blocked = bot !== undefined && eligible === undefined ? builderAccessFailures([bot]).join(' ')
-              : bot === undefined && here.length === 0 ? builderAccessFailures(chosen.agents).join(' ') : ''
+            const blocked = bot !== undefined && eligible === undefined ? builderAccessFailures([bot], project.id).join(' ')
+              : bot === undefined && here.length === 0 ? builderAccessFailures(chosen.agents, project.id).join(' ') : ''
             const reason = exclusion !== undefined ? chosen.name + ': ' + exclusion
               : mergerBlock !== undefined ? chosen.name + ': ' + mergerBlock
               : chosen.thermalPressure ? `${chosen.name} is ${pressureReason(chosen)}`
