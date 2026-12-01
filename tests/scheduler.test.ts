@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import type { Task } from '../src/shared/contract'
+import { runAgentAccess } from '../src/main/core/agent-access'
 import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
@@ -21,7 +23,7 @@ import { listenBoard } from '../src/main/core/board-queue'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler, SHARED_CATCH_UP_MS, SHARED_HOLD_NOTICE, waitingFor } from '../src/main/core/scheduler'
-import { pickByName, Work } from '../src/main/core/work'
+import { ACCESS_CHECK_RETRY_MS, pickByName, Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
@@ -947,6 +949,155 @@ it('assigns a build to the next agent when the last access check failed for edit
     ctx.projects.setAutoRun(project.id, true)
     expect(await ctx.scheduler.look()).toEqual([task.id])
     expect(ctx.projects.task(task.id)?.agentId).toBe(available.id)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('backs off failed access checks while a ready task waits for the agent', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  const probe = vi.mocked(runAgentAccess)
+  try {
+    const orgId = ctx.orgs.active()
+    projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Access check project' })
+    const passed = { read: true, edit: true, run: true, commit: true, github: true }
+    const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+    const idle = ctx.bots.create({ ...agent, name: 'Idle' })
+    ctx.bots.create({ ...agent, name: 'Healthy' })
+    await vi.advanceTimersByTimeAsync(0)
+    probe.mockClear()
+    const failed = () => ({ at: Date.now(), folderReady: true, passed: { ...passed, edit: false } })
+    const parent = ctx.projects.createTask({ projectId: project.id, name: 'Parent', agentId: builder.id })
+    ctx.projects.createTask({ projectId: project.id, name: 'Not ready yet', agentId: idle.id, parents: [parent.id] })
+    ctx.bots.saveAccessCheck(idle.id, { ...failed(), projectId: project.id })
+    ctx.projects.setAutoRun(project.id, true)
+    for (let index = 0; index < 6; index += 1) probe.mockImplementationOnce(async () => failed())
+    probe.mockImplementationOnce(async () => ({ at: Date.now(), folderReady: true, passed }))
+    ctx.work.checkAgentAccess(builder.id, project)
+    for (const [index, minutes] of [5, 10, 20, 40, 60, 60].entries()) {
+      await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1)
+      expect(probe).toHaveBeenCalledTimes(index + 1)
+      expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(probe).toHaveBeenCalledTimes(index + 2)
+      expect(probe.mock.calls[index + 1]?.[0]?.id).toBe(project.id)
+    }
+    expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(true)
+    await vi.advanceTimersByTimeAsync(ACCESS_CHECK_RETRY_MS)
+    expect(probe).toHaveBeenCalledTimes(7)
+    expect(ctx.bots.get(idle.id)?.accessCheck?.passed.edit).toBe(false)
+    expect(ctx.projects.task(parent.id)?.status).toBe('In progress')
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('retries access waits already on cards within the builder slot limit', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  try {
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Access waits' })
+    const agents = ['First', 'Second'].map(name => ctx.bots.create({ ...agent, name }))
+    const probe = vi.mocked(runAgentAccess)
+    await vi.advanceTimersByTimeAsync(0)
+    probe.mockClear()
+    const passed = { read: true, edit: true, run: true, commit: true, github: true }
+    for (const builder of agents) {
+      const task = ctx.projects.createTask({ projectId: project.id, name: builder.name, agentId: builder.id })
+      ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), folderReady: true, projectId: project.id, passed: { ...passed, edit: false } })
+      ctx.projects.record(task.id, { waitNotice: `Waiting for a builder. ${builder.name}: Access check failed for editing files.` })
+    }
+    let finish!: () => void
+    probe.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ at: Date.now(), folderReady: true, passed })
+    }))
+    probe.mockImplementationOnce(async () => ({ at: Date.now(), folderReady: true, passed }))
+    ctx.work.setBuilderLimit(1)
+    await vi.advanceTimersByTimeAsync(ACCESS_CHECK_RETRY_MS)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 1, queued: 0, limit: 1 })
+    await ctx.scheduler.look()
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(ctx.work.busy(agents[0]!.id)).toBe(true)
+    finish()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(ctx.work.builderStatus().running).toBe(0)
+    expect(agents.every(builder => ctx.bots.get(builder.id)?.accessCheck?.passed.edit)).toBe(true)
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('names the excluded builders and starts the waiting build when its project refusal expires', async () => {
+  vi.useFakeTimers()
+  const ctx = await core()
+  try {
+    await ctx.plugin(router, { dataDir })
+    const blocked = ctx.bots.create({ ...agent, name: 'Edit blocked' })
+    const refused = ctx.bots.create({ ...agent, name: 'Command refused' })
+    const orgId = ctx.orgs.active()
+    const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Build access' })
+    const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
+    const ownerNode = ctx.nodes.self().id
+    const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting for access', ownerNode })
+    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Can build elsewhere', ownerNode })
+    const passed = { read: true, edit: false, run: true, commit: true, github: true }
+    ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true, projectId: project.id, passed })
+    ctx.bots.observeCommand(refused.id, 'denied', project.id)
+    ctx.projects.setAutoRun(project.id, true)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBe('Waiting for a builder. Edit blocked: Access check failed for editing files. Command refused: Permission to run commands was denied.')
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(refused.id)
+
+    await vi.advanceTimersByTimeAsync(COMMAND_REFUSAL_MS - 1)
+    expect(ctx.projects.task(waiting.id)?.status).toBe('Backlog')
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ctx.projects.task(waiting.id)).toMatchObject({ agentId: refused.id, status: 'In progress' })
+    expect(ctx.projects.task(waiting.id)?.waitNotice).toBeUndefined()
+  } finally {
+    await ctx.fiber.dispose()
+    vi.useRealTimers()
+  }
+})
+
+it('keeps the slot wait when healthy builders are busy and every slot is taken', async () => {
+  const ctx = await core()
+  try {
+    ctx.work.setBuilderLimit(1)
+    const healthy = ctx.bots.create({ ...agent, name: 'Healthy' })
+    const blocked = ctx.bots.create({ ...agent, name: 'Edit blocked' })
+    const refused = ctx.bots.create({ ...agent, name: 'Command refused' })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Builder slots and access' })
+    const active = ctx.projects.createTask({ projectId: project.id, name: 'Occupies the slot', agentId: healthy.id })
+    ctx.work.start(active.id)
+    await expect.poll(() => took).toContain(active.name)
+    const cards = [
+      ctx.projects.createTask({ projectId: project.id, name: 'Unassigned', ownerNode: ctx.nodes.self().id }),
+      ctx.projects.createTask({ projectId: project.id, name: 'Assigned', agentId: refused.id }),
+      ctx.projects.createTask({ projectId: project.id, name: 'Assigned to a busy builder', agentId: healthy.id }),
+    ]
+    ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true,
+      passed: { read: true, edit: false, run: true, commit: true, github: true } })
+    ctx.bots.observeCommand(refused.id, 'denied', project.id)
+    ctx.projects.setAutoRun(project.id, true)
+
+    expect(await ctx.scheduler.look()).toEqual([])
+    const notices = () => cards.map(card => ctx.projects.task(card.id)?.waitNotice)
+    const slotWait = 'Waits: every builder slot is taken (1 of 1 working)'
+    expect(notices()).toEqual([slotWait, slotWait, slotWait])
+    ctx.work.setBuilderLimit(2)
+    expect(await ctx.scheduler.look()).toEqual([])
+    const accessWait = 'Waiting for a builder. Edit blocked: Access check failed for editing files. Command refused: Permission to run commands was denied.'
+    // An assigned card names only its own builder; one waiting for a busy healthy builder names none.
+    expect(notices()).toEqual([accessWait, 'Waiting for a builder. Command refused: Permission to run commands was denied.', undefined])
+    ctx.work.setBuilderLimit(1)
+    expect(await ctx.scheduler.look()).toEqual([])
+    expect(notices()).toEqual([slotWait, slotWait, slotWait])
   } finally {
     await ctx.fiber.dispose()
   }

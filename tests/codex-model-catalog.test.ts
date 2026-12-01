@@ -11,7 +11,7 @@ import { modelWindow } from '../src/main/core/context-budget'
 import { Orgs } from '../src/main/core/orgs'
 import { Runtimes } from '../src/main/core/runtimes'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
-import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
+import { CLAUDE_CODE, CODEX, DSH, GEMINI_CLI, GROK } from '../src/main/plugins/runtime-subscriptions/vendors'
 
 vi.mock('../src/main/core/cli', async importOriginal => ({
   ...await importOriginal<typeof import('../src/main/core/cli')>(),
@@ -69,6 +69,20 @@ it('keeps the sign-in result after the 10-second CLI timeout', async () => {
   await expect(account).resolves.toMatchObject({ signedIn: true, models: [], defaultModel: '' })
 })
 
+it('distinguishes CLI API billing from a subscription login', async () => {
+  cli.mockResolvedValueOnce(success('Logged in using an API key'))
+  await expect(CODEX.account('/test/codex', undefined, false)).resolves.toMatchObject({ signedIn: true, paidApi: true })
+  cli.mockResolvedValueOnce(success('{"loggedIn":true,"authMethod":"console"}'))
+  await expect(CLAUDE_CODE.account('/test/claude')).resolves.toMatchObject({ signedIn: true, paidApi: true })
+  for (const [vendor, key] of [
+    [CODEX, 'OPENAI_API_KEY'], [CLAUDE_CODE, 'ANTHROPIC_API_KEY'], [GROK, 'XAI_API_KEY'], [GEMINI_CLI, 'GEMINI_API_KEY'],
+  ] as const) {
+    expect(vendor.usesPaidApi?.({})).toBe(false)
+    expect(vendor.usesPaidApi?.({ [key]: 'configured' })).toBe(true)
+  }
+  expect(DSH.usesPaidApi?.({})).toBe(true)
+})
+
 it('refreshes on startup, after six hours and on Check, separately from sign-in polling', async () => {
   vi.useFakeTimers()
   const dir = mkdtempSync(join(tmpdir(), 'perkos-codex-catalog-'))
@@ -85,12 +99,12 @@ it('refreshes on startup, after six hours and on Check, separately from sign-in 
     const runtime = ctx.runtimes.get('codex')!
     const status = await runtime.status()
     expect(reads()).toBe(1)
-    expect(status).toMatchObject({ state: 'ready', defaultModel: 'gpt-6.1-sol', actions: expect.arrayContaining([{ id: 'check', label: 'Check again' }]) })
+    expect(status).toMatchObject({ state: 'ready', routeClass: 'own-vendor', defaultModel: 'gpt-6.1-sol', actions: expect.arrayContaining([{ id: 'check', label: 'Check again' }]) })
     expect(cli).toHaveBeenCalledWith('/test/codex', ['debug', 'models'], 10_000, { CODEX_HOME: join(dir, 'accounts', 'codex') })
     expect(await modelWindow(runtime, 'gpt-6.2-sol')).toBe(510_000)
     expect(await modelWindow(runtime, 'gpt-6.2-astra')).toBe(272_000)
     const pick = (model: string) => ctx.chats.pick({ runtime: 'codex', model } as Bot)
-    expect(await pick('')).toMatchObject({ model: '' })
+    expect(await pick('')).toMatchObject({ model: '', status: { routeClass: 'own-vendor' } })
     expect(await pick('gpt-6.2-sol')).toMatchObject({ model: 'gpt-6.2-sol' })
     expect(await pick('saved-model')).toMatchObject({ model: 'saved-model' })
 
@@ -102,10 +116,10 @@ it('refreshes on startup, after six hours and on Check, separately from sign-in 
     expect(reads()).toBe(2)
     expect(ctx.runtimes.known().find(item => item.id === 'codex')?.modelCatalog?.[0]?.contextWindow).toBe(480_000)
 
-    cli.mockImplementation(async (_binary, args) => success(args[0] === 'login' ? 'Logged in using ChatGPT' : 'malformed'))
+    cli.mockImplementation(async (_binary, args) => success(args[0] === 'login' ? 'Logged in using an API key' : 'malformed'))
     await ctx.runtimes.act('codex', 'check')
     expect(reads()).toBe(3)
-    expect((await runtime.status())).toMatchObject({ state: 'ready', models: [], defaultModel: '' })
+    expect((await runtime.status())).toMatchObject({ state: 'ready', routeClass: 'paid-api', models: [], defaultModel: '' })
     expect(await modelWindow(runtime, 'gpt-6.2-sol')).toBe(500_000)
   } finally {
     await ctx.fiber.dispose()
