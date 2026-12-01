@@ -148,8 +148,10 @@ it('gives a guest every sequence number after compaction and tells a previous ve
   } finally { vi.useRealTimers() }
   expect(await home.ctx.oplog.compact(now)).toBe(3)
   const guest = 'guest-computer'
+  const ownComputer = 'own-computer'
   linkGrants.set(home.ctx.root, node => node === guest
-    ? { agents: 'all', projects: 'all', may: ['see state'], givenAt: now, givenBy: 'person', completed: 0 } : undefined)
+    ? { agents: 'all', projects: 'all', may: ['see state'], givenAt: now, givenBy: 'person', completed: 0 }
+    : node === ownComputer ? { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: now, givenBy: 'person', completed: 0 } : undefined)
   const handlers = createApi(home.ctx, { local: false, peer: guest, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 
   // A previous version reads without the protocol: an explicit answer, never a batch with holes.
@@ -180,10 +182,18 @@ it('gives a guest every sequence number after compaction and tells a previous ve
   const answer = handlers['oplog.apply']!(scope, { checkpoint: [forged] }) as { report: { refusedBy?: Record<string, number> } }
   expect(answer.report.refusedBy).toEqual({ unsigned: 1 })
   expect(home.ctx.oplog.vector(scope)['another-computer']).toBeUndefined()
-  // It may for one this computer cannot reach, as a host does for its guest.
+  // It may for one this computer cannot reach, as a host does for its guest, but only as a provisional marker.
   const relayed = { ...batch.checkpoint[0], id: 'relayed', node: 'guest-host-computer' }
   expect((handlers['oplog.apply']!(scope, { checkpoint: [relayed] }) as { report: { applied: number } }).report.applied).toBe(1)
   expect(home.ctx.oplog.vector(scope)['guest-host-computer']).toBe(1)
+  // It is never sent on, and this person's own computer is told it is missing, so it sends the author's change.
+  const sent = handlers['oplog.since']!(scope, {}, MAX_BATCH, CHECKPOINT_SYNC) as { checkpoint: Array<{ node: string }> }
+  expect(sent.checkpoint.map(op => op.node)).not.toContain('guest-host-computer')
+  expect((handlers['oplog.vector']!(scope) as Record<string, number>)['guest-host-computer']).toBe(1)
+  const own = createApi(home.ctx, { local: false, peer: ownComputer, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+  expect(own['oplog.vector']!(scope, CHECKPOINT_SYNC, {})).toEqual({
+    protocol: CHECKPOINT_SYNC, vector: { [homeId]: home.ctx.oplog.vector(scope)[homeId] },
+  })
 })
 
 it('pushes compacted state if the accepting computer lost its copy', async () => {

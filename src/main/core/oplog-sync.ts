@@ -216,14 +216,15 @@ export class OplogSync extends Service {
       }
       const target = cleanVector(await call('oplog.vector', [scope]))
       if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
-      const vector = () => this.ctx.oplog.vector(scope)
+      // Asked from the sync vector, so this person's own computer also sends what replaces provisional markers.
+      const vector = () => this.ctx.oplog.syncVector(scope, id)
       // A peer that compacted its log answers with checkpoints, which cover its compacted ranges.
       await pullOps(scope, async (method, args) => {
         const batch = await call(method, args)
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
       }, vector, (ops, checkpoint) => this.ctx.oplog.apply(scope, sharedOps(ops), id, checkpoint ? markersFrom(this.ctx, id) : undefined))
-      if (!coversVector(vector(), target) || !this.ctx.nodes.onlineIds().includes(id)) {
+      if (!coversVector(this.ctx.oplog.vector(scope), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw new Error('The project log did not catch up over this link.')
       }
       return id
@@ -290,7 +291,7 @@ export class OplogSync extends Service {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
-    }, () => this.ctx.oplog.vector(scope), (ops, checkpoint) => {
+    }, () => this.ctx.oplog.syncVector(scope, nodeId), (ops, checkpoint) => {
       const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId, checkpoint ? markersFrom(this.ctx, nodeId) : undefined)
       add(report.pulled, taken)
       return taken
@@ -302,7 +303,7 @@ export class OplogSync extends Service {
     }
     if (!canPush()) return
     // A previous version ignores the protocol and the vector sent with it, and answers with a plain vector.
-    const remote = await call('oplog.vector', [scope, CHECKPOINT_SYNC, this.ctx.oplog.vector(scope)])
+    const remote = await call('oplog.vector', [scope, CHECKPOINT_SYNC, this.ctx.oplog.syncVector(scope, nodeId)])
     const version = remote as { protocol?: unknown; vector?: unknown } | null | undefined
     const canCheckpoint = version?.protocol === CHECKPOINT_SYNC
     let vector = cleanVector(canCheckpoint ? version?.vector : remote)

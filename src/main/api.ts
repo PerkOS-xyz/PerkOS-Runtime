@@ -2079,7 +2079,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     // and only for the global scope and the projects this computer has.
     'oplog.vector': (scope, protocol, received) => {
       const shared = sharedScope(scope)
-      const vector = ctx.oplog.vector(shared)
+      // This person's own computer is told what provisional markers stand for, so it sends the real changes.
+      const vector = ctx.oplog.syncVector(shared, host.peer, ownLinkPeer())
       if (protocol !== CHECKPOINT_SYNC) return vector
       // A reader that takes checkpoints says what it has: changes every linked computer has can be compacted.
       if (host.peer !== undefined) ctx.oplog.acknowledge(shared, host.peer, cleanVector(received))
@@ -2103,7 +2104,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const markers = checkpoint === undefined ? undefined : ownLinkPeer() ? 'own' : 'author'
       const report = ctx.oplog.apply(shared, sharedOps(checkpoint ?? (Array.isArray(ops) ? ops : [])), host.peer, markers)
       if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
-      return { report, vector: ctx.oplog.vector(shared) }
+      return { report, vector: ctx.oplog.syncVector(shared, host.peer, ownLinkPeer()) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
