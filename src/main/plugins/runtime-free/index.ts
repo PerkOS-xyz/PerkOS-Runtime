@@ -155,6 +155,10 @@ interface Attempt {
   model: string
 }
 
+function routeClass(attempt: Attempt): 'paid-api' | 'free' {
+  return attempt.connection.key === undefined ? 'free' : 'paid-api'
+}
+
 class FreeRuntime implements BotRuntime {
   readonly id = 'free'
   /** Providers resting after they failed: until when, and why. */
@@ -203,6 +207,8 @@ class FreeRuntime implements BotRuntime {
     }))
     return {
       ...base,
+      routeClass: routeClass(first),
+      providerRouteClasses: Object.fromEntries(attempts.map(attempt => [attempt.free.id, routeClass(attempt)])),
       ...(cooling.length === 0 ? {} : { cooling }),
       state: cooling.length === attempts.length ? 'busy' : 'ready',
       detail: cooling.length === attempts.length ? 'All connected providers are resting.' : `Answers come from ${names}, not this computer.`,
@@ -236,6 +242,7 @@ class FreeRuntime implements BotRuntime {
     if (key === undefined) throw new Error(`${attempt.free.label} cannot run an agent with tools yet. Connect a provider with a key, such as Groq.`)
     return {
       id: `free-${attempt.free.id}`,
+      routeClass: routeClass(attempt),
       label: attempt.free.label,
       baseURL: attempt.free.baseUrl,
       apiKey: key,

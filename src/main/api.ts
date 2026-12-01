@@ -15,6 +15,8 @@ import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
+import { modelRouteClass } from '../shared/model-choice'
+import { setTrustedRoute, trustedRoutes } from './core/runtimes'
 import { waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
 /**
@@ -151,7 +153,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository', 'nodes.workFolder', 'nodes.chooseWorkFolder',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -230,6 +232,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
+  'runtimes.trustedRoutes',
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'health.disk', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
@@ -979,7 +982,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const prefs = Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))
       return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
     },
-    'bots.list': () => ctx.bots.list(),
+    'bots.list': () => {
+      const bots = ctx.bots.list()
+      const runtimes = ctx.get?.('runtimes')?.known?.()
+      if (!runtimes?.length) return bots
+      return bots.map(bot => {
+        const routeClass = modelRouteClass(runtimes.find(runtime => runtime.id === bot.runtime), bot.model)
+        return routeClass === undefined ? bot : { ...bot, routeClass }
+      })
+    },
     'bots.checkAccess': (id, projectId) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
       const project = projectId == null ? undefined : projectForAction(projectId)
@@ -1002,6 +1013,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
     'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
+    'runtimes.trustedRoutes': () => trustedRoutes(ctx.db.dataDir),
+    'runtimes.setTrustedRoute': (route, trusted) => setTrustedRoute(ctx.db.dataDir, route, trusted),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
