@@ -510,9 +510,10 @@ describe('the switch in Settings, Devices', () => {
   }
 
   it('is off by default, lets a coordinating device create agents once on, and goes with the scope', async () => {
-    const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: access.pair().pairing?.code, name: 'Helper', scope: 'coordinate' }) })
+    const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: access.pair().pairing?.code, name: 'Helper' }) })
     const { token } = await response.json() as { token: string }
     const device = access.status().devices[0]!
+    access.setScope(device.id, 'coordinate')
     expect(device.manageAgents).toBeUndefined()
     expect((await ask(token, 'bots.create', { name: 'B', role: '', runtime: 'codex' })).error).toBe(COORDINATOR_NO_AGENTS)
     // A coordinator cannot turn the switch on for itself: only this computer's window does.

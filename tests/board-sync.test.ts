@@ -172,10 +172,11 @@ describe('one board across linked computers', () => {
     const paired = await fetch(`http://${base}/pair`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code: source.remote!.pair().pairing?.code, name: 'Coordinator', scope: 'coordinate' }),
+      body: JSON.stringify({ code: source.remote!.pair().pairing?.code, name: 'Coordinator' }),
     })
     expect(paired.status).toBe(200)
-    const { token } = await paired.json() as { token: string }
+    const { token, deviceId } = await paired.json() as { token: string; deviceId: string }
+    source.remote!.setScope(deviceId, 'coordinate')
     expect(source.remote!.status().devices).toContainEqual(expect.objectContaining({ name: 'Coordinator', scope: 'coordinate' }))
 
     const socket = new WebSocket(`ws://${base}/ws`, { headers: { authorization: `Bearer ${token}` } })

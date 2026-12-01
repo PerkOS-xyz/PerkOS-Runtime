@@ -271,7 +271,9 @@ it('knows a paired device by the name it was paired with, and a linked computer 
     /** Pair, connect as the page or the other computer does, and add one task. */
     const add = async (pairing: Record<string, unknown>, name: string): Promise<Task> => {
       const paired = pairing.node !== undefined ? undefined : await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: access.pair().pairing?.code, ...pairing }) })
-      const { token } = paired === undefined ? legacyComputer(dataDir, 'Studio', 'node-studio') : await paired.json() as { token: string }
+      const { token, deviceId } = paired === undefined ? legacyComputer(dataDir, 'Studio', 'node-studio')
+        : await paired.json() as { token: string; deviceId: string }
+      if (paired !== undefined) access.setScope(deviceId, 'act')
       const ticket = await fetch(`${base}/ticket`, { method: 'POST', headers: { authorization: `Bearer ${token}` } })
       const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${(await ticket.json() as { ticket: string }).ticket}`)
       await new Promise(resolve => socket.once('open', resolve))

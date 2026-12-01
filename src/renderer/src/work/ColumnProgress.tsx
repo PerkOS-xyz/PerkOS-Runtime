@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useRef, useState } from 'react'
 import type { ComponentPropsWithoutRef, CSSProperties, RefObject } from 'react'
 import {
   cellTitle, IDLE_AFTER_MS, idleSince, inProgressLabel, isIdle, reviewLabel, settledWord, WORD_AFTER_MS,
@@ -8,6 +8,10 @@ import type { Task } from '../../../shared/contract'
 
 type ReviewLine = ReturnType<typeof reviewLine>
 type ReviewWord = 'place' | 'review' | 'merge'
+
+export const ColumnCount = memo(function ColumnCount({ count }: { count: number }) {
+  return <span className="board-count">{count}</span>
+})
 
 export function useProgressClock(scope: string, tasks: readonly Task[], groups: ProgressGroup[], review: ReviewLine) {
   const observed = useRef<{ scope: string; idle: IdleTimes; emptySeen: Map<string, number>; words: Map<ReviewWord, number>; held: boolean; holdSince?: number }>(undefined)

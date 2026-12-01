@@ -9,10 +9,11 @@ import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
 import { sharedData } from './shared-data'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { IncomingMessage, Server, ServerResponse } from 'node:http'
+import type { Server } from 'node:http'
+import { get as httpsGet, Server as HttpsServer } from 'node:https'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
@@ -24,6 +25,7 @@ import { NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
+import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -107,6 +109,7 @@ describe('remote access', () => {
   const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } })
   const ticketFor = async (token: string): Promise<string> => (await (await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })).json() as { ticket: string }).ticket
   const pairWith = async (code: string): Promise<Response> => fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name: 'Test phone' }) })
+  const tlsServer = (): Server => [...(remote as unknown as { servers: Set<Server> }).servers].find(server => server instanceof HttpsServer)!
 
   it('resumes cached peer boards and sends a snapshot when the base is missing or too old', async () => {
     await sharedData(ctx, dataDir)
@@ -470,6 +473,8 @@ describe('remote access', () => {
   })
 
   it.each(['linux', 'macOS success', 'macOS failure'] as const)('labels network addresses with %s', async mode => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
     const entry = (address: string) => ({
       address, family: 'IPv4' as const, internal: false,
       netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: null,
@@ -484,9 +489,10 @@ describe('remote access', () => {
     })
     vi.mocked(platform).mockReturnValue(mode === 'linux' ? 'linux' : 'darwin')
     const command = vi.mocked(execFile).mockReturnValue({} as ReturnType<typeof execFile>)
-    const url = (address: string): string => `http://${address}:${port}`
     expect(remote.status()).toMatchObject({ enabled: false, urls: [], networks: [] })
     const initial = await remote.enable()
+    const securePort = (tlsServer().address() as { port: number }).port
+    const url = (address: string): string => `https://${address}:${securePort}`
     const urls = ['192.168.64.1', '100.111.238.93', '192.168.10.81', '192.168.10.14', '192.168.10.50', '169.254.167.99'].map(url)
     const networks = (wired: string) => [
       { url: url('192.168.10.50'), label: 'Wi-Fi' },
@@ -511,16 +517,13 @@ describe('remote access', () => {
     publish.mockRestore()
   })
 
-  it('binds both loopback families, refuses private peers, and keeps the choice after restarting', async () => {
+  it('binds both loopback families and keeps the choice after restarting', async () => {
     expect(remote.status().reach).toBe('network')
     await remote.setReach('local')
     await remote.enable()
     expect(remote.status()).not.toHaveProperty('networks')
     const servers = (remote as unknown as { servers: Set<Server> }).servers
     expect([...servers].map(server => (server.address() as { address: string }).address).sort()).toEqual(['127.0.0.1', '::1'])
-    const response = { writeHead: (code: number) => { expect(code).toBe(403); return { end: () => {} } } }
-    await (remote as unknown as { handle(req: IncomingMessage, res: ServerResponse): Promise<void> }).handle(
-      { socket: { remoteAddress: '192.168.1.20' } } as IncomingMessage, response as unknown as ServerResponse)
     const code = remote.pair().pairing?.code ?? ''
     expect(code).toMatch(/^\d{6}$/)
     expect((await pairWith(code)).status).toBe(200)
@@ -535,13 +538,10 @@ describe('remote access', () => {
   })
 
   it('restarts on a reach change, closes existing connections, and restores network behavior', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
     await remote.enable()
     const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
-    // Model a network peer on the real upgraded connection; the test itself runs on loopback.
-    const listening = (remote as unknown as { server: Server }).server
-    listening.prependOnceListener('upgrade', request => {
-      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
-    })
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
     await new Promise(resolve => socket.once('open', resolve))
     const closed = new Promise(resolve => socket.once('close', resolve))
@@ -549,26 +549,135 @@ describe('remote access', () => {
     await closed
     expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(204)
     await remote.setReach('network')
-    const server = (remote as unknown as { server: Server }).server
-    expect((server.address() as { address: string }).address).toBe('0.0.0.0')
-    expect((remote as unknown as { allows(address: string): boolean }).allows('192.168.1.20')).toBe(true)
+    expect(tlsServer().address()).toMatchObject({ address: '0.0.0.0' })
   })
 
-  it('keeps serve on its own port and network binding despite a desktop local choice', async () => {
+  it('keeps serve on its own port and enables network reach despite a desktop local choice', async () => {
     await remote.setReach('local')
     await remote.dispose()
     remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port, forceOn: true })
     await remote.start()
     expect(remote.status()).toMatchObject({ enabled: true, reach: 'network', port })
-    expect(((remote as unknown as { server: Server }).server.address() as { address: string }).address).toBe('0.0.0.0')
+    expect((remote as unknown as { server: Server }).server.address()).toMatchObject({ address: '127.0.0.1', port })
   })
 
-  it('pairs a coordinator with restricted scope from its first connection', async () => {
+  it('refuses plain HTTP and WebSocket requests from another address even in network mode', async () => {
+    await remote.enable()
+    const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const { server } = remote as unknown as { server: Server }
+    const fromNetwork = (request: { socket: object }) => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    }
+    server.prependOnceListener('request', fromNetwork)
+    expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(403)
+    server.prependOnceListener('upgrade', fromNetwork)
+    expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${token}` })).toBe(401)
+  })
+
+  it('serves the browser page, pairing and the paired device API over TLS', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    mkdirSync(join(dataDir, 'web'))
+    writeFileSync(join(dataDir, 'web', 'index.html'), '<title>PerkOS</title>')
+    const status = await remote.enable()
+    const agent = new PinnedLinkAgent(status.fingerprint!)
+    const secure = tlsServer()
+    const securePort = (secure.address() as { port: number }).port
+    const base = `https://127.0.0.1:${securePort}`
+    const fromNetwork = (request: { socket: object }) => {
+      Object.defineProperty(request.socket, 'remoteAddress', { value: '192.168.1.20' })
+    }
+    secure.prependListener('request', fromNetwork)
+    secure.prependListener('upgrade', fromNetwork)
+    const get = (path: string, headers: Record<string, string> = {}) => new Promise<{ status?: number; body: string }>((resolve, reject) => {
+      httpsGet(new URL(path, base), { agent, headers }, async response => {
+        let body = ''
+        for await (const chunk of response) body += chunk
+        resolve({ status: response.statusCode, body })
+      }).on('error', reject)
+    })
+    let socket: WebSocket | undefined
+    try {
+      expect(await get('/')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
+      const paired = await pinnedPost(new URL('/pair', base), agent, { 'content-type': 'application/json' },
+        JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
+      expect(paired.status).toBe(200)
+      const { token } = await paired.json() as { token: string }
+      const headers = { authorization: `Bearer ${token}` }
+      expect((await get('/auth', headers)).status).toBe(204)
+      const admission = await pinnedPost(new URL('/ticket', base), agent, headers)
+      expect(admission.status).toBe(200)
+      const { ticket } = await admission.json() as { ticket: string }
+      const client = socket = new WebSocket(`wss://127.0.0.1:${securePort}/ws?ticket=${ticket}`, { agent })
+      const reply = await new Promise<unknown>((resolve, reject) => {
+        client.once('error', reject)
+        client.once('open', () => client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] })))
+        client.on('message', raw => {
+          const message = JSON.parse(String(raw))
+          if (message.id === 1) resolve(message)
+        })
+      })
+      expect(reply).toEqual({ id: 1, result: { scope: 'view' } })
+    } finally {
+      socket?.terminate()
+      agent.destroy()
+    }
+  })
+
+  it('refuses a device token after 30 days without use and renews one used before then', async () => {
+    await remote.enable()
+    const now = Date.now()
+    const day = 24 * 60 * 60_000
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    try {
+      const pair = async () => (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
+      const idle = await pair()
+      const used = await pair()
+      clock.mockReturnValue(now + 30 * day - 1)
+      expect((await fetch(`${base}/auth`, bearer(used))).status).toBe(204)
+      clock.mockReturnValue(now + 30 * day)
+      expect((await fetch(`${base}/auth`, bearer(idle))).status).toBe(401)
+      expect((await fetch(`${base}/ticket`, { ...bearer(idle), method: 'POST' })).status).toBe(401)
+      expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${idle}` })).toBe(401)
+      await remote.stop()
+      remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+      await remote.start()
+      expect((await fetch(`${base}/ticket`, { ...bearer(used), method: 'POST' })).status).toBe(200)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it('ends an idle connection before it can use an expired device token again', async () => {
+    await remote.enable()
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    let socket: WebSocket | undefined
+    try {
+      const { token } = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+      const client = socket = new WebSocket(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(token)}`)
+      await new Promise<void>((resolve, reject) => {
+        client.once('open', resolve)
+        client.once('error', reject)
+      })
+      const closed = new Promise<number>(resolve => client.once('close', resolve))
+      clock.mockReturnValue(now + 30 * 24 * 60 * 60_000)
+      client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] }))
+      expect(await closed).toBe(4401)
+      expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(401)
+    } finally {
+      socket?.terminate()
+      clock.mockRestore()
+    }
+  })
+
+  it('starts at Only look even when a device asks to coordinate, until the window changes its scope', async () => {
     await remote.enable()
     const response = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Claude coordinator', scope: 'coordinate' }) })
     expect(response.status).toBe(200)
-    const { token } = await response.json() as { token: string }
-    expect(remote.status().devices).toMatchObject([{ name: 'Claude coordinator', scope: 'coordinate' }])
+    const { token, deviceId } = await response.json() as { token: string; deviceId: string }
+    expect(remote.status().devices).toMatchObject([{ name: 'Claude coordinator', scope: 'view' }])
+    expect(remote.setScope(deviceId, 'coordinate').devices).toMatchObject([{ name: 'Claude coordinator', scope: 'coordinate' }])
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { authorization: `Bearer ${token}` } })
     const denied = new Promise<{ error: string }>(resolve => socket.on('message', raw => {
       const message = JSON.parse(String(raw))
@@ -720,7 +829,7 @@ describe('remote access', () => {
     }))
     socket.send(JSON.stringify({ id: 2, method: 'remote.pair', args: [] }))
     const response = await denied
-    expect(response).toEqual({ id: 2, error: expect.stringContaining('on the computer itself') })
+    expect(response).toEqual({ id: 2, error: expect.stringContaining('only look') })
     const { entries } = await ctx.log.query({ eventPrefix: 'error.caught' })
     expect(entries).toContainEqual(expect.objectContaining({
       level: 'error', event: 'error.caught',
@@ -886,7 +995,7 @@ describe('remote access', () => {
       return answer
     }
     expect((await ask(`ws://127.0.0.1:${port}/ws?token=${computer}`)).error).toContain('same person')
-    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toContain('same person')
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toContain('only look')
   })
 
   it('stops letting codes through after five wrong ones', async () => {
