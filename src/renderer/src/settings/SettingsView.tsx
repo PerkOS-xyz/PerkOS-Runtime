@@ -2,7 +2,8 @@ import { SpeechSetting } from './SpeechSetting'
 import { ComputerUpdateSetting, computerUpdateNames, useComputer } from '../nodes/useComputer'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { DEFAULT_NOTICE_PREFS, NOTICE_KINDS, type NoticeKind } from '../../../shared/notice-prefs'
-import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, NoticeSettings, Profile, RuntimeStatus } from '../../../shared/contract'
+import type { CheckSlotSetting, CheckSlots, ComputerVersion, ConnectionView, NoticeSettings, Profile, RouteClass, RuntimeStatus } from '../../../shared/contract'
+import { ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { COMPUTER_NAME_MOST, cleanComputerName } from '../../../shared/computer-name'
 import { useOnDevice } from '../remote/device'
 import { AccountSection } from './AccountSection'
@@ -170,7 +171,10 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
         ...(window.runtimePower || shot ? [{ names: [keepAwakeLabel], content: <KeepAwakeSetting shot={shot} /> }] : []),
         { names: ['Builder runs at once on this computer', 'Take tasks from other computers', 'Pressure and load'], content: <ComputerLoadSettings /> },
       ],
-      models: [{
+      models: [...(typeof window.perkos.runtimes?.trustedRoutes === 'function' ? [{
+        names: ['Trusted routes', ...Object.values(ROUTE_CLASS_LABELS)],
+        content: <TrustedRoutesSetting />,
+      }] : []), {
         names: [
           'On this computer', 'Your subscriptions', 'Free online',
           ...runtimes.flatMap(runtime => [runtime.label, ...(runtime.builtin?.models.map(model => model.label) ?? [])]),
@@ -198,6 +202,43 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       themes: [{ names: ['Use project themes', 'Match the system', 'Dark theme', 'Light theme', 'Import theme', 'Export', 'Duplicate', 'Rename', 'Delete', ...Object.values(window.perkosTheme?.themes ?? {}).map(theme => theme.label)], content: null }],
       account: [{ names: ['Your name', 'Checks at once on this computer', 'PerkOS account', 'Sign in to PerkOS', 'Sign out', 'Manage sessions and computers', 'Run setup again'], content: <ProfileForm profile={profile} onProfile={onProfile} onRunSetup={onRunSetup} /> }],
     }} />
+}
+
+const ROUTE_HELP: Record<RouteClass, string> = {
+  local: 'Built-in models and Ollama running on this computer.',
+  'own-vendor': 'Vendor apps signed in to your subscription.',
+  'paid-api': 'Providers you connect with an API key, and PerkOS LLM.',
+  free: 'Online providers that run without your own API key.',
+}
+
+function TrustedRoutesSetting() {
+  const onDevice = useOnDevice()
+  const [routes, setRoutes] = useState<RouteClass[]>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    void window.perkos.runtimes.trustedRoutes().then(setRoutes, () => setError('Could not read trusted routes.'))
+  }, [])
+  const change = async (route: RouteClass, trusted: boolean): Promise<void> => {
+    setError('')
+    setSaving(true)
+    try {
+      setRoutes(await window.perkos.runtimes.setTrustedRoute(route, trusted))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return <section className="settings-card" aria-labelledby="trusted-routes-title">
+    <header><h3 id="trusted-routes-title">Trusted routes</h3></header>
+    {onDevice && <p className="hint">Change trusted routes at this computer’s window.</p>}
+    {ROUTE_CLASSES.map(route => <SettingRow key={route} label={ROUTE_CLASS_LABELS[route]} help={ROUTE_HELP[route]}>
+      <SettingSwitch label={ROUTE_CLASS_LABELS[route]} checked={routes?.includes(route)} disabled={onDevice || saving}
+        onChange={trusted => void change(route, trusted)} />
+    </SettingRow>)}
+    {error && <p className="hint" role="alert">{error}</p>}
+  </section>
 }
 
 function KeepAwakeSetting({ shot }: { shot?: boolean }) {

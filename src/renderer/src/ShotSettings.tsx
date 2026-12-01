@@ -1,5 +1,6 @@
 import type { ConnectionView, CoreEvent, NodeLoadSample, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
 import { DEFAULT_NOTICE_PREFS } from '../../shared/notice-prefs'
+import { DEFAULT_TRUSTED_ROUTES } from '../../shared/model-choice'
 import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
 
@@ -89,7 +90,7 @@ if (shotSettingsTab !== undefined && !window.perkos) {
       },
     },
     router: { takes: async () => true },
-    runtimes: { refresh: done },
+    runtimes: { refresh: done, trustedRoutes: async () => [...DEFAULT_TRUSTED_ROUTES] },
     checks: { slots: async () => ({ setting: 'auto', slots: 2, cores: 8, workers: 2 }) },
     account: { status: async () => ({ canSignIn: true, canSignInWithCode: false, signingIn: false }) },
     diagnostics: { report: done },

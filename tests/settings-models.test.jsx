@@ -4,6 +4,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { FreeProviders } from '../src/renderer/src/settings/FreeProviders'
 import { RuntimeSection } from '../src/renderer/src/settings/RuntimeSection'
+import { SettingsView } from '../src/renderer/src/settings/SettingsView'
+import { OnDevice } from '../src/renderer/src/remote/device'
 
 let host, root, api
 
@@ -104,4 +106,26 @@ it('keeps the key entry flow for providers that need one', async () => {
   await press(submit)
   expect(api.connections.connect).toHaveBeenCalledWith(item.providerId, 'test-key')
   expect(host.querySelector('form')).toBeNull()
+})
+
+it('shows the trusted routes and only offers changes at the window', async () => {
+  const defaults = ['local', 'own-vendor']
+  api.runtimes.refresh = vi.fn().mockResolvedValue(undefined)
+  api.runtimes.trustedRoutes = vi.fn().mockResolvedValue(defaults)
+  api.runtimes.setTrustedRoute = vi.fn().mockResolvedValue([...defaults, 'paid-api'])
+  const noop = () => {}
+  const render = onDevice => act(async () => root.render(<OnDevice.Provider value={onDevice}>
+    <SettingsView tab="models" runtimes={[]} connections={[]} profile={{ name: 'Person', introduced: true }}
+      onTab={noop} onProfile={noop} onRunSetup={noop} />
+  </OnDevice.Provider>))
+  await render(false)
+  const switches = () => [...host.querySelectorAll('[aria-labelledby="trusted-routes-title"] [role="switch"]')]
+  expect(switches().map(item => [item.getAttribute('aria-label'), item.getAttribute('aria-checked')])).toEqual([
+    ['Local', 'true'], ['Own subscription', 'true'], ['Paid API', 'false'], ['Free provider', 'false'],
+  ])
+  await press(switches()[2])
+  expect(api.runtimes.setTrustedRoute).toHaveBeenCalledExactlyOnceWith('paid-api', true)
+  expect(switches()[2].getAttribute('aria-checked')).toBe('true')
+  await render(true)
+  expect(switches().every(item => item.disabled)).toBe(true)
 })

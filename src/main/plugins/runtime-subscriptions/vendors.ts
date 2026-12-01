@@ -17,6 +17,8 @@ import { runCli } from '../../core/cli'
 
 export interface Account {
   signedIn: boolean
+  /** The CLI reports a sign-in billed through API usage. */
+  paidApi?: boolean
   /** One sentence on how the person is signed in, never their email or key. */
   detail: string
   /** What to do instead of signing in, when the installed CLI cannot be used as it is. */
@@ -230,6 +232,8 @@ export interface Vendor {
    * @param env - the app's environment, since some names count only with a switch set.
    */
   signInEnv(env: NodeJS.ProcessEnv): string[]
+  /** Whether the credentials available to a turn can use the vendor's API. */
+  usesPaidApi?(env: NodeJS.ProcessEnv): boolean
   /** Explicit model ids only: unknown models keep the review fallback. */
   contextWindows?: Readonly<Record<string, number>>
   /**
@@ -462,6 +466,8 @@ export const CLAUDE_CODE: Vendor = {
     ...(switchedOn(env['CLAUDE_CODE_USE_FOUNDRY']) ? ['ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'AZURE_CLIENT_SECRET', 'AZURE_FEDERATED_TOKEN_FILE'] : []),
   ],
   home: 'CLAUDE_CONFIG_DIR',
+  usesPaidApi: env => Boolean(env['ANTHROPIC_API_KEY'] || env['ANTHROPIC_AUTH_TOKEN'])
+    || ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY'].some(name => switchedOn(env[name])),
   async account(binary, env) {
     const result = await runCli(binary, ['auth', 'status', '--json'], undefined, env)
     if (result.code !== 0 && /unknown (option|command)/i.test(result.stderr)) {
@@ -473,8 +479,11 @@ export const CLAUDE_CODE: Vendor = {
     const signedIn = field(status, 'loggedIn') === true
     const plan = text(field(status, 'subscriptionType'))
     const console = field(status, 'authMethod') === 'console'
+    const provider = field(status, 'apiProvider')
+    const paidApi = console || field(status, 'authMethod') === 'api_key' || provider === 'bedrock' || provider === 'vertex' || provider === 'foundry'
     return {
       signedIn,
+      ...(signedIn && paidApi ? { paidApi: true } : {}),
       detail: !signedIn ? '' : console ? 'Signed in with an Anthropic Console account, billed by use.' : `Signed in with Claude${plan === undefined ? '' : ` ${capitalize(plan)}`}.`,
       models: ['sonnet', 'opus', 'haiku'],
       defaultModel: 'sonnet',
@@ -578,6 +587,7 @@ export const CODEX: Vendor = {
   logoutArgs: ['logout'],
   // A Codex set up with another provider names its key's variable in its own settings: that one is not known here.
   signInEnv: () => ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'],
+  usesPaidApi: env => Boolean(env['OPENAI_API_KEY'] || env['CODEX_API_KEY']),
   home: 'CODEX_HOME',
   modelCatalog: codexModelCatalog,
   async account(binary, env, readModels = true) {
@@ -585,10 +595,12 @@ export const CODEX: Vendor = {
     const output = `${result.stdout}\n${result.stderr}`
     if (result.code === null || (result.code !== 0 && !/not logged in|not authenticated|not signed in/i.test(output))) throw new Error('Sign-in check failed.')
     const signedIn = result.code === 0 && /logged in/i.test(output) && !/not logged in/i.test(output)
+    const chatgpt = /chatgpt/i.test(output)
     const modelCatalog = readModels ? await codexModelCatalog(binary, env) : []
     return {
       signedIn,
-      detail: !signedIn ? '' : /chatgpt/i.test(output) ? 'Signed in with ChatGPT.' : 'Signed in with an OpenAI API key, billed by use.',
+      ...(signedIn && !chatgpt ? { paidApi: true } : {}),
+      detail: !signedIn ? '' : chatgpt ? 'Signed in with ChatGPT.' : 'Signed in with an OpenAI API key, billed by use.',
       models: modelCatalog.map(model => model.slug),
       defaultModel: modelCatalog[0]?.slug ?? '',
       ...(modelCatalog.length === 0 ? {} : { modelCatalog }),
@@ -703,6 +715,7 @@ export const GROK: Vendor = {
   setup: { text: 'Install the Grok CLI with xAI\'s official installer.', unix: 'curl -fsSL https://x.ai/cli/install.sh | bash', account: 'your SuperGrok or X Premium account (a code appears here to confirm on x.ai)' },
   // With no terminal, `grok login` prints a device code and a link instead of opening the browser.
   signInEnv: () => ['XAI_API_KEY'],
+  usesPaidApi: env => Boolean(env['XAI_API_KEY']),
   loginArgs: ['login', '--device-auth'],
   loginHosts: ['x.ai'],
   loginOpensBrowser: false,
@@ -773,6 +786,7 @@ export const DSH: Vendor = {
   loginOpensBrowser: false,
   logoutArgs: [],
   signInEnv: () => [DSH_KEY],
+  usesPaidApi: () => true,
   async account(binary, env) {
     const result = await runCli(binary, ['--version'], undefined, { [DSH_KEY]: undefined })
     if (result.code !== 0) throw new Error('DeepSeek Harness version check failed.')
@@ -833,6 +847,7 @@ export const GEMINI_CLI: Vendor = {
   logoutArgs: [],
   home: GEMINI_HOME,
   signInEnv: () => [GEMINI_KEY],
+  usesPaidApi: env => Boolean(env[GEMINI_KEY]),
   async account(binary, env) {
     const separateHome = env?.[GEMINI_HOME]
     const home = separateHome || process.env[GEMINI_HOME] || homedir()

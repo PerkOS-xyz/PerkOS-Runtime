@@ -97,6 +97,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Computed for the agent list on the computer that owns this agent. */
+  routeClass?: RouteClass
   /** Preferred reasoning level; applied only when the selected model advertises levels. */
   effort?: string
   /** Let Runtime choose native reasoning effort for Codex builds. */
@@ -1249,7 +1251,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1339,8 +1341,15 @@ export interface RuntimeModel {
   effortLevels?: string[]
 }
 
+/** User-key providers and PerkOS LLM belong to paid-api, including user-key providers with a free tier. */
+export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
+
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
+  /** The default route's class. Older computers and runtimes with an unknown model destination omit it. */
+  routeClass?: RouteClass
+  /** Classes by provider id when model ids take the form provider/model. */
+  providerRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]
   /** Agents on this runtime can work in a folder with tools. */
@@ -2071,6 +2080,9 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+    trustedRoutes(): Promise<RouteClass[]>
+    /** Only this computer's own window can change its trust settings. */
+    setTrustedRoute(route: RouteClass, trusted: boolean): Promise<RouteClass[]>
   }
   orgs: {
     list(): Promise<{ orgs: Org[]; activeOrgId: string }>

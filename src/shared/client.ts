@@ -45,6 +45,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       list: () => call('runtimes.list'),
       act: (runtimeId, actionId) => call('runtimes.act', runtimeId, actionId),
       refresh: () => call('runtimes.refresh'),
+      trustedRoutes: () => call('runtimes.trustedRoutes'),
+      setTrustedRoute: (route, trusted) => call('runtimes.setTrustedRoute', route, trusted),
     },
     orgs: {
       list: () => call('orgs.list'),

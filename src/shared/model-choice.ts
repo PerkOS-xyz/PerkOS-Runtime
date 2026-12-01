@@ -2,7 +2,25 @@
  * The models an agent can think with, as a list a person picks from: the ones on this computer first, then the ones
  * online. Only what the computer really has is offered, and one that is not ready is shown but cannot be picked.
  */
-import type { RuntimeState, RuntimeStatus } from './contract'
+import type { RouteClass, RuntimeState, RuntimeStatus } from './contract'
+
+export const ROUTE_CLASS_LABELS = {
+  local: 'Local',
+  'own-vendor': 'Own subscription',
+  'paid-api': 'Paid API',
+  free: 'Free provider',
+} satisfies Record<RouteClass, string>
+
+export const ROUTE_CLASSES = Object.keys(ROUTE_CLASS_LABELS) as RouteClass[]
+export const DEFAULT_TRUSTED_ROUTES: readonly RouteClass[] = ['local', 'own-vendor']
+
+/** Class of the selected model on this runtime, including its default when no specific provider is available. */
+export function modelRouteClass(runtime: RuntimeStatus | undefined, model: string): RouteClass | undefined {
+  const providers = runtime?.providerRouteClasses
+  const slash = model.indexOf('/')
+  const provider = slash < 0 ? '' : model.slice(0, slash)
+  return providers !== undefined && Object.hasOwn(providers, provider) ? providers[provider] : runtime?.routeClass
+}
 
 export interface ModelOption {
   /** What a list keeps for this choice. */

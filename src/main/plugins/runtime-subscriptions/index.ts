@@ -440,8 +440,9 @@ class SubscriptionRuntime implements BotRuntime {
     const installed = status.state !== 'unavailable'
     const account = installed ? this.cached?.account : undefined
     const signedIn = account?.signedIn === true && account.fix === undefined && !this.lapsed
+    const paidApi = account?.paidApi === true || this.vendor.usesPaidApi?.(this.home() === undefined ? process.env : {})
     const login = this.loginCommand()
-    return { ...status, ...(this.vendor.id === CLAUDE_CODE.id ? { effortLevels: this.effortLevels } : {}), ...(installed && this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
+    return { ...status, routeClass: paidApi ? 'paid-api' : 'own-vendor', ...(this.vendor.id === CLAUDE_CODE.id ? { effortLevels: this.effortLevels } : {}), ...(installed && this.cliVersion ? { cliVersion: this.cliVersion } : {}), ...(this.vendor.id === CLAUDE_CODE.id ? { aliasModels: { ...this.aliases } } : {}), cli: { installed, signedIn, connected: this.connected.has(this.vendor.id), login, ...(this.tested === undefined ? {} : { tested: this.tested }) } }
   }
 
   /** What the subscription's card in Settings shows. */

@@ -3,7 +3,7 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RouteClass, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
 import { buildAgentExclusion, BUILD_AGENT_EXCLUDED } from '../../shared/routing'
 import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
@@ -66,6 +66,8 @@ export interface RuntimeChatRequest {
 export interface EngineRoute {
   /** Route id, lowercase with hyphens, such as `builtin` or `free-groq`. */
   id: string
+  /** Class of this particular endpoint, including when the engine picks a fallback. */
+  routeClass?: RouteClass
   label: string
   baseURL: string
   /** Sent as a bearer token; never written to disk or to the environment. */

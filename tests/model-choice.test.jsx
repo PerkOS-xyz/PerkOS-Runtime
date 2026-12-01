@@ -3,8 +3,9 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ModelSwitch } from '../src/renderer/src/chat/ModelSwitch'
+import { AgentsView } from '../src/renderer/src/agents/AgentsView'
 import { OnDevice } from '../src/renderer/src/remote/device'
-import { modelGroups, modelName, modelPlace, modelValue, readModelValue } from '../src/shared/model-choice'
+import { modelGroups, modelName, modelPlace, modelRouteClass, modelValue, readModelValue } from '../src/shared/model-choice'
 
 const runtime = (id, label, more = {}) => ({ id, label, where: more.local === false ? 'Online, with your key' : 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['fast', 'careful'], defaultModel: 'fast', actions: [], ...more })
 const runtimes = [runtime('builtin', 'Built-in model'), runtime('ollama', 'Ollama', { state: 'needs-setup', models: [], defaultModel: '' }), runtime('free', 'Free models', { local: false, models: ['open-large'], defaultModel: 'open-large' }), runtime('codex', 'Codex', { local: false, models: [], defaultModel: '' })]
@@ -38,6 +39,14 @@ describe('the models an agent can think with', () => {
     expect(modelName(runtimes[0], 'builtin', 'careful')).toBe('Built-in model · careful')
     expect(modelName(runtimes[3], 'codex', '')).toBe('Codex')
     expect(modelName(undefined, 'gone', 'x')).toBe('gone · x')
+  })
+
+  it('leaves routes without declared information unknown', () => {
+    expect(modelRouteClass(undefined, '')).toBeUndefined()
+    expect(modelRouteClass(runtime('session', 'Outside session'), '')).toBeUndefined()
+    expect(modelRouteClass(runtime('free', 'Free models', {
+      routeClass: 'free', providerRouteClasses: { keyless: 'free', keyed: 'paid-api' },
+    }), 'keyed/a model')).toBe('paid-api')
   })
 })
 
@@ -81,4 +90,27 @@ describe('the switch in the box', () => {
     expect(container.querySelector('.model-switch').dataset.place).toBe('Not available')
     expect(container.querySelector('select').selectedOptions[0].textContent).toBe('gone · not available')
   })
+})
+
+it('shows the route class for each agent’s selected provider on its card', async () => {
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  const noop = () => {}
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('perkos', {
+    stats: { get: async () => ({ week: {} }) },
+    runtimes: { refresh: async () => {} },
+    onEvent: () => noop,
+  })
+  try {
+    const runtimeStatus = runtime('free', 'Free models', { local: false, routeClass: 'free', providerRouteClasses: { keyed: 'paid-api' } })
+    await act(async () => root.render(<AgentsView local={{
+      agents: [{ ...sparky, runtime: 'free', model: 'keyed/lab/model' }],
+      runtimes: [runtimeStatus],
+    }} nodes={[]} teams={{}} activity={{}} onChat={noop} onEdit={noop} onNew={noop} />))
+    expect(container.querySelector('.agent-card').textContent).toContain('Paid API')
+  } finally {
+    act(() => root.unmount())
+    vi.unstubAllGlobals()
+  }
 })
