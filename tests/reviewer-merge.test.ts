@@ -519,26 +519,28 @@ it('merges a second task while the first task is still running merge checks', as
 })
 
 it('holds the merge turn for the check rerun when main moves during the initial checks', async () => {
-  const origin = join(dir, 'origin')
-  scratchPush(dir, origin)
-  const store = gitMergeTurnStore(task.pushRepo!, project.id, 'TASK-1')
-  const stop = AbortSignal.timeout(20_000)
-  const checked: { base: string; holder: unknown }[] = []
+  const stop = new AbortController().signal
+  let holdingTurn = false
+  const checked: { base: string; holdingTurn: boolean }[] = []
   vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
-    checked.push({ base: sh(cwd, 'rev-parse', 'HEAD'), holder: await store.observe!(stop) })
+    checked.push({ base: sh(cwd, 'rev-parse', 'HEAD'), holdingTurn })
     if (checked.length === 1) advance('main-only.txt', 'main moved during checks\n')
     return { code: 0, signal: null, timedOut: false, output: '' }
   })
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     ...options, beforeTurn: vi.fn(),
-    runAttempt: (finish, validate) => withMergeTurn(store, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
+    runAttempt: (finish, validate) => withMergeTurn(undefined, stop, validate, vi.fn(), vi.fn(), finish, {
+      prepare: async () => ({ computer: 'Local', limitMs: 60_000 }),
+      acquired: () => { holdingTurn = true },
+      released: () => { holdingTurn = false },
+    }),
   })).toContain('Merged by PerkOS Runtime')
   expect(checked).toEqual([
-    { base: seedBase, holder: undefined },
-    { base, holder: { code: 'TASK-1', startedAt: expect.any(Number) } },
+    { base: seedBase, holdingTurn: false },
+    { base, holdingTurn: true },
   ])
-  expect(sh(origin, 'tag', '--list', 'perkos-merge-turn/*')).toBe('')
+  expect(holdingTurn).toBe(false)
 })
 
 it.each([false, true])('rechecks with the follower outside the turn when main moves (moves twice: %s)', async movesTwice => {
