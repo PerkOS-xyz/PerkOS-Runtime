@@ -2,14 +2,12 @@ import type { CoreEvent } from './contract'
 
 export type Toast = {
   id: string
-  projectId: string
-  taskId?: string
   title: string
   body?: string
   sticky: boolean
   durationMs?: number
   at: number
-}
+} & ({ projectId: string; taskId?: string } | { projectId?: never; taskId?: never })
 
 type Milestone = Extract<CoreEvent, { type: 'task/milestone' }>['milestone']
 
@@ -22,6 +20,11 @@ const titleSuffix: Partial<Record<Milestone, string>> = {
 }
 
 export function toastOf(event: CoreEvent, onScreen?: string): Toast | undefined {
+  if (event.type === 'knowledge/personal') {
+    const { scopeId, noteId, found, at } = event
+    const kinds = new Intl.ListFormat('en').format(found)
+    return { id: `${scopeId}:${noteId}:personal`, title: `Note saved with personal data (${kinds}).`, sticky: false, at }
+  }
   const message = event.type === 'node/event' ? event.event : event
   if (message.type !== 'task/milestone' || message.projectId === onScreen) return undefined
 

@@ -29,7 +29,12 @@ export interface Check {
 }
 
 export function suiteOnComputer(proof: TaskProof, computer: string): TaskProof {
-  return { ...proof, computer, note: ['Ran on ' + computer, proof.note].filter(Boolean).join('\n') }
+  const ranOn = 'Ran on ' + computer
+  // The card shows the last line of a passing check's output.
+  const note = proof.status === 'passed' && proof.note
+    ? proof.note.trimEnd().replace(/[^\n]+$/, line => ranOn + ' · ' + line) || ranOn
+    : [ranOn, proof.note].filter(Boolean).join('\n')
+  return { ...proof, computer, note }
 }
 
 interface FailedFiles { own: string[]; untouched: string[] }
@@ -66,6 +71,7 @@ export function checkJournal(log: Log | undefined, fields: LogFields, context: {
   return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad, _outsideTest, metrics) => log?.write('info', 'check.finished', {
     ...fields,
     data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...metrics, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
+      ...(check.computer === undefined ? {} : { computer: check.computer }),
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       ...(check.reusedFrom === undefined ? {} : { reused: true, proofSource: 'local-cache', proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
@@ -405,9 +411,9 @@ export async function reuseChecks(folder: string, expectedTree: string, checks: 
  * @param options.signal - stops the check running and the ones after it.
  * @param options.base - compares a prepared merge against this commit when supplied.
  * @param options.onCheck - hears each check as it starts.
- * @returns one proof line per check, passed, failed or skipped.
+ * @returns the proof of each check and any passing isolated retry.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried; affectedTests?: {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof[] | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onRetried?: CheckRetried; affectedTests?: {
   plan: () => Promise<AffectedTestPlan | undefined>
   report: (result: AffectedTestResult) => void
 } }): Promise<TaskProof[]> {
@@ -419,6 +425,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     : options.workers
   const proof: TaskProof[] = []
   const cache = options.cache
+  const onComputer = (line: TaskProof) => options.computer ? suiteOnComputer(line, options.computer) : line
   const identity = async () => {
     if (!cache) return undefined
     const snapshot = await checkIdentity(folder, signal)
@@ -438,7 +445,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const reused = before && !options.fresh ? await cache?.find(before, check.command) : undefined
     signal?.throwIfAborted()
     if (reused && before) {
-      const reusedCheck = cachedCheck(check, before.tree, reused)
+      const reusedCheck = onComputer(cachedCheck(check, before.tree, reused))
       proof.push(reusedCheck)
       options.onFinished?.(reusedCheck, 0, undefined, undefined, startLoad, undefined, { proofProducer: reused.producer ?? 'unknown' })
       continue
@@ -450,7 +457,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const remote = tests ? await options.peerSuite?.(check) : undefined
     signal?.throwIfAborted()
     if (remote) {
-      proof.push(remote)
+      proof.push(...remote)
       continue
     }
     const pilot = options.affectedTests
@@ -492,8 +499,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const selected = plan && plan.mode === 'enforce' ? await select(plan) : undefined
     if (selected?.selectedStatus === 'passed') {
       pilot?.report(selected)
-      const passed: TaskProof = { ...check, status: 'passed', at: Date.now(),
-        note: `Affected tests passed: ${selected.files.join(', ')}` }
+      const passed = onComputer({ ...check, status: 'passed', at: Date.now(),
+        note: `Affected tests passed: ${selected.files.join(', ')}` })
       proof.push(passed)
       options.onFinished?.(passed, selected.selectedMs, undefined, undefined, startLoad, undefined, { ...metrics, scope: 'affected' })
       continue
@@ -511,13 +518,14 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       })
     } catch (error) {
       if (before && !signal?.aborted) await cache?.record(before, check.command)
-      finishEarly({ ...check, status: 'failed', at: Date.now() })
+      finishEarly(onComputer({ ...check, status: 'failed', at: Date.now() }))
       if (selected) pilot?.report({ ...selected, fullStatus: 'inconclusive' })
       throw error
     }
     const suitePassed = result.code === 0 && !result.timedOut
     if (before && !suitePassed) await cache?.record(before, check.command)
     let isolatedPassed = true
+    let passedAlone: string[] | undefined
     let failedFiles: FailedFiles | undefined
     let prefix = ''
     const suiteNote = noteOf(result.output)
@@ -528,7 +536,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       for (const line of result.output.split('\n')) hearFailure(found, line)
       if (found.setupError) {
         const line: TaskProof = { ...check, status: 'failed', at: Date.now(), note: `Check setup failed. ${found.setupError}\n${suiteNote}`.trimEnd() }
-        const reported = options.computer ? suiteOnComputer(line, options.computer) : line
+        const reported = onComputer(line)
         proof.push(reported)
         options.onFinished?.(reported, Math.round(performance.now() - started), result.output, undefined, startLoad, undefined, { ...metrics, setupError: found.setupError })
         await reportSelection('failed')
@@ -547,9 +555,9 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
         if (!failedFiles.own.length && command && complete) {
           const files = failedFiles.untouched.map(file => `'./${file}'`).join(' ')
           const diagnosticStarted = performance.now()
-          const retry = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: diagnostic ? Math.min(timeoutMs, 60_000) : timeoutMs, env, ...(signal === undefined ? {} : { signal }) }).catch(error => {
+          // Silent: the suite failure is still valid when the isolated runner cannot start.
+          const retry = await runShell({ command: `${command}${await workerFlag(folder, check.command, workers)} ${files}`, cwd: folder, timeoutMs: diagnostic ? Math.min(timeoutMs, 60_000) : timeoutMs, env, ...(signal === undefined ? {} : { signal }) }).catch(() => {
             signal?.throwIfAborted()
-            if (!diagnostic) throw error
             return undefined
           })
           const passed = retry?.code === 0 && !retry.timedOut
@@ -557,22 +565,19 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
           if (diagnostic) {
             metrics.diagnosticMs = Math.round(performance.now() - diagnosticStarted)
             metrics.diagnosticStatus = retry?.timedOut ? 'timed-out' : passed ? 'passed' : 'failed'
-          } else {
-            result = retry!
-            prefix += passed
-              ? `Failed first, passed alone: ${failedFiles.untouched.join(', ')}.\n`
-              : 'Untouched files still failed when run alone.\n'
-          }
+          } else if (passed) passedAlone = failedFiles.untouched
+          else if (retry?.timedOut) prefix += `Untouched files run alone: ${stopped}.\n`
+          else prefix += retry ? 'Untouched files still failed when run alone.\n' : 'Untouched files could not be run alone.\n'
         }
       }
     }
     if (result.timedOut) {
-      const stoppedCheck: TaskProof = { ...check, status: 'skipped', timedOut: true, note: stopped, at: Date.now() }
+      const stoppedCheck = onComputer({ ...check, status: 'skipped', timedOut: true, note: stopped, at: Date.now() })
       finishEarly(stoppedCheck, stopped)
       if (selected) pilot?.report({ ...selected, fullStatus: 'inconclusive' })
       const remote = tests ? await options.peerSuite?.(check, stoppedCheck) : undefined
       signal?.throwIfAborted()
-      proof.push(remote ?? (tests && options.computer ? suiteOnComputer(stoppedCheck, options.computer) : stoppedCheck))
+      proof.push(...(remote ?? [stoppedCheck]))
       continue
     }
     if (tests) {
@@ -608,9 +613,11 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const after = before && suitePassed && isolatedPassed ? await identity() : undefined
     const stable = after && after.tree === before?.tree && after.versions === before.versions
     if (before && suitePassed) await cache?.record(before, check.command, stable ? { at, durationMs: duration, ...(options.proofProducer ? { producer: options.proofProducer } : {}) } : undefined)
-    proof.push({ ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: result.code === 0 ? 'passed' : 'failed', label: check.label, command: check.command, ...(note === '' ? {} : { note }), at })
-    if (tests && options.computer) proof[proof.length - 1] = suiteOnComputer(proof.at(-1)!, options.computer)
-    options.onFinished?.(proof.at(-1)!, duration, result.output, failedFiles, startLoad,
+    const line = onComputer({ ...check, ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: suitePassed ? 'passed' : 'failed', ...(note === '' ? {} : { note }), at })
+    proof.push(line)
+    // Keep the suite command so running fresh checks replaces both proof lines.
+    if (passedAlone) proof.push(onComputer({ ...check, status: 'passed', label: `${check.label} passed alone`, note: passedAlone.join(', '), at }))
+    options.onFinished?.(line, duration, result.output, failedFiles, startLoad,
       result.code !== 0 && found.files.size === 0 && !found.count ? found.outsideTest : undefined, metrics)
     await reportSelection(suitePassed ? 'passed' : 'failed')
   }

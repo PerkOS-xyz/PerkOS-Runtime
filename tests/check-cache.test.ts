@@ -115,7 +115,7 @@ it('does not cache a suite that failed and then passed an isolated retry', async
     .mockResolvedValue(pass)
   const options = { folder, full: true, checks: [tests], cache: new CheckCache(dir, 'local'), base }
   const [first] = await runChecks(options)
-  expect(first).toMatchObject({ status: 'passed', untouchedFailedFiles: ['tests/example.test.ts'] })
+  expect(first).toMatchObject({ status: 'failed', untouchedFailedFiles: ['tests/example.test.ts'] })
   const [second] = await runChecks(options)
   expect(second?.reusedFrom).toBeUndefined()
   expect(command).toHaveBeenCalledTimes(3)
