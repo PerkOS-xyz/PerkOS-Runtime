@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -130,7 +130,6 @@ it.each([
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   // Where the check signals this test: its TMPDIR is the work folder's temporary folder, not this one.
   vi.stubEnv('MERGE_CHECK_SIGNALS', dir)
-  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path.split(sep).includes('.perkos-tmp') ? 2 : 1)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
@@ -192,6 +191,14 @@ it.each([
       throw new Error(`Unexpected GitHub call ${args}`)
     },
   })
+  if (inTurn) {
+    // Force the shared TMPDIR fallback by making the merge step's path too long for Unix sockets.
+    const workFolder = join(dir, 'work-folder-with-a-long-path-to-exercise-the-tmpdir-fallback')
+    mkdirSync(workFolder)
+    ctx.work.workFolder.select(workFolder)
+  }
+  const workTmp = ctx.work.workFolder.workTmp()
+  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path === workTmp ? 2 : 1)
   const author = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
   ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
@@ -267,8 +274,7 @@ it.each([
       })
       const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
       expect(process.kill(pid, 0)).toBe(true)
-      // The merge check runs in a copy in the work folder's temporary folder, with its TMPDIR there too.
-      const workTmp = realpathSync(ctx.work.workFolder.workTmp())
+      // The checkout and the long-path TMPDIR fallback both use the work folder's temporary root.
       const [checkTmp, checkCwd] = readFileSync(join(dir, 'check-tmpdir'), 'utf8').split('|')
       expect(realpathSync(checkTmp!)).toBe(workTmp)
       expect(realpathSync(checkCwd!).startsWith(workTmp + sep)).toBe(true)
