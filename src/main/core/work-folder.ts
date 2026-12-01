@@ -105,6 +105,14 @@ export class WorkFolder {
     return [...new Set([this.path, this.defaultPath, ...this.settings.previous.map(each => each.path)])].map(path => this.worktrees(path))
   }
 
+  /** Check one known root independently of the selected folder that gates new work. */
+  worktreeRootAvailable(root: string): boolean {
+    const path = dirname(root)
+    const { selected, previous } = this.settings
+    const location = selected?.path === path ? selected : previous.find(each => each.path === path)
+    return root === this.worktrees(path) && (location !== undefined || path === this.defaultPath) && this.reachable(path, location)
+  }
+
   private reachable(path: string, location?: Location): boolean {
     try {
       if (!isDirectory(path)) return false

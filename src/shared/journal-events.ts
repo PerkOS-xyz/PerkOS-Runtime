@@ -57,6 +57,7 @@ export const journalEvents = {
   'health.settled': ['settled'],
   'health.signed-out': healthFields,
   'housekeeping.failed': ['reason'],
+  'housekeeping.prune_skipped': ['repo', 'root'],
   'housekeeping.reported': ['dryRun', 'tempFolders', 'worktrees', 'branches', 'proofImages', 'tasks'],
   'housekeeping.swept': ['dryRun', 'tempFolders', 'worktrees', 'branches', 'proofImages', 'tasks'],
   'knowledge.sent': ['titles'],

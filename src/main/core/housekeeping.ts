@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { lstat, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { readJson, writeJson } from './store'
-import { git, removeMergedTaskBranch } from './git'
+import { folderContains, git, registeredWorktrees, removeMergedTaskBranch } from './git'
+import type { WorkFolder } from './work-folder'
 
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
@@ -22,6 +23,7 @@ export interface HousekeepingResult {
 
 export interface HousekeepingOptions {
   dataDir: string
+  workFolder: WorkFolder
   /** True while a build, review, merge check or merge runs on this computer. */
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
@@ -32,7 +34,7 @@ export interface HousekeepingOptions {
   expiredProofImages: (now: number) => string[]
   /** The existing pass that removes folders of finished tasks. */
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
   temporaryFolder?: string
   /** Whether any process has the folder open. Unknown counts as open. */
@@ -91,7 +93,7 @@ export class Housekeeping {
     if (!current()) return
     for (const repo of new Set(this.options.repos())) {
       if (!current()) return
-      result.worktrees += await this.worktrees(repo, dryRun)
+      result.worktrees += await this.worktrees(repo, dryRun, current)
       result.branches += await this.branches(repo, dryRun, current)
     }
     if (!current()) return
@@ -124,11 +126,28 @@ export class Housekeeping {
   }
 
   /** Registered worktrees whose folder is gone. */
-  private async worktrees(repo: string, dryRun: boolean): Promise<number> {
+  private async worktrees(repo: string, dryRun: boolean, current: () => boolean): Promise<number> {
+    const { workFolder, log } = this.options
+    const directory = await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    const common = directory.stdout.replace(/\r?\n$/, '')
+    if (directory.code !== 0 || !isAbsolute(common)) return 0
+    const canPrune = (): boolean => {
+      if (!current()) return false
+      const registered = registeredWorktrees(common)
+      const root = workFolder.worktreeRoots.find(root => registered.some(({ path }) => folderContains(root, path))
+        && !workFolder.worktreeRootAvailable(root))
+      if (root === undefined) return true
+      log('housekeeping.prune_skipped', `Skipped worktree pruning because the work folder is unavailable at ${root}`, { repo, root })
+      return false
+    }
+    if (!canPrune()) return 0
     const preview = await git(repo, ['worktree', 'prune', '--dry-run', '--verbose'])
     if (preview.code !== 0) return 0
     const count = (preview.stdout + '\n' + preview.stderr).split('\n').filter(line => line.startsWith('Removing ')).length
-    if (!dryRun && count > 0) await git(repo, ['worktree', 'prune'])
+    if (!dryRun && count > 0) {
+      if (!canPrune()) return 0
+      await git(repo, ['worktree', 'prune'])
+    }
     return count
   }
 
