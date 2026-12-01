@@ -4,6 +4,7 @@
  * before the last part. Kept free of Electron so the rules can be tested.
  */
 import type { LinkReachChange } from './link-permission'
+import { LINK_REACH_PART_MS } from '../shared/linked-timeout'
 
 /** Most lines and characters one message shows without the window cutting them. */
 export const PAGE_LINES = 12
@@ -28,7 +29,7 @@ export interface ReachMessage {
   cancelId: number
 }
 
-export type ShowReachMessage = (message: ReachMessage) => Promise<number | undefined>
+export type ShowReachMessage = (message: ReachMessage, signal: AbortSignal) => Promise<number | undefined>
 
 /** Text a person can read: control and format characters, which could hide or reorder words, are left out. */
 export function visible(value: string): string {
@@ -69,10 +70,11 @@ export function reachPages(detail: string): string[] {
  * Ask about a change, in as many messages as it takes to show all of it.
  * @param request - who asks and what would change.
  * @param show - shows one message and waits for the answer.
+ * @param signal - closes the current message if the request goes away.
  * @returns true once the person approved the last part, false when they declined, and undefined when nothing was
  * decided: a kept question left for later or dismissed, or a window that went away.
  */
-export async function confirmReach(request: LinkReachRequest, show: ShowReachMessage): Promise<boolean | undefined> {
+export async function confirmReach(request: LinkReachRequest, show: ShowReachMessage, signal = new AbortController().signal): Promise<boolean | undefined> {
   const summary = visible(request.change.summary)
   const pages = reachPages(visible(request.change.detail ?? ''))
   const count = Math.max(pages.length, 1)
@@ -82,13 +84,24 @@ export async function confirmReach(request: LinkReachRequest, show: ShowReachMes
     const go = last ? (request.kept ? 'Approve' : 'Allow change') : 'Next'
     // A kept answer can wait: Return and Esc land on Decide later. A one-time request is simply refused.
     const buttons = request.kept ? ['Decide later', 'Decline', go] : ['Decline', go]
-    const answer = await show({
+    if (signal.aborted) return undefined
+    const message = {
       message: `${visible(request.computer)} is asking to change agent access${part}`,
       detail: [index === 0 ? summary : '', pages[index] ?? ''].filter(Boolean).join('\n\n'),
       buttons,
       defaultId: 0,
       cancelId: 0,
-    })
+    }
+    const deadline = request.kept ? undefined : new AbortController()
+    const reading = deadline === undefined ? signal : AbortSignal.any([signal, deadline.signal])
+    const timer = deadline === undefined ? undefined : setTimeout(() => deadline.abort(), LINK_REACH_PART_MS).unref()
+    let answer: number | undefined
+    try {
+      answer = await show(message, reading)
+      if (reading.aborted) return undefined
+    } finally {
+      clearTimeout(timer)
+    }
     if (answer === undefined || answer < 0 || answer >= buttons.length) return undefined
     if (answer !== buttons.length - 1) return request.kept && answer === 0 ? undefined : false
   }
@@ -100,12 +113,18 @@ export async function confirmReach(request: LinkReachRequest, show: ShowReachMes
  * neither holds the questions after it nor counts toward a limit.
  */
 export class QuestionQueue {
-  private running = false
   private readonly waiting: Array<() => void> = []
+  private idle = Promise.resolve()
+  private finish?: () => void
 
   /** The questions shown or waiting. */
   get size(): number {
-    return this.waiting.length + (this.running ? 1 : 0)
+    return this.waiting.length + (this.finish === undefined ? 0 : 1)
+  }
+
+  /** Resolves when every question currently taking or waiting for a turn has left. */
+  whenIdle(): Promise<void> {
+    return this.idle
   }
 
   /**
@@ -121,10 +140,13 @@ export class QuestionQueue {
       }
       const start = (): void => {
         signal?.removeEventListener('abort', leave)
-        this.running = true
         Promise.resolve().then(ask).then(resolve, reject).finally(() => {
-          this.running = false
-          this.waiting.shift()?.()
+          const next = this.waiting.shift()
+          if (next !== undefined) next()
+          else {
+            this.finish?.()
+            this.finish = undefined
+          }
         })
       }
       const leave = (): void => {
@@ -133,7 +155,8 @@ export class QuestionQueue {
         this.waiting.splice(index, 1)
         reject(signal!.reason)
       }
-      if (!this.running && this.waiting.length === 0) {
+      if (this.finish === undefined) {
+        this.idle = new Promise<void>(done => { this.finish = done })
         start()
         return
       }

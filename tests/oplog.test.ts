@@ -305,7 +305,7 @@ describe('the database', () => {
     const size = pragma('page_count') * pragma('page_size')
     expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
     expect(pragma('auto_vacuum')).toBe(0)
-    // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
+    // The one-time rewrite leaves the live connection's temporary storage in memory.
     expect(pragma('temp_store')).toBe(2)
     expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
     expect(pragma('temp_store')).toBe(2)
@@ -314,7 +314,7 @@ describe('the database', () => {
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    await writer.reclaim()
+    expect(await writer.reclaim()).toEqual({})
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
   })

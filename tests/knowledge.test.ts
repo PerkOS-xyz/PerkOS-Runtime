@@ -468,6 +468,20 @@ describe('knowledge scopes', () => {
     expect(ctx.knowledge.search('global', 'archives')[0]!.title).toBe('Procedure')
   }, 30_000)
 
+  it('keeps knowledge searchable after the shared log rewrites the database', async () => {
+    const { database } = ctx.db
+    database.exec('PRAGMA auto_vacuum = NONE; VACUUM')
+    expect(database.prepare('PRAGMA auto_vacuum').get()).toEqual({ auto_vacuum: 0 })
+    const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
+    expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
+
+    ctx.oplog.write('global', 'setting', 'theme', { value: 'dark' })
+    expect(await ctx.oplog.compact(Date.now() + 31 * 24 * 60 * 60_000)).toBeGreaterThan(0)
+    expect(database.prepare('PRAGMA auto_vacuum').get()).toEqual({ auto_vacuum: 2 })
+    expect(database.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
+    expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
+  })
+
   it('caps matched bodies and does not repeat matched notes in the remaining list', () => {
     ctx.knowledge.write('global', { title: 'Long procedure', body: 'Rollback ' + 'detail '.repeat(1000) + 'UNSENT END' })
     const text = ctx.knowledge.relevant('rollback')
