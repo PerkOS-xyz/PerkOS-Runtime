@@ -4269,6 +4269,79 @@ describe('agents working their tasks', () => {
   })
 })
 
+it('queues a send-back from Review while the hand-in is still finishing', async () => {
+  const ctx = await core()
+  try {
+    const item = setup(ctx).task('Revise the hand-in')
+    const recordBuild = ctx.projects.recordBuild.bind(ctx.projects)
+    let sentBack: Task | undefined
+    const prompts: string[] = []
+    reply = async function* (request) {
+      prompts.push(request.messages.at(-1)?.content ?? '')
+      yield `Result ${prompts.length}`
+    }
+    vi.spyOn(ctx.projects, 'recordBuild').mockImplementation((id, patch, by) => {
+      const task = recordBuild(id, patch, by)
+      if (id === item.id && patch.status === 'Review' && sentBack === undefined) {
+        ctx.work.sendBack(id, 'Update the result.', 'person')
+        sentBack = ctx.projects.task(id)
+      }
+      return task
+    })
+
+    ctx.work.start(item.id)
+    await until(() => sentBack !== undefined)
+    expect(sentBack).toMatchObject({ status: 'In progress', dispatchState: 'queued', reviewNotice: 'Sent back by the person.' })
+    await until(() => ctx.projects.task(item.id)?.result === 'Result 2')
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1]).toContain('Update the result.')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['restart', 'stop', 'stop and restart'])('can %s an undispatched task while its previous run unwinds', async action => {
+  const ctx = await core()
+  const item = setup(ctx).task('Resume unfinished work')
+  let firstSignal: AbortSignal | undefined
+  let release!: () => void
+  const finish = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  reply = async function* (request) {
+    if (++calls === 1) {
+      firstSignal = request.signal
+      await finish
+      yield 'Obsolete result'
+    } else yield 'Restarted result'
+  }
+  try {
+    ctx.work.start(item.id)
+    await until(() => firstSignal !== undefined)
+    ctx.projects.record(item.id, { dispatchState: null, reviewNotice: 'Sent back by the person.', sendBackNotes: [] })
+    await ctx.work.assignAndStart(item.id, { kind: 'person' })
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })
+    expect(firstSignal?.aborted).toBe(true)
+    expect(calls).toBe(1)
+    if (action !== 'restart') {
+      ctx.work.stop(item.id, { kind: 'person' })
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+      if (action === 'stop') {
+        release()
+        await until(() => ctx.work.states().length === 0)
+        expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+        expect(calls).toBe(1)
+        return
+      }
+      await ctx.work.assignAndStart(item.id, { kind: 'person' })
+      expect(ctx.projects.task(item.id)).toMatchObject({ status: 'In progress', dispatchState: 'queued' })
+    }
+    release()
+    await until(() => ctx.projects.task(item.id)?.result === 'Restarted result')
+    expect(calls).toBe(2)
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('queues a mid-run subscription note and includes it in the next send back', async () => {
   const ctx = await core()
   let release!: () => void

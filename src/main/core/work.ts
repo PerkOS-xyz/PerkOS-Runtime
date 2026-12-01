@@ -232,6 +232,7 @@ interface Run {
   manual?: boolean
   moved?: boolean
   retryBuild?: true
+  restart?: { by?: StartInitiator }
   preflightInBacklog?: boolean
   connectionFailure?: string
   wait?: ReadyWait
@@ -2450,11 +2451,16 @@ export class Work extends Service {
       if (task.waitNotice !== reason) this.ctx.projects.record(taskId, { waitNotice: reason })
       throw new Error(reason)
     }
-    const queued = this.runs.get(taskId)
-    if (queued !== undefined) {
-      if (queued.state.state === 'queued' && by !== undefined && manualStart(by)) {
-        queued.by = by
-        queued.manual = true
+    const previous = this.runs.get(taskId)
+    // Send-back clears dispatch while the previous builder can still be unwinding.
+    const needsBuild = (task.dispatchState === undefined && (task.status === 'In progress' || task.status === 'Review'
+      || (task.status === 'Backlog' && task.feedback !== undefined)))
+      || (previous?.restart !== undefined && task.status === 'Backlog' && task.dispatchState === 'held')
+    if (previous !== undefined && (!needsBuild || previous.review)) {
+      if (previous.controller.signal.aborted && previous.restart === undefined) throw new Error('Wait for the previous run to stop.')
+      if (previous.state.state === 'queued' && by !== undefined && manualStart(by)) {
+        previous.by = by
+        previous.manual = true
         this.ctx.projects.record(taskId, { startedBy: initiatorText(by), ...buildKnowledgeChange(task, by) })
         this.next()
       }
@@ -2514,7 +2520,7 @@ export class Work extends Service {
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
     const defer = this.ctx.nodes.updater?.holdingStarts === true
-    const preflightInBacklog = task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
+    const preflightInBacklog = previous?.state.state !== 'working' && task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
       && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
     if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
       this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.', ...buildKnowledgeChange(task, by, resumed) }, by)
@@ -2525,8 +2531,17 @@ export class Work extends Service {
       this.deferred.delete(taskId)
     }
     if (!preflightInBacklog || defer) this.recordQueuedBuild(task, by, resumed, defer)
+    if (defer) this.noteReady(task, 'updating')
+    if (previous?.state.state === 'working') {
+      // The old run still owns its workspace until it unwinds.
+      previous.restart = { by }
+      previous.controller.abort()
+      this.note()
+      this.push(true)
+      return 'build'
+    }
     if (defer) {
-      this.noteReady(task, 'updating')
+      if (previous !== undefined) this.removeRun(taskId)
       this.note()
       this.ctx.get('log')?.write('info', 'task.start_deferred', { taskId, taskCode: task.code, projectId: task.projectId, agentId, by, msg: 'Starts after the update' })
       return 'build'
@@ -2715,7 +2730,10 @@ export class Work extends Service {
     }
     this.ctx.get('log')?.write('info', 'task.stopped', { taskId, taskCode: subject?.code, projectId: run.state.projectId, agentId: run.state.agentId, by })
     if (run.state.state === 'working') {
-      if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
+      if (subject !== undefined && run.restart !== undefined && subject.dispatchState === 'queued') {
+        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', waitNotice: null, reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
+        this.push(true)
+      } else if (subject !== undefined) this.ctx.projects.record(taskId, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped' }, by)
       run.controller.abort()
       return
     }
@@ -6387,7 +6405,7 @@ export class Work extends Service {
       let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
         buildFolder = await this.prepareBuild(task, run)
-        if (buildFolder === undefined || run.lostOwnership) return
+        if (buildFolder === undefined || run.lostOwnership || run.restart !== undefined) return
         if (run.preflightInBacklog) {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
@@ -6440,7 +6458,7 @@ export class Work extends Service {
       const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
-      if (this.gone() || run.lostOwnership) return
+      if (this.gone() || run.lostOwnership || run.restart !== undefined) return
       const ready = picked !== undefined && !('error' in picked) ? picked : undefined
       if (agent && task && attempt && ready?.runtime.id === 'codex' && usesAutomaticCodexEffort(agent)) {
         const levels = modelEffortLevels(ready.status, ready.model)
@@ -6488,18 +6506,20 @@ export class Work extends Service {
           this.ctx.projects.record(current.id, { waitNotice: null })
         }
       }
-      if (run.retryBuild) {
+      if (run.retryBuild || run.restart !== undefined) {
         const task = this.ctx.projects.task(run.state.taskId)
         if (task?.status === 'In progress' && task.dispatchState === 'queued' && this.ctx.projects.owns(task)) {
-          try { this.startTask(task.id, run.by, true) } catch (error) {
-            this.logStartRefused(task.id, error)
-            this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', error: String(error) })
+          const by = run.restart ? run.restart.by : run.by
+          try { this.startTask(task.id, by, true) } catch (error) {
+            this.logStartRefused(task.id, error, by)
+            const reason = this.braking ?? (error instanceof Error ? error.message : String(error))
+            this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', error: reason })
           }
         }
       }
       if (review === undefined && began) this.ctx.get('log')?.write('info', 'task.run_finished', { ...logFields, data: { runtime, ...journalIdentity(identity, runtime), durationMs: Math.round(performance.now() - runStarted), reason: run.connectionFailure ?? this.ctx.projects.task(run.state.taskId)?.error } })
       this.activity.forget(run.state.taskId)
-      if (run.pausedForUpdate) this.resumeDeferred()
+      if (run.pausedForUpdate || run.restart !== undefined) this.resumeDeferred()
       if (run.connectionFailure !== undefined && !run.controller.signal.aborted) {
         const retry = this.ctx.projects.task(run.state.taskId)
         if (retry?.status === 'In progress' && retry.dispatchState === 'queued' && retry.connectionRetry !== undefined && this.ctx.projects.owns(retry)) {
@@ -6535,7 +6555,7 @@ export class Work extends Service {
     const projectCheckout = this.ctx.projects.readyFolder(projectId)
     const current = (): Task | undefined => {
       const latest = this.ctx.projects.task(id)
-      if (!this.gone() && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
+      if (!this.gone() && run.restart === undefined && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
         && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
         && latest.status === task.status && latest.dispatchState === task.dispatchState
         && this.ctx.projects.project(projectId)?.folder === folder) return latest
@@ -6982,7 +7002,7 @@ export class Work extends Service {
       }
       await seatTools?.dispose()
       seatTools = undefined
-      if (this.gone()) return
+      if (this.gone() || run.restart !== undefined) return
       if (refusedEdit) {
         run.controller.signal.throwIfAborted()
         const current = this.ctx.projects.task(taskId)
@@ -7164,6 +7184,7 @@ export class Work extends Service {
         }
       }
       // The agent's own step: it hands the work in.
+      if (run.restart !== undefined) return
       const ready = this.ctx.projects.task(taskId)
       if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
@@ -7189,6 +7210,7 @@ export class Work extends Service {
         else postReviewEscalation(this.ctx, reviewed, sizeNotice, 'Review the change size')
       }
     } catch (error) {
+      if (run.restart !== undefined) return
       if ((!seatTools?.signal.aborted || run.controller.signal.aborted) && !/returned an empty answer/.test(String(error))) onFailure()
       if (this.gone()) return
       const stopped = run.controller.signal.aborted
