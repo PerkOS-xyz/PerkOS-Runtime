@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -10,6 +11,7 @@ import { Checks } from '../../core/checks'
 import { fileBox } from '../../core/file-box'
 import { setHostFolder } from '../../core/git'
 import { journalPerformance, MINUTE_MS } from '../../core/perf'
+import { Work } from '../../core/work'
 
 const handlers = vi.hoisted(() => new Map<string, (event: unknown, ...args: unknown[]) => unknown>())
 vi.mock('electron', () => ({
@@ -18,6 +20,42 @@ vi.mock('electron', () => ({
     removeHandler: (name: string) => handlers.delete(name),
   },
 }))
+vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>(), statfs: vi.fn() }))
+
+it('applies the disk hold before startup review reconciliation', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-disk-startup-'))
+  for (const key of ['TMPDIR', 'TMP', 'TEMP']) vi.stubEnv(key, dataDir)
+  vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 1e6, frsize: 1e6, blocks: 200_000, bfree: 8_000, bavail: 8_000, files: 0, ffree: 0 })
+  const reconcile = Work.prototype.reviewTasks
+  const holds: (string | undefined)[] = []
+  const reviews = vi.spyOn(Work.prototype, 'reviewTasks').mockImplementation(function (this: Work) {
+    holds.push(this.diskHold)
+    return reconcile.call(this)
+  })
+  const tidy = vi.spyOn(Work.prototype, 'tidyForDisk').mockResolvedValue(0)
+  const checks = vi.spyOn(Checks.prototype, 'run').mockResolvedValue(undefined)
+  try {
+    const { ctx, remote } = await startCore({ dataDir, box: fileBox(dataDir), defaultName: 'Test', remote: { webRoot: join(dataDir, 'web') } })
+    try {
+      expect(ctx.work.builderStatus()).toMatchObject({ limit: 0, hold: { kind: 'disk' } })
+      expect(holds.length).toBeGreaterThan(0)
+      expect(holds).toEqual(holds.map(() => expect.stringContaining('8.0 GB free')))
+      expect(tidy).toHaveBeenCalledOnce()
+      expect(ctx.health.diskAlerts()).toMatchObject([{ level: 'critical' }])
+    } finally {
+      await remote.dispose()
+      await ctx.fiber.dispose()
+    }
+  } finally {
+    reviews.mockRestore()
+    tidy.mockRestore()
+    checks.mockRestore()
+    vi.mocked(statfs).mockReset()
+    vi.unstubAllEnvs()
+    setHostFolder(undefined)
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
 
 it('starts the core and serves the Nodes API without the load plugin', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-no-load-'))

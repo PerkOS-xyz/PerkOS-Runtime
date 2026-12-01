@@ -289,6 +289,7 @@ export type WorkRecord = Partial<{
   approvalBy: string | null
   /** Who had the task started (see `initiatorText`); null when nobody is known. */
   startedBy: string | null
+  projectOnlyKnowledge: true | null
   approvedHead: string | null
   mergeApproval: Task['mergeApproval'] | null
   conflictFiles: string[]
@@ -312,6 +313,7 @@ export type WorkRecord = Partial<{
 type Assignee = { agentId: string | null; agentName: string | null; ownerNode: string | null; ownerName: string | null }
 type RouterChoice = NonNullable<Project['router']>
 interface RouterTakeover { id: string; formerNodeId: string; formerName: string }
+type RoutingTakeover = RouterTakeover & { formerMerger?: true }
 
 function pinFields(choice: boolean | undefined, changed: boolean, assignment: { ownerNode?: string | null; agentId?: string | null }, by?: Initiator): Record<string, unknown> {
   if (choice === undefined && !changed) return {}
@@ -1001,19 +1003,27 @@ export class Projects extends Service {
   }
 
   router(id: string): Project['router'] {
-    const value = this.sharedSettings(id)?.['router'] as (RouterChoice & { takeover?: RouterTakeover }) | undefined
+    const value = this.sharedSettings(id)?.['router'] as (RouterChoice & { takeover?: RoutingTakeover; handback?: RouterTakeover }) | undefined
     if (!value || typeof value.nodeId !== 'string' || typeof value.name !== 'string') return undefined
-    const { takeover: _takeover, ...router } = value
+    const { takeover: _takeover, handback: _handback, ...router } = value
     return { ...router, moves: router.moves === true }
   }
 
-  routerTakeover(id: string): RouterTakeover | undefined {
-    const value = field(this.sharedSettings(id)?.['router'], 'takeover')
+  routerTakeover(id: string): RoutingTakeover | undefined {
+    return this.readRouterChange(id, 'takeover')
+  }
+
+  routerHandback(id: string): RouterTakeover | undefined {
+    return this.readRouterChange(id, 'handback')
+  }
+
+  private readRouterChange(id: string, kind: 'takeover' | 'handback'): RoutingTakeover | undefined {
+    const value = field(this.sharedSettings(id)?.['router'], kind)
     const takeoverId = field(value, 'id')
     const formerNodeId = field(value, 'formerNodeId')
     const formerName = field(value, 'formerName')
     if (typeof takeoverId === 'string' && typeof formerNodeId === 'string' && typeof formerName === 'string') {
-      return { id: takeoverId, formerNodeId, formerName }
+      return { id: takeoverId, formerNodeId, formerName, ...(field(value, 'formerMerger') === true ? { formerMerger: true } : {}) }
     }
     return undefined
   }
@@ -1024,14 +1034,27 @@ export class Projects extends Service {
     // Computers electing the same successor to this choice share one announcement.
     const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'router').get(id)
     const takeoverId = createHash('sha256').update(JSON.stringify([formerNodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
-    this.saveRouter(id, { ...router, nodeId: winner.nodeId, name: winner.name }, { id: takeoverId, formerNodeId, formerName: router.name })
+    const formerMerger = this.merger(id)?.nodeId === formerNodeId
+    this.saveRouter(id, { ...router, nodeId: winner.nodeId, name: winner.name }, { takeover: {
+      id: takeoverId, formerNodeId, formerName: router.name, ...(formerMerger ? { formerMerger: true } : {}),
+    } })
+  }
+
+  /** The temporary router can return the role while its takeover is still the saved choice. */
+  handBackRouter(id: string, takeoverId: string): void {
+    const router = this.router(id)
+    const takeover = this.routerTakeover(id)
+    if (router?.nodeId !== this.ctx.nodes.self().id || takeover?.id !== takeoverId || router.nodeId === takeover.formerNodeId) return
+    this.saveRouter(id, { ...router, nodeId: takeover.formerNodeId, name: takeover.formerName }, { handback: {
+      id: takeover.id, formerNodeId: router.nodeId, formerName: router.name,
+    } })
   }
 
   setRouter(id: string, router: RouterChoice | null): Project {
     return this.saveRouter(id, router)
   }
 
-  private saveRouter(id: string, router: RouterChoice | null, takeover?: RouterTakeover): Project {
+  private saveRouter(id: string, router: RouterChoice | null, change: { takeover?: RoutingTakeover; handback?: RouterTakeover } = {}): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (router && this.isLocalOnly(id) && (router.moves || router.nodeId !== this.ctx.nodes.self().id)) {
       throw new Error('This board uses its assigned seats on this computer.')
@@ -1050,7 +1073,7 @@ export class Projects extends Service {
       router: router === null ? null : {
         nodeId: router.nodeId, name: router.name, moves: router.moves === true,
         // Keep the announcement attached to the same shared write as the routing choice.
-        ...(takeover === undefined ? {} : { takeover }),
+        ...change,
         ...(router.settings === undefined ? {} : { settings: {
           ...(excluded === undefined ? {} : { excluded: [...new Set(excluded)] }),
           ...(builders === undefined ? {} : { builders: [...new Set(builders)] }),
@@ -2571,6 +2594,7 @@ export class Projects extends Service {
     const scope = projectScope(current.projectId)
     this.checkTaskWrite(current)
     const fields: Record<string, unknown> = { ...assignment }
+    if (record.projectOnlyKnowledge !== undefined) fields.projectOnlyKnowledge = record.projectOnlyKnowledge
     if (record.status !== undefined && record.status !== current.status) {
       if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
       if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null

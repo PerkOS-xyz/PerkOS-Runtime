@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
-import { GLOBAL_SCOPE, hashOf, type KnowledgeSyncEntry } from './knowledge'
+import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntry } from './knowledge'
 import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
@@ -259,10 +259,16 @@ export class KnowledgeSync extends Service {
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
     for (const step of steps) {
-      const a = seen(local.get(step.id), base.get(step.id))
-      const b = seen(remote.get(step.id), base.get(step.id))
+      const originalEntry = base.get(step.id)
+      const a = seen(local.get(step.id), originalEntry)
+      const b = seen(remote.get(step.id), originalEntry)
       const mine = fromLocal.get(step.id)
       const theirs = fromRemote.get(step.id)
+      // An older peer may still send a secret. Hold it before writing any sync objects.
+      if (theirs !== undefined && secretInNote(theirs.path, theirs.content)) {
+        if (originalEntry !== undefined) next.set(step.id, originalEntry)
+        continue
+      }
       if (step.kind === 'drop') continue
       if (step.kind === 'same') {
         if (a !== undefined) next.set(step.id, a)
@@ -286,12 +292,15 @@ export class KnowledgeSync extends Service {
         continue
       }
       if (step.kind === 'merge' && mine !== undefined && theirs !== undefined) {
-        const s = base.get(step.id)
-        const original = this.object(s?.hash)
+        const original = this.object(originalEntry?.hash)
         const merged = original === undefined ? { clean: false as const } : mergeNote(mine.content, original, theirs.content)
         if (merged.clean) {
           // A move on one side keeps its place; a move on both sides keeps this node's.
-          const path = mine.path === s?.path ? theirs.path : mine.path
+          const path = mine.path === originalEntry?.path ? theirs.path : mine.path
+          if (secretInNote(path, merged.content)) {
+            if (originalEntry !== undefined) next.set(step.id, originalEntry)
+            continue
+          }
           here.push({ id: step.id, path, content: merged.content })
           there.push({ id: step.id, path, content: merged.content })
           next.set(step.id, { id: step.id, path, hash: keep(merged.content) })

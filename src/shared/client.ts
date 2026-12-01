@@ -256,6 +256,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       report: async report => { await call('diagnostics.report', report) },
     },
     health: {
+      disk: () => call('health.disk'),
       report: () => call('health.report'),
       saveReport: () => call('health.saveReport'),
       setWatchdog: enabled => call('health.setWatchdog', enabled),

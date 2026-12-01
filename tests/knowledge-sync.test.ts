@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
-import { Knowledge, hashOf, syncPath } from '../src/main/core/knowledge'
+import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
 import { KnowledgeSync } from '../src/main/core/knowledge-sync'
 import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
@@ -22,6 +22,7 @@ import type { NodeUnlinkCleanup } from '../src/shared/contract'
 
 const entry = (id: string, hash: string, path = `${id}.md`, deleted = false): SyncEntry => ({ id, path, hash, ...(deleted ? { deleted } : {}) })
 const map = (...entries: SyncEntry[]): Map<string, SyncEntry> => new Map(entries.map(item => [item.id, item]))
+const seed = [...Array(11).fill('abandon'), 'about'].join(' ')
 
 describe('deciding each note', () => {
   it('takes the side that changed, merges when both did, and lets an edit beat a delete', () => {
@@ -105,6 +106,58 @@ afterEach(async () => {
 })
 
 describe('knowledge between two nodes', () => {
+  it('holds a seed phrase added in another editor without deleting the last shared copy', async () => {
+    const { laptop, home, homeId } = await pair()
+    const note = home.ctx.knowledge.write('global', { title: 'Runbook', body: 'Previous instructions.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const file = join(home.ctx.knowledge.dir, note.path)
+    writeFileSync(file, readFileSync(file, 'utf8') + '\n' + seed + '\n')
+
+    expect(home.ctx.knowledge.syncEntries('global').held).toEqual(['Runbook.md'])
+    expect(home.ctx.knowledge.syncRead('global', [note.id])).toEqual([])
+    expect(home.ctx.knowledge.relevant('Runbook')).not.toContain('Runbook')
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(laptop.ctx.knowledge.read('global', note.id).body).toBe('Previous instructions.\n')
+    expect(readFileSync(file, 'utf8')).toContain(seed)
+  })
+
+  it('holds a seed phrase received from an older peer before caching it', async () => {
+    const { laptop, homeId } = await pair()
+    const id = 'remote-seed'
+    const path = 'Remote seed.md'
+    const content = ['---', 'perkos-id: ' + id, '---', seed, ''].join('\n')
+    const hash = hashOf(content)
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    const spy = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((nodeId, method, args, initiator) => {
+      if (method === 'knowledge.sync.entries') return Promise.resolve([entry(id, hash, path)])
+      if (method === 'knowledge.sync.read') return Promise.resolve([{ id, path, content }])
+      return call(nodeId, method, args, initiator)
+    })
+    try {
+      await expect(laptop.ctx.knowledgeSync.sync(homeId)).resolves.toContainEqual(expect.objectContaining({ scopeId: 'global', pulled: 0 }))
+      expect(titles(laptop, 'global')).toEqual([])
+      expect(existsSync(join(laptop.ctx.knowledge.syncDir, 'objects', hash.slice(0, 2), hash))).toBe(false)
+      expect(() => laptop.ctx.knowledge.syncApply('global', [{ id, path, content }], { id: homeId })).toThrow('a seed phrase')
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('saves a synced note with personal data and warns only for the new revision', async () => {
+    const { ctx } = await machine(false)
+    const warn = vi.fn()
+    ctx.on('knowledge/personal', warn)
+    const content = '---\nperkos-id: contact\n---\nContact alex@example.test.\n'
+    const note = { id: 'contact', path: 'Contact.md', content }
+    const computer = { id: 'other' }
+    ctx.knowledge.syncApply('global', [note], computer)
+    ctx.knowledge.syncApply('global', [note], computer)
+    expect(ctx.knowledge.read('global', note.id).body).toBe('Contact alex@example.test.\n')
+    expect(warn).toHaveBeenCalledExactlyOnceWith({
+      type: 'knowledge/personal', scopeId: 'global', noteId: note.id, found: ['email address'], at: expect.any(Number),
+    })
+  })
+
   it('journals movement and failures, and skips idle sync', async () => {
     const { laptop, home, homeId } = await pair()
     const sync = () => laptop.ctx.knowledgeSync.sync(homeId)

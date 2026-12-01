@@ -875,15 +875,34 @@ it('reports known CLI context windows and leaves unknown models to the fallback'
   } finally { await ctx.fiber.dispose() }
 })
 
+/** The stand-in's reason when TMPDIR is not a turn folder under this test's `.perkos` directory. */
+function outsideTempCopyReason(folder: string): string {
+  return `refusing to copy TMPDIR outside ${folder}/.perkos`
+}
+
+/**
+ * A stand-in that copies its turn folder, as an interrupted turn would leave it.
+ * It copies only when TMPDIR is inside this test's `.perkos` folder, and it drops one trailing slash first.
+ * On macOS the system temp folder ends in `/`, so `"$TMPDIR-leftover"` is inside the source and the copy never ends.
+ */
+function leftoverTempCli(): void {
+  fakeCli('temp-vendor', `cat >/dev/null
+if [ "$1" != "--version" ]; then
+  tmp="\${TMPDIR%/}"
+  case "\$tmp" in
+    "${dir}/.perkos/"*) ;;
+    *) printf '%s\\n' "${outsideTempCopyReason(dir)}: \$tmp" >&2; exit 1 ;;
+  esac
+  echo 'unfinished work' > "\$tmp/scratch"
+  cp -R "\$tmp" "\$tmp-leftover"
+  printf '%s' "\$tmp-leftover" > "${dir}/leftover-path"
+fi`)
+}
+
 it.each([CODEX, CLAUDE_CODE])('keeps a leftover $id temporary folder out of git status', async (vendor) => {
   execFileSync('git', ['init', dir])
   await gitExclude(dir, '.perkos/')
-  fakeCli('temp-vendor', `cat >/dev/null
-if [ "$1" != "--version" ]; then
-  echo 'unfinished work' > "$TMPDIR/scratch"
-  cp -R "$TMPDIR" "$TMPDIR-leftover"
-  printf '%s' "$TMPDIR-leftover" > "${dir}/leftover-path"
-fi`)
+  leftoverTempCli()
   const ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
   try {
     for await (const _chunk of ctx.runtimes.get(vendor.id)!.chat({
@@ -898,6 +917,35 @@ fi`)
     expect(status).not.toContain('.perkos')
     expect(status).not.toContain('scratch')
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each([CODEX, CLAUDE_CODE])('fails a $id turn whose temporary folder is outside the test directory', async (vendor) => {
+  const outside = mkdtempSync(join(tmpdir(), 'perkos-outside-tmp-'))
+  const previous = process.env['TMPDIR']
+  // A trailing slash is how macOS names the system temp folder. Full access leaves that TMPDIR unchanged.
+  process.env['TMPDIR'] = `${outside}/`
+  let ctx: Context | undefined
+  try {
+    leftoverTempCli()
+    ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
+    const runtime = ctx.runtimes.get(vendor.id)!
+    const turn = async () => {
+      for await (const _chunk of runtime.chat({
+        bot, model: '', signal: new AbortController().signal,
+        messages: [{ role: 'user', content: 'hi', at: 0 }], workspace: { folder: dir, access: 'full' },
+      })) { /* Drain the real process adapter. */ }
+    }
+    await expect(turn()).rejects.toThrow(`${outsideTempCopyReason(dir)}: ${outside}`)
+    expect(existsSync(join(outside, 'scratch'))).toBe(false)
+    expect(existsSync(join(outside, '-leftover'))).toBe(false)
+    expect(existsSync(`${outside}-leftover`)).toBe(false)
+    expect(existsSync(join(dir, 'leftover-path'))).toBe(false)
+  } finally {
+    if (previous === undefined) delete process.env['TMPDIR']
+    else process.env['TMPDIR'] = previous
+    await ctx?.fiber.dispose()
+    rmSync(outside, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  }
 })
 
 it.each([{ vendor: CODEX, live: false }, { vendor: CLAUDE_CODE, live: false }, { vendor: CLAUDE_CODE, live: true }])('gives each non-Full $vendor.id turn a workspace temp folder (live: $live) and cleans up', async ({ vendor, live }) => {
