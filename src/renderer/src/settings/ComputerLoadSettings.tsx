@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { WorkFolderStatus } from '../../../shared/contract'
-import { builderHoldLine } from '../nodes/builderHoldLine'
+import { builderHoldLine } from '../../../shared/builderHoldLine'
 import { useNodeLoad } from '../nodes/useNodeLoad'
 import { useOnDevice } from '../remote/device'
 import { BuilderLimitSetting } from './BuilderLimitSetting'

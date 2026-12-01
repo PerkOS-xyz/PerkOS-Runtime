@@ -174,7 +174,10 @@ export class KnowledgeSync extends Service {
   /** Show what can be removed, or remove it if it still matches the person's choice. */
   unlinkCleanup(nodeId: string, confirmed?: string): NodeUnlinkCleanup | undefined {
     if (!/^[\w-]{1,64}$/.test(nodeId)) throw new Error('Invalid computer ID.')
-    if (this.ctx.nodes.hasOutgoingLink(nodeId)) return undefined
+    if (this.ctx.nodes.hasOutgoingLink(nodeId)) {
+      if (confirmed !== undefined) throw new Error('This computer is linked again; nothing was removed.')
+      return undefined
+    }
     const notes = this.ctx.knowledge.removableFrom(nodeId)
     const dir = this.peerDir(nodeId)
     const syncHistory = existsSync(dir)
@@ -193,8 +196,8 @@ export class KnowledgeSync extends Service {
     }
     this.ctx.knowledge.removeFrom(notes)
     if (syncHistory) {
-      for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
       rmSync(dir, { recursive: true, force: true })
+      for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
     }
     return undefined
   }

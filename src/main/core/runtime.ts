@@ -3,17 +3,19 @@
  * bot: a local model, the person's own agent CLI, or a remote agent. Each one
  * turns its native stream into the same small set of chunks.
  */
-import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
+import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RouteClass, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
 import { buildAgentExclusion, BUILD_AGENT_EXCLUDED } from '../../shared/routing'
 import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
-import { cannotRunCommands } from '../../shared/command-status'
+import { buildAccessNotice } from '../../shared/command-status'
 import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/model'
 
 /** One piece of a streamed answer. */
 export type RuntimeChunk =
   | { type: 'command'; outcome: CommandOutcome; input?: unknown }
   | { type: 'identity'; identity: RuntimeIdentity }
+  /** The endpoint about to receive a text chat attempt, including each fallback. */
+  | { type: 'route'; route: string; routeClass: RouteClass }
   | { type: 'text'; delta: string }
   | { type: 'status'; text: string }
   /** Tokens the answer took, when the runtime knows them. */
@@ -66,6 +68,8 @@ export interface RuntimeChatRequest {
 export interface EngineRoute {
   /** Route id, lowercase with hyphens, such as `builtin` or `free-groq`. */
   id: string
+  /** Class of this particular endpoint, including when the engine picks a fallback. */
+  routeClass?: RouteClass
   label: string
   baseURL: string
   /** Sent as a bearer token; never written to disk or to the environment. */
@@ -125,7 +129,12 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
 
 export function projectBuilders(ctx: Context, project: Project, includeExcluded = false) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
-  const available = builders.filter(bot => !cannotRunCommands(bot) && ctx.get('runtimes')?.connectionRestUntil(bot.runtime) === undefined)
+  const accessFailures = builders.flatMap(bot => {
+    const reason = buildAccessNotice(bot, project.id)
+    return reason === undefined ? [] : [{ id: bot.id, name: bot.name, reason }]
+  })
+  const blocked = new Set(accessFailures.map(bot => bot.id))
+  const available = builders.filter(bot => !blocked.has(bot.id) && ctx.get('runtimes')?.connectionRestUntil(bot.runtime) === undefined)
   const fitting = available.filter(bot => localRuntimeAccess(ctx, bot.runtime).includes(project.access ?? 'ask'))
   const localId = includeExcluded ? undefined : ctx.get('nodes')?.self().id
   const allowed = fitting.filter(bot => buildAgentExclusion(project, localId, bot.id) === undefined)
@@ -134,11 +143,13 @@ export function projectBuilders(ctx: Context, project: Project, includeExcluded 
   const pressureNotice = load?.thermalPressure
     ? 'This computer is too hot. Try again when it cools.'
     : 'This computer is short of memory. Try again when memory is available.'
-  const waitNotice = candidates.length > 0 ? undefined
-    : allowed.length > 0 ? pressureNotice
+  const accessWait = accessFailures.length === 0 ? undefined
+    : 'Waiting for a builder. ' + accessFailures.map(({ name, reason }) => name + ': ' + reason).join(' ')
+  const noCandidate = allowed.length > 0 ? pressureNotice
     : fitting.length > 0 ? BUILD_AGENT_EXCLUDED
     : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
-  return { sparky, candidates, waitNotice }
+  const waitNotice = candidates.length === 0 ? accessWait ?? noCandidate : undefined
+  return { sparky, candidates, accessFailures, accessWait, waitNotice }
 }
 
 const sourcePriority = { default: 0, expected: 1, flag: 2, reported: 3 }

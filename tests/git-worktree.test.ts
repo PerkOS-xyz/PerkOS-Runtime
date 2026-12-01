@@ -1,11 +1,25 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { gitDefaultComparisonBase, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
+import { dirname, join, relative, sep } from 'node:path'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { agentWorkspaceBesideData, gitDefaultComparisonBase, prepareAgentWorkspace, removeMergedTaskBranch, worktreeAdd, worktreeRemove } from '../src/main/core/git'
 import { fileBox } from '../src/main/core/file-box'
+import { journalPerformance } from '../src/main/core/perf'
 import { WorkFolder } from '../src/main/core/work-folder'
+
+/** Folders reported as being on another disk. */
+const otherDisks = vi.hoisted(() => [] as string[])
+vi.mock(import('node:fs'), async importOriginal => {
+  const fs = await importOriginal()
+  const statSync = ((path: Parameters<typeof fs.statSync>[0], options?: Parameters<typeof fs.statSync>[1]) => {
+    const entry = fs.statSync(path, options)
+    const text = String(path)
+    if (entry === undefined || !otherDisks.some(disk => text === disk || text.startsWith(disk + sep))) return entry
+    return Object.assign(Object.create(Object.getPrototypeOf(entry) as object) as object, entry, { dev: Number(entry.dev) + 1 })
+  }) as typeof fs.statSync
+  return { ...fs, statSync, default: { ...fs, statSync } }
+})
 
 let seed: string
 let dir: string
@@ -48,6 +62,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  otherDisks.length = 0
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -62,12 +77,16 @@ describe('worktrees', () => {
     mkdirSync(disk)
     const workFolder = new WorkFolder(data)
     workFolder.select(disk)
-    expect(existsSync(join(disk, 'tmp'))).toBe(true)
-    expect(existsSync(join(disk, 'cache'))).toBe(true)
+    // The app's temporary and cache folders are made on the chosen disk, named for PerkOS.
+    expect(existsSync(join(disk, '.perkos-tmp'))).toBe(true)
+    expect(existsSync(join(disk, '.perkos-cache'))).toBe(true)
+    expect(existsSync(join(disk, 'tmp'))).toBe(false)
+    expect(existsSync(join(disk, 'cache'))).toBe(false)
 
     const restarted = new WorkFolder(data)
     const second = await worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })
     expect(second.worktreePath).toBe(join(disk, 'data-worktrees', 'p', 'b'))
+    expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain('locked PerkOS work folder')
     expect(await worktreeAdd({ ...options, workFolder: restarted, savedPath: first.worktreePath })).toEqual({ ...first, retained: true })
 
     restarted.select(null)
@@ -80,12 +99,115 @@ describe('worktrees', () => {
     expect(sh(repo, 'worktree', 'list')).toContain(second.worktreePath)
   })
 
+  it('locks checkouts on another disk and unlocks them for intentional removal', async () => {
+    mkdirSync(data)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    otherDisks.push(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const options = { ...taskOptions(), workFolder }
+    const first = await worktreeAdd(options)
+    const { worktreePath, branch } = first
+    const list = () => sh(repo, 'worktree', 'list', '--porcelain')
+    expect(list()).toContain('locked PerkOS work folder')
+
+    renameSync(disk, disk + '-disconnected')
+    sh(repo, 'worktree', 'prune', '--expire', 'now')
+    expect(list()).toContain(worktreePath)
+    renameSync(disk + '-disconnected', disk)
+
+    const dirty = join(worktreePath, 'draft.txt')
+    writeFileSync(dirty, 'unsaved')
+    await expect(worktreeRemove({ repoPath: repo, worktreePath })).rejects.toThrow()
+    expect(readFileSync(dirty, 'utf8')).toBe('unsaved')
+    expect(list()).toContain('locked PerkOS work folder')
+
+    rmSync(worktreePath, { recursive: true })
+    expect(await worktreeAdd({ ...options, branch, savedPath: worktreePath })).toEqual(first)
+    expect(list()).toContain('locked PerkOS work folder')
+    await expect(worktreeRemove({ repoPath: repo, worktreePath, beforeRemove: async () => true })).resolves.toBe(true)
+    expect(existsSync(worktreePath)).toBe(false)
+    expect(list()).not.toContain(worktreePath)
+  })
+
   const moveToLegacy = (path: string): string => {
     const target = legacy()
     mkdirSync(dirname(target), { recursive: true })
     sh(repo, 'worktree', 'move', path, target)
     return target
   }
+
+  it('moves a clean legacy checkout into the chosen work folder on restart, and puts agent workspaces there', async () => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const legacyPath = moveToLegacy(first.worktreePath)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const moved = await worktreeAdd({ ...options, workFolder, savedPath: legacyPath, restart: new AbortController().signal })
+    expect(moved).toEqual({ ...first, worktreePath: join(disk, 'data-worktrees', 'p', 'a'), retained: true, moved: true })
+    expect(existsSync(legacyPath)).toBe(false)
+    expect(prepareAgentWorkspace(data, 'scratch', workFolder)).toBe(join(disk, 'data-worktrees', '.runtime', 'scratch'))
+    // The chat and engine workspaces stay beside the data folder, whatever work folder is chosen.
+    expect(agentWorkspaceBesideData(data, 'workspace')).toBe(join(dir, 'data-worktrees', '.runtime', 'workspace'))
+
+    renameSync(disk, disk + '-disconnected')
+    expect(prepareAgentWorkspace(data, 'access-checks', workFolder)).toBe(join(dir, 'data-worktrees', '.runtime', 'access-checks'))
+    expect(existsSync(disk)).toBe(false)
+  })
+
+  it('moves a legacy checkout beside the data folder when the chosen work folder is on another disk', async () => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const legacyPath = moveToLegacy(first.worktreePath)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    otherDisks.push(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const moved = await worktreeAdd({ ...options, workFolder, savedPath: legacyPath, restart: new AbortController().signal })
+    expect(moved).toEqual({ ...first, worktreePath: current(), retained: true, moved: true })
+    expect(existsSync(legacyPath)).toBe(false)
+    expect(existsSync(join(disk, 'data-worktrees', 'p', 'a'))).toBe(false)
+    expect(await worktreeAdd({ ...options, workFolder, savedPath: current() })).toEqual({ ...first, worktreePath: current(), retained: true })
+  })
+
+  it('keeps a legacy checkout where it is, with one journal line, when both roots are on another disk', async () => {
+    const options = taskOptions()
+    const first = await worktreeAdd(options)
+    const legacyPath = moveToLegacy(first.worktreePath)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    otherDisks.push(disk, join(dir, 'data-worktrees'))
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const events: string[] = []
+    const stop = journalPerformance({ write: (_level, event) => { events.push(event) } })
+    try {
+      const kept = await worktreeAdd({ ...options, workFolder, savedPath: legacyPath, restart: new AbortController().signal })
+      expect(kept).toEqual({ ...first, worktreePath: legacyPath, retained: true })
+    } finally { stop() }
+    expect(events).toEqual(['task.checkout_not_moved'])
+    expect(existsSync(legacyPath)).toBe(true)
+    expect(sh(legacyPath, 'branch', '--show-current')).toBe(first.branch)
+  })
+
+  it('falls back to a private temporary workspace, with one journal line, when the root beside the data folder cannot be used', () => {
+    mkdirSync(data)
+    writeFileSync(join(dir, 'data-worktrees'), 'not a folder')
+    const events: string[] = []
+    const stop = journalPerformance({ write: (_level, event) => { events.push(event) } })
+    let folder: string
+    try { folder = agentWorkspaceBesideData(data, 'scratch') } finally { stop() }
+    try {
+      expect(events).toEqual(['agent.workspace_fallback'])
+      expect(dirname(folder)).toBe(realpathSync(tmpdir()))
+      expect(relative(data, folder).startsWith('..')).toBe(true)
+      expect(statSync(folder).mode & 0o777).toBe(0o700)
+    } finally { rmSync(folder, { recursive: true, force: true }) }
+  })
 
   it.each(['clean', 'dirty', 'legacy'])('reuses a %s retained checkout with its original base after main moves', async state => {
     const options = taskOptions()

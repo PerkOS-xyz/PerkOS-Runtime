@@ -20,6 +20,11 @@ import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import type { NodeUnlinkCleanup } from '../src/shared/contract'
 
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, rmSync: vi.fn(fs.rmSync) }
+})
+
 const entry = (id: string, hash: string, path = `${id}.md`, deleted = false): SyncEntry => ({ id, path, hash, ...(deleted ? { deleted } : {}) })
 const map = (...entries: SyncEntry[]): Map<string, SyncEntry> => new Map(entries.map(item => [item.id, item]))
 const seed = [...Array(11).fill('abandon'), 'about'].join(' ')
@@ -318,6 +323,92 @@ describe('knowledge between two nodes', () => {
     } finally {
       unlink.mockRestore()
     }
+  })
+
+  it('reports a successful unlink and journals a corrupt cleanup list', async () => {
+    const { laptop, home, homeId } = await pair()
+    home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const base = join(laptop.ctx.knowledge.syncDir, 'peers', homeId, 'global.json')
+    writeFileSync(base, '{')
+
+    await expect(desktop(laptop)['nodes.unlink']?.(homeId)).resolves.toMatchObject({ unavailable: true })
+    expect(laptop.ctx.nodes.hasOutgoingLink(homeId)).toBe(false)
+    expect(titles(laptop, 'global')).toEqual(['Home note'])
+    expect(readFileSync(base, 'utf8')).toBe('{')
+    expect((await laptop.ctx.log.query({ eventPrefix: 'error.caught' })).entries).toContainEqual(expect.objectContaining({
+      data: expect.objectContaining({ code: 'sync.knowledge', where: 'api.ts nodes.unlink cleanup', computer: homeId, errorName: 'SyntaxError' }),
+    }))
+  })
+
+  it('preserves sync copies when removal of the peer folder fails', async () => {
+    const { laptop, home, homeId } = await pair()
+    const note = home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const syncDir = laptop.ctx.knowledge.syncDir
+    const peer = join(syncDir, 'peers', homeId)
+    const file = join(laptop.ctx.knowledge.dir, note.path)
+    const hash = hashOf(readFileSync(file, 'utf8'))
+    const object = join(syncDir, 'objects', hash.slice(0, 2), hash)
+    const api = desktop(laptop)
+    const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
+    expect(existsSync(object)).toBe(true)
+    const rm = vi.mocked(rmSync)
+    const remove = rm.getMockImplementation()!
+    rm.mockImplementation((path, options) => {
+      if (path === peer) throw new Error('Cannot remove peer folder')
+      remove(path, options)
+    })
+    try {
+      expect(() => api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toThrow('Cannot remove peer folder')
+    } finally {
+      rm.mockReset()
+    }
+    expect(existsSync(peer)).toBe(true)
+    expect(existsSync(object)).toBe(true)
+  })
+
+  it('clears discard markers for notes that remain after a partial removal', async () => {
+    const { laptop, home, homeId } = await pair()
+    const notes = ['First', 'Second', 'Third'].map(title => home.ctx.knowledge.write('global', { title, body: 'The home schedule.' }))
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const files = notes.map(note => join(laptop.ctx.knowledge.dir, note.path))
+    const api = desktop(laptop)
+    const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
+    expect(offer.notes.map(note => note.title)).toEqual(['First', 'Second', 'Third'])
+    const rm = vi.mocked(rmSync)
+    const remove = rm.getMockImplementation()!
+    rm.mockImplementation((path, options) => {
+      if (path === files[1]) throw new Error('Cannot remove second note')
+      remove(path, options)
+    })
+    try {
+      expect(() => api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toThrow('Cannot remove second note')
+    } finally {
+      rm.mockReset()
+    }
+
+    expect(files.map(file => existsSync(file))).toEqual([false, true, true])
+    const reviewFile = join(laptop.ctx.knowledge.syncDir, 'reviews', `${hashOf('global')}.json`)
+    const reviews = JSON.parse(readFileSync(reviewFile, 'utf8'))
+    expect(notes.map(note => reviews[note.id].discarded?.id)).toEqual([notes[0]?.id, undefined, undefined])
+    const retry = api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision) as NodeUnlinkCleanup
+    expect(retry.notes.map(note => note.title)).toEqual(['Second', 'Third'])
+    expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, retry.revision)).toBeUndefined()
+    expect(files.map(file => existsSync(file))).toEqual([false, false, false])
+  })
+
+  it('refuses to remove notes and sync history if the computer was linked again', async () => {
+    const { laptop, home, homeId } = await pair()
+    home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const api = desktop(laptop)
+    const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
+    await linkComputers(laptop.ctx.nodes, home.remote!)
+
+    expect(() => api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toThrow('This computer is linked again; nothing was removed.')
+    expect(titles(laptop, 'global')).toEqual(['Home note'])
+    expect(existsSync(join(laptop.ctx.knowledge.syncDir, 'peers', homeId, 'global.json'))).toBe(true)
   })
 
   it('refreshes an unlink offer if a note is edited in the folder while the card is open', async () => {

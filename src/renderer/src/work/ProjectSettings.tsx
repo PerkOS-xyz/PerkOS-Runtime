@@ -485,6 +485,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <AllowedCommands allow={values.allow} adding={command} setAdding={value => { setCommand(value); clearFeedback('allow') }}
           onChange={allow => edit('allow', allow)} readOnly={onDevice} disabled={disabled} />
       }</Setting>}
+      {((project.allowWaiting?.length ?? 0) > 0 || (project.allowDeclined?.length ?? 0) > 0) &&
+        <SharedCommands project={project} readOnly={onDevice} disabled={disabled} />}
       <Setting {...feedback('cleanupFinishedTasks')} hint="Each computer can remove clean task folders after work is saved in main or on the remote.">{id =>
         <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.cleanupFinishedTasks ? 'on' : 'off'}
           onChange={event => edit('cleanupFinishedTasks', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
@@ -660,6 +662,47 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
     </div>
   </div>
 }
+/**
+ * Commands another computer allowed that are not in effect on this computer: waiting for the person, or declined.
+ * Each can be approved here, or taken off the shared list.
+ */
+function SharedCommands({ project, readOnly, disabled }: { project: Project; readOnly: boolean; disabled: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const act = async (run: () => Promise<unknown>): Promise<void> => {
+    setBusy(true)
+    setMessage('')
+    try {
+      await run()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const api = window.perkos.projects
+  const rows = [
+    ...(project.allowWaiting ?? []).map(command => ({ command, state: 'Waiting for you' })),
+    ...(project.allowDeclined ?? []).map(command => ({ command, state: 'Declined' })),
+  ]
+  return <Setting label="Commands allowed on another computer" hint="Not in effect on this computer until you approve them. Remove takes a command off the list on every project computer.">{() =>
+    <div className="allowed allowed-shared" role="group" aria-label="Commands allowed on another computer">
+      {rows.map(({ command, state }) => (
+        <span key={command} className="allowed-shared-row">
+          <code>{command}</code> <span className="source">{state}</span>
+          {!readOnly && <>
+            <button type="button" className="folder-link" aria-label={`Approve ${command}`} disabled={disabled || busy}
+              onClick={() => void act(() => api.decideAllowed(project.id, [command], true))}>Approve</button>
+            <button type="button" className="folder-link" aria-label={`Remove ${command}`} disabled={disabled || busy}
+              onClick={() => void act(() => api.removeAllowed(project.id, [command]))}>Remove</button>
+          </>}
+        </span>
+      ))}
+      {message && <p className="error-line" role="alert">{message}</p>}
+    </div>
+  }</Setting>
+}
+
 /**
  * The commands the person also lets the project's agents run in Ask first,
  * on every computer of the project: each one with any arguments.

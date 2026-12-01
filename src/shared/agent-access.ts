@@ -9,6 +9,7 @@ export const AGENT_ACCESS_ITEMS = [
 export type AgentAccessItem = typeof AGENT_ACCESS_ITEMS[number][0]
 export type AgentAccessResult = {
   at: number
+  projectId?: string
   passed: Record<AgentAccessItem, boolean>
   folderReady: boolean
   skipped?: Partial<Record<'run' | 'commit', true>>
@@ -18,13 +19,14 @@ const FOLDER_FIX = 'Choose a project with a usable folder on this computer.'
 
 export function readAgentAccess(value: unknown): AgentAccessResult | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const { at, passed, folderReady, skipped } = value as Partial<AgentAccessResult>
+  const { at, projectId, passed, folderReady, skipped } = value as Partial<AgentAccessResult>
   if (typeof at !== 'number' || !Number.isFinite(new Date(at).getTime()) || typeof folderReady !== 'boolean' || !passed ||
       !AGENT_ACCESS_ITEMS.every(([key]) => typeof passed[key] === 'boolean')) return undefined
   const skippedRun = skipped?.run === true
   const skippedCommit = skipped?.commit === true
   return {
     at, folderReady, passed: { read: passed.read, edit: passed.edit, run: passed.run, commit: passed.commit, github: passed.github },
+    ...(typeof projectId === 'string' && { projectId }),
     ...(skippedRun || skippedCommit ? { skipped: { ...(skippedRun && { run: true }), ...(skippedCommit && { commit: true }) } } : {}),
   }
 }

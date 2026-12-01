@@ -2,7 +2,31 @@
  * The models an agent can think with, as a list a person picks from: the ones on this computer first, then the ones
  * online. Only what the computer really has is offered, and one that is not ready is shown but cannot be picked.
  */
-import type { RuntimeState, RuntimeStatus } from './contract'
+import type { RouteClass, RuntimeState, RuntimeStatus } from './contract'
+
+export const ROUTE_CLASS_LABELS = {
+  local: 'Local',
+  'own-vendor': 'Own subscription',
+  'paid-api': 'Paid API',
+  free: 'Free provider',
+} satisfies Record<RouteClass, string>
+
+export const ROUTE_CLASSES = Object.keys(ROUTE_CLASS_LABELS) as RouteClass[]
+export const DEFAULT_TRUSTED_ROUTES: readonly RouteClass[] = ['local', 'own-vendor']
+
+/** Unknown routes are never trusted. Later privacy filters must use only this helper to decide route trust. */
+export function isTrustedRoute(routeClass: RouteClass | undefined, trusted: readonly RouteClass[]): boolean {
+  return routeClass !== undefined && trusted.includes(routeClass)
+}
+
+/** The only route class for the selected model or runtime default, including fallbacks. */
+export function modelRouteClass(runtime: RuntimeStatus | undefined, model = ''): RouteClass | undefined {
+  const providers = runtime?.providerRouteClasses
+  if (providers === undefined) return runtime?.routeClass
+  const slash = model.indexOf('/')
+  const provider = slash < 0 ? '' : model.slice(0, slash)
+  return Object.hasOwn(providers, provider) ? providers[provider] : runtime?.routeClass
+}
 
 export interface ModelOption {
   /** What a list keeps for this choice. */
