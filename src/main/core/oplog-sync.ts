@@ -197,7 +197,9 @@ export class OplogSync extends Service {
         throw new Error('The project log did not catch up over this link.')
       }
       return id
-    })).catch(() => undefined)
+    }))
+      // Silent: if no link confirms the refresh, the scheduler keeps starts held and retries.
+      .catch(() => undefined)
   }
 
   /**
