@@ -66,6 +66,12 @@ export type ChangedField = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'> & 
   opId?: string
 }
 export type RollbackOp = Pick<Op, 'id' | 'scope' | 'seq' | 'lamport' | 'at'>
+/** A change kept out of the state because its author may not write that field. */
+export type RefusedChange = Pick<Op, 'entity' | 'entityId' | 'field' | 'node'>
+const refusedChange = ({ entity, entityId, field, node }: OpMetadata): RefusedChange => ({ entity, entityId, field, node })
+interface RefusedTotal { entity: string; field: string; author: string; count: number; entityIds: string[] }
+/** Most entity ids one journal line of refused changes names. */
+const REFUSED_IDS = 10
 interface ChangedTimes {
   entity: string
   field?: string
@@ -161,7 +167,7 @@ const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
-  'untrustedMarker', 'notShared',
+  'untrustedMarker', 'notShared', 'unauthorizedField',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -171,7 +177,7 @@ export interface ApplyReport {
   applied: number
   /** Already here. */
   known: number
-  /** An earlier change from the same node is missing; they come again in a later sync. */
+  /** A prerequisite change is missing; these come again in a later sync. */
   waiting: number
   /** Unauthorized, malformed, unauthenticated, claiming to come from this node, or out of date. */
   refused: number
@@ -279,12 +285,15 @@ function fromRow(row: OpRow): Op {
  * author is looked up in each table on its own entity index: SQLite does not push a correlated filter into
  * the `op_history` view, which made a 5,000-change chunk scan the whole log.
  */
-const retainedValue = `(
+const retainedValue = (accepted: (alias: string) => string) => `(
   (o.entity = 'task' AND o.field <> '${TASK_LEASE}')
+  OR (o.entity = 'review' AND o.field IN ('taskId', 'nodeId'))
+  OR NOT (${accepted('o')})
   OR ((o.entity = 'review' OR (o.entity = 'node' AND o.node = o.entity_id))
     AND NOT EXISTS (
       SELECT 1 FROM ops newer WHERE newer.scope = o.scope AND newer.entity = o.entity
         AND newer.entity_id = o.entity_id AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
+        AND ${accepted('newer')}
     )
     AND NOT EXISTS (
       SELECT 1 FROM op_compacted newer LEFT JOIN state s ON s.scope = newer.scope AND s.entity = newer.entity
@@ -292,6 +301,7 @@ const retainedValue = `(
       WHERE newer.scope = o.scope AND newer.entity = o.entity AND newer.entity_id = o.entity_id
         AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
         AND (newer.value IS NOT NULL OR s.op IS NOT NULL)
+        AND ${accepted('newer')}
     ))
   OR EXISTS (SELECT 1 FROM conflicts WHERE kept_op = o.id)
   OR EXISTS (SELECT 1 FROM conflicts WHERE other_op = o.id)
@@ -308,9 +318,34 @@ export function cleanVector(value: unknown): Vector {
 
 export const TASK_OWNERSHIP = 'ownership'
 
+/**
+ * Writers of protected fields in a project's shared log. The task's copies of the verdict (`reviewApproval`,
+ * `approvedHead`, `reviewedBy`, `reviewedOn`, `reviewedAt`, `mergeApproval`, `dispatchState`) are not listed:
+ * the merger computer clears them when the merged work no longer matches the review, and the router clears
+ * `reviewApproval`, `approvedHead` and `dispatchState` when it moves a task.
+ */
+const FIELD_WRITERS = {
+  taskOwner: new Set([
+    'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
+    'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
+    'result', 'worktree', TASK_LEASE,
+  ]),
+  reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),
+  reviewer: new Set([
+    'state', 'note', 'reasons', 'look', 'decision', 'scopeReason', 'startedAt', 'starts', 'finishedAt',
+    'observedRuntime', 'firstLineMs', 'read',
+  ]),
+}
+
+/** Assignment also clears these values when moving a build to a different computer or agent. */
+const ASSIGNMENT_RESETS = new Set(['attempt', 'diffBase', 'diffStart', 'error', 'pr', 'worktree', TASK_LEASE])
+/** Most fields one task write looks back over for its assignment. */
+const ONE_WRITE = 128
+
 interface TaskEpoch {
   counter: number
   cutoff?: Vector
+  ownerNode: string | null
 }
 
 interface TaskOwnership {
@@ -339,6 +374,11 @@ export class OpLog {
   private readonly historyTable: string
   private readonly insertOp: StatementSync
   private readonly insertSignature?: StatementSync
+  private readonly insertRefusal?: StatementSync
+  private readonly hasRefusals: boolean
+  private readonly refusedRequest?: StatementSync
+  private readonly firstCreated: StatementSync
+  private readonly authorChange: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
@@ -358,7 +398,7 @@ export class OpLog {
   private readonly insertConflict: StatementSync
   private readonly ownedTaskOps: StatementSync
   private readonly operation: StatementSync
-  private readonly compactedOp?: StatementSync
+  private readonly skippedBase?: StatementSync
   private readonly insertCompacted?: StatementSync
   private readonly keepCompacted?: StatementSync
   private readonly deferredSeq = new Map<string, number>()
@@ -385,6 +425,16 @@ export class OpLog {
       CREATE INDEX IF NOT EXISTS ops_writer ON ops (node);`))
     }
     const signed = hasSignatures || !readOnly
+    if (!readOnly) {
+      // Keep the wire record for continuity without exposing its value to state or history readers.
+      database.exec('CREATE TABLE IF NOT EXISTS op_refusals (op TEXT PRIMARY KEY, scope TEXT NOT NULL) WITHOUT ROWID')
+      this.insertRefusal = database.prepare('INSERT OR IGNORE INTO op_refusals VALUES (?, ?)')
+    }
+    this.hasRefusals = !readOnly || database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_refusals' AND type = 'table'").get() !== undefined
+    if (this.hasRefusals) {
+      this.refusedRequest = database.prepare(`SELECT 1 FROM op_refusals r JOIN ${this.historyTable} o ON o.id = r.op
+        WHERE r.scope = ? AND o.entity = 'review' AND o.entity_id = ? AND o.field IN ('taskId', 'nodeId') LIMIT 1`)
+    }
     const signature = signed ? ', proof.signature' : ''
     const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
     // Filter before LIMIT so relayed legacy history cannot fill a push page.
@@ -423,11 +473,18 @@ export class OpLog {
       ? ` UNION ALL SELECT ${columns} FROM op_compacted WHERE id = $id` : ''}`)
     this.knownOp = lookup('1')
     this.opScope = lookup('scope')
-    this.operation = database.prepare(`SELECT * FROM ${this.historyTable} WHERE id = ? AND value IS NOT NULL`)
-    this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} WHERE scope = ? AND entity = 'task' AND entity_id = ?
-      AND value IS NOT NULL ORDER BY lamport, node, seq`)
+    this.operation = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE id = ? AND value IS NOT NULL AND ${this.accepted('o')}`)
+    this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
+      AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq`)
+    // The task's first change, which a later change written over it cannot replace. Tasks from before
+    // creation times were shared have no `createdAt`.
+    this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
+      AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
+    this.authorChange = database.prepare(`SELECT entity, entity_id, field, lamport FROM ${this.historyTable} WHERE scope = ? AND node = ? AND seq = ?`)
+    if (this.hasCheckpoints || this.hasRefusals) {
+      this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
+    }
     if (this.hasCheckpoints) {
-      this.compactedOp = database.prepare('SELECT base FROM op_history WHERE id = ? AND value IS NULL')
       this.insertCompacted = database.prepare(`INSERT INTO op_compacted
         (id, scope, node, seq, lamport, entity, entity_id, field, base, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       this.keepCompacted = database.prepare('UPDATE op_compacted SET value = ? WHERE id = ?')
@@ -467,6 +524,10 @@ export class OpLog {
     }
     this.insertConflict = database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+  }
+
+  private accepted(alias: string): string {
+    return this.hasRefusals ? `NOT EXISTS (SELECT 1 FROM op_refusals WHERE op = ${alias}.id)` : '1'
   }
 
   private seen(scope: string, node: string): number {
@@ -540,7 +601,7 @@ export class OpLog {
     let claim = this.ownership(scope, id)
     let cutoff: Vector | undefined
     while (claim && !epochs.has(claim.id)) {
-      epochs.set(claim.id, { counter: claim.claim.counter, cutoff })
+      epochs.set(claim.id, { counter: claim.claim.counter, cutoff, ownerNode: claim.claim.ownerNode })
       cutoff = claim.claim.seen
       const op = this.operation.get(claim.id) as OpRow | undefined
       const before = op?.base ? this.operation.get(op.base) as OpRow | undefined : undefined
@@ -556,6 +617,96 @@ export class OpLog {
     if (epoch?.counter !== write.counter) return false
     const { cutoff } = epoch
     return cutoff === undefined || op.seq <= (Object.hasOwn(cutoff, op.node) ? cutoff[op.node]! : 0)
+  }
+
+  /**
+   * The computer a task's claim names or, for a task nobody claimed, the one that made its first change. A later
+   * rewrite of `createdAt` does not name it: any linked computer may write that.
+   */
+  private taskOwner(scope: string, id: string): string | undefined {
+    return this.ownership(scope, id)?.claim.ownerNode ?? this.taskCreator(scope, id)
+  }
+
+  /**
+   * Builds from before ownership claims write a task's work without a claim, and move a task with a plain
+   * `ownerNode` change, which stays shown over an earlier claim. Such a write is taken from the computer the
+   * claim names (or the creator), and from the one a plain move gave the task to.
+   */
+  private writesWithoutClaim(scope: string, id: string, node: string): boolean {
+    if (this.taskOwner(scope, id) === node) return true
+    const shown = this.current(scope, 'task', id, 'ownerNode')
+    if (shown === undefined || taskWrite(shown.op) || JSON.parse(shown.value) !== node) return false
+    // A claim shows its owner under its own id; only a plain `ownerNode` change is a move by an earlier build.
+    return (this.operation.get(shown.op) as OpRow | undefined)?.field === 'ownerNode'
+  }
+
+  private taskCreator(scope: string, id: string): string | undefined {
+    return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
+  }
+
+  /**
+   * Whether `op` belongs to a write by its author that first changed the task's agent or computer, after
+   * that author saw the value `op` clears: the changes of one write have consecutive sequence numbers.
+   */
+  private clearsAfterAssignment(op: OpMetadata): boolean {
+    const previous = this.current(op.scope, op.entity, op.entityId, op.field)
+    for (let seq = op.seq - 1; seq > 0 && seq >= op.seq - ONE_WRITE; seq--) {
+      const row = this.authorChange.get(op.scope, op.node, seq) as Pick<OpRow, 'entity' | 'entity_id' | 'field' | 'lamport'> | undefined
+      if (row?.entity !== op.entity || row.entity_id !== op.entityId) return false
+      if (row.field === 'agentId' || row.field === 'ownerNode') return previous === undefined || previous.lamport < row.lamport
+    }
+    return false
+  }
+
+  private fieldWriter(op: OpMetadata, json: string): 'allowed' | 'refused' | 'waiting' {
+    const { scope, entity, entityId, field, node } = op
+    if (!scope.startsWith('project:')) return 'allowed'
+    if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
+      const write = taskWrite(op.id)
+      if (!write) {
+        if (this.writesWithoutClaim(scope, entityId, node)) return 'allowed'
+        return json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op) ? 'allowed' : 'refused'
+      }
+      const row = this.operation.get(write.claimId) as OpRow | undefined
+      const claim = row?.scope === scope && row.entity === 'task' && row.entity_id === entityId && row.field === TASK_OWNERSHIP
+        ? readTaskOwnership(JSON.parse(row.value)) : undefined
+      if (claim?.counter !== write.counter) return 'refused'
+      const owner = claim.ownerNode ?? this.taskCreator(scope, entityId)
+      if (owner === node) return 'allowed'
+      // A first claim saw no earlier claim and records no vector.
+      if (row?.node === node && claim && json === 'null' && ASSIGNMENT_RESETS.has(field)
+        && (row.base === null || sequence(claim.seen, node) + 1 === row.seq)) {
+        // The assignment may clear the previous owner's values before the new owner writes them.
+        const previous = this.current(scope, entity, entityId, field)
+        if (previous === undefined || previous.lamport < row.lamport) return 'allowed'
+      }
+      // Giving the task to another agent on the same computer makes no new claim, but clears the same values.
+      if (json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op)) return 'allowed'
+      return 'refused'
+    }
+    if (entity !== 'review') return 'allowed'
+    const controlsRequest = FIELD_WRITERS.reviewOwner.has(field)
+    if (!controlsRequest && !FIELD_WRITERS.reviewer.has(field)) return 'allowed'
+    const request = this.current(scope, entity, entityId, 'taskId')
+    if (controlsRequest) {
+      if (field !== 'taskId') {
+        return request?.node === node && (field !== 'nodeId' || isName(JSON.parse(json))) ? 'allowed' : 'refused'
+      }
+      const taskId: unknown = JSON.parse(json)
+      if (!isName(taskId) || (request && (request.value !== json || request.node !== node))) return 'refused'
+      if (this.writesWithoutClaim(scope, taskId, node)) return 'allowed'
+      // A request accepted before a handoff still belongs to the task's former owner.
+      for (const { ownerNode, cutoff } of this.taskEpochs(scope, taskId).values()) {
+        if (ownerNode === node && cutoff !== undefined && op.seq <= sequence(cutoff, node)) return 'allowed'
+      }
+      return 'refused'
+    }
+    const assigned = this.current(scope, entity, entityId, 'nodeId')
+    // A request refused here never arrives again: its verdict is refused rather than kept waiting.
+    if (!request || !assigned) return this.refusedRequest?.get(scope, entityId) === undefined ? 'waiting' : 'refused'
+    const reviewer: unknown = assigned.node === request.node
+      ? JSON.parse(assigned.value) : this.authored(scope, entity, entityId, request.node, 'summary').nodeId
+    return reviewer === node ? 'allowed' : 'refused'
   }
 
   private sign(op: OpMetadata, json: string): void {
@@ -585,6 +736,10 @@ export class OpLog {
       let ownership = task ? this.ownership(scope, entityId) : undefined
       let previousOwner: unknown
       const owner = fields.ownerNode
+      if (entity === 'review' && scope.startsWith('project:') && fields.taskId !== undefined) {
+        // A page may end mid-request. Publish the assignment before the fields that depend on it.
+        fields = { taskId: fields.taskId, nodeId: fields.nodeId, ...fields }
+      }
       if (task && (isName(owner) || (owner === null && ownership !== undefined))) {
         const claim = ownership?.claim
         const previous = this.current(scope, entity, entityId, 'ownerNode')
@@ -661,8 +816,8 @@ export class OpLog {
    * @returns the changes in clock order: which entity, the value it got, and when.
    */
   history(scope: string, entity: string, field: string): Array<{ entityId: string; value: unknown; at: number }> {
-    const rows = this.database.prepare(`SELECT id, node, seq, entity_id, value, at FROM ${this.historyTable}
-      WHERE scope = ? AND entity = ? AND field = ? AND value IS NOT NULL ORDER BY lamport, node, seq`)
+    const rows = this.database.prepare(`SELECT id, node, seq, entity_id, value, at FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = ? AND field = ? AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq`)
       .all(scope, entity, field) as unknown as Array<Pick<OpRow, 'id' | 'node' | 'seq' | 'entity_id' | 'value' | 'at'>>
     const taskEpochs = new Map<string, Map<string, TaskEpoch>>()
     return rows.flatMap(row => {
@@ -689,7 +844,7 @@ export class OpLog {
   taskHistory(scope: string, fields?: readonly string[]): Op[] {
     const filter = fields === undefined ? '' : ' AND field IN (SELECT value FROM json_each(?))'
     const rows = this.database.prepare(`SELECT id, scope, node, seq, lamport, entity, entity_id, field, value, base, at
-      FROM ${this.historyTable} WHERE scope = ? AND entity = 'task' AND value IS NOT NULL${filter} ORDER BY lamport, node, seq`)
+      FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND value IS NOT NULL AND ${this.accepted('o')}${filter} ORDER BY lamport, node, seq`)
       .all(scope, ...(fields === undefined ? [] : [JSON.stringify(fields)])) as unknown as OpRow[]
     return rows.map(fromRow)
   }
@@ -727,6 +882,7 @@ export class OpLog {
     this.transaction(() => {
       const tables = ['ops', 'state', 'versions', 'conflicts']
       if (this.hasCheckpoints) tables.push('op_compacted', 'op_acknowledgements')
+      if (this.hasRefusals) tables.push('op_refusals')
       for (const table of tables) this.database.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope)
     })
   }
@@ -757,8 +913,8 @@ export class OpLog {
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
-    const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable}
-      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL ${filter} ORDER BY seq`)
+    const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL AND ${this.accepted('o')} ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
   }
@@ -826,11 +982,12 @@ export class OpLog {
     const count = this.database.prepare(`SELECT COUNT(*) AS count ${candidates} ${expired}`)
     const pick = this.database.prepare(`SELECT o.id ${candidates} ${expired} LIMIT $chunk`)
     const ids = 'SELECT value FROM json_each($ids)'
+    const retained = retainedValue(alias => this.accepted(alias))
     const archive = this.database.prepare(`INSERT INTO op_compacted
       (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at, signature, unsigned)
       SELECT o.id, o.scope, o.node, o.seq, o.lamport, o.entity, o.entity_id, o.field,
-             CASE WHEN ${retainedValue} THEN o.value END, o.base, o.at,
-             CASE WHEN ${currentValue} OR ${retainedValue} THEN proof.signature END,
+             CASE WHEN ${retained} THEN o.value END, o.base, o.at,
+             CASE WHEN ${currentValue} OR ${retained} THEN proof.signature END,
              proof.signature IS NULL
       FROM ops o LEFT JOIN op_signatures proof ON proof.op = o.id WHERE o.id IN (${ids})`)
     const dropProofs = this.database.prepare(`DELETE FROM op_signatures WHERE op IN (${ids})`)
@@ -1046,15 +1203,15 @@ export class OpLog {
     this.projectField(op, json)
   }
 
-  /** Skip superseded values while keeping the original causal reference. */
+  /** Skip superseded and refused values while keeping the original causal reference. */
   private follows(base: string | null, current: string): boolean {
     if (base === current) return true
-    if (base === null || this.compactedOp === undefined) return false
+    if (base === null || this.skippedBase === undefined) return false
     const visited = new Set<string>()
     while (base !== null && !visited.has(base)) {
       if (base === current) return true
       visited.add(base)
-      const row = this.compactedOp.get(base) as { base: string | null } | undefined
+      const row = this.skippedBase.get(base) as { base: string | null } | undefined
       base = row?.base ?? null
     }
     return false
@@ -1119,9 +1276,11 @@ export class OpLog {
    * @param recovering - the original ids and sequences eligible for startup recovery.
    * @param sender - the sending computer's authenticated link id, when syncing over a link.
    * @param markers - set for a checkpoint batch: who may vouch for its value-less markers.
+   * @param unauthorized - collects the changes refused because their author may not write the field.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string, markers?: MarkerSource): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string,
+    markers?: MarkerSource, unauthorized?: RefusedChange[]): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const refuse = (reason: RefusalReason, count = 1) => {
@@ -1167,7 +1326,14 @@ export class OpLog {
           }
         }
         if (filling) {
-          this.fill(op, json, report, touched)
+          const writer = this.fieldWriter(op, json)
+          if (writer === 'waiting') report.waiting += 1
+          else if (writer === 'refused') {
+            this.insertRefusal!.run(op.id, scope)
+            this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
+            refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
+          } else this.fill(op, json, report, touched)
           continue
         }
         // Only startup recovery can take back this node's own changes.
@@ -1206,13 +1372,25 @@ export class OpLog {
           continue
         }
         timed(`db.write.${dbSubject(op.entity, op.field)}`, () => {
-          this.record(op, json)
           if (claiming) {
+            this.record(op, json)
             if (claim && this.applyOwnership(op, json, claim, touched)) report.applied += 1
             else {
               refuse(claim === undefined ? 'malformed' : 'staleClaim')
               if (claim) report.staleTaskWrites = true
             }
+            return
+          }
+          const writer = this.fieldWriter(op, json)
+          if (writer === 'waiting') {
+            report.waiting += 1
+            return
+          }
+          this.record(op, json)
+          if (writer === 'refused') {
+            this.insertRefusal!.run(op.id, scope)
+            refuse('unauthorizedField')
+            unauthorized?.push(refusedChange(op))
             return
           }
           if (write) {
@@ -1311,6 +1489,8 @@ export class Oplog extends Service {
   private readonly changedTimes = new Map<string, Map<string, ChangedTimes>>()
   private pendingWrites?: Map<string, ChangedField[]>
   private readonly kept = new Map<string, Map<string, unknown>>()
+  /** Open sync passes by scope and sender, with what they refused so far. */
+  private readonly passes = new Map<string, { depth: number; refused: Map<string, RefusedTotal> }>()
 
   constructor(ctx: Context) {
     super(ctx, 'oplog')
@@ -1548,7 +1728,9 @@ export class Oplog extends Service {
   /** See `OpLog.apply`. */
   apply(scope: string, incoming: readonly unknown[], sender?: string, markers?: MarkerSource): ApplyReport {
     const touched: ChangedField[] = []
-    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
+    this.refused(scope, unauthorized, sender)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
@@ -1559,7 +1741,58 @@ export class Oplog extends Service {
    */
   recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
     checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
-    return this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers)
+    const unauthorized: RefusedChange[] = []
+    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers, unauthorized)
+    this.refused(scope, unauthorized, checkpoint?.sender)
+    return report
+  }
+
+  /**
+   * Run one sync pass of `scope` with `sender`, which may apply several pages: the changes refused in all of
+   * them are journaled together at the end, one line per author and field.
+   */
+  async syncPass<T>(scope: string, sender: string, run: () => Promise<T>): Promise<T> {
+    const key = `${scope}\0${sender}`
+    let pass = this.passes.get(key)
+    if (pass === undefined) this.passes.set(key, pass = { depth: 0, refused: new Map() })
+    pass.depth += 1
+    try {
+      return await run()
+    } finally {
+      pass.depth -= 1
+      if (pass.depth === 0) {
+        this.passes.delete(key)
+        this.journalRefused(scope, pass.refused, sender)
+      }
+    }
+  }
+
+  private refused(scope: string, changes: readonly RefusedChange[], sender?: string): void {
+    if (changes.length === 0) return
+    const pass = sender === undefined ? undefined : this.passes.get(`${scope}\0${sender}`)
+    const refused = pass?.refused ?? new Map<string, RefusedTotal>()
+    for (const { entity, entityId, field, node } of changes) {
+      const key = JSON.stringify([node, entity, field])
+      const total = refused.get(key) ?? { entity, field, author: node, count: 0, entityIds: [] }
+      total.count += 1
+      if (total.entityIds.length < REFUSED_IDS && !total.entityIds.includes(entityId)) total.entityIds.push(entityId)
+      refused.set(key, total)
+    }
+    // Outside a sync pass, such as a page another computer pushed, the page is the pass.
+    if (pass === undefined) this.journalRefused(scope, refused, sender)
+  }
+
+  /** One line per author and field; the sync pass journals the totals. */
+  private journalRefused(scope: string, refused: ReadonlyMap<string, RefusedTotal>, sender?: string): void {
+    const log = this.ctx.get('log')
+    const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
+    for (const { entity, field, author, count, entityIds } of refused.values()) {
+      log?.write('warn', 'sync.refused_change', {
+        ...(projectId === undefined ? {} : { projectId }),
+        msg: `Kept ${count === 1 ? 'a change' : `${count} changes`} to ${field} of ${entity} out of the shared data: ${author} may not write it.`,
+        data: { entity, field, author, count, entityIds, ...(sender === undefined ? {} : { peerNodeId: sender }) },
+      })
+    }
   }
 
   deferRollback(ops: readonly RollbackOp[]): void {

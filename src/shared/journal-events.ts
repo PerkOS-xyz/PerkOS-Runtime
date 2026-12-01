@@ -195,6 +195,7 @@ export const journalEvents = {
   'size.declined': [],
   'size.measured': ['chars', 'lines', 'files', 'maxLines', 'maxChars', 'over'],
   'sync.finished': ['kind', 'peerNodeId', 'pulled', 'pushed', 'merged', 'known', 'refused', 'refusedBy', 'conflicts', 'failed', 'durationMs'],
+  'sync.refused_change': ['entity', 'field', 'author', 'count', 'entityIds', 'peerNodeId'],
   'task.approved': [],
   'task.closed_empty': ['reason'],
   'task.code_repeated': ['repeated'],

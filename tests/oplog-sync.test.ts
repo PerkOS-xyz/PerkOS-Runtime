@@ -125,6 +125,8 @@ it.each([
   expect(laptop.ctx.oplog.vector(scope)).toEqual(allowed ? { ...before, [homeId]: op!.seq } : before)
   expect(reads.mock.calls.some(([, method]) => method === 'oplog.since')).toBe(allowed)
   expect(await warnings()).toHaveLength(warned)
+  // A pull this computer's own setting declines refuses no change of the other computer.
+  expect((await laptop.ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toEqual([])
 })
 
 it('pulls a lent project over a one-way read-only link only while its lender keeps a full grant here', async () => {
