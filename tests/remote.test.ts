@@ -4,6 +4,7 @@ import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } f
 import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
+import { Coordinator } from '../src/coordinator/client'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -29,11 +30,15 @@ import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
+import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
+import { thumbprintOf } from '../src/main/core/node-key'
+import { LINK_ENDED } from '../src/main/core/link-ended'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forwardEvents } from '../src/main/events'
 import { createApi } from '../src/main/api'
+import { confirmReach, type ReachMessage } from '../src/main/reach-confirm'
 import type {} from '../src/main/core/terminals'
 
 vi.mock('../src/main/core/store', { spy: true })
@@ -462,6 +467,67 @@ describe('remote access', () => {
     expect(await pending).toMatchObject({ result: { model: 'echo', instructions: bot.instructions } })
   })
 
+  it('keeps a linked coordinator waiting while all seven parts get their own reading time', async () => {
+    const { peer, project, bot } = await reachFixture()
+    const link = new NodeLink(base, peer.token, { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() })
+    const coordinator = new Coordinator(port, join(dataDir, 'coordinator.json'))
+    const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation((_node, method, args, asking) => link.call(method, args, asking))
+    const answers: Array<(answer: number) => void> = []
+    const show = vi.fn((_message: ReachMessage, signal: AbortSignal) => new Promise<number | undefined>(resolve => {
+      answers.push(resolve)
+      signal.addEventListener('abort', () => resolve(undefined), { once: true })
+    }))
+    remote.confirmReachAtWindow = (request, signal) => confirmReach(request, show, signal)
+    link.start()
+    try {
+      await coordinator.pair(remote.pairAgent('coordinate').code, 'Helper')
+      remote.setManageAgents(remote.status().devices.find(device => device.name === 'Helper')!.id, true)
+      await coordinator.connect()
+      await vi.waitFor(() => expect(link.open).toBe(true))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+      const flushProgress = async (intervals: number) => {
+        for (let index = 0; index < intervals; index++) {
+          await vi.advanceTimersByTimeAsync(15_000)
+          // A reply on each socket lets its preceding progress messages run before advancing the clock again.
+          await link.call('bots.list', [], AT_THE_WINDOW)
+          await coordinator.call('nodes.list')
+        }
+      }
+      const commands = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
+      const first = link.call('projects.setAllowed', [project.id, commands], AT_THE_WINDOW).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1))
+      const instructions = 'x'.repeat(8000)
+      const pending = coordinator.call('nodes.call', ['studio', 'bots.update', [bot.id, { instructions }]]).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(remote['reachQueue'].size).toBe(2))
+      for (let index = 0; index < 2; index++) {
+        await flushProgress(3)
+        expect(show).toHaveBeenCalledTimes(index + 1)
+        answers[index]!(1)
+      }
+      await first
+      expect(ctx.projects.project(project.id)?.allow).toEqual(commands)
+
+      for (let index = 0; index < 7; index++) {
+        await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(index + 3))
+        const [message, signal] = show.mock.calls[index + 2]!
+        expect(message.message).toContain(`part ${index + 1} of 7`)
+        expect(message.buttons[1]).toBe(index === 6 ? 'Allow change' : 'Next')
+        await flushProgress(3)
+        expect(signal.aborted).toBe(false)
+        expect(ctx.bots.get(bot.id)?.instructions).toBe(bot.instructions)
+        answers[index + 2]!(1)
+      }
+      expect(await pending).toMatchObject({ instructions })
+      expect(ctx.bots.get(bot.id)?.instructions).toBe(instructions)
+    } finally {
+      coordinator.close()
+      link.stop()
+      await remote.stop()
+      vi.useRealTimers()
+      forward.mockRestore()
+    }
+  })
+
   it('cancels a pending reach change when this computer disables remote access', async () => {
     const { call, confirm, decisions, project } = await reachFixture()
     const setAccess = vi.spyOn(ctx.projects, 'setAccess')
@@ -667,12 +733,16 @@ describe('remote access', () => {
     expect(confirm).toHaveBeenCalledTimes(1)
   })
 
-  it('never holds a link request behind an allowed-commands question, and drops expired requests from the limit', async () => {
+  it('closes the allowed-commands sheet for link requests and asks it again when they finish', async () => {
     const { peer, call, connect, confirm, decisions, project, bot } = await reachFixture()
     const scope = `project:${project.id}`
     ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     const first = call('projects.setAccess', [project.id, 'full'])
+    await vi.waitFor(() => expect(confirm.mock.calls[0]?.[1].aborted).toBe(true))
+    expect(confirm).toHaveBeenCalledTimes(1)
+    // The native sheet takes time to close and may return its cancel button's answer.
+    decisions[0]!(false)
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
     expect(confirm.mock.calls[1]?.[0].kept).toBeUndefined()
 
@@ -688,12 +758,16 @@ describe('remote access', () => {
     decisions[1]!(true)
     expect(await first).toHaveProperty('result')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(3))
+    expect(confirm.mock.calls[2]?.[0].kept).toBeUndefined()
     decisions[2]!(true)
     expect(await next).toHaveProperty('result')
     expect(ctx.chats.access(bot.id)).toBe('full')
-    // The allowed-commands question was waiting all along, apart.
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
-    decisions[0]!(true)
+    expect(ctx.projects.project(project.id)?.allowDeclined).toBeUndefined()
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(4))
+    expect(confirm.mock.calls[3]?.[0]).toEqual(confirm.mock.calls[0]?.[0])
+    expect(confirm.mock.calls[3]?.[1].aborted).toBe(false)
+    decisions[3]!(true)
     await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test']))
   })
 
@@ -1323,7 +1397,7 @@ describe('remote access', () => {
     expect(remote.status().devices.find(device => device.name === 'Phone')?.online).toBe(false)
   })
 
-  it('admits one owned computer for another and refuses a guest and a phone', async () => {
+  it('admits one owned computer for another once approved at this window, and refuses a guest and a phone', async () => {
     await ctx.plugin(Log, { dataDir })
     await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
     await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
@@ -1360,6 +1434,9 @@ describe('remote access', () => {
     const phone = (await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }).token
     expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`)).error).toBe(LINK_FROM_OWNED)
     expect(names().filter(name => name === 'Mini')).toEqual([])
+    // Only one of the person's own computers may say an introduction was answered.
+    expect((await ask(`ws://127.0.0.1:${port}/ws?token=${guest.token}`, 'nodes.ownedAnswered', ['mini-node'])).error).toBe(LINK_GUEST)
+    expect((await ask(`ws://127.0.0.1:${port}/ws?ticket=${await ticketFor(phone)}`, 'nodes.ownedAnswered', ['mini-node'])).error).toBe(LINK_FROM_OWNED)
     const heard: unknown[] = []
     ctx.on('link/joined', event => heard.push(event))
     const journal = vi.spyOn(ctx.log, 'write')
@@ -1368,6 +1445,18 @@ describe('remote access', () => {
     expect((await ask(address, 'nodes.ownedPeers', [])).error).toBe(LINK_FROM_OWNED)
     expect((await ask(address, 'nodes.grantOwned', ['mini-node', 'Mini', key, { automatic: true }])).error).toBe(LINK_FROM_OWNED)
     expect((await ask(address, 'nodes.grantOwned', ['mini-node', 'Mini', key], { kind: 'person' })).error).toBe(LINK_FROM_OWNED)
+    // The first time, the request waits with the invitations for this window, and the journal names who asked.
+    const askedBy = { id: 'laptop-node', name: 'Laptop' }
+    expect((await ask(address)).error).toContain(INTRODUCTION_WAITS)
+    expect((await ask(address)).error).toContain(INTRODUCTION_WAITS)
+    expect(names().filter(name => name === 'Mini')).toEqual([])
+    const [request] = remote.linkRequests()
+    expect(remote.linkRequests()).toHaveLength(1)
+    expect(request).toMatchObject({ nodeId: 'mini-node', name: 'Mini', fingerprint: nodeFingerprint(key), permissionSource: 'introduction', introducedBy: askedBy })
+    expect(journal).toHaveBeenCalledWith('info', 'link.requested', { data: { id: request!.id, fingerprint: nodeFingerprint(key), askedBy } })
+    expect(remote.approveLink(request!.id, '')).toBe(true)
+    expect(remote.linkRequests()).toEqual([])
+    expect(heard).toEqual([])
     const granted = await ask(address)
     expect(granted.error).toBeUndefined()
     const added = remote.status().devices.find(device => device.name === 'Mini')
@@ -1376,12 +1465,112 @@ describe('remote access', () => {
     expect(added?.permission).not.toHaveProperty('until')
     expect(added?.permission).not.toHaveProperty('taskLimit')
     expect(added?.invitationId).toBeUndefined()
-    expect(heard).toEqual([{ type: 'link/joined', id: 'mini-node', name: 'Mini' }])
+    // The join is said once Mini connects: until then the computer that asked may still take it back.
+    expect(heard).toEqual([])
     expect(journal).toHaveBeenCalledWith('info', 'link.approved', { data: {
-      id: 'mini-node', fingerprint: nodeFingerprint(key), approvedBy: added?.permission?.givenBy,
+      id: request!.id, fingerprint: nodeFingerprint(key), approvedBy: added?.permission?.givenBy, askedBy,
     } })
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', 'another-grant'])).result).toBe(false)
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', added?.id])).result).toBe(true)
+    // Mini may have kept the link anyway: its token is answered with the end notice, so it drops the link by itself.
+    const dropped = await fetch(`${base}/ticket`, { ...bearer((granted.result as { token: string }).token), method: 'POST' })
+    expect(dropped.status).toBe(401)
+    expect(dropped.headers.get(LINK_ENDED)).toBeTruthy()
+    // Taken back before it connected, the answer stands: the pair links again by itself, with no new request.
+    expect((await ask(address)).error).toBeUndefined()
+    expect(remote.linkRequests()).toEqual([])
+    // Revoked by the person, it does not: letting it in again asks again.
+    remote.revoke(remote.status().devices.find(device => device.name === 'Mini')!.id)
+    expect((await ask(address)).error).toContain(INTRODUCTION_WAITS)
+    expect(remote.linkRequests()).toHaveLength(1)
+  })
+
+  it('takes as approved, on the first start, only the own computers whose links are in effect and whose keys it kept', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'perkos-seed-'))
+    const keyOf = () => {
+      const { kty, crv, x, y } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+      return { kty, crv, x, y }
+    }
+    const own = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const guest = { agents: ['a'], projects: ['p'], may: ['see state'], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const keys = Object.fromEntries(['owned', 'guest', 'ended', 'unconfirmed', 'introduced', 'outgoing', 'outgoingGuest', 'outgoingAccount'].map(name => [name, keyOf()]))
+    const device = (name: string, extra: Record<string, unknown>) => ({ id: `device-${name}`, name, nodeId: `node-${name}`, tokenHash: name, pairedAt: 1, key: keys[name], permission: own, ...extra })
+    writeJson(join(folder, 'devices.json'), [
+      device('owned', { lastSeenAt: 2 }),
+      device('guest', { permission: guest }),
+      device('ended', { permission: { ...own, endedAt: 1 } }),
+      device('unconfirmed', { account: { deviceId: 'account-device', checkedAt: 0 } }),
+      device('introduced', { introduced: true }),
+      { ...device('keyless', {}), key: undefined },
+    ])
+    writeJson(join(folder, 'nodes.json'), [
+      { id: 'node-outgoing', name: 'Outgoing', key: keys['outgoing'], permission: own },
+      { id: 'node-outgoingGuest', name: 'Guest', key: keys['outgoingGuest'], permission: guest },
+      // Made by the account, with a guest's permission: the account alone does not make it one of the person's own.
+      { id: 'node-outgoingAccount', name: 'Account', key: keys['outgoingAccount'], permission: guest, account: { deviceId: 'd', checkedAt: Date.now() } },
+    ])
+    const seeded = new RemoteAccess(ctx, { dataDir: folder, webRoot: join(folder, 'web'), port: await freePort() })
+    try {
+      const kept = readJson(join(folder, 'introductions.json'), {}) as Record<string, { nodeId: string; approved: boolean }>
+      expect(Object.values(kept).map(entry => entry.nodeId).sort()).toEqual(['node-outgoing', 'node-owned'])
+      expect(Object.keys(kept).sort()).toEqual([thumbprintOf(keys['outgoing']!), thumbprintOf(keys['owned']!)].sort())
+    } finally {
+      await seeded.dispose()
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('asks the computer that introduces a ninth computer to wait, while eight wait here', async () => {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+    const permission = { agents: 'all' as const, projects: 'all' as const, may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const introduce = (index: number) => {
+      const { kty, crv, x, y } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+      return () => remote.introduction({ id: 'laptop-node', name: 'Laptop' }, { id: `node-${index}`, name: `Computer ${index}`, key: { kty, crv, x, y } }, permission)
+    }
+    for (let index = 0; index < 8; index += 1) expect(introduce(index)).toThrow(IntroductionWaits)
+    expect(remote.linkRequests()).toHaveLength(8)
+    // A full queue is a wait too, with the same words, so the computer that asked backs off and tries again later.
+    const full = introduce(8)
+    expect(full).toThrow(IntroductionWaits)
+    expect(full).toThrow(INTRODUCTION_WAITS)
+    expect(full).toThrow('too many link requests')
+    expect(remote.linkRequests()).toHaveLength(8)
+  })
+
+  it('lets a computer introduced by another one in on the encrypted port only, from its first connection', async () => {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+    const owned = legacyComputer(dataDir, 'Laptop', 'laptop-node')
+    await remote.enable()
+    const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const { kty, crv, x, y } = publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+    const key = { kty, crv, x, y }
+    // As an older computer asks: no automatic option, so nothing in the request says to use the encrypted port.
+    const grant = async (): Promise<{ error?: string; result?: { token?: string; tlsPort?: number } }> => {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${owned.token}`)
+      const reply = new Promise<{ error?: string; result?: { token?: string; tlsPort?: number } }>(resolve => socket.on('message', raw => {
+        const message = JSON.parse(String(raw)) as { id?: number; error?: string; result?: { token?: string; tlsPort?: number } }
+        if (message.id === 1) resolve(message)
+      }))
+      await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
+      socket.send(JSON.stringify({ id: 1, method: 'nodes.grantOwned', args: ['mini-node', 'Mini', key] }))
+      try { return await reply } finally { socket.close() }
+    }
+    expect((await grant()).error).toContain(INTRODUCTION_WAITS)
+    expect(remote.approveLink(remote.linkRequests()[0]!.id, '')).toBe(true)
+    const granted = await grant()
+    expect(granted.result?.tlsPort).toBe((tlsServer().address() as { port: number }).port)
+    const token = granted.result!.token!
+    const saved = (readJson(join(dataDir, 'devices.json'), []) as Array<{ nodeId?: string; tlsRequired?: true }>).find(device => device.nodeId === 'mini-node')
+    expect(saved?.tlsRequired).toBe(true)
+    // Never over plain HTTP: not a ticket, nor a socket that names its token.
+    const ticket = await fetch(`${base}/ticket`, { ...bearer(token), method: 'POST' })
+    expect(ticket.status).toBe(403)
+    expect(await ticket.json()).toMatchObject({ error: 'Use the encrypted link port.' })
+    expect(await refused(`ws://127.0.0.1:${port}/ws?token=${token}`)).not.toBe(101)
   })
 
   it('refuses a router request from a linked computer not let in by the same account, and from a phone', async () => {

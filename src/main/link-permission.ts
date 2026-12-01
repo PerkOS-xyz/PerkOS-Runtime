@@ -4,6 +4,7 @@ import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, typ
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
+import { NOT_TO_LINKED_COMPUTERS } from './events'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
@@ -192,6 +193,7 @@ function folderCardInPermission(permission: LinkPermission, message: ChatMessage
 }
 
 export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreEvent): CoreEvent | undefined {
+  if (NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
   if ('projectId' in event && localOnly(ctx, event.projectId)) return undefined
   if (event.type === 'oplog' && localOnly(ctx, scopeProject(event.scope))) return undefined
   if (event.type === 'knowledge' && localOnly(ctx, scopeProject(event.scopeId))) return undefined
@@ -234,6 +236,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
   if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
+  if (method === 'knowledge.privacy') return { action: 'read privacy labels', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
