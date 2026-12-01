@@ -18,7 +18,7 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { encryptionLine, nodeLine } from './nodeLine'
+import { encryptionKeyChangedLine, encryptionLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
@@ -387,6 +387,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <span>{nodeLine(node)}</span>
                 {node.state === 'online' && <MergeUpdateWait computer={node} />}
                 <span>{encryptionLine(node)}</span>
+                {node.encryptionKeyChanged !== undefined && <span>{encryptionKeyChangedLine(node)}</span>}
                 <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}

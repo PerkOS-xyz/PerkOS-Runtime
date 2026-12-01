@@ -57,7 +57,12 @@ export interface RouterStatus {
   /** Builders with active work or multiple queued runs. */
   workAhead?: string[]
   builders: Array<{ id: string; name: string; runtime: string; role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
-  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; githubAccessBlocked?: true }>
+  projects: Record<string, { folder: boolean; held: boolean; builders: string[]; accessFailures?: Record<string, string>; githubAccessBlocked?: true }>
+}
+
+export function reportedBuildAccessNotice(status: RouterStatus | undefined, projectId: string, builder: RouterStatus['builders'][number]): string | undefined {
+  const failures = status?.projects[projectId]?.accessFailures
+  return failures === undefined ? builder.buildAccessNotice : Object.hasOwn(failures, builder.id) ? failures[builder.id] : undefined
 }
 
 type Builder = Omit<RouterStatus['builders'][number], 'name'> & { name?: string }
@@ -218,7 +223,7 @@ function projectBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status
   const builders = status.projects[input.project.id]?.builders
   const allowed = input.settings?.builders
   return buildCandidates(status.builders, status.limit === 0).filter(builder => builders?.includes(builder.id)
-    && builder.buildAccessNotice === undefined
+    && reportedBuildAccessNotice(status, input.project.id, builder) === undefined
     && runtimeAccess(builder.runtime, builder.accessLevels).includes(input.project.access ?? 'ask')
     && (allowed === undefined || allowed.includes(`${status.nodeId}:${builder.id}`)))
 }
@@ -560,7 +565,8 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
     const queued = isQueuedForRouting(task)
     const workAhead = suggested === undefined ? undefined : owner?.workAhead?.includes(suggested.id)
     const busy = suggested !== undefined && ((queued ? workAhead ?? !suggested.free : !suggested.free)
-      || reservation?.agents.includes(suggested.id))
+      || reservation?.agents.includes(suggested.id)
+      || reportedBuildAccessNotice(owner, input.project.id, suggested) !== undefined)
     const exclusion = buildNodeExclusion(input.project, from)
     const ownerBlock = owner === undefined || owner.stopped || exclusion !== undefined ? undefined : capacityBlock(owner, input.now)
     if (!expired && queued && owner !== undefined && !busy && ownerBlock === undefined && !owner.updating && !owner.stopped) {

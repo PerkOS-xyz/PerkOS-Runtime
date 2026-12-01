@@ -66,6 +66,53 @@ export function encryptionPublicJwk(value: unknown): EncryptionPublicJwk | undef
   return { kty, crv, x }
 }
 
+/** What a computer signs its encryption key as, with its identity key, so the key can be checked on its own. */
+export const ENCRYPTION_KEY_PROOF = 'perkos-encryption-key'
+
+/** The first 64 bits of an encryption key's hash (RFC 7638), grouped like a computer's fingerprint. */
+export function encryptionKeyFingerprint({ crv, kty, x }: EncryptionPublicJwk): string {
+  const hex = createHash('sha256').update(JSON.stringify({ crv, kty, x })).digest().subarray(0, 8).toString('hex').toUpperCase()
+  return [hex.slice(0, 4), hex.slice(4, 8), hex.slice(8, 12), hex.slice(12)].join('-')
+}
+
+/**
+ * Why an offered encryption key was not taken: no identity key is pinned to check it with, its signature does not
+ * check, or it came unsigned for a computer whose saved key was signed.
+ */
+export type EncryptionKeyRefusal = 'no-pinned-key' | 'bad-signature' | 'unsigned-after-signed'
+
+/** An offered encryption key: taken (marked unsigned when it came with no signature), or refused with the reason. */
+export type OfferedEncryptionKey = { key: EncryptionPublicJwk; unsigned?: true; refused?: undefined } | { key: EncryptionPublicJwk; refused: EncryptionKeyRefusal }
+
+/**
+ * The encryption key another computer advertised on a pinned link.
+ * @param offered - the key it sent.
+ * @param signature - its signature over the key, made with its identity key; older computers send none.
+ * @param pinned - the identity key pinned for that computer.
+ * @returns the key, marked unsigned when it came with no signature, or refused with the reason when its signature
+ *   cannot be checked or does not check; undefined when it is no key.
+ */
+export function offeredEncryptionKey(offered: unknown, signature: unknown, pinned: PublicJwk | undefined): OfferedEncryptionKey | undefined {
+  const key = encryptionPublicJwk(offered)
+  if (key === undefined) return undefined
+  // An older computer sends the key alone: the pinned link it came on is then its only check.
+  if (signature == null) return { key, unsigned: true }
+  if (pinned === undefined) return { key, refused: 'no-pinned-key' }
+  return signedBy(signature, pinned, ENCRYPTION_KEY_PROOF)?.['x'] === key.x ? { key } : { key, refused: 'bad-signature' }
+}
+
+/**
+ * How a saved encryption key record takes a key that passed its signature check.
+ * Records saved before keys were signed carry neither marker and take any key, as before.
+ * @returns 'refuse' for an unsigned key that differs from a saved signed one, 'keep' when nothing changes, else 'save'.
+ */
+export function takeEncryptionKey(saved: { encryptionKey?: EncryptionPublicJwk; encryptionKeySigned?: true; encryptionKeyUnsigned?: true }, offered: EncryptionPublicJwk, unsigned: boolean): 'refuse' | 'keep' | 'save' {
+  const same = saved.encryptionKey?.x === offered.x
+  // A signed key is never downgraded: an unsigned copy of it changes nothing and an unsigned new key is refused.
+  if (unsigned && saved.encryptionKeySigned === true) return same ? 'keep' : 'refuse'
+  return same && (unsigned ? saved.encryptionKeyUnsigned === true : saved.encryptionKeySigned === true) ? 'keep' : 'save'
+}
+
 /** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
 export const thumbprintOf = (jwk: PublicJwk): string => publicKeyHash(jwk).toString('base64url')
 
