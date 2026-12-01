@@ -29,8 +29,9 @@ import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
-import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
+import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
 import { thumbprintOf } from '../src/main/core/node-key'
+import { LINK_ENDED } from '../src/main/core/link-ended'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -1400,6 +1401,10 @@ describe('remote access', () => {
     } })
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', 'another-grant'])).result).toBe(false)
     expect((await ask(address, 'nodes.dropOwned', ['mini-node', added?.id])).result).toBe(true)
+    // Mini may have kept the link anyway: its token is answered with the end notice, so it drops the link by itself.
+    const dropped = await fetch(`${base}/ticket`, { ...bearer((granted.result as { token: string }).token), method: 'POST' })
+    expect(dropped.status).toBe(401)
+    expect(dropped.headers.get(LINK_ENDED)).toBeTruthy()
     // Taken back before it connected, the answer stands: the pair links again by itself, with no new request.
     expect((await ask(address)).error).toBeUndefined()
     expect(remote.linkRequests()).toEqual([])
@@ -1442,6 +1447,25 @@ describe('remote access', () => {
       await seeded.dispose()
       rmSync(folder, { recursive: true, force: true })
     }
+  })
+
+  it('asks the computer that introduces a ninth computer to wait, while eight wait here', async () => {
+    await ctx.plugin(Log, { dataDir })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
+    const permission = { agents: 'all' as const, projects: 'all' as const, may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
+    const introduce = (index: number) => {
+      const { kty, crv, x, y } = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' }) as { kty: 'EC'; crv: 'P-256'; x: string; y: string }
+      return () => remote.introduction({ id: 'laptop-node', name: 'Laptop' }, { id: `node-${index}`, name: `Computer ${index}`, key: { kty, crv, x, y } }, permission)
+    }
+    for (let index = 0; index < 8; index += 1) expect(introduce(index)).toThrow(IntroductionWaits)
+    expect(remote.linkRequests()).toHaveLength(8)
+    // A full queue is a wait too, with the same words, so the computer that asked backs off and tries again later.
+    const full = introduce(8)
+    expect(full).toThrow(IntroductionWaits)
+    expect(full).toThrow(INTRODUCTION_WAITS)
+    expect(full).toThrow('too many link requests')
+    expect(remote.linkRequests()).toHaveLength(8)
   })
 
   it('lets a computer introduced by another one in on the encrypted port only, from its first connection', async () => {

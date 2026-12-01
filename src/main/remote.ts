@@ -1274,9 +1274,9 @@ export class RemoteAccess {
     if ((device.introduced === true || grant !== undefined) && grant !== device.id) return false
     if (!ownComputerLink(device.permission)) return false
     this.freshOwned.delete(device.id)
-    // Taken back before it ever connected: no end notice to keep, since its token was never used, and the person's
-    // answer about it still stands.
-    this.removeDevice(device.id, undefined, true)
+    // Taken back before it connected. The end notice stays: the computer may have kept the link after all, as when the
+    // answer to the one that asked was lost, and the notice tells it to drop the link. The person's answer still stands.
+    this.revoke(device.id, true)
     return true
   }
 

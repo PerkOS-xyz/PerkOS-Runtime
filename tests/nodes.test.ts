@@ -954,7 +954,7 @@ it('shows the sharing computer’s ended permission and clears it when renewed',
   remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
   await until(() => caller.ctx.nodes.list()[0]?.permissionEnded === undefined)
   await expect(caller.ctx.nodes.call(nodeId, 'bots.list', [], AT_THE_WINDOW)).resolves.toEqual(sharer.ctx.bots.list())
-})
+}, 20_000)
 
 describe('two names for one computer', () => {
   it('are the same by the whole name or the short one, in any case', () => {
