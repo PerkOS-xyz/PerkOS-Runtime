@@ -533,6 +533,8 @@ it('counts a computer alert once above project alerts and opens Nodes from it', 
 })
 
 it.each([false, true])('shows live disk warnings in the bell with project open = %s', async (inProject) => {
+  // Home is read at once now, so the top bar gets a whole summary.
+  homeSummary = { projects: [], review: [] }
   projectQuestions = new Map()
   try {
     await start(inProject ? { id: 'p', orgId: 'perkos' } : undefined)
