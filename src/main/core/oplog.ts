@@ -210,14 +210,24 @@ function fromRow(row: OpRow): Op {
   }
 }
 
-/** Values needed independently of the current state, including ownership replay. */
+/**
+ * Values needed independently of the current state, including ownership replay. A newer change by the same
+ * author is looked up in each table on its own entity index: SQLite does not push a correlated filter into
+ * the `op_history` view, which made a 5,000-change chunk scan the whole log.
+ */
 const retainedValue = `(
   (o.entity = 'task' AND o.field <> '${TASK_LEASE}')
   OR ((o.entity = 'review' OR (o.entity = 'node' AND o.node = o.entity_id))
     AND NOT EXISTS (
-      SELECT 1 FROM op_history newer WHERE newer.scope = o.scope AND newer.entity = o.entity
-        AND newer.entity_id = o.entity_id AND newer.node = o.node AND newer.field = o.field
-        AND newer.seq > o.seq AND newer.value IS NOT NULL
+      SELECT 1 FROM ops newer WHERE newer.scope = o.scope AND newer.entity = o.entity
+        AND newer.entity_id = o.entity_id AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM op_compacted newer LEFT JOIN state s ON s.scope = newer.scope AND s.entity = newer.entity
+        AND s.entity_id = newer.entity_id AND s.field = newer.field AND s.op = newer.id
+      WHERE newer.scope = o.scope AND newer.entity = o.entity AND newer.entity_id = o.entity_id
+        AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
+        AND (newer.value IS NOT NULL OR s.op IS NOT NULL)
     ))
   OR EXISTS (SELECT 1 FROM conflicts WHERE kept_op = o.id)
   OR EXISTS (SELECT 1 FROM conflicts WHERE other_op = o.id)
