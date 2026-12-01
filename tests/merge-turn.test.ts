@@ -171,7 +171,7 @@ it.each(['the checks start', 'the merge finishes'])('keeps the turn under pressu
   } finally { vi.useRealTimers() }
 })
 
-const linkedComputers = (reserve: boolean, answer: string) => {
+const linkedComputers = (reserve: boolean, answer: string | undefined) => {
   const task = { ...approved('TASK-859', 'studio', 1), approvalBy: 'person' as const }
   const board = [task]
   const peer = { id: 'workshop', name: 'Workshop', cpuBusy: 0, ...(reserve ? { reserve: true } : {}) }
@@ -213,6 +213,25 @@ it('runs merge checks on this computer after they failed on a linked computer un
     expect(call.mock.calls.filter(([id]) => id === 'workshop')).toEqual([])
     expect(work['mergeCheckSkips']?.has(task.id)).toBe(false)
   } finally { checkLine.choose(previous) }
+})
+
+it.each(['failed', undefined])('runs merge checks on this computer without counting a stall after a reserved linked computer answers %s', async answer => {
+  const previous = checkLine.setting
+  checkLine.choose(1)
+  try {
+    const { task, work, call, check } = linkedComputers(true, answer)
+    await expect(check()).rejects.toMatchObject({ held: false, counts: false, message: expect.stringContaining('Merge checks could not run on Workshop.') })
+    call.mockClear()
+    // The retry picks this computer, not the same linked computer again.
+    await expect(check()).resolves.toBe(false)
+    expect(call.mock.calls.filter(([id]) => id === 'workshop')).toEqual([])
+    expect(work['mergeCheckSkips']?.has(task.id)).toBe(false)
+  } finally { checkLine.choose(previous) }
+})
+
+it('counts pressure on a reserved linked computer as a stall', async () => {
+  const { check } = linkedComputers(true, 'pressure')
+  await expect(check()).rejects.toMatchObject({ held: true, computer: 'Workshop', message: expect.stringContaining('Waiting for merge checks on Workshop.') })
 })
 
 it('uses the unreserved check with a linked computer on the previous version and records the holder', async () => {
@@ -258,13 +277,46 @@ it('takes the turn for a checked merge without a free check line and rechecks on
 it('stops checks for a linked computer under pressure only before they start', () => {
   let pressure: object | undefined
   const work: Work = Object.assign(Object.create(Work.prototype), { ctx: { get: () => pressure }, peerMergeJobs: new Map() })
-  const job = (started: boolean) => ({ stop: new AbortController(), result: 'running', merge: true, started })
-  const waiting = job(false), running = job(true)
+  const job = (started: boolean, reserved = false) => ({ stop: new AbortController(), result: 'running', merge: true, started, ...(reserved && { progress: 0 }) })
+  const waiting = job(false), running = job(true), reserved = job(false, true)
   work['peerMergeJobs'].set(JSON.stringify(['coordinator', 'waiting']), waiting as never)
   work['peerMergeJobs'].set(JSON.stringify(['coordinator', 'running']), running as never)
+  work['peerMergeJobs'].set(JSON.stringify(['coordinator', 'reserved']), reserved as never)
   pressure = { thermalPressure: true }
   expect(work.peerMergeCheck('coordinator', 'TASK-859', 'running', Date.now() + 60_000)).toBe('running')
   expect(running.stop.signal.aborted).toBe(false)
   expect(work.peerMergeCheck('coordinator', 'TASK-859', 'waiting', Date.now() + 60_000)).toBeUndefined()
   expect(waiting.stop.signal.aborted).toBe(true)
+  // A caller that reserved learns it was pressure, so it counts the stall instead of moving the checks.
+  expect(work.peerMergeCheck('coordinator', 'TASK-859', 'reserved', Date.now() + 60_000)).toBe('pressure')
+  expect(reserved.stop.signal.aborted).toBe(true)
+  pressure = undefined
+  expect(work.peerMergeCheck('coordinator', 'TASK-859', 'reserved', Date.now() + 60_000)).toBe('pressure')
+})
+
+it('does not count a recheck that waits for a busy check line as an overrun', async () => {
+  const task = approved('TASK-859', 'studio', 1)
+  const work: Work = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: { self: () => ({ id: 'studio', name: 'Studio' }), list: () => [], call: vi.fn() },
+      projects: { board: () => [task], task: () => task, project: () => ({ id: 'project', folder: '/project' }) },
+      oplog: { write: vi.fn() }, get: () => undefined,
+    },
+    mergeLineHolder: new Map(), mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(),
+    workFinished: vi.fn(), mergeOptions: () => ({}), mergeCheckComputer: async () => undefined,
+    recentMergeCheckTime: async () => undefined,
+    mergeTurnStore: () => ({ take: async (expiresAt: number) => ({ lease: { version: 'turn', expiresAt } }), release: async () => {} }),
+  })
+  const previous = checkLine.setting
+  checkLine.choose(1)
+  let free!: () => void
+  const busy = checkLine.run({ code: 'TASK-845', kind: 'build' }, () => new Promise<void>(resolve => { free = resolve }))
+  try {
+    await expect(work['inMergeLine'](task, options => options.runAttempt!(turn => turn!.runCheck!(async () => 'rechecked'),
+      () => {}, undefined, false, undefined, undefined, false, true))).rejects.toMatchObject({ counts: false, held: false })
+  } finally {
+    free()
+    await busy
+    checkLine.choose(previous)
+  }
 })

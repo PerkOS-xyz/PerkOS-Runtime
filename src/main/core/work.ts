@@ -138,7 +138,7 @@ const MERGE_BASE_RETRY_STEP_MS = 250
 const MERGEABLE_RETRY_MS = 3_000
 type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** A check this computer runs for a linked computer; `started` once its checks began. */
-type PeerMergeJob = { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number; started?: boolean }
+type PeerMergeJob = { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number; started?: boolean; pressure?: boolean }
 /** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
 const TIDY_FIRST_MS = 90_000
@@ -1499,11 +1499,11 @@ export class Work extends Service {
     else skips.set(task.id, { head, peers: new Set([id]) })
   }
 
-  /** Run a recheck in a free slot now, or give the turn way when the check line is full. */
+  /** Run a recheck in a free slot now, or give the turn way when the check line is full. A busy line is not an overrun. */
   private mergeCheckNow(code: string, whenIdle: boolean, signal: AbortSignal): RunReservedMergeCheck {
     return checks => checkLine.run({
       code, kind: 'merge', signal, whenIdle, canStart: () => this.workFolderReady(),
-      waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
+      waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait(), false) },
     }, checks)
   }
 
@@ -1608,8 +1608,12 @@ export class Work extends Service {
       // Pressure gives way only before the checks start: stopping running checks would waste them.
       if (!input && (expiresAt === 0 || (existing.merge && existing.result === 'running' && !existing.started && this.mergePressure()))) {
         existing.stop.abort()
-        return undefined
+        // Only a caller that reserved reads `pressure`; an earlier version reads nothing, as before.
+        if (expiresAt === 0 || existing.progress === undefined) return undefined
+        existing.pressure = true
+        return 'pressure'
       }
+      if (existing.pressure) return 'pressure'
       return existing.result === 'running' && existing.progress !== undefined ? { progress: existing.progress } : existing.result
     }
     const reserved = this.peerMergeReservations?.get(key)
@@ -1631,7 +1635,8 @@ export class Work extends Service {
     const suite = input.buildSuite
     if (suite ? task.ownerNode !== peer || task.status !== 'In progress' || task.attempt?.runId !== suite.runId
       : !peerMayCheck(task, peer, project.merger?.nodeId) || task.approvedHead !== (input.heads?.[0] ?? input.head)) return undefined
-    if (reserved ? reserved.taskId !== taskId || suite || this.mergePressure() : this.freeForMergeChecks(true) === undefined) return undefined
+    if (reserved ? reserved.taskId !== taskId || suite : this.freeForMergeChecks(true) === undefined) return undefined
+    if (reserved && this.mergePressure()) return 'pressure'
     const minutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
     const remaining = Math.min(expiresAt - Date.now(), (suite ? MAX_CHECK_MINUTES + 5 : minutes) * 60_000)
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return undefined
@@ -1657,14 +1662,17 @@ export class Work extends Service {
         canStart: () => this.workFolderReady(),
         waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
         ready: () => {
-          if (this.mergePressure()) stop.abort()
-          else job.started = true
+          if (!this.mergePressure()) job.started = true
+          else {
+            if (reserved) job.pressure = true
+            stop.abort()
+          }
         },
       }, this.checkCache, reserved?.runCheck, reserved && (() => { job.progress = (job.progress ?? 0) + 1 }))
     }
     void run().then(result => {
-      job.result = typeof result === 'object' || result === 'checks-failed' ? result : result ? 'passed' : 'failed'
-    }, () => { job.result = 'failed' }).finally(() => {
+      job.result = job.pressure ? 'pressure' : typeof result === 'object' || result === 'checks-failed' ? result : result ? 'passed' : 'failed'
+    }, () => { job.result = job.pressure ? 'pressure' : 'failed' }).finally(() => {
       reserved?.release()
       this.workFinished()
       setTimeout(() => this.peerMergeJobs.delete(key), 60_000).unref()
@@ -2269,7 +2277,11 @@ export class Work extends Service {
                   this.skipCheckComputer(task, selected.id)
                   if (turn) throw new MergeTurnDeferred(`Merge checks failed on ${selected.name}. This computer runs them next.`, false)
                 } else if (turn && args.length) {
-                  throw new MergeTurnDeferred(`Waiting for merge checks on ${selected.name}.`)
+                  // Pressure there is a stall and counts toward the stop limit.
+                  if (result === 'pressure') throw new MergeTurnDeferred(`Waiting for merge checks on ${selected.name}.`)
+                  // That computer could not run this check: run it here next, as before reservations, without counting.
+                  this.skipCheckComputer(task, selected.id)
+                  throw new MergeTurnDeferred(`Merge checks could not run on ${selected.name}. This computer runs them next.`, false)
                 }
               }
               const pressure = this.mergePressure()

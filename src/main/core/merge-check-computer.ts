@@ -29,8 +29,11 @@ export interface MergeCheckInput {
 }
 
 export const MAX_PROOF_PATCH_BYTES = 220_000
-/** `checks-failed`: the checks ran on the peer and did not pass, unlike a peer that could not run them. */
-export type PeerCheckResult = 'running' | 'passed' | 'failed' | 'checks-failed' | TaskProof
+/**
+ * `checks-failed`: the checks ran on the peer and did not pass, unlike a peer that could not run them.
+ * `pressure`: a reserved check gave way to heat or memory pressure on the peer before it started.
+ */
+export type PeerCheckResult = 'running' | 'passed' | 'failed' | 'checks-failed' | 'pressure' | TaskProof
 
 export function buildSuiteMinutes(measuredMs: number | undefined, baseline = DEFAULT_CHECK_MINUTES): number {
   return Math.max(baseline, Math.min(MAX_CHECK_MINUTES, Math.ceil((measuredMs ?? 0) * 1.5 / 60_000)))
