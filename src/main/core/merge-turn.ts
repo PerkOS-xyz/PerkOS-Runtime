@@ -23,7 +23,16 @@ export class MergeTurnWaitExpired extends Error {
 }
 
 export class MergeTurnDeferred extends MergeTurnWaitExpired {
-  constructor(reason: string) { super(`${MERGE_TURN_DEFERRED} ${reason}`) }
+  /** Set when a held turn gave way: such a deferral counts toward MERGE_TURN_OVERRUN_LIMIT for its head. */
+  held = false
+  /** The computer the held turn was budgeted for. */
+  computer: string | undefined
+  /** @param counts - false for a deferral that hands the checks to another computer rather than stalling. */
+  constructor(readonly reason: string, readonly counts = true) { super(`${MERGE_TURN_DEFERRED} ${reason}`) }
+
+  stoppedNotice(): string {
+    return `${MERGE_TURN_STOP}${this.computer ?? 'this computer'}. The last try gave up the turn: ${this.reason} ${MERGE_TURN_STOP_ACTION}`
+  }
 }
 
 export function isMergeTurnDeferred(notice: string | undefined): boolean {
@@ -53,7 +62,10 @@ export interface MergeTurnBudget {
   fullTime?: boolean
   runCheck?: RunReservedMergeCheck
   releaseCheckSlot?: () => void
+  /** Why the turn must give way. Read only until the checks start or the merge finishes. */
   holdReason?: () => string | undefined
+  /** Called once holdReason is no longer read. */
+  holdsEnded?: () => void
 }
 
 function elapsed(ms: number): string {
@@ -83,6 +95,8 @@ export interface MergeTurn {
   progress?(next?: string): void
   expiresAt?: number
   runCheck?: RunReservedMergeCheck
+  /** The checks started or returned: heat or memory pressure no longer takes the turn away. */
+  stopHolds?(): void
 }
 
 type TurnEvent = 'merge.turn_taken' | 'merge.turn_released' | 'merge.turn_expired'
@@ -180,21 +194,40 @@ export async function withMergeTurn<T>(
         const timer = setTimeout(() => cutoff.abort(), Math.max(0, Math.ceil(remaining())))
         timer.unref()
         let idleTimer: ReturnType<typeof setTimeout> | undefined
-        let reason = 'Waiting for merge preparation.'
-        const progress = (next?: string) => {
+        // An idle turn counts as an overrun, so it stops after MERGE_TURN_OVERRUN_LIMIT with a notice.
+        const progress = () => {
           if (!budget || cutoff.signal.aborted) return
-          reason = next ?? reason
           clearTimeout(idleTimer)
-          idleTimer = setTimeout(() => cutoff.abort(new MergeTurnDeferred(`No progress for five minutes. ${reason}`)), MERGE_TURN_IDLE_MS)
+          idleTimer = setTimeout(() => cutoff.abort(), MERGE_TURN_IDLE_MS)
           idleTimer.unref()
         }
         const signal = AbortSignal.any([stop, cutoff.signal])
+        let holding = budget?.holdReason !== undefined
         const checkHold = () => {
-          const reason = budget?.holdReason?.()
+          const reason = holding ? budget?.holdReason?.() : undefined
           if (reason) cutoff.abort(new MergeTurnDeferred(reason))
         }
-        const holds = budget?.holdReason && setInterval(checkHold, pollMs)
+        const holds = holding ? setInterval(checkHold, pollMs) : undefined
         holds?.unref()
+        // Pressure must not stop checks already running, nor release the turn while GitHub merges.
+        const stopHolds = () => {
+          if (!holding) return
+          holding = false
+          clearInterval(holds)
+          budget?.holdsEnded?.()
+        }
+        const reserved = budget?.runCheck
+        const runCheck: RunReservedMergeCheck | undefined = reserved && (checks => reserved(slot => {
+          stopHolds()
+          return checks(slot)
+        }))
+        const gaveWay = (deferred: MergeTurnDeferred) => {
+          if (budget && deferred.counts) {
+            deferred.held = true
+            deferred.computer ??= budget.computer
+          }
+          return deferred
+        }
         const assertHeld = () => {
           if (remaining() <= 0) cutoff.abort()
           checkHold()
@@ -210,11 +243,12 @@ export async function withMergeTurn<T>(
               assertHeld()
               acquired?.(started, lease.expiresAt)
               progress()
-              const merge = run({ signal, assertHeld, progress, expiresAt: lease.expiresAt - margin, runCheck: budget?.runCheck })
+              const merge = run({ signal, assertHeld, progress, expiresAt: lease.expiresAt - margin, runCheck, stopHolds })
               return await (budget ? untilStopped(merge, cutoff.signal) : merge)
             } catch (error) {
+              if (error instanceof MergeTurnDeferred && !stop.aborted) gaveWay(error)
               if (!cutoff.signal.aborted || stop.aborted) throw error
-              if (cutoff.signal.reason instanceof MergeTurnDeferred) throw cutoff.signal.reason
+              if (cutoff.signal.reason instanceof MergeTurnDeferred) throw gaveWay(cutoff.signal.reason)
               if (budget) {
                 const overrun = new MergeTurnOverrun(budget.computer, Math.round(performance.now() - runStarted))
                 waiting(overrun.message)
@@ -228,7 +262,7 @@ export async function withMergeTurn<T>(
         } finally {
           clearTimeout(timer)
           clearTimeout(idleTimer)
-          clearInterval(holds)
+          stopHolds()
           if (cutoff.signal.aborted && (lease.version || budget)) journal('merge.turn_expired', lease)
           let leaseReleased = true
           if (store && lease.version && Date.now() < lease.expiresAt) {

@@ -13,6 +13,8 @@ export interface MergeCheckComputer {
   name: string
   typicalMs?: number
   cpuBusy: number
+  /** The computer reserves a check slot before the caller takes the project turn. Earlier versions do not. */
+  reserve?: boolean
 }
 
 export interface MergeCheckInput {
@@ -27,7 +29,8 @@ export interface MergeCheckInput {
 }
 
 export const MAX_PROOF_PATCH_BYTES = 220_000
-export type PeerCheckResult = 'running' | 'passed' | 'failed' | TaskProof
+/** `checks-failed`: the checks ran on the peer and did not pass, unlike a peer that could not run them. */
+export type PeerCheckResult = 'running' | 'passed' | 'failed' | 'checks-failed' | TaskProof
 
 export function buildSuiteMinutes(measuredMs: number | undefined, baseline = DEFAULT_CHECK_MINUTES): number {
   return Math.max(baseline, Math.min(MAX_CHECK_MINUTES, Math.ceil((measuredMs ?? 0) * 1.5 / 60_000)))
@@ -114,7 +117,8 @@ export async function findCheckComputer(
     const cpuBusy = field(value, 'cpuBusy')
     const typicalMs = field(value, 'typicalMs')
     if (typeof name !== 'string' || typeof cpuBusy !== 'number' || !(cpuBusy >= 0 && cpuBusy < 85)) return undefined
-    return { id, name, cpuBusy, ...(typeof typicalMs === 'number' && Number.isFinite(typicalMs) && typicalMs > 0 ? { typicalMs } : {}) }
+    return { id, name, cpuBusy, ...(typeof typicalMs === 'number' && Number.isFinite(typicalMs) && typicalMs > 0 ? { typicalMs } : {}),
+      ...(field(value, 'reserve') === true ? { reserve: true } : {}) }
   })])
   return fastestCheckComputer(answers.flatMap(answer => answer.status === 'fulfilled' && answer.value ? [answer.value] : []))
 }
