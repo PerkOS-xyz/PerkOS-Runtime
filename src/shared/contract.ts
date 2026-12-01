@@ -1732,6 +1732,9 @@ export interface ComputerUpdateAnswer {
 /** The public half of a computer's X25519 key, advertised on its authenticated links. */
 export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
 
+/** A linked computer's encryption key was replaced: when, and the short fingerprints of the old and new key. */
+export interface EncryptionKeyChange { at: number; from: string; to: string }
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1781,6 +1784,8 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  /** The last time its encryption key was replaced. */
+  encryptionKeyChanged?: EncryptionKeyChange
   permissionEnded?: number
   /** Omitted when the connected computer does not advertise remote builder-limit changes. */
   builderLimitEditable?: boolean
