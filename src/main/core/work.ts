@@ -1455,7 +1455,7 @@ export class Work extends Service {
   }
 
   private workFinished(): void {
-    if (!this.gone()) this.ctx.emit('work/finished')
+    if (!this.gone()) outsideTaskStep(() => this.ctx.emit('work/finished'))
   }
 
   private removeRun(taskId: string): void {

@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
-import { journalTempNotRemoved } from './perf'
+import { journalTempNotRemoved, journalWarning } from './perf'
 import { isTaskTempFolder, WORK_TMP, WorkFolder } from './work-folder'
 
 /*
@@ -116,14 +116,28 @@ export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFo
   } finally {
     step.active = false
     const { path, parentFolder } = step
-    if (path === undefined || parentFolder === undefined) removed?.()
+    const notifyRemoved = (): void => {
+      try { removed?.() }
+      catch (error) {
+        journalWarning('error.caught', {
+          taskId,
+          msg: 'Task temporary folder cleanup callback failed.',
+          data: {
+            code: 'work.step',
+            where: 'run-temp.ts withTaskStep',
+            message: error instanceof Error ? error.message : typeof error === 'string' ? error : undefined,
+          },
+        })
+      }
+    }
+    if (path === undefined || parentFolder === undefined) notifyRemoved()
     else {
       // The step's result never waits on removing its files. Its task's folder counts as in use until they are gone.
       void removeRunTemp(path, { taskId }).then(() => {
         const using = taskFoldersInUse.get(parentFolder)!
         if (using === 1) taskFoldersInUse.delete(parentFolder)
         else taskFoldersInUse.set(parentFolder, using - 1)
-        removed?.()
+        notifyRemoved()
       })
     }
   }
