@@ -1,11 +1,12 @@
 import { rmSync } from 'node:fs'
 import { lstat, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { join } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 import { journalTempNotRemoved } from './perf'
+import { WorkFolder } from './work-folder'
 
 const removal = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }
 
@@ -88,8 +89,12 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
     return bytes
   }
   const data = await realpath(dataDir)
-  // Match projectWorktreeRoots, including the sibling location for new task folders.
-  const worktreesBytes = await size(join(dirname(data), `${basename(data)}-worktrees`)) + await size(join(data, 'worktrees'))
+  const workFolder = new WorkFolder(data)
+  let worktreesBytes = 0
+  for (const path of workFolder.worktreeRoots) {
+    if (workFolder.worktreeRootAvailable(path)) worktreesBytes += await size(path)
+  }
+  worktreesBytes += await size(join(data, 'worktrees'))
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
   const copies = (await readdir(root).catch(missing) ?? []).filter(name =>

@@ -785,7 +785,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       candidate.worktreeReused = lease !== undefined
       if (lease) temporary = lease.path
       else {
-        await command(['worktree', 'prune'])
+        // No prune here: the project's other task checkouts share its registry, and a record on an unplugged
+        // work-folder disk must survive. The temporary path is new each time; housekeeping clears stale records.
         temporary = await makeMergeTemp('perkos-merge-')
         await command(['worktree', 'add', '--detach', temporary, base])
       }

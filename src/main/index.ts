@@ -131,6 +131,7 @@ async function main(): Promise<void> {
   // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
   const housekeeping = new Housekeeping({
     dataDir,
+    workFolder: ctx.work.workFolder,
     busy: () => ctx.work.computerBusy(),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
