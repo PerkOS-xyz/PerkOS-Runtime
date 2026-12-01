@@ -6,8 +6,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
+import { Log } from '../src/main/core/log'
 import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog } from '../src/main/core/oplog'
-import { NodeKey } from '../src/main/core/node-key'
+import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
 const folders: string[] = []
@@ -395,6 +396,72 @@ describe('the database', () => {
 })
 
 describe('the log of one node', () => {
+  it('refuses and journals a signed proof from a computer other than the task owner', async () => {
+    const ctx = new Context()
+    const dataDir = tempDir()
+    await sharedData(ctx, dataDir)
+    await ctx.plugin(Log, { dataDir })
+    try {
+      const scope = 'project:shared'
+      const signer = key()
+      const author = thumbprintOf(signer.jwk)
+      const peer = log(author, { localKey: () => signer, links: () => new Map() })
+      const proof = [{ status: 'passed', label: 'Typecheck', at: 1 }]
+      const owner = ctx.nodes.self().id
+      ctx.oplog.write(scope, 'task', 'task', { ownerNode: owner, proof })
+      swapChangesToPeer()
+      const [forged] = peer.write(scope, 'task', 'task', { proof: [] })
+      const [title] = peer.write(scope, 'task', 'task', { name: 'A shared edit' })
+      expect(ctx.oplog.apply(scope, [forged, title], author))
+        .toMatchObject({ applied: 1, refused: 1, refusedBy: { unauthorizedField: 1 } })
+      expect(ctx.oplog.get(scope, 'task', 'task')).toMatchObject({ proof, name: 'A shared edit' })
+      expect(ctx.oplog.history(scope, 'task', 'proof').map(entry => entry.value)).toEqual([proof])
+      expect(ctx.oplog.taskHistory(scope, ['proof']).map(op => op.value)).toEqual([proof])
+      expect(ctx.oplog.replaced(forged!.id)).toBeUndefined()
+      expect((await ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toEqual([
+        expect.objectContaining({ level: 'warn', projectId: 'shared', data: expect.objectContaining({
+          kind: 'oplog', peerNodeId: author, refused: 1, refusedBy: { unauthorizedField: 1 },
+        }) }),
+      ])
+      ctx.oplog.write(scope, 'task', 'task', { ownerNode: author })
+      swapChangesToPeer()
+      const [latest] = peer.write(scope, 'task', 'task', { proof: [{ status: 'passed', label: 'Tests', at: 2 }] })
+      expect(ctx.oplog.apply(scope, [latest], author)).toMatchObject({ applied: 1, refused: 0, conflicts: 0 })
+
+      function swapChangesToPeer() {
+        peer.apply(scope, ctx.oplog.since(scope, peer.vector(scope)), undefined, undefined, owner)
+      }
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it.each(['reviewer', 'other'] as const)('checks a signed verdict from the %s computer against the review request', author => {
+    const { owner, reviewer, other, receiver } = signedLogs(['owner', 'reviewer', 'other', 'receiver'])
+    const scope = 'project:shared'
+    owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    owner.write(scope, 'review', 'request', { nodeId: reviewer.node, taskId: 'task' })
+    for (const log of [reviewer, other]) {
+      log.apply(scope, owner.since(scope, {}), undefined, undefined, owner.node)
+    }
+    const writer = { reviewer, other }[author]
+    if (writer === other) writer.write(scope, 'review', 'request', { nodeId: other.node })
+    writer.write(scope, 'review', 'request', { state: 'approved', note: 'Checks passed' })
+    const verdict = writer.since(scope, owner.vector(scope))
+    if (writer === reviewer) {
+      expect(receiver.apply(scope, verdict, undefined, undefined, owner.node))
+        .toMatchObject({ waiting: 2, applied: 0, refused: 0 })
+    }
+    receiver.apply(scope, owner.since(scope, {}), undefined, undefined, owner.node)
+    const report = receiver.apply(scope, verdict, undefined, undefined, owner.node)
+    if (writer === reviewer) {
+      expect(report).toMatchObject({ applied: 2, refused: 0 })
+      expect(receiver.get(scope, 'review', 'request')).toMatchObject({ nodeId: reviewer.node, state: 'approved', note: 'Checks passed' })
+    } else {
+      expect(report).toMatchObject({ applied: 0, refused: 3, refusedBy: { unauthorizedField: 3 } })
+      expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node })
+      expect(receiver.authored(scope, 'review', 'request', other.node)).toEqual({})
+    }
+  })
+
   it('applies a change signed by its named computer and preserves the proof across opens', () => {
     const author = key()
     const writer = log('node-a', { localKey: () => author, links: () => new Map() })
