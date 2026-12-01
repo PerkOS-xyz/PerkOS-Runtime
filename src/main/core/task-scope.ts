@@ -298,8 +298,8 @@ export function readMissingFilePaths(answer: string): unknown[] | undefined {
   if (reply === undefined) {
     asked = proseScopePaths(answer)
   } else {
-    if (typeof reply !== 'object' || reply === null || Object.keys(reply).length !== 2
-      || !('action' in reply) || reply.action !== 'missing_allowed_file') return
+    if (typeof reply !== 'object' || reply === null || !('action' in reply) || reply.action !== 'missing_allowed_file'
+      || ('file' in reply && 'files' in reply)) return
     asked = 'files' in reply ? reply.files : 'file' in reply ? [reply.file] : undefined
   }
   if (!Array.isArray(asked)) return

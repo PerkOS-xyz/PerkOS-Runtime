@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { lstat, readdir, rm, rmdir, stat, statfs, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { legacyWorkTempRoots, removeTaskTemp, systemTempRoot, taskFolderInUse, workTempRoot } from './run-temp'
@@ -295,7 +295,8 @@ export class Housekeeping {
     const canPrune = (): boolean => {
       if (!current()) return false
       const registered = registeredWorktrees(common)
-      const root = workFolder.worktreeRoots.find(root => registered.some(({ path }) => folderContains(root, path))
+      // Git already skips locked records, even when their checkout disk is gone.
+      const root = workFolder.worktreeRoots.find(root => registered.some(({ admin, path }) => folderContains(root, path) && !existsSync(join(admin, 'locked')))
         && !workFolder.worktreeRootAvailable(root))
       if (root === undefined) return true
       log('housekeeping.prune_skipped', `Skipped worktree pruning because the work folder is unavailable at ${root}`, { repo, root })
