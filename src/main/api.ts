@@ -56,10 +56,10 @@ import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
-import { checkpointOps, isSharedScope, sharedOps } from './core/oplog-sync'
+import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
 import { ownComputerLink } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
-import { projectScope, scopeProject } from './core/board'
+import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
 import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
@@ -581,8 +581,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   const ownLinkPeer = (): boolean => host.peer !== undefined && ownComputerLink(linkGrants.get(ctx.root)?.(host.peer))
   const markersOf = (scope: string): MarkerSource => {
     if (ownLinkPeer()) return 'own'
-    const project = scopeProject(scope)
-    return host.peer !== undefined && project !== undefined && ctx.projects.lender(project) === host.peer ? 'lender' : 'author'
+    return host.peer !== undefined && lentBy(ctx, host.peer, scope) ? 'lender' : 'author'
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {

@@ -16,7 +16,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
 import { type ApplyReport, type MarkerSource, type OplogBatch, type Vector, CHECKPOINT_SYNC, cleanVector, LENDER_CATCH_UP, MAX_BATCH, OPLOG_REFUSAL_REASONS, OplogCatchUpError } from './oplog'
-import { linkGrants, readsScope, sharesLog } from '../link-permission'
+import { fullShare, linkGrants, readsScope, sharesLog } from '../link-permission'
 import { projectScope, scopeProject } from './board'
 import { journalSync } from './sync-journal'
 
@@ -97,8 +97,15 @@ class LinkDoesNotShare extends Error {
  */
 export function markersFrom(ctx: Context, nodeId: string, scope: string): MarkerSource {
   if (ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
+  return lentBy(ctx, nodeId, scope) ? 'lender' : 'author'
+}
+
+/** Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. */
+export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
   const project = scopeProject(scope)
-  return project !== undefined && ctx.projects.lender?.(project) === nodeId ? 'lender' : 'author'
+  if (project === undefined || ctx.projects.lender?.(project) !== nodeId) return false
+  const grant = linkGrants.get(ctx.root)?.(nodeId)
+  return grant !== undefined && fullShare(grant)
 }
 
 /** The catch-up problem to tell the person when a link sent markers this computer may not take from it. */

@@ -1552,7 +1552,8 @@ export class Projects extends Service {
     }
     if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
     if (known !== undefined) {
-      if (lender === undefined || known.lender !== undefined) return this.withBoard(known)
+      // Only an adopted project has a lender: a link never becomes the lender of a project made here.
+      if (lender === undefined || known.lender !== undefined || known.adopted !== true) return this.withBoard(known)
       this.change(shared.id, project => ({ ...project, lender }))
       return this.withBoard(this.items.find(project => project.id === shared.id)!)
     }

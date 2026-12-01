@@ -187,8 +187,9 @@ it('takes a lent project’s catch-up markers only from the computer saved as it
   // The lender and a second computer have a full grant for a day: not this person's own computers.
   const full = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], until: now + 24 * 60 * 60_000, givenAt: now, givenBy: 'person', completed: 0 } as const
   const limited = { agents: 'all', projects: ['lent'], may: ['see state'], givenAt: now, givenBy: 'person', completed: 0 } as const
-  linkGrants.set(home.ctx.root, node => node === lender || node === second ? { ...full, may: [...full.may] }
-    : node === guest ? { ...limited, projects: [...limited.projects], may: [...limited.may] } : undefined)
+  let narrowed = false
+  linkGrants.set(home.ctx.root, node => (node === lender && !narrowed) || node === second ? { ...full, may: [...full.may] }
+    : node === guest || node === lender ? { ...limited, projects: [...limited.projects], may: [...limited.may] } : undefined)
   const api = (peer?: string) => createApi(home.ctx, {
     local: peer === undefined, ...(peer === undefined ? {} : { peer }), pickFolder: async () => undefined, openExternal: async () => undefined,
   }).handlers
@@ -231,6 +232,16 @@ it('takes a lent project’s catch-up markers only from the computer saved as it
   expect(markersFrom(home.ctx, lender, lent)).toBe('lender')
   expect(markersFrom(home.ctx, lender, 'global')).toBe('author')
   expect(markersFrom(home.ctx, guest, lent)).toBe('author')
+
+  // A link that asks to adopt a project made here never becomes its lender.
+  api(lender)['projects.adopt']!({ id: own.id, name: 'Made here' })
+  expect(home.ctx.projects.lender(own.id)).toBeUndefined()
+  // Once the lender's grant is narrowed to a limited one, its markers are refused.
+  narrowed = true
+  const { report } = api(lender)['oplog.apply']!(lent, { checkpoint: [marker(lent, 2)] }) as { report: ApplyReport }
+  expect(report).toMatchObject({ applied: 0, refusedBy: { untrustedMarker: 1 } })
+  expect(markersFrom(home.ctx, lender, lent)).toBe('author')
+  expect(home.ctx.oplog.vector(lent)[other]).toBe(1)
 })
 
 it('pushes compacted state if the accepting computer lost its copy', async () => {
