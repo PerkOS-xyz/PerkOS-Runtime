@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process'
-import { lstat, readdir, rm, stat } from 'node:fs/promises'
+import { lstat, readdir, rm, stat, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
+import { knowledgeTrashFolders } from './knowledge'
 
 const DAY_MS = 24 * 60 * 60_000
+const TRASH_RETENTION_MS = 30 * DAY_MS
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
 const TEMPORARY = /^perkos-/
@@ -18,6 +20,8 @@ export interface HousekeepingResult {
   branches: number
   proofImages: number
   tasks: number
+  trashDryRun: boolean
+  trashFiles: number
 }
 
 export interface HousekeepingOptions {
@@ -80,12 +84,14 @@ export class Housekeeping {
 
   private async sweep(): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; last?: { trashFiles?: unknown } }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
     const dryRun = typeof saved.firstAt !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0 }
+    // An existing housekeeping schedule also previews the new trash pass once.
+    const trashDryRun = dryRun || typeof saved.last?.trashFiles !== 'number'
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, trashDryRun, trashFiles: 0 }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
@@ -95,13 +101,38 @@ export class Housekeeping {
       result.branches += await this.branches(repo, dryRun, current)
     }
     if (!current()) return
+    result.trashFiles = await this.knowledgeTrash(now, trashDryRun, current)
+    if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
     writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
     const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
-    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',
-      dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day` : `Housekeeping removed ${total} leftovers`, { ...result })
+    const leftovers = dryRun ? `Housekeeping would remove ${total} leftovers.` : `Housekeeping removed ${total} leftovers.`
+    const trash = trashDryRun ? ` Would remove ${result.trashFiles} files from knowledge trash starting the next day.` : ` Removed ${result.trashFiles} files from knowledge trash.`
+    this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept', leftovers + trash, { ...result })
     return result
+  }
+
+  private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
+    const dir = join(this.options.dataDir, 'knowledge')
+    if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0
+    const cutoff = now - TRASH_RETENTION_MS
+    let count = 0
+    const visit = async (folder: string): Promise<void> => {
+      if (!current() || !(await lstat(folder).catch(() => undefined))?.isDirectory()) return
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+        if (!current()) return
+        const path = join(folder, entry.name)
+        if (entry.isDirectory()) await visit(path)
+        if (!entry.isFile()) continue
+        // A rename into trash updates ctime even when it preserves mtime.
+        const file = await lstat(path).catch(() => undefined)
+        if (!file?.isFile() || Math.max(file.mtimeMs, file.ctimeMs) >= cutoff || !current()) continue
+        if (dryRun || await unlink(path).then(() => true, () => false)) count += 1
+      }
+    }
+    for (const folder of knowledgeTrashFolders(dir)) await visit(folder)
+    return count
   }
 
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
