@@ -15,6 +15,8 @@
  * person decides. A later write that saw the current value settles it.
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { statfsSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
@@ -825,19 +827,25 @@ export class OpLog {
    * vacuum, which takes one full rewrite; afterwards it frees a few pages at a time, yielding between steps.
    * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
    * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
-   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long.
-   * @returns how long the full rewrite took, when it ran, or the size of a file it skipped.
+   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long. Nor is
+   * one whose disk has less than twice its size free, or whose free space cannot be read.
+   * @param options.freeBytes - free space on the file's disk; read with statfs when absent.
+   * @returns how long the full rewrite took, when it ran, the size of a file it skipped and why,
+   *   or `stopped` when the computer got busy before the free pages were all given back.
    */
-  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number } = {}):
-    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number }> {
+  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number; freeBytes?: () => number | undefined } = {}):
+    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number; freeBytes?: number; stopped?: true }> {
     const rest = options.rest ?? pause
     const idle = options.idle ?? (() => true)
-    if (!idle()) return {}
+    if (!idle()) return { stopped: true }
     const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
     if (pragma('auto_vacuum') !== 2) {
       const bytes = pragma('page_count') * pragma('page_size')
       const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
       if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
+      // The rewrite needs room for a copy of the file and for the write-ahead log that grows beside it.
+      const freeBytes = (options.freeBytes ?? (() => this.freeBytes()))()
+      if (freeBytes === undefined || freeBytes < 2 * bytes) return { skippedBytes: bytes, freeBytes: freeBytes ?? 0 }
       const store = pragma('temp_store')
       const started = performance.now()
       this.database.exec('PRAGMA temp_store = FILE')
@@ -856,9 +864,22 @@ export class OpLog {
       if (after >= left) break
       left = after
       await rest()
-      if (!idle()) break
+      if (!idle()) return after > 0 ? { stopped: true } : {}
     }
     return {}
+  }
+
+  /** Free bytes on the database file's disk; undefined for a database in memory or a disk that cannot be read. */
+  private freeBytes(): number | undefined {
+    const file = this.database.location()
+    if (file === null) return undefined
+    try {
+      const volume = statfsSync(dirname(file))
+      return volume.bavail * volume.bsize
+    } catch {
+      // Silent: unknown free space skips the rewrite, which is what the caller is told.
+      return undefined
+    }
   }
 
   /**
@@ -1417,14 +1438,18 @@ export class Oplog extends Service {
     }, dryRun, { idle })
     if (!dryRun && moved > 0) {
       try {
-        const { vacuumMs, skippedBytes, limitBytes } = await this.log.reclaim({ idle })
+        const { vacuumMs, skippedBytes, limitBytes, freeBytes } = await this.log.reclaim({ idle })
         if (vacuumMs !== undefined) {
           this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
         }
         if (skippedBytes !== undefined) {
-          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', {
-            msg: `Kept the database file as it is: at ${Math.round(skippedBytes / 1024 / 1024)} MB, rewriting it would take too long; SQLite reuses the freed space`,
+          const mb = (bytes: number): number => Math.round(bytes / 1024 / 1024)
+          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', limitBytes !== undefined ? {
+            msg: `Kept the database file as it is: at ${mb(skippedBytes)} MB, rewriting it would take too long; SQLite reuses the freed space`,
             data: { bytes: skippedBytes, limitBytes },
+          } : {
+            msg: `Kept the database file as it is: rewriting its ${mb(skippedBytes)} MB needs twice that free on the disk, and ${mb(freeBytes ?? 0)} MB is free; SQLite reuses the freed space`,
+            data: { bytes: skippedBytes, freeBytes },
           })
         }
       } catch (error) {
@@ -1433,6 +1458,15 @@ export class Oplog extends Service {
       }
     }
     return moved
+  }
+
+  /**
+   * Give free pages back to the disk even when no compaction moved anything: the housekeeping's weekly pass.
+   * Same limits as after a compaction: no full rewrite of a large file or on a full disk, and small steps that
+   * stop once `idle` says the computer is busy. Errors reach the caller.
+   */
+  reclaim(idle: () => boolean): ReturnType<OpLog['reclaim']> {
+    return this.log.reclaim({ idle })
   }
 
   unsignedComputers(): Array<{ id: string; name: string }> {

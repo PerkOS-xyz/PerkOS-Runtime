@@ -298,11 +298,15 @@ describe('the database', () => {
     expect(await writer.compact(Date.now(), () => [], false, { chunk: 30, idle: () => chunks++ < 1 })).toBe(30)
     expect(await writer.compact(Date.now(), () => [])).toBe(70)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    expect(await writer.reclaim({ idle: () => false })).toEqual({})
+    expect(await writer.reclaim({ idle: () => false })).toEqual({ stopped: true })
     expect(pragma('auto_vacuum')).toBe(0)
     // A file above the limit is not rewritten: it keeps reusing its free pages.
     const size = pragma('page_count') * pragma('page_size')
     expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // Nor is one whose disk has less than twice its size free, or whose free space is unknown.
+    expect(await writer.reclaim({ freeBytes: () => 2 * size - 1 })).toEqual({ skippedBytes: size, freeBytes: 2 * size - 1 })
+    expect(await writer.reclaim({ freeBytes: () => undefined })).toEqual({ skippedBytes: size, freeBytes: 0 })
     expect(pragma('auto_vacuum')).toBe(0)
     // The one-time rewrite keeps its temporary copy on disk, then memory is used for temporary data again.
     expect(pragma('temp_store')).toBe(2)
@@ -313,7 +317,8 @@ describe('the database', () => {
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    await writer.reclaim()
+    // Giving pages back in steps rewrites nothing, so it needs no free space.
+    expect(await writer.reclaim({ freeBytes: () => 0 })).toEqual({})
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
   })
