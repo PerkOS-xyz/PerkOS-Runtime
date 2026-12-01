@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
@@ -10,9 +10,24 @@ import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { readDiskUsage } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { sharedData } from './shared-data'
 import { Housekeeping, type HousekeepingOptions } from '../src/main/core/housekeeping'
+
+/** Folders reported as being on another disk than the data folder. */
+const otherDisks = vi.hoisted(() => [] as string[])
+vi.mock(import('node:fs'), async importOriginal => {
+  const fs = await importOriginal()
+  const statSync = ((path: Parameters<typeof fs.statSync>[0], options?: Parameters<typeof fs.statSync>[1]) => {
+    const entry = fs.statSync(path, options)
+    const text = String(path)
+    if (entry === undefined || !otherDisks.some(disk => text === disk || text.startsWith(disk + sep))) return entry
+    return Object.assign(Object.create(Object.getPrototypeOf(entry) as object) as object, entry, { dev: Number(entry.dev) + 1 })
+  }) as typeof fs.statSync
+  return { ...fs, statSync, default: { ...fs, statSync } }
+})
 
 const DAY = 24 * 60 * 60_000
 let dir: string
@@ -30,7 +45,7 @@ const age = (path: string, days: number): void => { const at = (Date.now() - day
 const branches = (): string[] => sh(repo, 'for-each-ref', '--format=%(refname:short)', 'refs/heads/perkos/').split('\n').filter(Boolean)
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'perkos-housekeeping-'))
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-housekeeping-')))
   repo = join(dir, 'repo')
   data = join(dir, 'data')
   temp = join(dir, 'tmp')
@@ -51,13 +66,16 @@ beforeEach(() => {
   mkdirSync(join(data, 'proof-images'))
   writeFileSync(join(data, 'proof-images', `${'a'.repeat(64)}.png`), 'x')
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  otherDisks.length = 0
+  rmSync(dir, { recursive: true, force: true })
+})
 
 function make(over: Partial<HousekeepingOptions> = {}, state = { now: Date.now() }) {
   const log = vi.fn()
   const tidy = vi.fn(async () => 1)
   const housekeeping = new Housekeeping({
-    dataDir: data, busy: () => false, repos: () => [repo], keepBranch: () => false,
+    dataDir: data, workFolder: new WorkFolder(data), busy: () => false, repos: () => [repo], keepBranch: () => false,
     expiredProofImages: () => ['a'.repeat(64)], tidy, log, now: () => state.now,
     temporaryFolder: temp, inUse: async path => path.endsWith('perkos-merge-group-open'), ...over,
   })
@@ -97,6 +115,114 @@ describe('housekeeping', () => {
     expect(branches()).not.toContain('perkos/merged')
   })
 
+  it.each(['selected', 'previous'])('skips pruning a repository with checkouts on an unavailable %s work folder', async selection => {
+    const disk = join(dir, 'Other disk')
+    const disconnected = disk + '-disconnected'
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const task = join(root, 'project', 'task')
+    sh(repo, 'worktree', 'add', '-q', '-b', 'perkos/external', task)
+    sh(repo, 'worktree', 'add', '-q', '--detach', join(root, 'second-task'))
+    writeFileSync(join(task, 'draft.txt'), 'unsaved')
+    if (selection === 'previous') workFolder.select(null)
+    renameSync(disk, disconnected)
+    mkdirSync(disk)
+    expect(workFolder.available(task)).toBe(false)
+
+    const other = join(dir, 'other-repo')
+    const otherDead = join(dir, 'other-dead')
+    sh(dir, 'clone', '-q', repo, other)
+    sh(other, 'worktree', 'add', '-q', '--detach', otherDead)
+    rmSync(otherDead, { recursive: true })
+    const linkedProject = join(dir, 'in-use')
+    const { housekeeping, state, log } = make({ workFolder, repos: () => [linkedProject, other] })
+    expect(await housekeeping.run()).toMatchObject({ dryRun: true, worktrees: 1 })
+    log.mockClear()
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, worktrees: 1 })
+    expect(log.mock.calls.filter(([event]) => event === 'housekeeping.prune_skipped')).toEqual([
+      ['housekeeping.prune_skipped', expect.stringContaining(root), { repo: linkedProject, root }],
+    ])
+    expect(sh(repo, 'worktree', 'list')).toContain(task)
+    expect(sh(repo, 'worktree', 'list')).toContain(join(dir, 'dead'))
+    expect(sh(other, 'worktree', 'list')).not.toContain(otherDead)
+
+    rmSync(disk, { recursive: true })
+    renameSync(disconnected, disk)
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ worktrees: 1 })
+    expect(sh(task, 'status', '--porcelain')).toBe('?? draft.txt')
+    expect(sh(repo, 'worktree', 'list')).not.toContain(join(dir, 'dead'))
+  })
+
+  it('locks earlier checkouts on another disk so an unplugged disk keeps their records', async () => {
+    const disk = join(dir, 'Other disk')
+    const disconnected = disk + '-disconnected'
+    mkdirSync(disk)
+    otherDisks.push(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const older = join(root, 'project', 'older')
+    const own = join(root, 'project', 'own-lock')
+    const local = join(workFolder.defaultWorktreeRoot, 'project', 'local')
+    sh(repo, 'worktree', 'add', '-q', '-b', 'perkos/older', older)
+    sh(repo, 'worktree', 'add', '-q', '--detach', own)
+    sh(repo, 'worktree', 'lock', '--reason', 'kept by hand', own)
+    sh(repo, 'worktree', 'add', '-q', '--detach', local)
+    writeFileSync(join(older, 'draft.txt'), 'unsaved')
+    const locks = (): Record<string, string | undefined> => Object.fromEntries(sh(repo, 'worktree', 'list', '--porcelain').split('\n\n')
+      .map(block => [block.split('\n')[0]!.slice('worktree '.length), /^locked ?(.*)$/m.exec(block)?.[1]]))
+    const { housekeeping, state } = make({ workFolder })
+    expect(await housekeeping.run()).toMatchObject({ dryRun: true, worktrees: 1 })
+    expect(locks()).toMatchObject({ [older]: 'PerkOS work folder', [own]: 'kept by hand', [local]: undefined })
+
+    renameSync(disk, disconnected)
+    mkdirSync(disk)
+    sh(repo, 'worktree', 'prune', '--expire', 'now')
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, worktrees: 0 })
+    expect(locks()).toMatchObject({ [older]: 'PerkOS work folder', [own]: 'kept by hand' })
+
+    rmSync(disk, { recursive: true })
+    renameSync(disconnected, disk)
+    expect(sh(older, 'status', '--porcelain')).toBe('?? draft.txt')
+  })
+
+  it('releases app-locked records of checkouts deleted by hand on a plugged-in disk, unless they hold staged work', async () => {
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    otherDisks.push(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const deleted = join(root, 'project', 'deleted')
+    const staged = join(root, 'project', 'staged')
+    const byHand = join(root, 'project', 'by-hand')
+    sh(repo, 'worktree', 'add', '-q', '--lock', '--reason', 'PerkOS work folder', '-b', 'perkos/deleted', deleted)
+    sh(repo, 'worktree', 'add', '-q', '--lock', '--reason', 'PerkOS work folder', '-b', 'perkos/staged', staged)
+    sh(repo, 'worktree', 'add', '-q', '--lock', '--reason', 'kept by hand', '-b', 'perkos/by-hand', byHand)
+    writeFileSync(join(staged, 'draft.txt'), 'staged')
+    sh(staged, 'add', 'draft.txt')
+    for (const path of [deleted, staged, byHand]) rmSync(path, { recursive: true })
+    const { housekeeping, state, log } = make({ workFolder })
+    expect(await housekeeping.run()).toMatchObject({ dryRun: true, worktrees: 3 })
+    expect(sh(repo, 'worktree', 'list')).toContain(deleted)
+
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, worktrees: 2 })
+    const list = sh(repo, 'worktree', 'list')
+    expect(list).not.toContain(deleted)
+    expect(list).not.toContain(join(dir, 'dead'))
+    expect(list).toContain(staged)
+    expect(list).toContain(byHand)
+    expect(branches()).not.toContain('perkos/deleted')
+    expect(branches()).toEqual(expect.arrayContaining(['perkos/staged', 'perkos/by-hand']))
+    expect(log.mock.calls.filter(([event]) => event === 'housekeeping.prune_skipped')).toEqual([])
+  })
+
   it('keeps a branch with unmerged work and a branch whose task is not finished', async () => {
     sh(repo, 'checkout', '-q', '-b', 'perkos/unmerged')
     commit('b')
@@ -115,6 +241,32 @@ describe('housekeeping', () => {
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
   })
+})
+
+it('counts disk use across available work-folder roots even when the selected disk is unplugged', async () => {
+  const workFolder = new WorkFolder(data)
+  const makeRoot = (disk: string): { root: string; bytes: number } => {
+    mkdirSync(disk)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const project = join(root, 'project')
+    const task = join(project, 'task')
+    const payload = join(task, 'payload')
+    mkdirSync(task, { recursive: true })
+    writeFileSync(payload, Buffer.alloc(32 * 1024, 1))
+    const bytes = [root, project, task, payload].reduce((total, path) => total + lstatSync(path).blocks * 512, 0)
+    return { root, bytes }
+  }
+  const previous = makeRoot(join(dir, 'earlier disk'))
+  const chosen = join(dir, 'chosen disk')
+  const selected = makeRoot(chosen)
+  expect((await readDiskUsage(data, temp)).worktreesBytes).toBe(previous.bytes + selected.bytes)
+
+  renameSync(chosen, chosen + '-disconnected')
+  mkdirSync(selected.root, { recursive: true })
+  writeFileSync(join(selected.root, 'replacement'), Buffer.alloc(64 * 1024, 1))
+  expect(workFolder.available(previous.root)).toBe(false)
+  expect((await readDiskUsage(data, temp)).worktreesBytes).toBe(previous.bytes)
 })
 
 describe('housekeeping with the real task folder pass', () => {

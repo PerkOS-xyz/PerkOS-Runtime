@@ -1721,12 +1721,12 @@ it.each(['package.json', 'perkos.json'])('always protects check commands in %s',
   write(path, '{}'); commit()
   expect(await run()).toContain('sensitive path'); expect(merged).toBe(false)
 })
-it('prunes stale worktree registrations before adding validation worktree', async () => {
-  const stale = join(dir, 'stale')
-  sh(repo, 'worktree', 'add', '--detach', stale, base)
-  rmSync(stale, { recursive: true })
+it('keeps the records of checkouts on an unplugged work-folder disk while adding the validation worktree', async () => {
+  const unplugged = join(dir, 'unplugged disk', 'data-worktrees', 'p', 'task')
+  sh(repo, 'worktree', 'add', '--detach', unplugged, base)
+  rmSync(join(dir, 'unplugged disk'), { recursive: true })
   expect(await run()).toContain('Merged by')
-  expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain(stale)
+  expect(sh(repo, 'worktree', 'list', '--porcelain')).toContain(unplugged)
 })
 
 it.each([200_001, 0, -1, NaN, '60000', undefined, 1.5, Infinity, 60_000])('bounds untrusted review diffLimit %s on the host', async limit => {
