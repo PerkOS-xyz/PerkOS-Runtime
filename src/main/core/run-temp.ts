@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
-import { constants, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { constants, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { access, lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -7,7 +9,7 @@ import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
 import { journalTempNotRemoved } from './perf'
-import { WORK_TMP, WorkFolder } from './work-folder'
+import { isTaskTempFolder, WORK_TMP, WorkFolder } from './work-folder'
 
 /*
  * Where the app's temporary folders go. This module is the one place that reads the system's temporary folder:
@@ -22,14 +24,165 @@ export function useWorkFolderTemp(folder: WorkFolder): void { workFolder = folde
 /** Stop using this work folder, if it is still the one in use. */
 export function releaseWorkFolderTemp(folder: WorkFolder): void { if (workFolder === folder) workFolder = undefined }
 
+/** What one step of a task is: a build, a review, a merge or build check, or an agent's answer in its workspace. */
+export type TaskStepKind = 'build' | 'review' | 'merge' | 'check' | 'ask'
+
+/** One step of a task and its temporary folder, made in the task's folder the first time something asks for it. */
+export interface TaskStep {
+  readonly taskId: string
+  readonly kind: TaskStepKind
+  /** The task's folder in `.perkos-tmp`, made when missing. Throws WorkFolderUnavailable while its disk is missing. */
+  readonly taskFolder: () => string
+  /** The step's folder once made, and the task folder it was made in. */
+  path?: string
+  parentFolder?: string
+  /** False once the step ended: work it left running uses the shared folders again. */
+  active: boolean
+}
+
+const steps = new AsyncLocalStorage<TaskStep>()
+/** How many steps use each task folder now. A task folder in use is never removed. */
+const taskFoldersInUse = new Map<string, number>()
+
+/** A step's folder name in its task's folder. */
+const STEP_NAME = /^[brmca]-[a-zA-Z0-9]{6}$/
+
+/** The step of a task this code runs in, while that step lasts. */
+export function currentTaskStep(): TaskStep | undefined {
+  const step = steps.getStore()
+  return step?.active ? step : undefined
+}
+
 /**
- * Where work makes a temporary folder: the work folder's `.perkos-tmp`. Before the work service starts, and in tests
- * without one, the system's temporary folder.
+ * Run `start` outside any task step. Work that a step only sets going, and does not wait for, starts here: it is
+ * not part of the step, so it must never use the step's folder, which goes when the step ends.
+ */
+export function outsideTaskStep<T>(start: () => T): T {
+  return steps.exit(start)
+}
+
+/**
+ * Step folders a task's folder holds while no step of this app uses it are what a run that ended without its
+ * cleanup, such as a crash, left behind: merge checkouts among them. Only one copy of the app uses a data folder,
+ * and the task's folder is named for it, so none of them can be another program's. Each is renamed and removed.
+ */
+function removeLeftoverSteps(parent: string, taskId: string): void {
+  let names: string[]
+  try { names = readdirSync(parent) }
+  catch { /* Silent: A folder that cannot be read keeps its leftovers for the daily housekeeping. */ return }
+  for (const name of names) {
+    if (!STEP_NAME.test(name)) continue
+    const path = join(parent, name)
+    const retired = join(dirname(parent), `perkos-task-cleanup-${randomUUID()}`)
+    try {
+      if (!lstatSync(path).isDirectory()) continue
+      renameSync(path, retired)
+    } catch (error) {
+      journalTempNotRemoved(path, error, { taskId })
+      continue
+    }
+    void removeRunTemp(retired, { taskId })
+  }
+}
+
+/**
+ * The step's folder, made at the first use. While the work folder cannot be used, it throws WorkFolderUnavailable,
+ * also once made: work waits for the disk rather than failing on a folder that went with it.
+ */
+function stepFolder(step: TaskStep): string {
+  if (step.path !== undefined) {
+    workFolder?.assertAvailable()
+    return step.path
+  }
+  const parent = step.taskFolder()
+  if (!taskFoldersInUse.has(parent)) removeLeftoverSteps(parent, step.taskId)
+  const path = mkdtempSync(join(parent, step.kind[0] + '-'))
+  step.path = path
+  step.parentFolder = parent
+  taskFoldersInUse.set(parent, (taskFoldersInUse.get(parent) ?? 0) + 1)
+  return path
+}
+
+/**
+ * Run one step of a task with its own temporary folder in the task's folder, removed when the step ends. The folder
+ * is only made when the step asks for a temporary folder, so a step that never does needs no work disk. A step
+ * inside another, of the same task too, gets a folder of its own: one never ends while another still uses it.
+ * @param removed - called once the step's folder is gone, or right away when the step made none.
+ */
+export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFolder: () => string, run: () => Promise<T>, removed?: () => void): Promise<T> {
+  const step: TaskStep = { taskId, kind, taskFolder, active: true }
+  try {
+    return await steps.run(step, run)
+  } finally {
+    step.active = false
+    const { path, parentFolder } = step
+    if (path === undefined || parentFolder === undefined) removed?.()
+    else {
+      // The step's result never waits on removing its files. Its task's folder counts as in use until they are gone.
+      void removeRunTemp(path, { taskId }).then(() => {
+        const using = taskFoldersInUse.get(parentFolder)!
+        if (using === 1) taskFoldersInUse.delete(parentFolder)
+        else taskFoldersInUse.set(parentFolder, using - 1)
+        removed?.()
+      })
+    }
+  }
+}
+
+/** Does a step use this task folder now? */
+export function taskFolderInUse(path: string): boolean {
+  return taskFoldersInUse.has(path)
+}
+
+/**
+ * Remove a task's folder, the one for `taskId` when given, when no step uses it. It is renamed first and then removed, so a step that starts for
+ * the task meanwhile makes a new folder and never loses its files to this removal.
+ * @returns whether the folder is gone.
+ */
+export async function removeTaskTemp(path: string, taskId?: string, fields: LogFields = {}): Promise<boolean> {
+  if (taskFolderInUse(path) || !isTaskTempFolder(path, taskId)) return false
+  const retired = join(dirname(path), `perkos-task-cleanup-${randomUUID()}`)
+  try { renameSync(path, retired) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
+    journalTempNotRemoved(path, error, fields)
+    return false
+  }
+  return removeRunTemp(retired, fields)
+}
+
+/**
+ * The longest TMPDIR a step gives its programs. A Unix socket path must fit in 104 bytes on macOS and 108 on Linux,
+ * and programs make theirs under TMPDIR, such as tsx's `tsx-<uid>/<pid>.pipe`.
+ */
+export const STEP_TMPDIR_MAX = 70
+
+/**
+ * TMPDIR, TMP and TEMP for the programs a step runs: its own folder, while the work folder can be used and the
+ * path is short enough for sockets; otherwise undefined, and the programs keep what they had without a step.
+ */
+export function stepTempEnvironment(step = currentTaskStep()): Record<string, string> | undefined {
+  if (step === undefined) return undefined
+  let path: string
+  try { path = stepFolder(step) }
+  catch { /* Silent: Without its disk or folder a step's programs keep the temporary folder they had without one. */ return undefined }
+  return Buffer.byteLength(path) > STEP_TMPDIR_MAX ? undefined : { TMPDIR: path, TMP: path, TEMP: path }
+}
+
+/** The work folder's `.perkos-tmp`, or the system's temporary folder before the work service starts. */
+function workRoot(): string {
+  return workFolder?.workTmp() ?? tmpdir()
+}
+
+/**
+ * Where work makes a temporary folder: the folder of the task step it runs in, otherwise the work folder's
+ * `.perkos-tmp`. Before the work service starts, and in tests without one, the system's temporary folder.
  * @throws WorkFolderUnavailable while the work folder's disk is missing: the work that asked waits for it, and
  * no folder is made where the disk was mounted.
  */
 export function tempRoot(): string {
-  return workFolder?.workTmp() ?? tmpdir()
+  const step = currentTaskStep()
+  return step === undefined ? workRoot() : stepFolder(step)
 }
 
 /** The work folder's `.perkos-tmp` while it can be used; undefined before the work service starts or while its disk is missing. */
@@ -121,10 +274,13 @@ function onOtherDisk(work: string, inherited: string): boolean {
 }
 
 /**
- * What TMPDIR, TMP and TEMP say to a program the app starts: the work folder's `.perkos-tmp` when the work
- * folder is on another disk than the system's temporary folder, or nothing to keep the inherited ones.
+ * What TMPDIR, TMP and TEMP say to a program the app starts: in a task step, the step's folder (see
+ * `stepTempEnvironment`); otherwise the work folder's `.perkos-tmp` when the work folder is on another disk than
+ * the system's temporary folder, or nothing to keep the inherited ones.
  */
 export function tempEnvironment(): Record<string, string> {
+  const step = stepTempEnvironment()
+  if (step !== undefined) return step
   const work = workTempRoot()
   return work === undefined || !onOtherDisk(work, tmpdir()) ? {} : { TMPDIR: work, TMP: work, TEMP: work }
 }
@@ -285,8 +441,13 @@ export async function removeMergeTemp(path: string, log?: Log, fields: LogFields
   return removed
 }
 
-export function makeMergeTemp(prefix: string): Promise<string> {
-  return makeTemp(prefix + process.pid + '-')
+/**
+ * A merge checkout. One the warm pool may keep for the next merge (`pool`) goes in `.perkos-tmp` itself, never in a
+ * step's folder, which goes when the step ends; any other goes where `tempRoot()` says.
+ */
+export function makeMergeTemp(prefix: string, pool = false): Promise<string> {
+  const name = prefix + process.pid + '-'
+  return pool ? mkdtemp(join(workRoot(), name)) : makeTemp(name)
 }
 
 function ownerIsAlive(pid: string): boolean {

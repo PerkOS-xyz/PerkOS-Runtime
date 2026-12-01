@@ -2,8 +2,8 @@ import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { lstat, readdir, rm, stat, statfs, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { legacyWorkTempRoots, systemTempRoot, workTempRoot } from './run-temp'
-import { WORK_TMP, type WorkFolder } from './work-folder'
+import { legacyWorkTempRoots, removeTaskTemp, systemTempRoot, taskFolderInUse, workTempRoot } from './run-temp'
+import { isTaskTempFolder, WORK_TMP, type WorkFolder } from './work-folder'
 import { readJson, writeJson } from './store'
 import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
 import { knowledgeTrashFolders } from './knowledge'
@@ -268,10 +268,13 @@ export class Housekeeping {
       if (!(entry?.isDirectory() || (everything && entry?.isFile()))) continue
       // The newest change anywhere inside counts: an old folder whose files changed recently is still in use.
       const cutoff = now - (everything ? WORK_TEMPORARY_MS : DAY_MS)
-      if (await changedSince(path, cutoff) || await inUse(path)) continue
+      // A task's folder that a step of this app uses is kept, however old its files.
+      if (await changedSince(path, cutoff) || taskFolderInUse(path) || await inUse(path)) continue
       if (!dryRun) {
         if (!current()) break
-        const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
+        // A task's folder is renamed before it goes, so a step that starts for the task meanwhile makes a new one.
+        const removed = everything && isTaskTempFolder(path) ? await removeTaskTemp(path)
+          : await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
         if (!removed) continue
       }
       count += 1

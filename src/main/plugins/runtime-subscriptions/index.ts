@@ -14,7 +14,7 @@ import type { ApprovalView, RuntimeAction, RuntimeModel, RuntimeStatus } from '.
 import { cliLines, findCli, runCli } from '../../core/cli'
 import { agentWorkspaceBesideData } from '../../core/git'
 import { launchCli } from '../../core/perf'
-import { removeRunTemp } from '../../core/run-temp'
+import { removeRunTemp, stepTempEnvironment } from '../../core/run-temp'
 import { computerName } from '../../core/computer'
 import { projectEnvironment } from '../../core/project-env'
 import { describeTool } from '../../engine/tools'
@@ -790,7 +790,15 @@ class SubscriptionRuntime implements BotRuntime {
         if (commands) env[COMMAND_TOKEN] = commands.token
         addSeatMcpArgs(this.vendor.id, args, servers, COMMAND_TOKEN)
       }
-      if (working?.access === 'ask' && ['codex', 'claude-code'].includes(this.vendor.id) && request.reviewOnly !== true) {
+      const askTemp = working?.access === 'ask' && ['codex', 'claude-code'].includes(this.vendor.id) && request.reviewOnly !== true
+      // In a task step the program writes its temporary files in the step's folder on the work disk, which a
+      // confined program is granted beside its workspace.
+      const step = askTemp ? stepTempEnvironment() : undefined
+      if (step !== undefined) {
+        Object.assign(env, step)
+        if (this.vendor.id === CLAUDE_CODE.id) env.CLAUDE_CODE_TMPDIR = step['TMPDIR']
+        args.splice(1, 0, '--add-dir', step['TMPDIR']!)
+      } else if (askTemp) {
         const temporaryRoot = join(cwd, '.perkos')
         mkdirSync(temporaryRoot, { recursive: true })
         if (realpathSync(temporaryRoot) !== join(realFolder(cwd), '.perkos')) {

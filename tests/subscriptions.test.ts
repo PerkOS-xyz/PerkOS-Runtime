@@ -9,6 +9,7 @@ import type { RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { gitExclude } from '../src/main/core/git'
 import { WorkFolder } from '../src/main/core/work-folder'
+import { withTaskStep } from '../src/main/core/run-temp'
 import * as subscriptions from '../src/main/plugins/runtime-subscriptions'
 import { installSteps } from '../src/main/plugins/runtime-subscriptions'
 import { usageLimit } from '../src/shared/runtime-exits'
@@ -1059,6 +1060,50 @@ fi`)
     // An array has no partial match in toContain: look at each path, so a Full access turn that got a folder fails here.
     expect(fullPaths.filter(path => path.startsWith(join(dir, '.perkos', `.perkos-${vendor.id}-tmp-`)))).toEqual([])
   } finally { await ctx.fiber.dispose() }
+})
+
+it.each([CODEX, CLAUDE_CODE])('gives a $id Ask turn in a task step that step\'s folder, granted with --add-dir, and none to a folder review', async vendor => {
+  // A short work folder path, so the step's folder is short enough to be a TMPDIR.
+  const short = realpathSync(mkdtempSync(join('/tmp', 'pk-')))
+  fakeCli('temp-vendor', `cat >/dev/null
+case "$1" in
+  exec|-p)
+    printf '%s\\n' "$*" >> "${dir}/turn-args"
+    printf '%s\\n' "$TMPDIR" "\${CLAUDE_CODE_TMPDIR:-none}" >> "${dir}/temp-env"
+    test -d "$TMPDIR" || exit 2
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}' ;;
+esac`)
+  const ctx = await core([{ ...as(vendor, 'temp-vendor'), account: async () => ({ signedIn: true, detail: 'Signed in', models: [], defaultModel: '' }) }])
+  try {
+    const data = join(short, 'd')
+    mkdirSync(data)
+    const storage = new WorkFolder(data)
+    const turn = async (reviewOnly: boolean) => {
+      for await (const _chunk of ctx.runtimes.get(vendor.id)!.chat({
+        bot, model: '', signal: new AbortController().signal, ...(reviewOnly ? { reviewOnly } : {}),
+        messages: [{ role: 'user', content: 'hi', at: 0 }], workspace: { folder: dir, access: 'ask' },
+      })) { /* Drain the real process adapter. */ }
+    }
+    const step = await withTaskStep('task-1', 'build', () => storage.taskTmp('task-1'), async () => {
+      await turn(false)
+      return readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')[0]!
+    })
+    expect(dirname(step)).toBe(storage.taskTmp('task-1'))
+    expect(readFileSync(join(dir, 'turn-args'), 'utf8')).toMatch(new RegExp(`^${vendor.id === CODEX.id ? 'exec' : '-p'} --add-dir ${step} `))
+    expect(readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')).toEqual([step, vendor.id === CLAUDE_CODE.id ? step : 'none'])
+    // Neither the step's folder nor a folder in the workspace is left.
+    await expect.poll(() => existsSync(step)).toBe(false)
+    expect(existsSync(join(dir, '.perkos'))).toBe(false)
+
+    writeFileSync(join(dir, 'turn-args'), '')
+    await withTaskStep('task-1', 'review', () => storage.taskTmp('task-1'), () => turn(true))
+    const review = readFileSync(join(dir, 'turn-args'), 'utf8')
+    expect(review).not.toBe('')
+    expect(review).not.toContain('--add-dir')
+  } finally {
+    await ctx.fiber.dispose()
+    rmSync(short, { recursive: true, force: true })
+  }
 })
 
 it.each([true, false])('uses Claude effort only when this computer’s CLI advertises the flag: %s', async supported => {
