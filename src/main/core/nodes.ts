@@ -664,6 +664,13 @@ export class Nodes extends Service {
     return this.linked().some(node => node.id === id)
   }
 
+  /** Checkpoint metadata can stand in for history on this person's own links. */
+  takesOplogCheckpointsFrom(id: string): boolean {
+    const link = this.linked().find(node => node.id === id)
+    return link !== undefined && link.permissionEnded == null && ownComputerLink(link.permission)
+      && this.sharingFrom(id)?.syncWrites !== false
+  }
+
   /** On startup and reconnect, check the pairs that can be introduced over this computer's own links. */
   checkOwnedLinks(repair = false): void {
     if (!this.ownedActive) return

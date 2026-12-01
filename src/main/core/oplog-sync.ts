@@ -15,7 +15,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
 import type {} from './nodes'
-import { type ApplyReport, type Vector, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS } from './oplog'
+import { type ApplyReport, type MarkerSource, type OplogBatch, type Vector, CHECKPOINT_SYNC, cleanVector, MAX_BATCH, OPLOG_REFUSAL_REASONS, OplogCatchUpError } from './oplog'
 import { linkGrants, readsScope, sharesLog } from '../link-permission'
 import { projectScope, scopeProject } from './board'
 import { journalSync } from './sync-journal'
@@ -80,31 +80,48 @@ export function sharedOps(ops: readonly unknown[]): readonly unknown[] {
   return ops
 }
 
+/** The entries of a checkpoint batch, or undefined for anything else. */
+export function checkpointOps(value: unknown): readonly unknown[] | undefined {
+  const entries = (value as { checkpoint?: unknown } | null | undefined)?.checkpoint
+  return Array.isArray(entries) ? entries : undefined
+}
+
 /** A link that does not share the whole log of this project, as opposed to a call that failed. */
 class LinkDoesNotShare extends Error {
   constructor() { super('The link does not share this project.') }
+}
+
+/** Markers for any author are taken only from this person's own computers; any other link vouches for its own. */
+export function markersFrom(ctx: Context, nodeId: string): MarkerSource {
+  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true ? 'own' : 'author'
 }
 
 export function coversVector(here: Vector, target: Vector): boolean {
   return Object.entries(target).every(([node, seq]) => (here[node] ?? 0) >= seq)
 }
 
-/** Pull from the receiver's actual vector, including its own missing records during recovery. */
+/**
+ * Pull from the receiver's actual vector, including its own missing records during recovery. Every pull
+ * offers the checkpoint protocol: a computer that compacted its log answers with a checkpoint batch, and
+ * a previous version ignores the offer and answers with a plain list.
+ * @param apply - takes one batch; `checkpoint` is true for a checkpoint batch, which may hold markers.
+ */
 export async function pullOps(
   scope: string,
   call: (method: string, args: unknown[]) => Promise<unknown>,
   vector: () => Vector,
-  apply: (ops: readonly unknown[]) => ApplyReport,
+  apply: (ops: readonly unknown[], checkpoint: boolean) => ApplyReport,
   signal?: AbortSignal,
 ): Promise<ApplyReport> {
   const total = none()
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
     const before = vector()
-    const ops = await call('oplog.since', [scope, before, MAX_BATCH])
+    const batch = await call('oplog.since', [scope, before, MAX_BATCH, CHECKPOINT_SYNC])
     // Finish an in-flight read even after the deadline. Recovery must apply
     // its result before reserving sequence numbers for missing changes.
-    if (!Array.isArray(ops)) break
-    const taken = apply(ops)
+    const ops = Array.isArray(batch) ? batch : checkpointOps(batch)
+    if (ops === undefined) break
+    const taken = apply(ops, !Array.isArray(batch))
     add(total, taken)
     if (ops.length < MAX_BATCH || !Object.entries(vector()).some(([node, seq]) => seq > (before[node] ?? 0))) break
   }
@@ -197,11 +214,12 @@ export class OplogSync extends Service {
       const target = cleanVector(await call('oplog.vector', [scope]))
       if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
       const vector = () => this.ctx.oplog.vector(scope)
+      // A peer that compacted its log answers with checkpoints, which cover its compacted ranges.
       await pullOps(scope, async (method, args) => {
-        const ops = await call(method, args)
-        if (!Array.isArray(ops)) throw new Error('The link did not return a project log.')
-        return ops
-      }, vector, ops => this.ctx.oplog.apply(scope, sharedOps(ops), id))
+        const batch = await call(method, args)
+        if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
+        return batch
+      }, vector, (ops, checkpoint) => this.ctx.oplog.apply(scope, sharedOps(ops), id, checkpoint ? markersFrom(this.ctx, id) : undefined))
       if (!coversVector(vector(), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw new Error('The project log did not catch up over this link.')
       }
@@ -269,8 +287,8 @@ export class OplogSync extends Service {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
-    }, () => this.ctx.oplog.vector(scope), ops => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId)
+    }, () => this.ctx.oplog.vector(scope), (ops, checkpoint) => {
+      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId, checkpoint ? markersFrom(this.ctx, nodeId) : undefined)
       add(report.pulled, taken)
       return taken
     })
@@ -280,19 +298,34 @@ export class OplogSync extends Service {
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesLog(grant, scope))
     }
     if (!canPush()) return
-    let vector = cleanVector(await call('oplog.vector', [scope]))
+    // A previous version ignores the protocol and the vector sent with it, and answers with a plain vector.
+    const remote = await call('oplog.vector', [scope, CHECKPOINT_SYNC, this.ctx.oplog.vector(scope)])
+    const version = remote as { protocol?: unknown; vector?: unknown } | null | undefined
+    const canCheckpoint = version?.protocol === CHECKPOINT_SYNC
+    let vector = cleanVector(canCheckpoint ? version?.vector : remote)
+    if (canCheckpoint) this.ctx.oplog.acknowledge(scope, nodeId, vector)
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const ops = this.ctx.oplog.sinceForPush(scope, vector)
-      if (ops.length === 0 || !canPush()) break
-      const answer = await call('oplog.apply', [scope, ops]) as { report?: Partial<ApplyReport>; vector?: unknown } | undefined
+      let batch: OplogBatch
+      try {
+        batch = canCheckpoint ? this.ctx.oplog.syncBatch(scope, vector, MAX_BATCH, true) : this.ctx.oplog.sinceForPush(scope, vector)
+      } catch (error) {
+        if (!(error instanceof OplogCatchUpError)) throw error
+        // Never a batch with holes: that computer gets the same answer when it reads from this one.
+        this.ctx.get('log')?.error('sync.oplog', 'oplog-sync.ts push', error, { expected: true })
+        return
+      }
+      const count = Array.isArray(batch) ? batch.length : batch.checkpoint.length
+      if (count === 0 || !canPush()) break
+      const answer = await call('oplog.apply', [scope, batch]) as { report?: Partial<ApplyReport>; vector?: unknown } | undefined
       add(report.pushed, answer?.report)
       // Ownership can change between the pull and push. Fetch the claim so the
       // former owner hears about the loss as part of this sync.
       if (answer?.report?.staleTaskWrites === true) await pull()
       const next = cleanVector(answer?.vector)
+      if (canCheckpoint && answer?.vector !== undefined) this.ctx.oplog.acknowledge(scope, nodeId, next)
       const moved = Object.entries(next).some(([node, seq]) => seq > (vector[node] ?? 0))
       vector = next
-      if (ops.length < MAX_BATCH || !moved) break
+      if (count < MAX_BATCH || !moved) break
     }
   }
 }

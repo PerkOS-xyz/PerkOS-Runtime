@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { RollbackOp } from './oplog'
 import { linkGrants, sharesLog } from '../link-permission'
-import { pullOps } from './oplog-sync'
+import { markersFrom, pullOps } from './oplog-sync'
 import { readJson, writeJson } from './store'
 import { restoreMarker } from './update-backup'
 
@@ -37,8 +37,10 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
   // Read the failed version's log without running any of its schema migrations.
   const discarded = new DatabaseSync(restore.discarded, { readOnly: true })
   try {
-    const scopes = discarded.prepare('SELECT DISTINCT scope FROM ops WHERE node = ?').all(node) as Array<{ scope: string }>
-    const newer = discarded.prepare('SELECT id, scope, seq, lamport, at FROM ops WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq')
+    const hasHistory = discarded.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_history' AND type = 'view'").get() !== undefined
+    const history = hasHistory ? 'op_history' : 'ops'
+    const scopes = discarded.prepare(`SELECT DISTINCT scope FROM ${history} WHERE node = ?`).all(node) as Array<{ scope: string }>
+    const newer = discarded.prepare(`SELECT id, scope, seq, lamport, at FROM ${history} WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq`)
     for (const { scope } of scopes) {
       const seen = ctx.oplog.vector(scope)[node] ?? 0
       const missing = ctx.oplog.missingRollbackOps(newer.all(scope, node, seen) as RollbackOp[])
@@ -75,7 +77,9 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
       for (const [scope, rows] of pending) {
         if (signal.aborted) break
         const own = new Map(rows.map(row => [row.id, row.seq]))
-        await pullOps(scope, call, () => ctx.oplog.vector(scope), ops => ctx.oplog.recover(scope, ops, own), signal)
+        await pullOps(scope, call, () => ctx.oplog.vector(scope),
+          (ops, checkpoint) => ctx.oplog.recover(scope, ops, own, checkpoint ? { sender: peer.id, markers: markersFrom(ctx, peer.id) } : undefined),
+          signal)
           .catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts pullOps', error, { expected: true }) })
       }
     }))

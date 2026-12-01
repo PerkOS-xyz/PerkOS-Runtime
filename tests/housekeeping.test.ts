@@ -68,7 +68,8 @@ const KINDS = ['review', 'node-key', 'agent-gh', 'agent-work', 'train-push']
 
 describe('housekeeping', () => {
   it('only reports on its first run, then removes the next day', async () => {
-    const { housekeeping, log, tidy, state } = make()
+    const compact = vi.fn(async () => 2)
+    const { housekeeping, log, tidy, state } = make({ compact })
     const first = await housekeeping.run()
     expect(first).toMatchObject({ dryRun: true, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1 })
     expect(first!.branches).toBe(1)
@@ -77,6 +78,8 @@ describe('housekeeping', () => {
     expect(branches()).toContain('perkos/merged')
     expect(tidy).toHaveBeenCalledWith(expect.any(Number), true)
     expect(first!.tasks).toBe(1)
+    expect(first!.compactedChanges).toBe(2)
+    expect(compact).toHaveBeenCalledWith(state.now, true)
     expect(await housekeeping.run()).toBeUndefined()
 
     state.now += DAY + 1
@@ -86,6 +89,7 @@ describe('housekeeping', () => {
     const second = await housekeeping.run()
     expect(second).toMatchObject({ dryRun: false, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1, tasks: 1 })
     expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.any(String), expect.objectContaining({ dryRun: false }))
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
     for (const kind of KINDS) expect(existsSync(join(temp, `perkos-${kind}-old`))).toBe(false)
     expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)

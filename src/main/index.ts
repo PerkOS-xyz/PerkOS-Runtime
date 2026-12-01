@@ -7,6 +7,7 @@ import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
 import { checkLine } from './core/check-line'
 import { Housekeeping } from './core/housekeeping'
 import { backupDatabase } from './core/update-backup'
+import { linkGrants, sharesLog } from './link-permission'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -145,6 +146,10 @@ async function main(): Promise<void> {
       return [...expired].filter(id => !live.has(id))
     },
     tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
+    compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
+      const grant = linkGrants.get(ctx.root)?.(peer)
+      return grant === undefined || sharesLog(grant, scope)
+    }),
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
   })
   ctx.effect(() => housekeeping.start())

@@ -9,6 +9,7 @@ import { runInNewContext } from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
+import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { projectChatId } from '../src/shared/chats'
@@ -23,7 +24,7 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
 import { OPLOG_PROOF, signedBy } from '../src/main/core/node-key'
-import { MAX_BATCH, OpLog } from '../src/main/core/oplog'
+import { CHECKPOINT_SYNC, MAX_BATCH, OpLog, OplogCatchUpError } from '../src/main/core/oplog'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -32,7 +33,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { recoveryScript } from '../src/main/core/auto-update'
-import { MIGRATIONS, openDatabase } from '../src/main/core/db'
+import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Health } from '../src/main/core/health'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
 import { NodeLink } from '../src/main/core/node-link'
@@ -92,6 +93,112 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+it('catching up an offline laptop after 40 days sends current values and keeps unacknowledged history on the source', async () => {
+  const { home, laptop, homeId } = await pair()
+  const source = home.ctx.oplog
+  const target = laptop.ctx.oplog
+  const scope = 'global'
+  const now = Date.now()
+  const day = 24 * 60 * 60_000
+  const writeDaysAgo = (days: number, text: string | null) => {
+    vi.setSystemTime(now - days * day)
+    try { return source.write(scope, 'note', 'shared', { text })[0]! }
+    finally { vi.useRealTimers() }
+  }
+  const original = writeDaysAgo(41, 'First value')
+  await laptop.ctx.oplogSync.sync(homeId)
+  expect(target.get(scope, 'note', 'shared')).toEqual({ text: 'First value' })
+
+  await home.remote!.disable()
+  await until(() => laptop.ctx.nodes.list()[0]?.state !== 'online')
+  const intermediate = writeDaysAgo(39, 'Old offline change')
+  const current = writeDaysAgo(38, null)
+  expect(await source.compact(now)).toBe(1)
+  expect(source.since(scope, {})).toEqual(expect.arrayContaining([intermediate, current]))
+  expect(source.since(scope, {})).not.toContainEqual(original)
+  target.write(scope, 'note', 'other', { text: 'Written while away' })
+
+  await home.remote!.enable()
+  laptop.ctx.nodes.wake()
+  await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
+  await laptop.ctx.oplogSync.sync(homeId)
+  expect(target.get(scope, 'note', 'shared')).toEqual({ text: null })
+  // What the laptop never acknowledged stays in the live log and arrives in full.
+  expect(target.since(scope, {}).map(op => op.id)).toContain(intermediate.id)
+  expect(target.conflicts(scope)).toEqual([])
+  expect(source.get(scope, 'note', 'other')).toEqual({ text: 'Written while away' })
+  expect(target.vector(scope)).toEqual(source.vector(scope))
+  expect(await source.compact(now)).toBeGreaterThanOrEqual(2)
+
+  source.write(scope, 'note', 'shared', { text: 'New incremental change' })
+  await laptop.ctx.oplogSync.sync(homeId)
+  expect(target.get(scope, 'note', 'shared')).toEqual({ text: 'New incremental change' })
+})
+
+it('gives a guest every sequence number after compaction and tells a previous version to update or relink', async () => {
+  const home = await machine(false)
+  const homeId = home.ctx.nodes.self().id
+  const scope = 'global'
+  const now = Date.now()
+  vi.setSystemTime(now - 40 * 24 * 60 * 60_000)
+  try {
+    for (const text of ['One', 'Two', 'Three']) home.ctx.oplog.write(scope, 'note', 'shared', { text })
+  } finally { vi.useRealTimers() }
+  expect(await home.ctx.oplog.compact(now)).toBe(3)
+  const guest = 'guest-computer'
+  linkGrants.set(home.ctx.root, node => node === guest
+    ? { agents: 'all', projects: 'all', may: ['see state'], givenAt: now, givenBy: 'person', completed: 0 } : undefined)
+  const handlers = createApi(home.ctx, { local: false, peer: guest, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+
+  // A previous version reads without the protocol: an explicit answer, never a batch with holes.
+  expect(() => handlers['oplog.since']!(scope, {}, MAX_BATCH)).toThrow(/Update PerkOS Runtime or relink to catch up/)
+  expect(() => home.ctx.oplog.sinceForPush(scope, {})).toThrow(OplogCatchUpError)
+  expect(handlers['oplog.since']!(scope, home.ctx.oplog.vector(scope), MAX_BATCH)).toEqual([])
+  expect(handlers['oplog.vector']!(scope)).toEqual(home.ctx.oplog.vector(scope))
+
+  // A guest that takes checkpoints gets markers without values and the current value with its proof.
+  expect(handlers['oplog.vector']!(scope, CHECKPOINT_SYNC, {})).toEqual({ protocol: CHECKPOINT_SYNC, vector: home.ctx.oplog.vector(scope) })
+  const batch = handlers['oplog.since']!(scope, {}, MAX_BATCH, CHECKPOINT_SYNC) as { checkpoint: Array<Record<string, unknown>> }
+  expect(batch.checkpoint.map(op => op.seq)).toEqual([1, 2, 3])
+  expect(batch.checkpoint.slice(0, 2).every(op => op.compacted === true && !('value' in op))).toBe(true)
+  expect(batch.checkpoint[2]).toMatchObject({ value: 'Three', signature: expect.any(String) })
+  const database = openDatabase(':memory:')
+  const reader = new OpLog(database, guest, transactor(database), {
+    localKey: () => undefined, links: () => new Map([[homeId, { key: home.ctx.nodes.key!.jwk }]]),
+  })
+  expect(reader.apply(scope, batch.checkpoint, undefined, undefined, homeId, 'author')).toMatchObject({ applied: 3, refused: 0 })
+  expect(reader.vector(scope)).toEqual(home.ctx.oplog.vector(scope))
+  expect(reader.get(scope, 'note', 'shared')).toEqual({ text: 'Three' })
+
+  // A guest may not send markers for another author.
+  const forged = { ...batch.checkpoint[0], id: 'forged', node: 'another-computer' }
+  const answer = handlers['oplog.apply']!(scope, { checkpoint: [forged] }) as { report: { refusedBy?: Record<string, number> } }
+  expect(answer.report.refusedBy).toEqual({ unsigned: 1 })
+  expect(home.ctx.oplog.vector(scope)['another-computer']).toBeUndefined()
+})
+
+it('pushes compacted state if the accepting computer lost its copy', async () => {
+  const { home, laptop, homeId } = await pair()
+  const source = laptop.ctx.oplog
+  const target = home.ctx.oplog
+  const scope = 'global'
+  const now = Date.now()
+  vi.setSystemTime(now - 40 * 24 * 60 * 60_000)
+  try {
+    source.write(scope, 'note', 'shared', { text: 'First value' })
+    source.write(scope, 'note', 'shared', { text: 'Current value' })
+  } finally { vi.useRealTimers() }
+  await laptop.ctx.oplogSync.sync(homeId)
+  expect(await source.compact(now)).toBeGreaterThanOrEqual(2)
+  expect(source.since(scope, {})).toEqual([])
+  target.forget(scope)
+
+  const reports = await laptop.ctx.oplogSync.sync(homeId)
+  expect(reports[0]?.pushed).toMatchObject({ applied: 2, refused: 0, conflicts: 0 })
+  expect(target.get(scope, 'note', 'shared')).toEqual({ text: 'Current value' })
+  expect(target.vector(scope)).toEqual(source.vector(scope))
 })
 
 // PERKOS_SYNC_BENCHMARK=1 npm test -- tests/oplog-sync.test.ts -t 'measures loopback' --disableConsoleIntercept
@@ -622,14 +729,22 @@ describe('shared data between two nodes', () => {
     expect((await restored.ctx.health.report()).updateRollback?.text).toContain('pending recovery')
   }, 15_000)
 
-  it('keeps the three latest commit snapshots and preserves the board in each', async () => {
+  it('keeps the latest commit snapshot and the latest rolled-back copy, and preserves the board', async () => {
     const node = await machine(false)
     node.ctx.oplog.write('global', 'task', 'kept', { name: 'On the board' })
-    for (const [index, digit] of ['a', 'b', 'c', 'd'].entries()) {
+    const backups = join(node.dataDir, 'backups')
+    for (const [index, digit] of ['a', 'b', 'c'].entries()) {
       const { snapshot } = backupDatabase(node.ctx.db.database, node.dataDir, digit.repeat(40))
       await fs.utimes(snapshot, index + 1, index + 1)
+      const copy = join(backups, `rolled-back-${digit.repeat(8)}.db`)
+      await fs.writeFile(copy, '')
+      await fs.writeFile(copy + '-wal', '')
+      await fs.utimes(copy, index + 1, index + 1)
     }
-    expect(readdirSync(join(node.dataDir, 'backups')).sort()).toEqual(['b', 'c', 'd'].map(digit => digit.repeat(40) + '.db'))
+    const latest = backupDatabase(node.ctx.db.database, node.dataDir, 'd'.repeat(40))
+    await fs.utimes(latest.snapshot, 4, 4)
+    expect(readdirSync(backups).sort()).toEqual(['c'.repeat(8), 'd'.repeat(40)].map((name, index) =>
+      index === 0 ? [`rolled-back-${name}.db`, `rolled-back-${name}.db-wal`] : [name + '.db']).flat().sort())
     const snapshot = openDatabase(join(node.dataDir, 'backups', 'd'.repeat(40) + '.db'))
     try {
       expect(snapshot.prepare("SELECT value FROM state WHERE entity_id = 'kept'").get()).toEqual({ value: '"On the board"' })
@@ -680,6 +795,30 @@ describe('shared data between two nodes', () => {
     partial.mockRestore()
     await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBe(homeId)
     expect(laptop.ctx.projects.task(waiting.id)).toMatchObject({ status: 'Backlog', ownerNode: homeId })
+  })
+
+  it('refreshes a project over a link whose log was compacted, covering the compacted range', async () => {
+    const { laptop, home, homeId } = await pair()
+    for (const { ctx } of [laptop, home]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const board = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Shared board' })
+    home.ctx.projects.adopt({ id: board.id, name: board.name })
+    const scope = 'project:' + board.id
+    await laptop.ctx.oplogSync.sync(homeId, [scope])
+    const now = Date.now()
+    vi.setSystemTime(now - 40 * 24 * 60 * 60_000)
+    try {
+      for (const text of ['Draft', 'Final']) home.ctx.oplog.write(scope, 'note', 'plan', { text })
+    } finally { vi.useRealTimers() }
+    // The laptop had these once, then lost them in a rollback.
+    home.ctx.oplog.acknowledge(scope, laptop.ctx.nodes.self().id, home.ctx.oplog.vector(scope))
+    expect(await home.ctx.oplog.compact(now)).toBe(2)
+    expect(laptop.ctx.oplog.get(scope, 'note', 'plan')).toBeUndefined()
+
+    await expect(laptop.ctx.oplogSync.refreshProject(board.id)).resolves.toBe(homeId)
+    expect(laptop.ctx.oplog.get(scope, 'note', 'plan')).toEqual({ text: 'Final' })
+    expect(laptop.ctx.oplog.vector(scope)).toEqual(home.ctx.oplog.vector(scope))
   })
 
   it('keeps a conflict on both nodes when one field changed on each, and settles it from either one', async () => {
